@@ -50,6 +50,7 @@ pub mod environment_reeval;
 pub mod environment_sbom;
 pub mod environment_service;
 pub mod event_bus;
+pub mod exception_queue;
 pub mod fd_limit;
 pub mod federated_email;
 pub mod finding_acknowledgements;
