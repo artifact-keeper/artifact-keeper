@@ -15467,7 +15467,6 @@ pub async fn delete_artifact(
             &state.db,
             &state.index_cache,
             repo.id,
-            &repo.key,
             std::slice::from_ref(&artifact.name),
         )
         .await;

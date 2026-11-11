@@ -159,7 +159,13 @@ pub enum InvalidationEvent {
     /// A crate's version set changed (publish or delete) in `repo_keys[0]`
     /// (#6606). `repo_keys` lists that repository and every Virtual serving
     /// it; each replica drops its cached sparse-index files of `crates`
-    /// (lowercased names) under those keys.
+    /// (lowercased names) under those scopes.
+    ///
+    /// The scopes are repository ids, the index cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted by `cargo::invalidate_crate_index_caches` on
     /// [`FORMAT_INDEX_INVALIDATION_CHANNEL`].
@@ -1454,8 +1460,8 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
-        let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
+        let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
+        let (virtual_id, _virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
         sqlx::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
@@ -1467,7 +1473,8 @@ mod tests {
         .expect("virtual member");
 
         let cache_b: crate::api::IndexCache = Arc::new(RwLock::new(HashMap::new()));
-        for key in [format!("{repo_key}:serde"), format!("{virtual_key}:serde")] {
+        // Index entries are keyed by repository id (GHSA-r6vp-hhh9-xm97).
+        for key in [format!("{repo_id}:serde"), format!("{virtual_id}:serde")] {
             cache_b
                 .write()
                 .await
@@ -1491,7 +1498,6 @@ mod tests {
             &pool,
             &cache_a,
             repo_id,
-            &repo_key,
             &["Serde".to_string()],
         )
         .await;
