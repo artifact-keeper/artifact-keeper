@@ -7491,6 +7491,9 @@ async fn enforce_blob_scan_reblock(
     // image the manifest gate serves?" release below.
     let mut gated_scope: Vec<Uuid> = Vec::new();
     let mut scope_gate = crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny;
+    // `(member, nested virtual)` for every virtual between the requested one
+    // and a gated member (GHSA-cfmw-q8vq-q4gv).
+    let mut nested_on_path: Vec<(Uuid, Uuid)> = Vec::new();
     let status = if repo.repo_type == RepositoryType::Virtual {
         // UNFILTERED-ENFORCEMENT (#3323): this walk computes a DENY-set (the
         // scan-verdict blocklist), not a response body. Narrowing it by caller
@@ -7521,13 +7524,64 @@ async fn enforce_blob_scan_reblock(
             .is_proxy_scan_enabled(repo.id)
             .await
             .unwrap_or(true);
+        // A virtual nested between this one and a member is a pane an
+        // operator configures like any other: its `scan_on_proxy` keeps the
+        // gate on for the members under it, and it is an owner for the
+        // severity gate and the staleness release below, exactly as the
+        // requested virtual is (GHSA-cfmw-q8vq-q4gv).
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        let nested = match proxy_helpers::nested_virtuals_between(&state.db, repo.id, &member_ids)
+            .await
+        {
+            Ok(nested) => nested,
+            Err(_) => {
+                tracing::warn!(
+                    repo = %repo.key, digest = %lookup_digest,
+                    "nested virtual enumeration failed during blob scan-verdict check; withholding"
+                );
+                return Err(oci_error(
+                    StatusCode::LOCKED,
+                    "DENIED",
+                    "blob scan status is unavailable; retry shortly",
+                ));
+            }
+        };
+        let mut nested_enabled: std::collections::HashMap<Uuid, bool> =
+            std::collections::HashMap::new();
+        for (_, nested_id) in &nested {
+            if !nested_enabled.contains_key(nested_id) {
+                let enabled = scan_cfg
+                    .is_proxy_scan_enabled(*nested_id)
+                    .await
+                    .unwrap_or(true);
+                nested_enabled.insert(*nested_id, enabled);
+            }
+        }
         let mut gated_ids: Vec<Uuid> = Vec::with_capacity(members.len());
         for m in &members {
-            if virtual_enabled || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
+            let through_nested = nested
+                .iter()
+                .any(|(member, nested_id)| *member == m.id && nested_enabled[nested_id]);
+            if virtual_enabled
+                || through_nested
+                || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
             {
                 gated_ids.push(m.id);
                 ref_owners.push((m.repo_type.as_str(), m.id));
             }
+        }
+        // Only a nested virtual on the way to a member whose refs are gated
+        // is an owner: one on a sibling branch has no say over this blob, and
+        // counting it would refuse layers of a manifest its own chain serves.
+        nested_on_path = nested
+            .into_iter()
+            .filter(|(member, _)| gated_ids.contains(member))
+            .collect();
+        let mut owning_nested: Vec<Uuid> = nested_on_path.iter().map(|(_, n)| *n).collect();
+        owning_nested.sort();
+        owning_nested.dedup();
+        for nested_id in owning_nested {
+            ref_owners.push((repo.repo_type.as_str(), nested_id));
         }
         // #3025 OR-of-both-sides, applied to the #3259 staleness release
         // too: a fail-closed VIRTUAL keeps stale blocks on across its whole
@@ -7604,6 +7658,7 @@ async fn enforce_blob_scan_reblock(
                 &scan_cfg,
                 repo,
                 &ref_owners,
+                &nested_on_path,
                 &gated_scope,
                 lookup_digest,
                 scope_gate,
@@ -13318,15 +13373,20 @@ pub(crate) fn manifest_gate_serves_referrer(
 /// needed by an image the manifest gate serves? (#4380.)
 ///
 /// Answers over the same reference set the block was computed from
-/// (`gated_scope`: this repository, or a virtual's gated members). `Ok(false)`
+/// (`gated_scope`: this repository, or a virtual's gated members).
+/// `nested_on_path` names, for each member, the virtuals nested between the
+/// requested virtual and it; their scan action counts toward that member's
+/// posture like the requested virtual's does. `Ok(false)`
 /// keeps the block. A config read fault on an owner makes that owner's images
 /// count as not served (fail closed); a query fault is returned so the caller
 /// withholds with its usual `423`.
+#[allow(clippy::too_many_arguments)]
 async fn blob_needed_by_servable_image(
     state: &SharedState,
     scan_cfg: &crate::services::scan_config_service::ScanConfigService,
     repo: &OciRepoInfo,
     ref_owners: &[(&str, Uuid)],
+    nested_on_path: &[(Uuid, Uuid)],
     gated_scope: &[Uuid],
     blob_digest: &str,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
@@ -13375,12 +13435,32 @@ async fn blob_needed_by_servable_image(
             if *repo_type == RepositoryType::Local || *repo_type == RepositoryType::Staging {
                 ReferrerPosture::Hosted
             } else {
-                match scan_cfg.proxy_scan_action(*owner_id).await {
-                    Ok(a) => ReferrerPosture::Proxy(match virtual_action {
-                        Some(v) => stricter_proxy_scan_action(v, a),
-                        None => a,
-                    }),
-                    Err(_) => ReferrerPosture::Unknown,
+                // The member's own action, the requested virtual's, and that
+                // of every virtual nested between them: stricter wins, as the
+                // manifest gate combines them (`chain_policy`).
+                let mut sides = vec![*owner_id];
+                sides.extend(
+                    nested_on_path
+                        .iter()
+                        .filter(|(member, _)| member == owner_id)
+                        .map(|(_, nested)| *nested),
+                );
+                let mut combined = virtual_action;
+                let mut unreadable = false;
+                for side in sides {
+                    match scan_cfg.proxy_scan_action(side).await {
+                        Ok(a) => {
+                            combined = Some(match combined {
+                                Some(c) => stricter_proxy_scan_action(c, a),
+                                None => a,
+                            });
+                        }
+                        Err(_) => unreadable = true,
+                    }
+                }
+                match combined {
+                    Some(action) if !unreadable => ReferrerPosture::Proxy(action),
+                    _ => ReferrerPosture::Unknown,
                 }
             };
         postures.insert(*owner_id, posture);
@@ -49824,6 +49904,136 @@ mod virtual_scan_gate_tests {
             clean_status,
             StatusCode::OK,
             "positive control: the clean sibling still serves through the virtual"
+        );
+    }
+
+    /// GHSA-cfmw-q8vq-q4gv at the blob seam: only a virtual NESTED between
+    /// the requested virtual and the member enables scanning. A layer of the
+    /// vulnerable image pulled by digest through the outer virtual is still
+    /// blocked; the clean sibling is the positive control, and with the nested
+    /// virtual's scanning off again the same pull serves.
+    #[tokio::test]
+    async fn blob_via_outer_virtual_honours_a_nested_virtuals_scanning() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnest").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        let get = |digest: String| {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        let before = get(fx.vuln_cfg.clone()).await;
+        // Only the nested virtual enables scanning.
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let vuln_status = get(fx.vuln_cfg.clone()).await;
+        let clean_status = get(fx.clean_cfg.clone()).await;
+        sqlx::query("UPDATE scan_configs SET scan_on_proxy = false WHERE repository_id = $1")
+            .bind(fx.virt_id)
+            .execute(&fx.pool)
+            .await
+            .expect("disable scan_on_proxy on the nested virtual");
+        let after_disable = get(fx.vuln_cfg.clone()).await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            before,
+            StatusCode::OK,
+            "control: with scanning off everywhere the blob serves through the outer virtual"
+        );
+        assert_eq!(
+            vuln_status,
+            StatusCode::FORBIDDEN,
+            "a nested virtual's scanning must keep the blob blocked through the outer virtual"
+        );
+        assert_eq!(
+            clean_status,
+            StatusCode::OK,
+            "the clean sibling still serves"
+        );
+        assert_eq!(
+            after_disable,
+            StatusCode::OK,
+            "with the nested virtual's scanning off the blob serves again"
+        );
+    }
+
+    /// GHSA-cfmw-q8vq-q4gv, the #4380 release: a layer of a vulnerable image
+    /// is handed out when another image that references it would be served.
+    /// Whether that other, unscanned image would be served depends on the scan
+    /// action of every virtual on the way to the member, so a fail-closed
+    /// NESTED virtual keeps the layer blocked through the outer virtual, and a
+    /// fail-open one releases it.
+    #[tokio::test]
+    async fn blob_release_through_an_outer_virtual_follows_the_nested_virtuals_action() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnrel").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        // A second image, never scanned, shares the vulnerable image's config.
+        let unscanned = format!("sha256:{:0>64}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'config')",
+        )
+        .bind(&unscanned)
+        .bind(&fx.vuln_cfg)
+        .bind(fx.member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("shared blob ref");
+        let get = || {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            let digest = fx.vuln_cfg.clone();
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let fail_open = get().await;
+        sqlx::query(
+            "UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = $1",
+        )
+        .bind(fx.virt_id)
+        .execute(&fx.pool)
+        .await
+        .expect("nested virtual fail_closed");
+        let fail_closed = get().await;
+
+        let _ = sqlx::query("DELETE FROM manifest_blob_refs WHERE manifest_digest = $1")
+            .bind(&unscanned)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            fail_open,
+            StatusCode::OK,
+            "control: a fail-open chain serves the unscanned image, so the shared layer is released"
+        );
+        assert_eq!(
+            fail_closed,
+            StatusCode::FORBIDDEN,
+            "a fail-closed nested virtual would not serve the unscanned image, so the layer stays blocked"
         );
     }
 
