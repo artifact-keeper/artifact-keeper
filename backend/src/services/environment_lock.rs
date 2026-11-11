@@ -86,6 +86,40 @@ pub const MAX_LOCK_EDGES: usize = 2_000_000;
 /// Maximum number of [`UnresolvedEntry`] rows one lockfile may produce.
 pub const MAX_LOCK_UNRESOLVED: usize = 200_000;
 
+/// Maximum number of distinct graphs (environment and platform pairs) one
+/// lockfile may produce. Every one is rendered and stored separately, so this
+/// bounds that work; real lockfiles produce a handful, a large matrix a few
+/// hundred.
+pub const MAX_LOCK_SCOPES: usize = 1024;
+
+/// Maximum length of any one string a parse keeps: a package key, name,
+/// version, build, subdir, URL, source or hash, an edge's requirement, an
+/// unresolved row's subject. Real values are tens to a few hundred bytes (a
+/// deeply nested npm path or a long URL a few thousand). A longer one is
+/// refused: such a value is copied onto every row that mentions it, and into
+/// every document rendered from the graph.
+pub const MAX_LOCK_FIELD_BYTES: usize = 16 * 1024;
+
+/// How long a lockfile request waits for one of the
+/// [`MAX_CONCURRENT_LOCKFILE_PARSES`] slots before it is turned away.
+pub const LOCKFILE_SLOT_WAIT_SECS: u64 = 30;
+
+/// Ceiling on the bytes one parse may copy into its graph or walk while
+/// resolving dependencies. The entry counts above bound how MANY packages,
+/// edges and unresolved rows a lockfile produces, not how large each is: one
+/// long package key repeated on every edge, or a deep `node_modules` path
+/// walked for every dependency, turns a 1 MiB body into gigabytes of copying
+/// (GHSA-pvhg-qq6c-fwj7). A real solved environment is a few MiB of graph, so
+/// this is far above any of them. Breaching it is an error, like the counts.
+pub const MAX_LOCK_GRAPH_BYTES: usize = 512 * 1024 * 1024;
+
+/// Lockfile jobs (a parse, and the SBOM render of what it parsed) that may
+/// run at once. A job is CPU-bound, may hold up to [`MAX_LOCK_GRAPH_BYTES`]
+/// besides the document's own parse tree, and is not cancelled when its
+/// request goes away; the rest wait their turn, for at most
+/// [`LOCKFILE_SLOT_WAIT_SECS`].
+pub const MAX_CONCURRENT_LOCKFILE_PARSES: usize = 4;
+
 /// Maximum bracket nesting depth accepted before any structured parser is
 /// invoked. `serde_json` enforces its own recursion limit, but `toml` and
 /// `serde_yaml` build their value trees recursively and a deeply nested
@@ -753,6 +787,54 @@ pub fn parse_lockfile_from_reader<R: Read>(
 ///
 /// A name in [`UNHANDLED_LOCKFILES`] is rejected with a message that says so,
 /// so "unsupported" never looks like "empty".
+/// Run a lockfile job (a parse, a parse and a render) on the blocking pool, at
+/// most [`MAX_CONCURRENT_LOCKFILE_PARSES`] at a time.
+///
+/// Such a job is CPU-bound on a body the caller controls, so it must not run
+/// on an async worker. It also keeps running when its request is dropped (a
+/// timeout, a disconnect), so the slot belongs to the JOB, not to the request:
+/// the permit moves into the blocking closure and is released when the work
+/// actually ends. A request that finds no free slot within
+/// [`LOCKFILE_SLOT_WAIT_SECS`] is turned away with 503 instead of queueing
+/// with its body in memory.
+pub async fn run_lockfile_job<T, F>(job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let slots = SLOTS
+        .get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOCKFILE_PARSES))
+        })
+        .clone();
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(LOCKFILE_SLOT_WAIT_SECS),
+        slots.acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::ServiceUnavailable("lockfile processing is busy; retry shortly".to_string())
+    })?
+    .map_err(|e| AppError::Internal(format!("lockfile job gate closed: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        job()
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("lockfile job failed: {e}")))?
+}
+
+/// [`parse_named_lockfile`] for a request handler, through
+/// [`run_lockfile_job`].
+pub async fn parse_named_lockfile_blocking(
+    file_name: String,
+    body: bytes::Bytes,
+) -> Result<LockedEnvironment> {
+    run_lockfile_job(move || parse_named_lockfile(&file_name, body.as_ref())).await
+}
+
 pub fn parse_named_lockfile<R: Read>(file_name: &str, reader: R) -> Result<LockedEnvironment> {
     match detect_format(file_name) {
         Some(format) => parse_lockfile_from_reader(format, reader),
@@ -910,6 +992,61 @@ struct Builder {
     /// Keys already used in a scope, so a duplicate natural key is made unique
     /// rather than silently shadowing the earlier package.
     used_keys: HashSet<(Scope, String)>,
+    /// `(scope, natural key) -> the next `#N` suffix to try`. Every smaller
+    /// suffix was taken the last time this key collided and `used_keys` only
+    /// grows, so resuming here assigns the same keys as searching from 1.
+    next_suffix: HashMap<(Scope, String), usize>,
+    /// What is left of [`MAX_LOCK_GRAPH_BYTES`].
+    budget: usize,
+    /// Every graph (environment and platform pair) seen so far.
+    scopes: HashSet<Scope>,
+}
+
+/// Refuse a string longer than [`MAX_LOCK_FIELD_BYTES`].
+fn check_field(what: &str, value: &str) -> Result<()> {
+    if value.len() > MAX_LOCK_FIELD_BYTES {
+        return Err(AppError::Validation(format!(
+            "lockfile has a {what} of {} bytes (limit {}); refusing to parse",
+            value.len(),
+            MAX_LOCK_FIELD_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Check every string of a package against [`MAX_LOCK_FIELD_BYTES`] and
+/// return what the package's strings take.
+fn package_bytes(pkg: &LockedPackage) -> Result<usize> {
+    check_field("package key", &pkg.key)?;
+    check_field("package name", &pkg.name)?;
+    let mut bytes = pkg.key.len() + pkg.name.len() + scope_bytes(&pkg.scope);
+    for (what, field) in [
+        ("package version", &pkg.version),
+        ("package build", &pkg.build),
+        ("package subdir", &pkg.subdir),
+        ("package URL", &pkg.url),
+        ("package source", &pkg.source),
+    ] {
+        if let Some(value) = field {
+            check_field(what, value)?;
+            bytes += value.len();
+        }
+    }
+    for hash in &pkg.hashes {
+        check_field("package hash", &hash.value)?;
+        bytes += hash.algorithm.len() + hash.value.len();
+        if let Some(file) = &hash.file {
+            check_field("package hash file", file)?;
+            bytes += file.len();
+        }
+    }
+    Ok(bytes)
+}
+
+/// The bytes a scope's strings take each time it is cloned onto a row.
+fn scope_bytes(scope: &Scope) -> usize {
+    scope.environment.as_ref().map_or(0, String::len)
+        + scope.platform.as_ref().map_or(0, String::len)
 }
 
 impl Builder {
@@ -924,6 +1061,23 @@ impl Builder {
             unresolved: Vec::new(),
             index: HashMap::new(),
             used_keys: HashSet::new(),
+            next_suffix: HashMap::new(),
+            budget: MAX_LOCK_GRAPH_BYTES,
+            scopes: HashSet::new(),
+        }
+    }
+
+    /// Take `bytes` from the parse's budget ([`MAX_LOCK_GRAPH_BYTES`]).
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        match self.budget.checked_sub(bytes) {
+            Some(left) => {
+                self.budget = left;
+                Ok(())
+            }
+            None => Err(AppError::Validation(format!(
+                "lockfile expands to more than {} bytes of dependency graph; refusing to parse",
+                MAX_LOCK_GRAPH_BYTES
+            ))),
         }
     }
 
@@ -939,11 +1093,23 @@ impl Builder {
         if pkg.key.is_empty() {
             pkg.key = format!("{}:{}", pkg.ecosystem, pkg.name);
         }
+        // Everything the package carries, and the key, name and scope once
+        // more for the index.
+        let bytes = package_bytes(&pkg)?;
+        self.charge(bytes + pkg.key.len() + pkg.name.len() + scope_bytes(&pkg.scope))?;
         let mut key = pkg.key.clone();
-        let mut suffix: usize = 1;
-        while self.used_keys.contains(&(pkg.scope.clone(), key.clone())) {
-            key = format!("{}#{}", pkg.key, suffix);
-            suffix = suffix.saturating_add(1);
+        if self.used_keys.contains(&(pkg.scope.clone(), key.clone())) {
+            let slot = self
+                .next_suffix
+                .entry((pkg.scope.clone(), pkg.key.clone()))
+                .or_insert(1);
+            loop {
+                key = format!("{}#{}", pkg.key, *slot);
+                *slot = slot.saturating_add(1);
+                if !self.used_keys.contains(&(pkg.scope.clone(), key.clone())) {
+                    break;
+                }
+            }
         }
         pkg.key = key.clone();
         if let Some(env) = &pkg.scope.environment {
@@ -951,6 +1117,16 @@ impl Builder {
         }
         if let Some(platform) = &pkg.scope.platform {
             self.platforms.insert(platform.clone());
+        }
+        if !self.scopes.contains(&pkg.scope) {
+            if self.scopes.len() >= MAX_LOCK_SCOPES {
+                return Err(AppError::Validation(format!(
+                    "lockfile describes more than {} environment and platform graphs; \
+                     refusing to parse",
+                    MAX_LOCK_SCOPES
+                )));
+            }
+            self.scopes.insert(pkg.scope.clone());
         }
         self.used_keys.insert((pkg.scope.clone(), key.clone()));
         self.index
@@ -987,6 +1163,8 @@ impl Builder {
                 MAX_LOCK_EDGES
             )));
         }
+        check_field("dependency requirement", requirement)?;
+        self.charge(from.len() + to.len() + requirement.len() + scope_bytes(scope))?;
         self.edges.push(LockEdge {
             scope: scope.clone(),
             from: from.to_string(),
@@ -1010,11 +1188,14 @@ impl Builder {
                 MAX_LOCK_UNRESOLVED
             )));
         }
+        let (subject, reason) = (subject.into(), reason.into());
+        check_field("unresolved entry", &subject)?;
+        self.charge(subject.len() + reason.len() + scope_bytes(scope))?;
         self.unresolved.push(UnresolvedEntry {
             scope: scope.clone(),
             kind,
-            subject: subject.into(),
-            reason: reason.into(),
+            subject,
+            reason,
         });
         Ok(())
     }
@@ -1986,7 +2167,16 @@ const NPM_DEPENDENCY_MAPS: &[(&str, EdgeKind, UnresolvedKind)] = &[
 /// This is what makes a nested pin correct. `node_modules/a` requiring `b`
 /// resolves to `node_modules/a/node_modules/b` when that exists, *not* the
 /// hoisted `node_modules/b` — they are frequently different versions.
-fn npm_resolve(present: &HashSet<String>, from_path: &str, name: &str) -> Option<String> {
+///
+/// `work` is increased by the bytes of every candidate path tried: the walk
+/// costs the path's depth times its length, which the caller charges against
+/// the parse's budget.
+fn npm_resolve(
+    present: &HashSet<String>,
+    from_path: &str,
+    name: &str,
+    work: &mut usize,
+) -> Option<String> {
     let mut prefix = from_path.to_string();
     loop {
         let candidate = if prefix.is_empty() {
@@ -1994,6 +2184,7 @@ fn npm_resolve(present: &HashSet<String>, from_path: &str, name: &str) -> Option
         } else {
             format!("{}/node_modules/{}", prefix, name)
         };
+        *work = work.saturating_add(candidate.len());
         if present.contains(&candidate) {
             return Some(candidate);
         }
@@ -2054,10 +2245,30 @@ fn parse_npm_lock(text: &str) -> Result<LockedEnvironment> {
 
     // lockfileVersion 2 carries both shapes; `packages` is the authoritative
     // one and the only one that records the root project's direct dependencies.
-    let mut raw_nodes: Vec<(String, serde_json::Value)> = Vec::new();
+    //
+    // Nodes are borrowed from the document, never copied. Each path is
+    // charged and bounded as it is made: in the v1 tree a path is its
+    // parent's plus a name, so nothing else limits what the walk builds
+    // before a single package is filed.
+    let mut raw_nodes: Vec<(String, &serde_json::Value)> = Vec::new();
+    let file_node = |raw_nodes: &mut Vec<(String, &serde_json::Value)>,
+                     builder: &mut Builder,
+                     path: String|
+     -> Result<()> {
+        if raw_nodes.len() >= MAX_LOCK_PACKAGE_ENTRIES {
+            return Err(AppError::Validation(format!(
+                "lockfile declares more than {} package entries; refusing to parse",
+                MAX_LOCK_PACKAGE_ENTRIES
+            )));
+        }
+        check_field("package path", &path)?;
+        // Held here, and once more in the set of paths present.
+        builder.charge(2 * path.len())
+    };
     if let Some(packages) = doc.get("packages").and_then(serde_json::Value::as_object) {
         for (path, node) in packages {
-            raw_nodes.push((path.clone(), node.clone()));
+            file_node(&mut raw_nodes, &mut builder, path.clone())?;
+            raw_nodes.push((path.clone(), node));
         }
     } else if let Some(tree) = doc
         .get("dependencies")
@@ -2073,9 +2284,9 @@ fn parse_npm_lock(text: &str) -> Result<LockedEnvironment> {
         )?;
         // Iterative walk of the nested v1 tree; recursion here would be a stack
         // depth controlled by the input.
-        let mut stack: VecDeque<(String, serde_json::Map<String, serde_json::Value>)> =
+        let mut stack: VecDeque<(String, &serde_json::Map<String, serde_json::Value>)> =
             VecDeque::new();
-        stack.push_back((String::new(), tree.clone()));
+        stack.push_back((String::new(), tree));
         while let Some((parent, map)) = stack.pop_front() {
             for (name, node) in map {
                 let path = if parent.is_empty() {
@@ -2083,11 +2294,13 @@ fn parse_npm_lock(text: &str) -> Result<LockedEnvironment> {
                 } else {
                     format!("{}/node_modules/{}", parent, name)
                 };
+                file_node(&mut raw_nodes, &mut builder, path.clone())?;
                 if let Some(nested) = node
                     .get("dependencies")
                     .and_then(serde_json::Value::as_object)
                 {
-                    stack.push_back((path.clone(), nested.clone()));
+                    builder.charge(path.len())?;
+                    stack.push_back((path.clone(), nested));
                 }
                 raw_nodes.push((path, node));
             }
@@ -2151,9 +2364,26 @@ fn parse_npm_lock(text: &str) -> Result<LockedEnvironment> {
             } else {
                 format!("{}@{}", name, range)
             };
-            match npm_resolve(&present, &node.path, name)
-                .and_then(|path| key_by_path.get(path.as_str()).map(|key| key.to_string()))
-            {
+            let mut work = 0;
+            let resolved = npm_resolve(&present, &node.path, name, &mut work)
+                .and_then(|path| key_by_path.get(path.as_str()).map(|key| key.to_string()));
+            // The walk itself, and the row held here until it is filed below:
+            // an edge carries the key and the requirement, a miss the node's
+            // name, the requirement and the path.
+            builder.charge(
+                work + 2 * raw.len()
+                    + node.key.len()
+                    + node.path.len()
+                    + node.name.len()
+                    + name.len(),
+            )?;
+            if misses.len() >= MAX_LOCK_UNRESOLVED {
+                return Err(AppError::Validation(format!(
+                    "lockfile produced more than {} unresolved entries; refusing to parse",
+                    MAX_LOCK_UNRESOLVED
+                )));
+            }
+            match resolved {
                 Some(to) => edges.push((node.key.clone(), to, *kind, raw)),
                 None => misses.push((
                     *absent,
@@ -2274,6 +2504,10 @@ fn parse_cargo_lock(text: &str) -> Result<LockedEnvironment> {
     // `name -> [(key, version)]`, because a bare dependency string has to be
     // matched by name alone and may be ambiguous.
     let mut by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // `(name, version) -> [(key, version)]`, in document order, so a dependency
+    // string that names a version is matched without scanning every locked
+    // version of that crate.
+    let mut by_name_version: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
 
     for entry in toml_packages(&doc) {
         let Some(name) = toml_field(entry, "name") else {
@@ -2323,6 +2557,10 @@ fn parse_cargo_lock(text: &str) -> Result<LockedEnvironment> {
             key: format!("{} {}", name, version),
             is_root: false,
         })?;
+        by_name_version
+            .entry((Ecosystem::Cargo.normalize(&name), version.clone()))
+            .or_default()
+            .push((key.clone(), version.clone()));
         by_name
             .entry(Ecosystem::Cargo.normalize(&name))
             .or_default()
@@ -2348,9 +2586,10 @@ fn parse_cargo_lock(text: &str) -> Result<LockedEnvironment> {
                 .get(&Ecosystem::Cargo.normalize(name))
                 .unwrap_or(&empty);
             let matched: Vec<&(String, String)> = match wanted {
-                Some(wanted) => candidates
+                Some(wanted) => by_name_version
+                    .get(&(Ecosystem::Cargo.normalize(name), wanted.to_string()))
+                    .unwrap_or(&empty)
                     .iter()
-                    .filter(|(_, version)| version == wanted)
                     .collect(),
                 None => candidates.iter().collect(),
             };
@@ -4163,6 +4402,295 @@ dependencies = ["a 1.0.0"]
         // Every node has a dependant, so there is no root and no chain — and
         // crucially, asking terminates.
         assert!(env.explain(&scope, "a 1.0.0", 4).is_empty());
+    }
+
+    /// The collision rule as it was first written: try `key`, then `key#1`,
+    /// `key#2`, … from 1 every time. Quadratic, and the reference the faster
+    /// builder must agree with.
+    fn reference_keys(natural: &[String]) -> Vec<String> {
+        let mut used: HashSet<String> = HashSet::new();
+        natural
+            .iter()
+            .map(|base| {
+                let mut key = base.clone();
+                let mut suffix = 1usize;
+                while used.contains(&key) {
+                    key = format!("{base}#{suffix}");
+                    suffix += 1;
+                }
+                used.insert(key.clone());
+                key
+            })
+            .collect()
+    }
+
+    fn package_with_key(key: &str) -> LockedPackage {
+        LockedPackage {
+            scope: Scope::global(),
+            ecosystem: Ecosystem::Cargo,
+            name: "dup".to_string(),
+            version: None,
+            build: None,
+            subdir: None,
+            url: None,
+            source: None,
+            hashes: Vec::new(),
+            key: key.to_string(),
+            is_root: false,
+        }
+    }
+
+    proptest::proptest! {
+        /// Natural keys are drawn from a tiny alphabet that includes strings
+        /// shaped like an assigned suffix (`a#1`), so a later natural key can
+        /// land on a slot the counter has not reached yet.
+        #[test]
+        fn assigned_keys_match_the_search_from_one(
+            natural in proptest::collection::vec(
+                proptest::sample::select(vec!["a", "b", "a#1", "a#2", "a#3", "b#1", "a#1#1"]),
+                0..60,
+            )
+        ) {
+            let natural: Vec<String> = natural.into_iter().map(str::to_string).collect();
+            let mut builder = Builder::new(LockFormat::CargoLock);
+            let assigned: Vec<String> = natural
+                .iter()
+                .map(|key| builder.add_package(package_with_key(key)).unwrap())
+                .collect();
+            proptest::prop_assert_eq!(assigned, reference_keys(&natural));
+        }
+    }
+
+    /// GHSA-pvhg-qq6c-fwj7: the entry counts bound how many rows a lockfile
+    /// produces, not how large each is. Everything a parse copies is charged
+    /// against one budget, and running out is an error, not a truncation.
+    #[test]
+    fn a_graph_larger_than_the_budget_is_refused() {
+        let long = "k".repeat(400);
+        let scope = Scope::global();
+
+        let mut edges = Builder::new(LockFormat::CargoLock);
+        edges.budget = 2_000;
+        let mut accepted = 0;
+        let refused = loop {
+            match edges.add_edge(&scope, &long, "b", EdgeKind::Runtime, "b") {
+                Ok(()) => accepted += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(accepted, 4, "402 bytes an edge against 2,000");
+        assert!(
+            refused.to_string().contains("dependency graph"),
+            "{refused}"
+        );
+
+        let mut notes = Builder::new(LockFormat::CargoLock);
+        notes.budget = 1_000;
+        assert!(notes
+            .note(
+                &scope,
+                UnresolvedKind::Ambiguous,
+                long.clone(),
+                long.clone()
+            )
+            .is_ok());
+        assert!(notes
+            .note(
+                &scope,
+                UnresolvedKind::Ambiguous,
+                long.clone(),
+                long.clone()
+            )
+            .is_err());
+
+        let mut packages = Builder::new(LockFormat::CargoLock);
+        packages.budget = 500;
+        assert!(packages.add_package(package_with_key(&long)).is_err());
+        assert!(packages.add_package(package_with_key("short")).is_ok());
+
+        // A whole budget is far above a real graph.
+        assert!(Builder::new(LockFormat::CargoLock).budget >= 256 * 1024 * 1024);
+    }
+
+    /// Crafted documents through the real parser: a single over-long string,
+    /// wherever it sits, is refused before it is copied onto the rows that
+    /// mention it (GHSA-pvhg-qq6c-fwj7).
+    #[test]
+    fn an_over_long_field_is_refused_by_the_parser() {
+        let long = "n".repeat(MAX_LOCK_FIELD_BYTES + 1);
+        let refused = |format, doc: String| {
+            let err = parse_lockfile(format, doc.as_bytes()).expect_err("must be refused");
+            assert!(err.to_string().contains("refusing to parse"), "{err}");
+        };
+        // npm v1 tree: the name becomes a path that every child extends.
+        refused(
+            LockFormat::NpmPackageLock,
+            format!(
+                r#"{{"lockfileVersion":1,"dependencies":{{"{long}":{{"version":"1.0.0","dependencies":{{"a":{{"version":"1.0.0"}},"b":{{"version":"1.0.0"}}}}}}}}}}"#
+            ),
+        );
+        // npm `packages`: the path key, and separately the `name` field that
+        // every unresolved dependency of the node would repeat.
+        refused(
+            LockFormat::NpmPackageLock,
+            format!(
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/{long}":{{"version":"1.0.0"}}}}}}"#
+            ),
+        );
+        refused(
+            LockFormat::NpmPackageLock,
+            format!(
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/a":{{"name":"{long}","version":"1.0.0","dependencies":{{"x":"1","y":"1"}}}}}}}}"#
+            ),
+        );
+        // Cargo.lock: a version, which the key and every edge to it carry.
+        refused(
+            LockFormat::CargoLock,
+            format!("version = 3\n\n[[package]]\nname = \"a\"\nversion = \"{long}\"\n"),
+        );
+        // The same documents with ordinary values parse.
+        assert!(parse_lockfile(
+            LockFormat::NpmPackageLock,
+            br#"{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0","dependencies":{"x":"1"}}}}"#
+        )
+        .is_ok());
+        assert!(parse_lockfile(
+            LockFormat::CargoLock,
+            b"version = 3\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n"
+        )
+        .is_ok());
+    }
+
+    /// Every string of a package counts against the budget, not only its key
+    /// and name: a long version or hash shared by many memberships is charged
+    /// each time it is copied.
+    #[test]
+    fn every_field_of_a_package_is_charged_and_bounded() {
+        let mut pkg = package_with_key("k");
+        pkg.version = Some("v".repeat(1_000));
+        pkg.url = Some("u".repeat(1_000));
+        pkg.hashes = vec![PackageHash {
+            algorithm: "sha256".to_string(),
+            value: "h".repeat(1_000),
+            file: None,
+        }];
+        let mut builder = Builder::new(LockFormat::CargoLock);
+        builder.budget = 7_000;
+        assert!(
+            builder.add_package(pkg.clone()).is_ok(),
+            "about 3 KB a copy"
+        );
+        assert!(builder.add_package(pkg.clone()).is_ok());
+        assert!(
+            builder.add_package(pkg.clone()).is_err(),
+            "the third exceeds 7 KB"
+        );
+
+        for field in ["version", "build", "subdir", "url", "source", "hash"] {
+            let mut pkg = package_with_key("k");
+            let long = "x".repeat(MAX_LOCK_FIELD_BYTES + 1);
+            match field {
+                "version" => pkg.version = Some(long),
+                "build" => pkg.build = Some(long),
+                "subdir" => pkg.subdir = Some(long),
+                "url" => pkg.url = Some(long),
+                "source" => pkg.source = Some(long),
+                _ => {
+                    pkg.hashes = vec![PackageHash {
+                        algorithm: "sha256".to_string(),
+                        value: long,
+                        file: None,
+                    }]
+                }
+            }
+            assert!(
+                Builder::new(LockFormat::CargoLock)
+                    .add_package(pkg)
+                    .is_err(),
+                "an over-long {field} must be refused"
+            );
+        }
+    }
+
+    /// Each environment and platform pair is a graph of its own to render
+    /// and store, so a lockfile cannot produce an unbounded number of them.
+    #[test]
+    fn too_many_scopes_are_refused() {
+        let mut builder = Builder::new(LockFormat::CondaLock);
+        let mut refused_at = None;
+        for i in 0..=MAX_LOCK_SCOPES + 1 {
+            let mut pkg = package_with_key(&format!("p{i}"));
+            pkg.scope = Scope {
+                environment: None,
+                platform: Some(format!("platform-{i}")),
+            };
+            if builder.add_package(pkg).is_err() {
+                refused_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(refused_at, Some(MAX_LOCK_SCOPES));
+    }
+
+    /// The npm walk tries one candidate per `node_modules` level, each as long
+    /// as the path; the work reported is what the caller charges.
+    #[test]
+    fn npm_resolution_reports_the_work_of_its_walk() {
+        let present: HashSet<String> = ["node_modules/b".to_string()].into_iter().collect();
+        let from = "node_modules/a/node_modules/c/node_modules/d";
+        let mut work = 0;
+        assert_eq!(
+            npm_resolve(&present, from, "b", &mut work).as_deref(),
+            Some("node_modules/b")
+        );
+        let expected: usize = [
+            "node_modules/a/node_modules/c/node_modules/d/node_modules/b",
+            "node_modules/a/node_modules/c/node_modules/b",
+            "node_modules/a/node_modules/b",
+            "node_modules/b",
+        ]
+        .iter()
+        .map(|c| c.len())
+        .sum();
+        assert_eq!(work, expected);
+
+        // A deep path with many unresolvable dependencies exhausts the budget
+        // instead of walking it for each one.
+        let deep = "node_modules/a/".repeat(2_000);
+        let deep = deep.trim_end_matches('/');
+        let mut builder = Builder::new(LockFormat::NpmPackageLock);
+        builder.budget = 50_000_000;
+        let mut resolved = 0;
+        let refused = loop {
+            let mut work = 0;
+            let _ = npm_resolve(&present, deep, "missing", &mut work);
+            match builder.charge(work) {
+                Ok(()) => resolved += 1,
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            resolved < 10,
+            "one walk of this path is about 30 MB of candidates"
+        );
+        assert!(refused.to_string().contains("dependency graph"));
+    }
+
+    #[test]
+    fn many_duplicate_packages_parse_in_linear_time() {
+        // 50,000 identical entries took minutes when every collision searched
+        // from `#1`; the test would time out long before it passed.
+        let mut doc = String::from("version = 3\n");
+        for _ in 0..50_000 {
+            doc.push_str(
+                "\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"a 1.0.0\"]\n",
+            );
+        }
+        let started = std::time::Instant::now();
+        let env = parse_lockfile(LockFormat::CargoLock, doc.as_bytes());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // Either outcome is fine here (an edge cap may refuse it); it must not hang.
+        let _ = env;
     }
 
     #[test]
