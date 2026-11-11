@@ -10687,6 +10687,9 @@ impl ScannerService {
             upload_pin.is_some(),
         );
 
+        // One quarantine decision context for the whole scanner set, so the
+        // outcome does not depend on which scanner reports last.
+        let mut quarantine_set = ScanSetQuarantine::default();
         for scanner in &self.scanners {
             // #5947: a DB-update rescan runs only the database-backed scanners.
             if let Some(r) = rescan.as_ref() {
@@ -10968,10 +10971,11 @@ impl ScannerService {
                     // is a pure re-derivation from existing rows, so it is cheap and
                     // idempotent (#2912).
                     if let Err(e) = self
-                        .update_quarantine_status_of(
+                        .update_quarantine_status_in_set(
                             artifact_id,
                             Some(&artifact.checksum_sha256),
                             source_scan.findings_count,
+                            &mut quarantine_set,
                         )
                         .await
                     {
@@ -11022,10 +11026,11 @@ impl ScannerService {
                         );
                         catalog_set.record_reused(&reused.scan_completeness);
                         // Update quarantine status based on copied findings
-                        self.update_quarantine_status_of(
+                        self.update_quarantine_status_in_set(
                             artifact_id,
                             Some(&artifact.checksum_sha256),
                             reused.findings_count,
+                            &mut quarantine_set,
                         )
                         .await?;
                         continue;
@@ -11522,10 +11527,11 @@ impl ScannerService {
                     );
 
                     // Update quarantine status
-                    self.update_quarantine_status_of(
+                    self.update_quarantine_status_in_set(
                         artifact_id,
                         Some(&artifact.checksum_sha256),
                         total,
+                        &mut quarantine_set,
                     )
                     .await?;
                 }
@@ -11580,6 +11586,26 @@ impl ScannerService {
                     .await?;
                 }
             }
+        }
+
+        // Every scanner has reported: a release that waited for the set
+        // (GHSA-rj72-8v4h-v48g) is written now. A set that returned early
+        // above never gets here, and its hold stays.
+        // A release that cannot be written leaves the hold in place, which is
+        // the safe side; the rest of the set's bookkeeping below still runs.
+        if let Err(e) = self
+            .finish_set_quarantine(
+                artifact_id,
+                Some(&artifact.checksum_sha256),
+                &mut quarantine_set,
+            )
+            .await
+        {
+            error!(
+                "Failed to write the release a clean scan set earned for artifact {}; \
+                 its hold stays: {}",
+                artifact_id, e
+            );
         }
 
         // #4154: the set has finished. If anything in it assessed the
@@ -12456,7 +12482,48 @@ impl ScannerService {
     /// from overwriting a rejection set by an admin or another scanner.
     #[cfg(test)]
     async fn update_quarantine_status(&self, artifact_id: Uuid, findings_count: i32) -> Result<()> {
-        self.update_quarantine_status_of(artifact_id, None, findings_count)
+        let mut set = ScanSetQuarantine::default();
+        self.update_quarantine_status_in_set(artifact_id, None, findings_count, &mut set)
+            .await?;
+        self.finish_set_quarantine(artifact_id, None, &mut set)
+            .await
+    }
+
+    /// [`Self::update_quarantine_status`] for one scanner of a set that scans
+    /// the same artifact (GHSA-rj72-8v4h-v48g). The decision is taken on the
+    /// findings of every scanner that has reported so far. A decision that
+    /// holds, rejects or flags is written at once. A decision that RELEASES a
+    /// hold is not: it waits for [`Self::finish_set_quarantine`], so a clean
+    /// scanner that reports first cannot make the artifact downloadable while
+    /// a later scanner of the same set is still running, and a set that stops
+    /// early leaves the hold in place. `scanned` is the sha256 hex of the
+    /// bytes the scan read (#5646).
+    async fn update_quarantine_status_in_set(
+        &self,
+        scanned_artifact_id: Uuid,
+        scanned: Option<&str>,
+        findings_count: i32,
+        set: &mut ScanSetQuarantine,
+    ) -> Result<()> {
+        set.findings = set.findings.saturating_add(findings_count.max(0));
+        self.apply_set_quarantine(scanned_artifact_id, scanned, set, false)
+            .await
+    }
+
+    /// Every scanner of the set has reported: write the release that waited
+    /// for it, if one did. Decided again on the row's state now, so a hold or
+    /// rejection written since (by a later scanner of the set, or an admin)
+    /// stands.
+    async fn finish_set_quarantine(
+        &self,
+        scanned_artifact_id: Uuid,
+        scanned: Option<&str>,
+        set: &mut ScanSetQuarantine,
+    ) -> Result<()> {
+        if !std::mem::take(&mut set.release_deferred) {
+            return Ok(());
+        }
+        self.apply_set_quarantine(scanned_artifact_id, scanned, set, true)
             .await
     }
 
@@ -12524,16 +12591,20 @@ impl ScannerService {
         )
     }
 
-    /// [`Self::update_quarantine_status`] for the bytes `scanned` (sha256
-    /// hex) the scan read (#5646): see [`Self::scan_hold_row`]. The policy is
-    /// evaluated on `artifact_id`, whose scan results these are; the state
-    /// read and written is that of the row the verdict lands on.
-    async fn update_quarantine_status_of(
+    /// Decide and write the quarantine status for what `set` has established
+    /// so far, for the bytes `scanned` (sha256 hex) the scan read (#5646): see
+    /// [`Self::scan_hold_row`]. The policy is evaluated on
+    /// `scanned_artifact_id`, whose scan results these are; the state read and
+    /// written is that of the row the verdict lands on. Unless `finished`, a
+    /// release is recorded on `set` as waiting and not written.
+    async fn apply_set_quarantine(
         &self,
         scanned_artifact_id: Uuid,
         scanned: Option<&str>,
-        findings_count: i32,
+        set: &mut ScanSetQuarantine,
+        finished: bool,
     ) -> Result<()> {
+        let findings_count = set.findings;
         let Some((artifact_id, bind)) = self.scan_hold_row(scanned_artifact_id, scanned).await?
         else {
             return Ok(());
@@ -12597,7 +12668,15 @@ impl ScannerService {
         if matches!(current_status.as_deref(), Some("quarantined"))
             && !has_timed_hold
             && policy_result.as_ref().is_some_and(|p| p.allowed)
-            && crate::services::quarantine_service::release_cleared_scan_policy_hold_bound(
+        {
+            if !finished {
+                // The policy passes on what has reported so far; a scanner
+                // still to report may change that. Nothing else is written
+                // over a permanent hold, so there is nothing to do until then.
+                set.release_deferred = true;
+                return Ok(());
+            }
+            if crate::services::quarantine_service::release_cleared_scan_policy_hold_bound(
                 &self.db,
                 artifact_id,
                 None,
@@ -12605,8 +12684,9 @@ impl ScannerService {
                 bind.as_deref(),
             )
             .await?
-        {
-            current_status = Some("released".to_string());
+            {
+                current_status = Some("released".to_string());
+            }
         }
 
         let decision = post_scan_status_decision(
@@ -12615,6 +12695,10 @@ impl ScannerService {
             policy_result.as_ref(),
             has_timed_hold,
         );
+        if release_waits_for_set(&decision, finished) {
+            set.release_deferred = true;
+            return Ok(());
+        }
 
         if let Some(reason) = decision.reason.as_deref() {
             tracing::info!(
@@ -12697,10 +12781,11 @@ impl ScannerService {
                 .map_err(|e| AppError::Database(e.to_string()))?
                 .is_some_and(|now| Some(now.to_ascii_lowercase()) != bind)
         {
-            return Box::pin(self.update_quarantine_status_of(
+            return Box::pin(self.apply_set_quarantine(
                 scanned_artifact_id,
                 scanned,
-                findings_count,
+                set,
+                finished,
             ))
             .await;
         }
@@ -12728,6 +12813,23 @@ pub(crate) struct PostScanDecision {
     /// true when the quarantine-period branch must clear quarantine_until
     pub clear_until: bool,
     pub reason: Option<String>,
+}
+
+/// What one scanner set has established about an artifact so far.
+#[derive(Debug, Default)]
+pub(crate) struct ScanSetQuarantine {
+    /// Findings of every scanner in the set that has reported.
+    pub findings: i32,
+    /// A scanner's report would have released a hold. The release is written
+    /// when the set finishes, if it still applies then.
+    pub release_deferred: bool,
+}
+
+/// Whether `decision` releases a timed hold and so has to wait until every
+/// scanner of the set has reported. Anything that holds, rejects or only
+/// labels the artifact is written as soon as it is known.
+pub(crate) fn release_waits_for_set(decision: &PostScanDecision, finished: bool) -> bool {
+    !finished && decision.clear_until && decision.status == "released"
 }
 
 pub(crate) fn post_scan_status_decision(
@@ -14813,7 +14915,12 @@ mod tests {
 
         let scanner = scanner_for_fixture(&fx);
         scanner
-            .update_quarantine_status_of(tag_row, Some(&d1), 1)
+            .update_quarantine_status_in_set(
+                tag_row,
+                Some(&d1),
+                1,
+                &mut ScanSetQuarantine::default(),
+            )
             .await
             .expect("verdict for D1");
         let hold = |path: String| {
@@ -14835,7 +14942,12 @@ mod tests {
         let d1_row = hold(format!("v2/app/manifests/sha256:{d1}")).await;
 
         scanner
-            .update_quarantine_status_of(tag_row, Some(&d2), 1)
+            .update_quarantine_status_in_set(
+                tag_row,
+                Some(&d2),
+                1,
+                &mut ScanSetQuarantine::default(),
+            )
             .await
             .expect("verdict for D2");
         let tag_after_d2 = hold("v2/app/manifests/1.0".into()).await;
@@ -14929,6 +15041,103 @@ mod tests {
             Some("flagged"),
             "control: a failed scan of D2 flags the tag row"
         );
+    }
+
+    /// GHSA-rj72-8v4h-v48g, through the real writes: two scanners of one set
+    /// report on an artifact under an upload hold. Whatever the order, findings
+    /// end in `rejected`; the hold is never lifted by a scanner's own report;
+    /// and a set that stops before it finishes leaves the hold in place.
+    #[tokio::test]
+    async fn scanner_set_releases_a_held_artifact_only_when_it_finishes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let scanner = scanner_for_fixture(&fx);
+        let until = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut outcomes = Vec::new();
+        for (label, findings, finish) in [
+            ("clean-then-findings", [0, 3], true),
+            ("findings-then-clean", [3, 0], true),
+            ("all-clean", [0, 0], true),
+            ("all-clean-unfinished", [0, 0], false),
+        ] {
+            let artifact_id = Uuid::new_v4();
+            insert_test_artifact(&fx, artifact_id, label, Some("quarantined"), until).await;
+            // The helper writes one fixed path; give each case its own.
+            sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(format!("{label}.bin"))
+                .execute(&fx.pool)
+                .await
+                .expect("distinct path");
+            let mut set = ScanSetQuarantine::default();
+            let mut during = Vec::new();
+            for count in findings {
+                scanner
+                    .update_quarantine_status_in_set(artifact_id, None, count, &mut set)
+                    .await
+                    .expect("scanner report");
+                during.push(quarantine_row(&fx.pool, artifact_id).await.0);
+            }
+            if finish {
+                scanner
+                    .finish_set_quarantine(artifact_id, None, &mut set)
+                    .await
+                    .expect("finish set");
+            }
+            let (status, _, has_until) = quarantine_row(&fx.pool, artifact_id).await;
+            outcomes.push((label, during, status, has_until));
+        }
+        // An artifact under no hold: what the set found is carried forward, so
+        // a clean scanner reporting last does not relabel it `clean`.
+        let mut unheld = Vec::new();
+        for (label, findings) in [
+            ("unheld-findings-first", [3, 0]),
+            ("unheld-clean-first", [0, 3]),
+        ] {
+            let artifact_id = Uuid::new_v4();
+            insert_test_artifact(&fx, artifact_id, label, None, None).await;
+            sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(format!("{label}.bin"))
+                .execute(&fx.pool)
+                .await
+                .expect("distinct path");
+            let mut set = ScanSetQuarantine::default();
+            for count in findings {
+                scanner
+                    .update_quarantine_status_in_set(artifact_id, None, count, &mut set)
+                    .await
+                    .expect("scanner report");
+            }
+            scanner
+                .finish_set_quarantine(artifact_id, None, &mut set)
+                .await
+                .expect("finish set");
+            unheld.push((label, quarantine_row(&fx.pool, artifact_id).await.0));
+        }
+        fx.teardown().await;
+
+        for (label, status) in unheld {
+            assert_eq!(status.as_deref(), Some("flagged"), "{label}");
+        }
+        for (label, during, status, has_until) in outcomes {
+            assert!(
+                during.iter().all(|s| s.as_deref() != Some("released")),
+                "{label}: released by a scanner's own report: {during:?}"
+            );
+            let expected = match label {
+                "clean-then-findings" | "findings-then-clean" => ("rejected", false),
+                "all-clean" => ("released", false),
+                _ => ("quarantined", true),
+            };
+            assert_eq!(
+                (status.as_deref(), has_until),
+                (Some(expected.0), expected.1),
+                "{label}"
+            );
+        }
     }
 
     /// The regression test for the headline bug (#2912): an enabled scan policy
@@ -31882,7 +32091,7 @@ tonic-build = "0.12"
         let gate_during =
             crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
         scanner
-            .update_quarantine_status_of(artifact_id, None, 0)
+            .update_quarantine_status(artifact_id, 0)
             .await
             .expect("quarantine update during the retry");
         let hold_during = source(fx.pool.clone()).await;
@@ -32248,7 +32457,7 @@ tonic-build = "0.12"
         let gate_during =
             crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
         scanner
-            .update_quarantine_status_of(artifact_id, None, 0)
+            .update_quarantine_status(artifact_id, 0)
             .await
             .expect("quarantine update during the retry");
         let hold_during = hold(fx.pool.clone()).await;
@@ -39132,5 +39341,141 @@ Status:    valid\n";
             }
         }
         assert_eq!(NoDb.vuln_db().await, None);
+    }
+}
+
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod scan_set_order_tests {
+    use super::{post_scan_status_decision, release_waits_for_set, ScanSetQuarantine};
+    use proptest::prelude::*;
+
+    /// `(quarantine_status, has_timed_hold)` after one scanner of a set
+    /// reports (`finished = false`) or after the set finishes, applying the
+    /// same guards as the two UPDATEs in `apply_set_quarantine`. No scan
+    /// policy is configured.
+    fn step(
+        state: (Option<String>, bool),
+        set: &mut ScanSetQuarantine,
+        finished: bool,
+    ) -> (Option<String>, bool) {
+        let (status, hold) = state;
+        let d = post_scan_status_decision(status.as_deref(), set.findings, None, hold);
+        if release_waits_for_set(&d, finished) {
+            set.release_deferred = true;
+            return (status, hold);
+        }
+        if d.clear_until {
+            if status.as_deref() == Some("quarantined") && hold {
+                return (Some(d.status), false);
+            }
+            (status, hold)
+        } else if !matches!(status.as_deref(), Some("quarantined") | Some("rejected")) {
+            (Some(d.status), hold)
+        } else {
+            (status, hold)
+        }
+    }
+
+    /// The states the row passes through: one per scanner, then the finish.
+    fn trace(start: (Option<String>, bool), findings: &[i32]) -> Vec<(Option<String>, bool)> {
+        let mut set = ScanSetQuarantine::default();
+        let mut state = start;
+        let mut seen = Vec::new();
+        for &f in findings {
+            set.findings += f;
+            state = step(state, &mut set, false);
+            seen.push(state.clone());
+        }
+        if std::mem::take(&mut set.release_deferred) {
+            state = step(state, &mut set, true);
+        }
+        seen.push(state);
+        seen
+    }
+
+    fn run(start: (Option<String>, bool), findings: &[i32]) -> (Option<String>, bool) {
+        trace(start, findings)
+            .pop()
+            .expect("at least the final state")
+    }
+
+    fn start_states() -> impl Strategy<Value = (Option<String>, bool)> {
+        prop_oneof![
+            Just((Some("quarantined".to_string()), true)),
+            Just((Some("quarantined".to_string()), false)),
+            Just((Some("rejected".to_string()), false)),
+            Just((Some("released".to_string()), false)),
+            Just((None, false)),
+            Just((Some("unscanned".to_string()), false)),
+            Just((Some("clean".to_string()), false)),
+            Just((Some("flagged".to_string()), false)),
+        ]
+    }
+
+    #[test]
+    fn a_clean_scanner_first_does_not_release_an_artifact_with_findings() {
+        let held = (Some("quarantined".to_string()), true);
+        assert_eq!(run(held.clone(), &[0, 3]).0.as_deref(), Some("rejected"));
+        assert_eq!(run(held.clone(), &[3, 0]).0.as_deref(), Some("rejected"));
+        assert_eq!(run(held, &[0, 0]).0.as_deref(), Some("released"));
+    }
+
+    /// The hold is in place after every scanner but the last: nothing is
+    /// released while a scanner of the set is still to report.
+    #[test]
+    fn a_held_artifact_stays_held_until_the_set_finishes() {
+        let held = (Some("quarantined".to_string()), true);
+        let seen = trace(held.clone(), &[0, 0, 0]);
+        assert_eq!(seen.len(), 4);
+        for state in &seen[..3] {
+            assert_eq!(state, &held, "released before the set finished");
+        }
+        assert_eq!(seen[3].0.as_deref(), Some("released"));
+    }
+
+    #[test]
+    fn only_a_release_waits() {
+        let held = Some("quarantined");
+        let released = post_scan_status_decision(held, 0, None, true);
+        assert!(release_waits_for_set(&released, false));
+        assert!(!release_waits_for_set(&released, true));
+        let rejected = post_scan_status_decision(held, 2, None, true);
+        assert!(!release_waits_for_set(&rejected, false));
+        let clean = post_scan_status_decision(None, 0, None, false);
+        assert!(!release_waits_for_set(&clean, false));
+    }
+
+    proptest! {
+        /// The status a scanner set leaves behind depends on what the scanners
+        /// found, not on the order they reported in, and the artifact is never
+        /// released before the last scanner has reported.
+        #[test]
+        fn final_status_is_independent_of_scanner_order(
+            start in start_states(),
+            findings in proptest::collection::vec(0i32..3, 1..5),
+            seed in any::<u64>(),
+        ) {
+            let mut shuffled = findings.clone();
+            // Deterministic permutation from the seed.
+            let mut s = seed;
+            for i in (1..shuffled.len()).rev() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                shuffled.swap(i, (s >> 33) as usize % (i + 1));
+            }
+            let a = run(start.clone(), &findings);
+            let b = run(start.clone(), &shuffled);
+            prop_assert_eq!(&a, &b);
+            // And it is what a single scanner reporting the total would leave.
+            let total: i32 = findings.iter().sum();
+            prop_assert_eq!(&a, &run(start.clone(), &[total]));
+            // A hold in place at the start is not lifted by any scanner's own report.
+            if start == (Some("quarantined".to_string()), true) {
+                let seen = trace(start, &findings);
+                for state in &seen[..seen.len() - 1] {
+                    prop_assert_ne!(state.0.as_deref(), Some("released"));
+                }
+            }
+        }
     }
 }
