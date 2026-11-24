@@ -605,8 +605,8 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (341, "idx_sync_tasks_artifact_id"),
     (417, "idx_webhook_deliveries_pending_by_webhook"),
     (428, "idx_artifacts_index_pending"),
-    (424, "idx_artifacts_repo_size_id"),
-    (425, "idx_artifacts_repo_created_id"),
+    (436, "idx_artifacts_repo_size_id"),
+    (437, "idx_artifacts_repo_created_id"),
 ];
 
 /// The index names from `table` whose migration version is not in
