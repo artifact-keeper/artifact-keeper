@@ -167,10 +167,9 @@ fn normalize_channel(channel: &str) -> &str {
 }
 
 /// Push items from `incoming` onto `sink`, skipping any whose key (per
-/// `key_fn`) has already been recorded in `seen`. Used by the virtual-repo
-/// fan-out paths in `search`, `recipe_revisions`, `package_revisions`,
-/// `recipe_files_list`, and `package_files_list` to dedupe metadata rows
-/// across hosted members while preserving member priority order.
+/// `key_fn`) has already been recorded in `seen`. Used by `search` and by
+/// [`ConanAnswer`] listings to dedupe metadata rows across sources while
+/// preserving their priority order.
 fn merge_unique_by<V, K, F>(
     incoming: Vec<V>,
     seen: &mut std::collections::HashSet<K>,
@@ -908,19 +907,193 @@ fn has_revision_string(v: &serde_json::Value) -> bool {
     v.get("revision").is_some_and(|r| r.is_string())
 }
 
-/// Fold a remote-listing outcome into a Remote arm (#3887). An upstream miss
-/// contributes nothing. An upstream error is surfaced only when the local
-/// cache contributed nothing (`have_local == false`); with cached rows the arm
-/// degrades to them, as it always has.
-fn remote_contribution<T: Default>(
-    outcome: Result<Option<T>, Response>,
-    have_local: bool,
-) -> Result<T, Response> {
+/// The answer to one Conan metadata query (a `.../latest` revision, or a
+/// revisions or files listing), folded across the sources that contribute to
+/// it: a repository's own rows, a Remote repository's upstream, and the
+/// members of a virtual repository.
+trait ConanAnswer: Default {
+    /// Whether the source answered: a revision, or at least one listed entry.
+    fn found(&self) -> bool;
+    /// Whether no lower-priority source can change the answer. The first
+    /// `.../latest` in priority order wins, while a listing merges every
+    /// source.
+    fn settled(&self) -> bool {
+        false
+    }
+    /// Fold in the answer of a lower-priority source.
+    fn absorb(&mut self, other: Self);
+}
+
+impl ConanAnswer for Option<LatestRevision> {
+    fn found(&self) -> bool {
+        self.is_some()
+    }
+
+    fn settled(&self) -> bool {
+        self.is_some()
+    }
+
+    fn absorb(&mut self, other: Self) {
+        if self.is_none() {
+            *self = other;
+        }
+    }
+}
+
+/// An entry of a Conan listing. Merged listings keep the first entry per key.
+trait ConanListed {
+    fn listing_key(&self) -> &str;
+}
+
+impl ConanListed for String {
+    fn listing_key(&self) -> &str {
+        self
+    }
+}
+
+impl<V: ConanListed> ConanAnswer for Vec<V> {
+    fn found(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn absorb(&mut self, other: Self) {
+        let mut seen: std::collections::HashSet<String> =
+            self.iter().map(|v| v.listing_key().to_owned()).collect();
+        merge_unique_by(other, &mut seen, self, |v| v.listing_key().to_owned());
+    }
+}
+
+/// Fold a Remote repository's upstream answer into `cached`, what its local
+/// cache answered (#3887). The upstream is not asked when the cache settled
+/// the query or when there is no upstream or proxy to ask. An upstream miss
+/// answers `T::default()` and contributes nothing. An upstream failure is
+/// surfaced only when the cache contributed nothing; with cached rows the
+/// answer degrades to them.
+async fn with_upstream_answer<'p, T, U, UF>(
+    mut cached: T,
+    proxy: Option<&'p crate::services::proxy_service::ProxyService>,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    upstream_url: Option<&str>,
+    upstream: &U,
+) -> Result<T, Response>
+where
+    T: ConanAnswer,
+    U: Fn(&'p crate::services::proxy_service::ProxyService, uuid::Uuid, String, String) -> UF,
+    UF: std::future::Future<Output = Result<T, Response>>,
+{
+    let (Some(proxy), Some(upstream_url)) = (proxy, upstream_url) else {
+        return Ok(cached);
+    };
+    if cached.settled() {
+        return Ok(cached);
+    }
+    // Boxed (#6270): an upstream fetch future held inline makes the handler
+    // future large enough to overflow a debug-build test thread's stack.
+    let outcome = Box::pin(upstream(
+        proxy,
+        repo_id,
+        repo_key.to_owned(),
+        upstream_url.to_owned(),
+    ))
+    .await;
     match outcome {
-        Ok(Some(v)) => Ok(v),
-        Ok(None) => Ok(T::default()),
-        Err(_) if have_local => Ok(T::default()),
-        Err(resp) => Err(resp),
+        Ok(answer) => cached.absorb(answer),
+        Err(_) if cached.found() => {}
+        Err(resp) => return Err(resp),
+    }
+    Ok(cached)
+}
+
+/// Answer one Conan metadata query for `repo`. `local` reads the rows one
+/// repository stores (a hosted repository's uploads, or a Remote repository's
+/// cache); `upstream` asks a Remote repository's upstream and answers
+/// `T::default()` for an upstream 404 (see [`conan_upstream_json`]).
+///
+/// * A hosted repository answers from its own rows.
+/// * A Remote repository answers from its cache, then its upstream
+///   ([`with_upstream_answer`]).
+/// * A virtual repository walks the members this caller may read (#3323) in
+///   priority order, in two tiers (#6500). Hosted members answer first. Remote
+///   members are asked only when no hosted member holds the reference, so a
+///   recipe uploaded to a hosted member is never shadowed by, or mixed with, a
+///   public recipe of the same name, whatever the members' priorities. The
+///   rule is per query: a package query names its recipe revision, so a
+///   Remote member can add only binaries of that exact revision, as a Conan 2
+///   client does across its remotes. Each Remote member answers as a Remote
+///   repository does. One that fails is
+///   passed over, and the first failure is the answer only when no member
+///   found anything: a 404 would send a multi-remote Conan client on to its
+///   next remote (#3887).
+async fn conan_metadata_answer<'p, T, L, LF, U, UF>(
+    db: &PgPool,
+    proxy: Option<&'p crate::services::proxy_service::ProxyService>,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    local: L,
+    upstream: U,
+) -> Result<T, Response>
+where
+    T: ConanAnswer,
+    L: Fn(uuid::Uuid) -> LF,
+    LF: std::future::Future<Output = Result<T, sqlx::Error>>,
+    U: Fn(&'p crate::services::proxy_service::ProxyService, uuid::Uuid, String, String) -> UF,
+    UF: std::future::Future<Output = Result<T, Response>>,
+{
+    if repo.repo_type == RepositoryType::Remote {
+        let cached = local(repo.id).await.map_err(map_db_err)?;
+        let upstream_url = repo.upstream_url.as_deref();
+        return with_upstream_answer(cached, proxy, repo.id, &repo.key, upstream_url, &upstream)
+            .await;
+    }
+    if repo.repo_type != RepositoryType::Virtual {
+        return local(repo.id).await.map_err(map_db_err);
+    }
+
+    // Caller-authorized member walk (#3323): recipe references, revisions,
+    // package ids and file names are content, so a member this caller may
+    // not read directly contributes none of them.
+    let members = proxy_helpers::authorized_virtual_members(db, auth, repo.id).await?;
+    let mut answer = T::default();
+    for member in members.iter().filter(|m| m.repo_type.is_hosted()) {
+        answer.absorb(local(member.id).await.map_err(map_db_err)?);
+        if answer.settled() {
+            return Ok(answer);
+        }
+    }
+    if answer.found() {
+        return Ok(answer);
+    }
+
+    let mut upstream_err: Option<Response> = None;
+    for member in members
+        .iter()
+        .filter(|m| m.repo_type == RepositoryType::Remote)
+    {
+        let cached = local(member.id).await.map_err(map_db_err)?;
+        let upstream_url = member.upstream_url.as_deref();
+        match with_upstream_answer(
+            cached,
+            proxy,
+            member.id,
+            &member.key,
+            upstream_url,
+            &upstream,
+        )
+        .await
+        {
+            Ok(member_answer) => answer.absorb(member_answer),
+            Err(resp) => {
+                upstream_err.get_or_insert(resp);
+            }
+        }
+        if answer.settled() {
+            break;
+        }
+    }
+    match upstream_err {
+        Some(resp) if !answer.found() => Err(resp),
+        _ => Ok(answer),
     }
 }
 
@@ -1263,72 +1436,31 @@ async fn recipe_latest(
     // revisions uploaded under one namespace (e.g. myuser/stable) do not leak
     // into the latest response for another (e.g. _/_).
     //
-    // For virtual repos, fan out to each member in priority order and return
-    // the first member that has a matching revision. This mirrors the pattern
-    // used by `recipe_file_download`. Remote member aggregation is deferred to
-    // a follow-up; only hosted (Local/Staging) members are consulted here.
-    let revision = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut found: Option<LatestRevision> = None;
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            match latest_recipe_revision_for_repo(
-                &state.db, member.id, &name, &version, &user, &channel,
-            )
-            .await
-            .map_err(map_db_err)?
-            {
-                Some(rev) => {
-                    found = Some(rev);
-                    break;
-                }
-                None => continue,
-            }
-        }
-        found.ok_or_else(|| (StatusCode::NOT_FOUND, "No revisions found").into_response())?
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first; on a miss forward to the upstream `/latest`. Only
-        // 404 when both local cache and upstream have nothing. An upstream
-        // outage surfaces as its 5xx rather than a 404 (#3887), so a
-        // multi-remote client does not silently fall through to its next remote.
-        match latest_recipe_revision_for_repo(&state.db, repo.id, &name, &version, &user, &channel)
-            .await
-            .map_err(map_db_err)?
-        {
-            Some(rev) => rev,
-            None => {
-                let remote = match (repo.upstream_url.as_deref(), state.proxy_service.as_deref()) {
-                    (Some(upstream_url), Some(proxy)) => {
-                        recipe_latest_from_remote(
-                            proxy,
-                            repo.id,
-                            &repo_key,
-                            upstream_url,
-                            &name,
-                            &version,
-                            &user,
-                            &channel,
-                        )
-                        .await?
-                    }
-                    _ => None,
-                };
-                remote
-                    .ok_or_else(|| (StatusCode::NOT_FOUND, "No revisions found").into_response())?
-            }
-        }
-    } else {
-        latest_recipe_revision_for_repo(&state.db, repo.id, &name, &version, &user, &channel)
-            .await
-            .map_err(map_db_err)?
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "No revisions found").into_response())?
-    };
+    // A Remote repository answers from its cache, then its upstream `/latest`;
+    // a virtual one from the first member in priority order that has a
+    // revision, hosted members first (#6500). An upstream outage surfaces as
+    // its 5xx rather than a 404 (#3887), so a multi-remote client does not
+    // silently fall through to its next remote.
+    let db = &state.db;
+    let (n, v, u, c) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+    );
+    let revision: Option<LatestRevision> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| latest_recipe_revision_for_repo(db, id, n, v, u, c),
+        move |proxy, id, key, url| async move {
+            recipe_latest_from_remote(proxy, id, &key, &url, n, v, u, c).await
+        },
+    )
+    .await?;
+    let revision =
+        revision.ok_or_else(|| (StatusCode::NOT_FOUND, "No revisions found").into_response())?;
 
     Ok(revision.into_response())
 }
@@ -1342,6 +1474,12 @@ async fn recipe_latest(
 struct RecipeRevisionRow {
     revision: String,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ConanListed for RecipeRevisionRow {
+    fn listing_key(&self) -> &str {
+        &self.revision
+    }
 }
 
 async fn recipe_revisions_for_repo(
@@ -1403,65 +1541,31 @@ async fn recipe_revisions(
     // (e.g. myuser/stable) do not appear in the revisions list for a different
     // namespace (e.g. _/_).
     //
-    // For virtual repos, walk hosted members in priority order and merge the
-    // union of revisions, deduped by revision id, ordered by newest first.
-    // Remote-member aggregation is deferred (matches recipe_latest semantics).
-    let rows = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<RecipeRevisionRow> = Vec::new();
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            let member_rows =
-                recipe_revisions_for_repo(&state.db, member.id, &name, &version, &user, &channel)
-                    .await
-                    .map_err(map_db_err)?;
-            merge_unique_by(member_rows, &mut seen, &mut merged, |r| r.revision.clone());
-        }
-        merged.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        merged
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first, then forward upstream and merge any remote
-        // revisions, deduped by revision id and re-sorted newest-first. Mirrors
-        // the search Remote arm.
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<RecipeRevisionRow> = Vec::new();
-        let local = recipe_revisions_for_repo(&state.db, repo.id, &name, &version, &user, &channel)
-            .await
-            .map_err(map_db_err)?;
-        merge_unique_by(local, &mut seen, &mut merged, |r| r.revision.clone());
-        if let (Some(upstream_url), Some(proxy)) =
-            (repo.upstream_url.as_deref(), state.proxy_service.as_deref())
-        {
-            let remote = recipe_revisions_from_remote(
-                proxy,
-                repo.id,
-                &repo_key,
-                upstream_url,
-                &name,
-                &version,
-                &user,
-                &channel,
-            )
-            .await;
-            // #3887: an upstream outage is surfaced, not reported as absent,
-            // unless the local cache already answered.
-            let remote = remote_contribution(remote, !merged.is_empty())?;
-            merge_unique_by(remote, &mut seen, &mut merged, |r| r.revision.clone());
-        }
-        merged.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        merged
-    } else {
-        recipe_revisions_for_repo(&state.db, repo.id, &name, &version, &user, &channel)
-            .await
-            .map_err(map_db_err)?
-    };
+    // A Remote repository merges its cache with its upstream's revisions; a
+    // virtual one merges the revisions of its hosted members, or, when none
+    // holds the recipe, of its Remote members (#6500). Deduped by revision id
+    // and ordered newest first.
+    let db = &state.db;
+    let (n, v, u, c) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+    );
+    let mut rows: Vec<RecipeRevisionRow> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| recipe_revisions_for_repo(db, id, n, v, u, c),
+        move |proxy, id, key, url| async move {
+            recipe_revisions_from_remote(proxy, id, &key, &url, n, v, u, c)
+                .await
+                .map(Option::unwrap_or_default)
+        },
+    )
+    .await?;
+    rows.sort_by_key(|r| std::cmp::Reverse(r.created_at));
 
     // No revision anywhere this caller may read: the recipe does not exist
     // here, which conan_server answers with 404 so the client tries its next
@@ -1941,68 +2045,31 @@ async fn recipe_files_list(
 ) -> Result<Response, Response> {
     let repo = resolve_conan_repo(&state.db, &repo_key).await?;
 
-    // For virtual repos, walk hosted members in priority order and merge the
-    // union of file names, deduped. Order matches recipe_revisions semantics.
-    let filenames: Vec<String> = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<String> = Vec::new();
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            let member_files = recipe_files_list_for_repo(
-                &state.db, member.id, &name, &version, &user, &channel, &revision,
-            )
-            .await
-            .map_err(map_db_err)?;
-            merge_unique_by(member_files, &mut seen, &mut merged, |f| f.clone());
-        }
-        merged
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first, then forward the files-list upstream and merge any
-        // remote file names, deduped by name. Mirrors the recipe_revisions
-        // Remote arm; upstream auth is inherited via proxy_fetch_capped.
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<String> = Vec::new();
-        let local = recipe_files_list_for_repo(
-            &state.db, repo.id, &name, &version, &user, &channel, &revision,
-        )
-        .await
-        .map_err(map_db_err)?;
-        merge_unique_by(local, &mut seen, &mut merged, |f| f.clone());
-        if let (Some(upstream_url), Some(proxy)) =
-            (repo.upstream_url.as_deref(), state.proxy_service.as_deref())
-        {
-            let remote = recipe_files_list_from_remote(
-                proxy,
-                repo.id,
-                &repo_key,
-                upstream_url,
-                &name,
-                &version,
-                &user,
-                &channel,
-                &revision,
-            )
-            .await;
-            // #3887: an upstream outage is surfaced, not reported as absent,
-            // unless the local cache already answered.
-            let remote = remote_contribution(remote, !merged.is_empty())?;
-            merge_unique_by(remote, &mut seen, &mut merged, |f| f.clone());
-        }
-        merged
-    } else {
-        recipe_files_list_for_repo(
-            &state.db, repo.id, &name, &version, &user, &channel, &revision,
-        )
-        .await
-        .map_err(map_db_err)?
-    };
+    // A Remote repository merges its cache with its upstream's listing; a
+    // virtual one merges the listings of its hosted members, or, when none
+    // holds the revision, of its Remote members (#6500). Deduped by name;
+    // upstream auth is inherited via proxy_fetch_capped.
+    let db = &state.db;
+    let (n, v, u, c, rrev) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+        revision.as_str(),
+    );
+    let filenames: Vec<String> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| recipe_files_list_for_repo(db, id, n, v, u, c, rrev),
+        move |proxy, id, key, url| async move {
+            recipe_files_list_from_remote(proxy, id, &key, &url, n, v, u, c, rrev)
+                .await
+                .map(Option::unwrap_or_default)
+        },
+    )
+    .await?;
 
     // A stored recipe revision always carries at least `conanfile.py` and
     // `conanmanifest.txt`, so an empty listing means the revision does not
@@ -3044,93 +3111,32 @@ async fn package_latest(
 ) -> Result<Response, Response> {
     let repo = resolve_conan_repo(&state.db, &repo_key).await?;
 
-    // For virtual repos, fan out to each hosted member in priority order and
-    // return the first member that has a matching package revision. Matches
-    // recipe_latest semantics. Remote-member aggregation is deferred.
-    let pkg_revision = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut found: Option<LatestRevision> = None;
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            match latest_package_revision_for_repo(
-                &state.db,
-                member.id,
-                &name,
-                &version,
-                &revision,
-                &package_id,
-            )
-            .await
-            .map_err(map_db_err)?
-            {
-                Some(rev) => {
-                    found = Some(rev);
-                    break;
-                }
-                None => continue,
-            }
-        }
-        found
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "No package revisions found").into_response())?
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first; on a miss forward to the upstream package `/latest`.
-        // Only 404 when both local and upstream have nothing; an upstream
-        // outage surfaces as its 5xx (#3887).
-        match latest_package_revision_for_repo(
-            &state.db,
-            repo.id,
-            &name,
-            &version,
-            &revision,
-            &package_id,
-        )
-        .await
-        .map_err(map_db_err)?
-        {
-            Some(rev) => rev,
-            None => {
-                let remote = match (repo.upstream_url.as_deref(), state.proxy_service.as_deref()) {
-                    (Some(upstream_url), Some(proxy)) => {
-                        package_latest_from_remote(
-                            proxy,
-                            repo.id,
-                            &repo_key,
-                            upstream_url,
-                            &name,
-                            &version,
-                            &user,
-                            &channel,
-                            &revision,
-                            &package_id,
-                        )
-                        .await?
-                    }
-                    _ => None,
-                };
-                remote.ok_or_else(|| {
-                    (StatusCode::NOT_FOUND, "No package revisions found").into_response()
-                })?
-            }
-        }
-    } else {
-        latest_package_revision_for_repo(
-            &state.db,
-            repo.id,
-            &name,
-            &version,
-            &revision,
-            &package_id,
-        )
-        .await
-        .map_err(map_db_err)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "No package revisions found").into_response())?
-    };
+    // Same resolution as `recipe_latest`: a Remote repository answers from its
+    // cache, then its upstream package `/latest`; a virtual one from the first
+    // member in priority order that has a package revision, hosted members
+    // first (#6500). An upstream outage surfaces as its 5xx (#3887).
+    let db = &state.db;
+    let (n, v, u, c, rrev, pid) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+        revision.as_str(),
+        package_id.as_str(),
+    );
+    let pkg_revision: Option<LatestRevision> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| latest_package_revision_for_repo(db, id, n, v, rrev, pid),
+        move |proxy, id, key, url| async move {
+            package_latest_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid).await
+        },
+    )
+    .await?;
+    let pkg_revision = pkg_revision
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "No package revisions found").into_response())?;
 
     Ok(pkg_revision.into_response())
 }
@@ -3143,6 +3149,12 @@ async fn package_latest(
 struct PackageRevisionRow {
     revision: String,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ConanListed for PackageRevisionRow {
+    fn listing_key(&self) -> &str {
+        &self.revision
+    }
 }
 
 async fn package_revisions_for_repo(
@@ -3208,72 +3220,31 @@ async fn package_revisions(
 ) -> Result<Response, Response> {
     let repo = resolve_conan_repo(&state.db, &repo_key).await?;
 
-    // Virtual fan-out: union of package revisions across hosted members,
-    // deduped by revision id and re-sorted by newest first.
-    let rows = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<PackageRevisionRow> = Vec::new();
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            let member_rows = package_revisions_for_repo(
-                &state.db,
-                member.id,
-                &name,
-                &version,
-                &revision,
-                &package_id,
-            )
-            .await
-            .map_err(map_db_err)?;
-            merge_unique_by(member_rows, &mut seen, &mut merged, |r| r.revision.clone());
-        }
-        merged.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        merged
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first, then forward upstream and merge any remote package
-        // revisions, deduped by revision id and re-sorted newest-first.
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<PackageRevisionRow> = Vec::new();
-        let local =
-            package_revisions_for_repo(&state.db, repo.id, &name, &version, &revision, &package_id)
+    // Same resolution as `recipe_revisions` (#6500): deduped by revision id
+    // and ordered newest first.
+    let db = &state.db;
+    let (n, v, u, c, rrev, pid) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+        revision.as_str(),
+        package_id.as_str(),
+    );
+    let mut rows: Vec<PackageRevisionRow> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| package_revisions_for_repo(db, id, n, v, rrev, pid),
+        move |proxy, id, key, url| async move {
+            package_revisions_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid)
                 .await
-                .map_err(map_db_err)?;
-        merge_unique_by(local, &mut seen, &mut merged, |r| r.revision.clone());
-        if let (Some(upstream_url), Some(proxy)) =
-            (repo.upstream_url.as_deref(), state.proxy_service.as_deref())
-        {
-            let remote = package_revisions_from_remote(
-                proxy,
-                repo.id,
-                &repo_key,
-                upstream_url,
-                &name,
-                &version,
-                &user,
-                &channel,
-                &revision,
-                &package_id,
-            )
-            .await;
-            // #3887: an upstream outage is surfaced, not reported as absent,
-            // unless the local cache already answered.
-            let remote = remote_contribution(remote, !merged.is_empty())?;
-            merge_unique_by(remote, &mut seen, &mut merged, |r| r.revision.clone());
-        }
-        merged.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        merged
-    } else {
-        package_revisions_for_repo(&state.db, repo.id, &name, &version, &revision, &package_id)
-            .await
-            .map_err(map_db_err)?
-    };
+                .map(Option::unwrap_or_default)
+        },
+    )
+    .await?;
+    rows.sort_by_key(|r| std::cmp::Reverse(r.created_at));
 
     // conan_server raises PackageNotFoundException (404) when the package id
     // has no revisions; an empty `200` list is not a valid answer (#3887).
@@ -3377,95 +3348,30 @@ async fn package_files_list(
 ) -> Result<Response, Response> {
     let repo = resolve_conan_repo(&state.db, &repo_key).await?;
 
-    // Virtual fan-out: union of package file names across hosted members,
-    // deduped by file name.
-    let filenames: Vec<String> = if repo.repo_type == RepositoryType::Virtual {
-        // Caller-authorized member walk (#3323): recipe references, revisions,
-        // package ids and file names are content, so a member this caller may
-        // not read directly contributes none of them.
-        let members =
-            proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<String> = Vec::new();
-        for member in &members {
-            if !member.repo_type.is_hosted() {
-                continue;
-            }
-            let member_files = package_files_list_for_repo(
-                &state.db,
-                member.id,
-                &name,
-                &version,
-                &user,
-                &channel,
-                &revision,
-                &package_id,
-                &pkg_revision,
-            )
-            .await
-            .map_err(map_db_err)?;
-            merge_unique_by(member_files, &mut seen, &mut merged, |f| f.clone());
-        }
-        merged
-    } else if repo.repo_type == RepositoryType::Remote {
-        // Local cache first, then forward the package files-list upstream and
-        // merge any remote file names, deduped by name. Mirrors the
-        // package_revisions Remote arm; upstream auth is inherited via
-        // proxy_fetch_capped.
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut merged: Vec<String> = Vec::new();
-        let local = package_files_list_for_repo(
-            &state.db,
-            repo.id,
-            &name,
-            &version,
-            &user,
-            &channel,
-            &revision,
-            &package_id,
-            &pkg_revision,
-        )
-        .await
-        .map_err(map_db_err)?;
-        merge_unique_by(local, &mut seen, &mut merged, |f| f.clone());
-        if let (Some(upstream_url), Some(proxy)) =
-            (repo.upstream_url.as_deref(), state.proxy_service.as_deref())
-        {
-            let remote = package_files_list_from_remote(
-                proxy,
-                repo.id,
-                &repo_key,
-                upstream_url,
-                &name,
-                &version,
-                &user,
-                &channel,
-                &revision,
-                &package_id,
-                &pkg_revision,
-            )
-            .await;
-            // #3887: an upstream outage is surfaced, not reported as absent,
-            // unless the local cache already answered.
-            let remote = remote_contribution(remote, !merged.is_empty())?;
-            merge_unique_by(remote, &mut seen, &mut merged, |f| f.clone());
-        }
-        merged
-    } else {
-        package_files_list_for_repo(
-            &state.db,
-            repo.id,
-            &name,
-            &version,
-            &user,
-            &channel,
-            &revision,
-            &package_id,
-            &pkg_revision,
-        )
-        .await
-        .map_err(map_db_err)?
-    };
+    // Same resolution as `recipe_files_list` (#6500): deduped by file name.
+    let db = &state.db;
+    let (n, v, u, c, rrev, pid, prev) = (
+        name.as_str(),
+        version.as_str(),
+        user.as_str(),
+        channel.as_str(),
+        revision.as_str(),
+        package_id.as_str(),
+        pkg_revision.as_str(),
+    );
+    let filenames: Vec<String> = conan_metadata_answer(
+        db,
+        state.proxy_service.as_deref(),
+        auth.as_ref(),
+        &repo,
+        move |id| package_files_list_for_repo(db, id, n, v, u, c, rrev, pid, prev),
+        move |proxy, id, key, url| async move {
+            package_files_list_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid, prev)
+                .await
+                .map(Option::unwrap_or_default)
+        },
+    )
+    .await?;
 
     // Empty listing = the package revision does not exist here (#3887); see
     // the matching check in `recipe_files_list`.
@@ -11383,6 +11289,126 @@ mod not_found_3887 {
             "virtual /search must surface a remote member's outage; body={outage_body}"
         );
         assert_eq!(miss, StatusCode::NOT_FOUND);
+    }
+
+    /// #6500: probe every endpoint of [`remote_probe_uris`] through a virtual
+    /// repository whose Remote member (priority 1) points at `upstream`.
+    /// `remote_public: false` leaves that member unreadable for the anonymous
+    /// caller. `hosted_rev` adds a public hosted member at the LOWER priority 2
+    /// holding `up/1.0@_/_#<hosted_rev>`.
+    async fn probe_virtual_remote(
+        upstream: &str,
+        remote_public: bool,
+        hosted_rev: Option<&str>,
+    ) -> Option<Vec<(String, StatusCode, String)>> {
+        let fx = tdh::Fixture::setup("virtual", "conan").await?;
+        let mut members =
+            vec![tdh::attach_remote_member(&fx.pool, fx.repo_id, "conan", upstream, 1).await];
+        let set_public = "UPDATE repositories SET is_public = $1 WHERE id = $2";
+        sqlx::query(set_public)
+            .bind(remote_public)
+            .bind(members[0].0)
+            .execute(&fx.pool)
+            .await
+            .expect("set remote visibility");
+        if let Some(rev) = hosted_rev {
+            let (id, key, dir) = tdh::create_repo(&fx.pool, "local", "conan").await;
+            sqlx::query(set_public)
+                .bind(true)
+                .bind(id)
+                .execute(&fx.pool)
+                .await
+                .expect("publish hosted member");
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 2).await;
+            seed_recipe_row(&fx.pool, id, "up", "1.0", "_", "_", rev, "conanfile.py").await;
+            members.push((id, key, dir));
+        }
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
+        let mut out = Vec::new();
+        for uri in remote_probe_uris(&fx.repo_key) {
+            let app = tdh::router_anon(super::router(), state.clone());
+            let (status, body) = send(app, tdh::get(uri.clone())).await;
+            out.push((uri, status, text(&body)));
+        }
+        for (id, _key, dir) in &members {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+        Some(out)
+    }
+
+    /// An upstream answering revision `rr` on every endpoint: one body that
+    /// passes the `/latest`, `/revisions`, `/files` and `/search` shape checks.
+    async fn upstream_with_rr() -> wiremock::MockServer {
+        let rev = serde_json::json!({"revision": "rr", "time": "2026-01-01T00:00:00Z"});
+        let body = serde_json::json!({
+            "revision": "rr",
+            "time": "2026-01-01T00:00:00Z",
+            "revisions": [rev],
+            "files": {"conanfile.py": {}},
+        });
+        upstream_answering(wiremock::ResponseTemplate::new(200).set_body_json(body)).await
+    }
+
+    #[tokio::test]
+    async fn virtual_resolves_metadata_through_remote_member() {
+        let server = upstream_with_rr().await;
+        let Some(results) = probe_virtual_remote(&server.uri(), true, None).await else {
+            return;
+        };
+        for (uri, status, body) in &results {
+            assert_eq!(*status, StatusCode::OK, "{uri}: body={body}");
+        }
+        assert!(results[0].2.contains("\"rr\""), "latest: {}", results[0].2);
+        assert!(
+            results[1].2.contains("\"rr\""),
+            "revisions: {}",
+            results[1].2
+        );
+    }
+
+    #[tokio::test]
+    async fn virtual_remote_member_outage_is_not_404() {
+        let server = upstream_answering(wiremock::ResponseTemplate::new(503)).await;
+        let Some(results) = probe_virtual_remote(&server.uri(), true, None).await else {
+            return;
+        };
+        assert_outage_surfaced("virtual remote member 503", &results);
+    }
+
+    /// The caller-authorized member walk (#3323) covers Remote members too: a
+    /// member the caller may not read is never asked upstream.
+    #[tokio::test]
+    async fn virtual_unreadable_remote_member_contributes_nothing() {
+        let server = upstream_with_rr().await;
+        let Some(results) = probe_virtual_remote(&server.uri(), false, None).await else {
+            return;
+        };
+        for (uri, status, body) in &results {
+            assert_eq!(*status, StatusCode::NOT_FOUND, "{uri}: body={body}");
+        }
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    /// A hosted member's recipe is never shadowed by, or mixed with, a public
+    /// recipe of the same name, even from a higher-priority Remote member.
+    #[tokio::test]
+    async fn virtual_hosted_member_wins_over_remote_member() {
+        let server = upstream_with_rr().await;
+        let Some(results) = probe_virtual_remote(&server.uri(), true, Some("hosted")).await else {
+            return;
+        };
+        for (uri, status, body) in &results[..2] {
+            assert_eq!(*status, StatusCode::OK, "{uri}: body={body}");
+            assert!(body.contains("\"hosted\""), "{uri}: body={body}");
+            assert!(!body.contains("\"rr\""), "{uri}: body={body}");
+        }
     }
 
     /// Review N2: the no-leak claim, pinned properly. Through the real
