@@ -591,6 +591,38 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
     false
 }
 
+pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) -> bool {
+    if is_byte_transfer_path(path) {
+        return true;
+    }
+    if *method != axum::http::Method::PUT {
+        return false;
+    }
+
+    // Conda package uploads can take longer than the request deadline (#6568).
+    // Match the package route in each supported channel URL layout.
+    let mut segments = path.split('/').skip(1);
+    match segments.next() {
+        Some("conda") => {
+            if segments.clone().next() == Some("t") && segments.clone().count() == 5 {
+                segments.nth(1);
+            }
+        }
+        Some("t") => {
+            if segments.nth(1) != Some("conda") {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    matches!(
+        (segments.next(), segments.next(), segments.next(), segments.next()),
+        (Some(repo), Some(subdir), Some(filename), None)
+            if !repo.is_empty() && !subdir.is_empty()
+                && handlers::conda::is_conda_package(filename)
+    )
+}
+
 /// The exact 503 body the timeout backstop has always produced. Kept as a
 /// helper so the hand-rolled timeout below is byte-for-byte compatible with
 /// the `HandleErrorLayer` mapping of `tower`'s `Elapsed` error.
@@ -610,7 +642,7 @@ async fn conditional_request_timeout(
     req: Request,
     next: Next,
 ) -> Response {
-    if is_byte_transfer_path(req.uri().path()) {
+    if is_byte_transfer_request(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     // A scan gate has to answer inside what is left of this clock (#5231).
@@ -2497,6 +2529,41 @@ mod tests {
             assert!(
                 is_byte_transfer_path(path),
                 "{path} must be exempt from the global request timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn conda_package_puts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/linux-64/package.conda",
+            "/conda/t/example/local/noarch/package.tar.bz2",
+            "/t/example/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::DELETE, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/linux-64/repodata.json",
+            "/conda/local/linux-64/package.conda/attestation",
+            "/conda/local/linux-64/package.conda/extra",
+            "/api/v1/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
             );
         }
     }
