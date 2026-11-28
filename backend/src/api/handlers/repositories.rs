@@ -5784,6 +5784,30 @@ pub async fn get_repository(
     Ok(Json(response))
 }
 
+/// Whether the caller could read the repository's proxy-cache cap through
+/// `GET /{key}/proxy-cache-cap`, mirroring that handler's `cap_repo` gate
+/// (#5226). `/storage` is readable by anyone who can see the repository, while
+/// the cap is an admin setting, so the wider view must derive its own decision
+/// instead of widening the cap endpoint's audience.
+async fn caller_may_read_proxy_cache_cap(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &crate::models::repository::Repository,
+) -> bool {
+    let Some(auth) = auth else {
+        return false;
+    };
+    if repo.repo_type != RepositoryType::Remote
+        || auth.require_scope("read:repositories").is_err()
+        || !auth.can_access_repo(repo.id)
+    {
+        return false;
+    }
+    require_repo_admin(auth, repo.id, &state.permission_service)
+        .await
+        .is_ok()
+}
+
 /// Deduplicated storage-accounting response for a single repository (#2056).
 ///
 /// All figures are read from the materialized `repository_storage_stats` cache
@@ -5849,6 +5873,15 @@ pub struct RepositoryStorageStatsResponse {
     /// who see only this repository's own figures (#2559 review).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_unique_bytes: Option<i64>,
+    /// Configured proxy-cache cap of a Remote repository, in bytes (#5226).
+    ///
+    /// **Repository-admin only:** `/storage` is also readable by viewers and
+    /// anonymous callers, but reading the cap itself requires repository
+    /// `admin`. The field is populated only for callers who could read
+    /// `GET /{key}/proxy-cache-cap`, and is omitted entirely for everyone else
+    /// (and when no cap is configured).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_cache_cap_bytes: Option<i64>,
     /// When these figures were last recomputed. `null` before the first refresh.
     pub computed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -5856,7 +5889,8 @@ pub struct RepositoryStorageStatsResponse {
 impl RepositoryStorageStatsResponse {
     /// Assemble the response, restricting the cross-tenant-derivable dedup
     /// figures (`physical_bytes`, `unique_bytes`, `shared_bytes`, `dedup_ratio`)
-    /// to admins on instance-scope (cloud) backends.
+    /// to admins on instance-scope (cloud) backends. The proxy-cache cap is
+    /// already resolved against the caller by the handler (#5226).
     ///
     /// On a shared-storage backend `shared_bytes = physical_bytes -
     /// unique_bytes` is a per-blob cross-tenant existence oracle (#2560), so the
@@ -5875,6 +5909,7 @@ impl RepositoryStorageStatsResponse {
         dedup_scope: String,
         is_admin: bool,
         instance_unique_bytes: Option<i64>,
+        proxy_cache_cap_bytes: Option<i64>,
         computed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Self {
         use crate::services::storage_stats_service::{dedup_ratio, DedupScope};
@@ -5891,6 +5926,7 @@ impl RepositoryStorageStatsResponse {
             blob_count,
             dedup_scope,
             instance_unique_bytes,
+            proxy_cache_cap_bytes,
             computed_at,
         }
     }
@@ -5905,7 +5941,9 @@ impl RepositoryStorageStatsResponse {
 ///
 /// The whole-instance aggregate `instance_unique_bytes` is admin-only and is
 /// omitted for non-admin/anonymous callers; they receive only this
-/// repository's own figures.
+/// repository's own figures. On a Remote, `proxy_cache_cap_bytes` is likewise
+/// included only for callers who could read the cap endpoint (repository
+/// admins), so viewers do not see an admin setting (#5226).
 ///
 /// On cloud (instance-scope) backends the dedup breakdown (`physical_bytes`,
 /// `unique_bytes`, `shared_bytes`, `dedup_ratio`) is cross-tenant-derivable and
@@ -5967,6 +6005,18 @@ pub async fn get_repository_storage(
         None
     };
 
+    // The cap is an admin setting even though this view is viewer-readable.
+    // Mirror the `/proxy-cache-cap` read gate before loading it, so a caller
+    // cannot learn a cap through `/storage` that the cap endpoint refuses
+    // (#5226). Lookup failures fail the whole view closed for admins, matching
+    // the instance aggregate above.
+    let proxy_cache_cap_bytes =
+        if caller_may_read_proxy_cache_cap(&state, auth.as_ref(), &repo).await {
+            crate::services::proxy_cache_cap::load_cap(&state.db, repo.id).await?
+        } else {
+            None
+        };
+
     // MCP registries (#5253): a caller who does not hold the registry gets
     // the figures of the versions it is served, with the rollup's formula
     // (per repository, nothing shared: such a caller is never an admin, so
@@ -5991,6 +6041,7 @@ pub async fn get_repository_storage(
             dedup_scope,
             is_admin,
             instance_unique_bytes,
+            proxy_cache_cap_bytes,
             row.map(|r| r.computed_at),
         )));
     }
@@ -6006,6 +6057,7 @@ pub async fn get_repository_storage(
             r.dedup_scope,
             is_admin,
             instance_unique_bytes,
+            proxy_cache_cap_bytes,
             Some(r.computed_at),
         ),
         // No materialized row yet (refresher has not run for this repo).
@@ -6023,6 +6075,7 @@ pub async fn get_repository_storage(
             .to_string(),
             is_admin,
             instance_unique_bytes,
+            proxy_cache_cap_bytes,
             None,
         ),
     };
@@ -16973,6 +17026,7 @@ mod tests {
             "per_repo".into(),
             true, // is_admin
             instance,
+            None, // proxy-cache cap
             None,
         )
     }
@@ -16996,6 +17050,129 @@ mod tests {
         assert_eq!(json["instance_unique_bytes"], 53033);
     }
 
+    #[test]
+    fn storage_stats_omits_proxy_cache_cap_when_not_available() {
+        // Callers without a visible cap get no key: serde drops it rather
+        // than emitting `null` (#5226).
+        let json = serde_json::to_value(sample_storage_stats(None)).unwrap();
+        assert!(
+            json.get("proxy_cache_cap_bytes").is_none(),
+            "cap must not be exposed to callers who cannot read it"
+        );
+    }
+
+    #[test]
+    fn storage_stats_includes_proxy_cache_cap_for_authorized_caller() {
+        let resp = RepositoryStorageStatsResponse::assemble(
+            "demo".into(),
+            54033,
+            52033,
+            52033,
+            0,
+            4,
+            "per_repo".into(),
+            true,
+            None,
+            Some(1_048_576),
+            None,
+        );
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["proxy_cache_cap_bytes"], 1_048_576);
+    }
+
+    /// Drive the `/storage` handler directly, as the router would.
+    async fn call_storage(
+        state: &SharedState,
+        auth: Option<AuthExtension>,
+        key: &str,
+    ) -> Result<RepositoryStorageStatsResponse> {
+        get_repository_storage(State(state.clone()), Extension(auth), Path(key.to_string()))
+            .await
+            .map(|json| json.0)
+    }
+
+    /// #5226: the storage view is readable by viewers and anonymous callers,
+    /// but the cap is admin-only. Only a repository admin (or global admin)
+    /// gets `proxy_cache_cap_bytes`; a reader, an anonymous caller, a token
+    /// scoped to another repository, and a token without `read:repositories`
+    /// still get the view with the key absent.
+    #[tokio::test]
+    async fn storage_view_shows_proxy_cache_cap_only_to_cap_readers_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote_id, key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
+        let (reader_id, reader_name) = tdh::create_user(&pool).await;
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        tdh::grant_repo_role(&pool, remote_id, reader_id, "reader").await;
+        tdh::grant_repo_role(&pool, remote_id, owner_id, "repository-owner").await;
+        crate::services::proxy_cache_cap::save_cap(&pool, remote_id, Some(1_048_576))
+            .await
+            .expect("seed cap");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let owner_auth = tdh::make_auth(owner_id, &owner_name);
+
+        let reader = call_storage(&state, Some(tdh::make_auth(reader_id, &reader_name)), &key)
+            .await
+            .expect("reader storage view");
+        assert_eq!(reader.proxy_cache_cap_bytes, None);
+        assert!(
+            serde_json::to_value(&reader)
+                .unwrap()
+                .get("proxy_cache_cap_bytes")
+                .is_none(),
+            "the key must be absent, not null"
+        );
+
+        let owner = call_storage(&state, Some(owner_auth.clone()), &key)
+            .await
+            .expect("owner storage view");
+        assert_eq!(owner.proxy_cache_cap_bytes, Some(1_048_576));
+
+        let admin = call_storage(
+            &state,
+            Some(tdh::admin_auth(Uuid::new_v4(), "ak5226-admin")),
+            &key,
+        )
+        .await
+        .expect("admin storage view");
+        assert_eq!(admin.proxy_cache_cap_bytes, Some(1_048_576));
+
+        // Publishing makes the view anonymously readable; the cap does not
+        // become public with it.
+        tdh::publish_repo(&pool, remote_id).await;
+        let anonymous = call_storage(&state, None, &key)
+            .await
+            .expect("anonymous storage view");
+        assert_eq!(anonymous.proxy_cache_cap_bytes, None);
+
+        let scoped_elsewhere = AuthExtension {
+            is_api_token: true,
+            allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+            scopes: Some(vec!["read:repositories".into()]),
+            ..owner_auth
+        };
+        let scoped = call_storage(&state, Some(scoped_elsewhere), &key)
+            .await
+            .expect("scoped token storage view");
+        assert_eq!(scoped.proxy_cache_cap_bytes, None);
+
+        let no_read_scope = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["write:repositories".into()]),
+            ..tdh::make_auth(owner_id, &owner_name)
+        };
+        let no_scope = call_storage(&state, Some(no_read_scope), &key)
+            .await
+            .expect("no-scope token storage view");
+        assert_eq!(no_scope.proxy_cache_cap_bytes, None);
+
+        tdh::cleanup_member_repo(&pool, remote_id, &dir).await;
+        tdh::cleanup_user(&pool, reader_id).await;
+        tdh::cleanup_user(&pool, owner_id).await;
+    }
+
     // -----------------------------------------------------------------------
     // Cross-tenant dedup oracle (#2560): on cloud (instance-scope) backends,
     // `shared_bytes = physical_bytes - unique_bytes` reveals whether a blob in
@@ -17016,6 +17193,7 @@ mod tests {
             "instance".into(),
             false, // non-admin
             None,
+            None, // proxy-cache cap
             None,
         );
         // The struct itself carries None for the whole derivable set.
@@ -17439,6 +17617,7 @@ mod tests {
             "instance".into(),
             true, // admin
             Some(60000),
+            None, // proxy-cache cap
             None,
         );
         assert_eq!(resp.physical_bytes, Some(52033));
@@ -17466,6 +17645,7 @@ mod tests {
             "per_repo".into(),
             false, // non-admin
             None,
+            None, // proxy-cache cap
             None,
         );
         assert_eq!(resp.physical_bytes, Some(52033));
