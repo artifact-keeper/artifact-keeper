@@ -193,7 +193,7 @@ pub async fn upload_progress_deadline(
     next: Next,
 ) -> Response {
     if !is_upload_method(req.method())
-        || !crate::api::routes::is_byte_transfer_path(&full_path(&req))
+        || !crate::api::routes::is_byte_transfer_request(req.method(), &full_path(&req))
     {
         return next.run(req).await;
     }
@@ -298,7 +298,7 @@ pub async fn per_principal_upload_admission(
 ) -> Response {
     if admission.max_in_flight == 0
         || !is_upload_method(req.method())
-        || !crate::api::routes::is_byte_transfer_path(&full_path(&req))
+        || !crate::api::routes::is_byte_transfer_request(req.method(), &full_path(&req))
     {
         return next.run(req).await;
     }
