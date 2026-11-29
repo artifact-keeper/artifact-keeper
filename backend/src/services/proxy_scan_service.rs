@@ -33,6 +33,10 @@ pub struct ProxyScanRow {
     pub medium_count: i32,
     pub low_count: i32,
     pub max_severity: Option<String>,
+    /// Whether the scan recorded an available fix (#5233). NULL means it
+    /// predates the evidence column; callers MUST treat that as unknown and
+    /// fail closed under the fix-available opt-in.
+    pub has_fix_available: Option<bool>,
     pub scanner_version: Option<String>,
     pub scanned_at: DateTime<Utc>,
 }
@@ -80,6 +84,14 @@ pub enum ProxySeverityGate {
     /// the record-only action resolves to this gate; it is the WEAKEST gate,
     /// so any enforcing side of a stricter-of-two combination wins.
     RecordOnly,
+    /// Opt-in fix-available policy (#5233): a `vulnerable` verdict blocks only
+    /// when the scan did not explicitly report "no fix", AND the inner
+    /// severity gate agrees. `unknown` (legacy rows, scanners that reported
+    /// no fix state) keeps blocking, so the opt-in can never fail open.
+    FixAvailableOnly {
+        block_on_policy_violation: bool,
+        severity_threshold: Option<Severity>,
+    },
 }
 
 impl ProxySeverityGate {
@@ -104,10 +116,13 @@ impl ProxySeverityGate {
         match self {
             Self::RecordOnly => false,
             Self::BlockOnAny => true,
-            Self::Threshold(t) => match max_severity {
-                None => true,
-                Some(s) => s.meets_threshold(t),
-            },
+            Self::Threshold(t) => severity_blocks(true, Some(t), max_severity),
+            // `blocks` intentionally ignores the fix-available opt-in: callers
+            // that know about fix evidence use `blocks_with_fix` (#5233).
+            Self::FixAvailableOnly {
+                block_on_policy_violation,
+                severity_threshold,
+            } => severity_blocks(block_on_policy_violation, severity_threshold, max_severity),
         }
     }
 
@@ -118,11 +133,76 @@ impl ProxySeverityGate {
     /// threshold blocks everything at-or-above it, so the numerically larger
     /// variant is the stricter gate).
     /// `RecordOnly` is the weakest gate: it yields to anything that enforces.
+    /// The fix-available opt-in narrows a gate, so a side that did not opt in
+    /// wins (#5233); two opted-in sides keep the stricter severity threshold.
     pub fn stricter(a: Self, b: Self) -> Self {
         match (a, b) {
             (Self::BlockOnAny, _) | (_, Self::BlockOnAny) => Self::BlockOnAny,
             (Self::RecordOnly, other) | (other, Self::RecordOnly) => other,
+            (
+                Self::FixAvailableOnly {
+                    block_on_policy_violation: a_block,
+                    severity_threshold: a_threshold,
+                },
+                Self::FixAvailableOnly {
+                    block_on_policy_violation: b_block,
+                    severity_threshold: b_threshold,
+                },
+            ) => Self::FixAvailableOnly {
+                block_on_policy_violation: a_block || b_block,
+                severity_threshold: match (a_threshold, b_threshold) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                },
+            },
+            (Self::FixAvailableOnly { .. }, other) | (other, Self::FixAvailableOnly { .. }) => {
+                other
+            }
             (Self::Threshold(x), Self::Threshold(y)) => Self::Threshold(x.max(y)),
+        }
+    }
+
+    /// Apply the repository's opt-in fix-available policy (#5233). `false`
+    /// is the default and leaves the gate exactly as it was; `true` narrows it
+    /// to verdicts for which the scanner did not explicitly rule out a fix. A
+    /// record-only gate stays record-only.
+    pub fn with_fix_available(self, enabled: bool) -> Self {
+        match (enabled, self) {
+            (false, gate)
+            | (_, gate @ Self::RecordOnly)
+            | (_, gate @ Self::FixAvailableOnly { .. }) => gate,
+            (true, Self::BlockOnAny) => Self::FixAvailableOnly {
+                block_on_policy_violation: true,
+                severity_threshold: None,
+            },
+            (true, Self::Threshold(t)) => Self::FixAvailableOnly {
+                block_on_policy_violation: true,
+                severity_threshold: Some(t),
+            },
+        }
+    }
+
+    /// Does a `vulnerable` verdict with this highest observed severity block,
+    /// given whether the scanner found a fix (#5233)?
+    ///
+    /// Only an explicit `false` ("scan found no fix") serves the artifact.
+    /// `None` means the verdict predates fix-evidence recording or came from a
+    /// scanner that did not report it; it fails closed and keeps blocking, so
+    /// the opt-in can never silently turn unknown evidence into a bypass.
+    pub fn blocks_with_fix(
+        self,
+        max_severity: Option<Severity>,
+        has_fix_available: Option<bool>,
+    ) -> bool {
+        match self {
+            Self::FixAvailableOnly {
+                block_on_policy_violation,
+                severity_threshold,
+            } => {
+                has_fix_available != Some(false)
+                    && severity_blocks(block_on_policy_violation, severity_threshold, max_severity)
+            }
+            other => other.blocks(max_severity),
         }
     }
 
@@ -130,6 +210,26 @@ impl ProxySeverityGate {
     /// enforced.
     pub fn is_record_only(self) -> bool {
         matches!(self, Self::RecordOnly)
+    }
+}
+
+/// The severity half of [`ProxySeverityGate::FixAvailableOnly`]. `block = false`
+/// is record-only; `threshold = None` is block-on-any. A missing or unparseable
+/// stored severity blocks, matching [`ProxySeverityGate::blocks`].
+fn severity_blocks(
+    block: bool,
+    threshold: Option<Severity>,
+    max_severity: Option<Severity>,
+) -> bool {
+    if !block {
+        return false;
+    }
+    match threshold {
+        None => true,
+        Some(t) => match max_severity {
+            None => true,
+            Some(s) => s.meets_threshold(t),
+        },
     }
 }
 
@@ -1062,7 +1162,7 @@ pub fn decide_cache_scan_gate(
                 .max_severity
                 .as_deref()
                 .and_then(Severity::from_str_loose);
-            return if severity_gate.blocks(max_severity) {
+            return if severity_gate.blocks_with_fix(max_severity, s.row.has_fix_available) {
                 CacheScanGate::Block
             } else {
                 CacheScanGate::Serve
@@ -1239,7 +1339,7 @@ impl ProxyScanService {
             r#"
             SELECT checksum_sha256, scan_type, verdict,
                    findings_count, critical_count, high_count, medium_count, low_count,
-                   max_severity, scanner_version, scanned_at
+                   max_severity, has_fix_available, scanner_version, scanned_at
             FROM proxy_scan_results
             WHERE checksum_sha256 = $1 AND scan_type = $2
             "#,
@@ -1274,7 +1374,7 @@ impl ProxyScanService {
             r#"
             SELECT checksum_sha256, scan_type, verdict,
                    findings_count, critical_count, high_count, medium_count, low_count,
-                   max_severity, scanner_version, scanned_at, pin_identity,
+                   max_severity, has_fix_available, scanner_version, scanned_at, pin_identity,
                    components_cataloged
             FROM proxy_scan_results
             WHERE checksum_sha256 = $1 AND scan_type = $2
@@ -1375,6 +1475,10 @@ impl ProxyScanService {
                 medium_count = EXCLUDED.medium_count,
                 low_count = EXCLUDED.low_count,
                 max_severity = EXCLUDED.max_severity,
+                -- #5233: this writer predates fix evidence, so replacing a
+                -- verdict must forget the old answer rather than leave stale
+                -- evidence attached to a new CVE-DB result.
+                has_fix_available = NULL,
                 scanner_version = EXCLUDED.scanner_version,
                 repository_id = EXCLUDED.repository_id,
                 scanned_at = now()
@@ -1410,7 +1514,7 @@ impl ProxyScanService {
             r#"
             SELECT checksum_sha256, scan_type, verdict,
                    findings_count, critical_count, high_count, medium_count, low_count,
-                   max_severity, scanner_version, scanned_at
+                   max_severity, has_fix_available, scanner_version, scanned_at
             FROM proxy_scan_results
             WHERE checksum_sha256 = $1
             ORDER BY scan_type
@@ -1440,7 +1544,7 @@ impl ProxyScanService {
             WHERE checksum_sha256 = $1
             RETURNING checksum_sha256, scan_type, verdict,
                       findings_count, critical_count, high_count, medium_count, low_count,
-                      max_severity, scanner_version, scanned_at
+                      max_severity, has_fix_available, scanner_version, scanned_at
             "#,
         )
         .bind(checksum_sha256)
@@ -1574,6 +1678,7 @@ impl ProxyScanService {
         medium_count: i32,
         low_count: i32,
         max_severity: Option<&str>,
+        has_fix_available: Option<bool>,
         scanner_version: Option<&str>,
         repository_id: Option<Uuid>,
         components_cataloged: Option<i32>,
@@ -1589,6 +1694,7 @@ impl ProxyScanService {
             medium_count,
             low_count,
             max_severity,
+            has_fix_available,
             scanner_version,
             repository_id,
             components_cataloged,
@@ -1616,6 +1722,7 @@ impl ProxyScanService {
         medium_count: i32,
         low_count: i32,
         max_severity: Option<&str>,
+        has_fix_available: Option<bool>,
         scanner_version: Option<&str>,
         repository_id: Option<Uuid>,
         components_cataloged: Option<i32>,
@@ -1632,6 +1739,7 @@ impl ProxyScanService {
             medium_count,
             low_count,
             max_severity,
+            has_fix_available,
             scanner_version,
             repository_id,
             components_cataloged,
@@ -1653,6 +1761,7 @@ impl ProxyScanService {
         medium_count: i32,
         low_count: i32,
         max_severity: Option<&str>,
+        has_fix_available: Option<bool>,
         scanner_version: Option<&str>,
         repository_id: Option<Uuid>,
         components_cataloged: Option<i32>,
@@ -1664,10 +1773,10 @@ impl ProxyScanService {
             INSERT INTO proxy_scan_results (
                 checksum_sha256, scan_type, verdict,
                 findings_count, critical_count, high_count, medium_count, low_count,
-                max_severity, scanner_version, repository_id, components_cataloged,
-                pin_identity, scanned_at
+                max_severity, has_fix_available, scanner_version, repository_id,
+                components_cataloged, pin_identity, scanned_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now())
             ON CONFLICT (checksum_sha256, scan_type) DO UPDATE SET
                 verdict = EXCLUDED.verdict,
                 findings_count = EXCLUDED.findings_count,
@@ -1676,12 +1785,13 @@ impl ProxyScanService {
                 medium_count = EXCLUDED.medium_count,
                 low_count = EXCLUDED.low_count,
                 max_severity = EXCLUDED.max_severity,
+                has_fix_available = EXCLUDED.has_fix_available,
                 scanner_version = EXCLUDED.scanner_version,
                 repository_id = EXCLUDED.repository_id,
                 components_cataloged = EXCLUDED.components_cataloged,
                 pin_identity = EXCLUDED.pin_identity,
                 scanned_at = now()
-            WHERE NOT $14 OR proxy_scan_results.scanned_at IS NOT DISTINCT FROM $15
+            WHERE NOT $15 OR proxy_scan_results.scanned_at IS NOT DISTINCT FROM $16
             "#,
         )
         .bind(checksum_sha256)
@@ -1693,6 +1803,7 @@ impl ProxyScanService {
         .bind(medium_count)
         .bind(low_count)
         .bind(max_severity)
+        .bind(has_fix_available)
         .bind(scanner_version)
         .bind(repository_id)
         .bind(components_cataloged)
@@ -1817,18 +1928,25 @@ impl ProxyScanService {
         let versions: Vec<Option<String>> =
             findings.iter().map(|f| f.package_version.clone()).collect();
         let fixed: Vec<Option<String>> = findings.iter().map(|f| f.fixed_version.clone()).collect();
+        let fix_states: Vec<String> = findings.iter().map(|f| f.fix_state.clone()).collect();
+        let match_types: Vec<String> = findings.iter().map(|f| f.match_type.clone()).collect();
         let titles: Vec<Option<String>> = findings.iter().map(|f| f.title.clone()).collect();
 
         sqlx::query(
             r#"
             INSERT INTO proxy_scan_findings (
                 checksum_sha256, scan_type, cve_id, severity,
-                package_name, package_version, fixed_version, title, recorded_at
+                package_name, package_version, fixed_version, fix_state, match_type,
+                title, recorded_at
             )
             SELECT $1, $2, u.cve_id, u.severity,
-                   u.package_name, u.package_version, u.fixed_version, u.title, now()
-            FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
-                AS u(cve_id, severity, package_name, package_version, fixed_version, title)
+                   u.package_name, u.package_version, u.fixed_version,
+                   u.fix_state, u.match_type, u.title, now()
+            FROM UNNEST(
+                $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+                $8::text[], $9::text[], $10::text[]
+            ) AS u(cve_id, severity, package_name, package_version,
+                   fixed_version, fix_state, match_type, title)
             ON CONFLICT (
                 checksum_sha256, scan_type, cve_id,
                 COALESCE(package_name, ''), COALESCE(package_version, '')
@@ -1836,6 +1954,8 @@ impl ProxyScanService {
             DO UPDATE SET
                 severity = EXCLUDED.severity,
                 fixed_version = COALESCE(EXCLUDED.fixed_version, proxy_scan_findings.fixed_version),
+                fix_state = EXCLUDED.fix_state,
+                match_type = EXCLUDED.match_type,
                 title = COALESCE(EXCLUDED.title, proxy_scan_findings.title),
                 recorded_at = now()
             "#,
@@ -1847,6 +1967,8 @@ impl ProxyScanService {
         .bind(&names)
         .bind(&versions)
         .bind(&fixed)
+        .bind(&fix_states)
+        .bind(&match_types)
         .bind(&titles)
         .execute(&self.db)
         .await
@@ -1877,10 +1999,14 @@ impl ProxyScanService {
             Option<String>,
             Option<String>,
             Option<String>,
+            String,
+            String,
             Option<String>,
         )> = sqlx::query_as(
             r#"
-            SELECT cve_id, severity, package_name, package_version, fixed_version, title
+            SELECT cve_id, severity, package_name, package_version, fixed_version,
+                   COALESCE(fix_state, 'unknown') AS fix_state,
+                   COALESCE(match_type, 'unknown') AS match_type, title
             FROM proxy_scan_findings
             WHERE checksum_sha256 = $1 AND scan_type = $2
             ORDER BY CASE severity
@@ -1905,15 +2031,24 @@ impl ProxyScanService {
         Ok(rows
             .into_iter()
             .map(
-                |(cve_id, severity, package_name, package_version, fixed_version, title)| {
-                    crate::models::security::ProxyFinding {
-                        cve_id,
-                        severity,
-                        package_name,
-                        package_version,
-                        fixed_version,
-                        title,
-                    }
+                |(
+                    cve_id,
+                    severity,
+                    package_name,
+                    package_version,
+                    fixed_version,
+                    fix_state,
+                    match_type,
+                    title,
+                )| crate::models::security::ProxyFinding {
+                    cve_id,
+                    severity,
+                    package_name,
+                    package_version,
+                    fixed_version,
+                    fix_state,
+                    match_type,
+                    title,
                 },
             )
             .collect())
@@ -2054,6 +2189,42 @@ mod tests {
             ProxySeverityGate::stricter(BlockOnAny, BlockOnAny),
             BlockOnAny
         );
+        // #5233: a repo without the fix-available opt-in is stricter than one
+        // with it — the opt-in can only ever release verdicts.
+        let fix_only = Threshold(Severity::High).with_fix_available(true);
+        assert_eq!(
+            ProxySeverityGate::stricter(Threshold(Severity::High), fix_only),
+            Threshold(Severity::High)
+        );
+        assert_eq!(
+            ProxySeverityGate::stricter(fix_only, Threshold(Severity::High)),
+            Threshold(Severity::High)
+        );
+        // Record-only stays non-blocking even when combined with the opt-in.
+        assert_eq!(ProxySeverityGate::stricter(RecordOnly, fix_only), fix_only);
+    }
+
+    /// #5233: `blocks` is the severity-only gate used by inline scans, where
+    /// the verdict and its evidence are produced together; `blocks_with_fix`
+    /// is the stored-verdict gate that also reads the recorded fix evidence.
+    #[test]
+    fn fix_available_gate_is_fail_closed_for_unknown_evidence() {
+        let threshold = Some(Severity::High);
+        let any = ProxySeverityGate::BlockOnAny;
+        let fix_any = any.with_fix_available(true);
+        assert!(any.blocks(threshold));
+        assert!(fix_any.blocks(threshold), "the base gate is unchanged");
+        assert!(fix_any.blocks_with_fix(threshold, None));
+        assert!(fix_any.blocks_with_fix(threshold, Some(true)));
+        assert!(!fix_any.blocks_with_fix(threshold, Some(false)));
+        // An explicit no-fix answer releases the verdict even when its
+        // severity is at or above the threshold: both the severity gate and
+        // the fix gate must agree before a pull serves.
+        let low_fix = ProxySeverityGate::Threshold(Severity::Low).with_fix_available(true);
+        assert!(!low_fix.blocks_with_fix(threshold, Some(false)));
+        let fix_high = ProxySeverityGate::Threshold(Severity::High).with_fix_available(true);
+        assert!(!fix_high.blocks_with_fix(Some(Severity::Low), Some(false)));
+        assert!(fix_high.blocks_with_fix(Some(Severity::Critical), Some(true)));
     }
 
     #[test]
@@ -2467,6 +2638,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: None,
+            has_fix_available: None,
             scanner_version: scanner_version.map(str::to_string),
             scanned_at,
         }
@@ -2720,6 +2892,8 @@ mod tests {
             package_version: Some("0.15.0".to_string()),
             fixed_version: Some("0.15.3".to_string()),
             title: Some(format!("{cve} in {pkg}")),
+
+            ..Default::default()
         };
 
         assert!(
@@ -2920,6 +3094,26 @@ mod tests {
         let high_threshold = ProxySeverityGate::Threshold(Severity::High);
         assert_eq!(gate(Some(&low), live, closed, high_threshold), Serve);
         assert_eq!(gate(Some(&vulnerable), live, closed, high_threshold), Block);
+
+        // #5233: the fix-available opt-in is an AND with the severity gate.
+        // Only an explicit "no fix available" releases a verdict; legacy NULL
+        // and "there is a fix" both keep the historical block.
+        let fix_only = high_threshold.with_fix_available(true);
+        let mut no_fix = vulnerable.clone();
+        no_fix.row.max_severity = Some("high".to_string());
+        no_fix.row.has_fix_available = Some(false);
+        assert_eq!(gate(Some(&no_fix), live, closed, fix_only), Serve);
+        let mut has_fix = no_fix.clone();
+        has_fix.row.has_fix_available = Some(true);
+        assert_eq!(gate(Some(&has_fix), live, closed, fix_only), Block);
+        let mut unknown_fix = no_fix.clone();
+        unknown_fix.row.has_fix_available = None;
+        assert_eq!(gate(Some(&unknown_fix), live, closed, fix_only), Block);
+        // The opt-in alone (no threshold) preserves block-on-any semantics for
+        // every verdict without a fix.
+        let fix_only_any = ProxySeverityGate::BlockOnAny.with_fix_available(true);
+        assert_eq!(gate(Some(&no_fix), live, closed, fix_only_any), Serve);
+        assert_eq!(gate(Some(&vulnerable), live, closed, fix_only_any), Block);
 
         // Record-only never refuses, whatever is stored.
         for record_only in [
@@ -3182,6 +3376,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: None,
+            has_fix_available: None,
             scanner_version: Some(version.to_string()),
             scanned_at: scanned,
         };

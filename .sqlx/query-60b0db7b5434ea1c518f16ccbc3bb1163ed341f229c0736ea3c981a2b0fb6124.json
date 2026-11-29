@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO scan_findings (\n                scan_result_id, artifact_id, severity, title, description,\n                cve_id, affected_component, affected_version, fixed_version,\n                source, source_url, finding_class, fix_state, match_type\n            )\n            SELECT $1, $2, severity, title, description,\n                   cve_id, affected_component, affected_version, fixed_version,\n                   source, source_url, finding_class, fix_state, match_type\n            FROM scan_findings\n            WHERE scan_result_id = $3\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "60b0db7b5434ea1c518f16ccbc3bb1163ed341f229c0736ea3c981a2b0fb6124"
+}
