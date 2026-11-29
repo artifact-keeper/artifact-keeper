@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,\n                   block_on_policy_violation, severity_threshold, proxy_scan_action,\n                   created_at, updated_at\n            FROM scan_configs\n            WHERE scan_enabled = true\n            ORDER BY created_at DESC\n            ",
+  "query": "\n            SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,\n                   block_on_policy_violation, block_only_if_fix_available,\n                   severity_threshold, proxy_scan_action, created_at, updated_at\n            FROM scan_configs\n            WHERE scan_enabled = true\n            ORDER BY created_at DESC\n            ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "block_only_if_fix_available",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "scan_configs",
+            "name": "block_only_if_fix_available"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "severity_threshold",
         "type_info": "Varchar",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "proxy_scan_action",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -127,8 +138,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ca12858dedb841ba60eef03ed410c3988a25188601437a2934c42313c90e5e96"
+  "hash": "13668d3382d441eda65ad0ba03fd7ce65fb90bdb097483b540d8300fecd1b151"
 }

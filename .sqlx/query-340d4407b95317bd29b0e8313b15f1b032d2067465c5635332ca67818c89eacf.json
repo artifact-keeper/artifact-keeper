@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title,\n                description, cve_id, affected_component, affected_version, fixed_version,\n                source, source_url, fix_state, match_type, finding_class)\n            SELECT $1, $2, severity, title, description,\n                   cve_id, affected_component, affected_version, fixed_version,\n                   source, source_url, fix_state, match_type, finding_class\n            FROM UNNEST(\n                $3::text[],\n                $4::text[],\n                $5::text[],\n                $6::text[],\n                $7::text[],\n                $8::text[],\n                $9::text[],\n                $10::text[],\n                $11::text[],\n                $12::text[],\n                $13::text[],\n                $14::text[]\n            ) AS t(severity, title, description, cve_id, affected_component,\n                   affected_version, fixed_version, source, source_url,\n                   fix_state, match_type, finding_class)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "340d4407b95317bd29b0e8313b15f1b032d2067465c5635332ca67818c89eacf"
+}

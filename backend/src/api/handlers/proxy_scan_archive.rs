@@ -751,6 +751,7 @@ pub(crate) mod test_support {
                     0,
                     0,
                     vulnerable.then_some("critical"),
+                    None,
                     Some("grype-4097-test"),
                     Some(self.fx.repo_id),
                     None,
