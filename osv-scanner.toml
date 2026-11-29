@@ -158,3 +158,8 @@ reason = "Unmaintained notice for paste, a build-time proc-macro (via utoipa-axu
 id = "RUSTSEC-2024-0449"
 ignoreUntil = 2027-02-28
 reason = "Unmaintained notice for unsafe-libyaml (via serde_yaml, direct and through rattler_conda_types); no vulnerability."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+ignoreUntil = 2027-02-28
+reason = "curve25519-dalek 4.1.3 AVX-512 backend bug; on 4.x that backend is only built with nightly, and we build on the pinned stable toolchain with no backend cfg or target-cpu. See .cargo/audit.toml (#6583)."
