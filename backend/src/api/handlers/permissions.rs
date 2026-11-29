@@ -2094,6 +2094,8 @@ mod tests {
 
     fn read_only_token() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "sa-readonly".to_string(),
             email: "sa@example.com".to_string(),
@@ -2108,6 +2110,8 @@ mod tests {
 
     fn write_token() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "sa-write".to_string(),
             email: "sa@example.com".to_string(),
@@ -2185,6 +2189,8 @@ mod tests {
         // write happens. This unit test pins the gate at the predicate
         // level (no DB needed).
         let non_admin_jwt = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "alice".to_string(),
             email: "alice@example.com".to_string(),
@@ -2210,6 +2216,8 @@ mod tests {
         // API token must still be rejected. The scope is on the token, not
         // the user. This is the exact bypass GHSA-vvc3-h39c-mrq5 documents.
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin-via-readonly-token".to_string(),
             email: "admin@example.com".to_string(),

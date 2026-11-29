@@ -117,6 +117,15 @@ pub struct AuthExtension {
     pub scopes: Option<Vec<String>>,
     /// Repository-scope authorization decision for this principal.
     pub allowed_repo_ids: AccessScope,
+    /// The registered peer a receiver-side `replicate` credential was minted
+    /// for (#5516). `None` for every other principal, including JWTs exchanged
+    /// from a peer token: peer identity never crosses into a JWT.
+    pub replication_peer_id: Option<Uuid>,
+    /// Whether the current request carried the replication marker (#5516).
+    /// Stamped by authentication middleware, never read from a handler's local
+    /// copy of the header: a peer credential only takes replication gates on a
+    /// marked request. Defaults to `false`.
+    pub replication_marked: bool,
     /// Calling token's **millisecond** issued-at (`Claims::effective_iat_ms`).
     ///
     /// `Some` only on the JWT path (Bearer, cookie, or a JWT presented as a
@@ -171,6 +180,18 @@ impl AuthExtension {
     /// A download ticket carries `Some(["read:artifacts"])`, so it denies
     /// every other scope.
     pub fn has_scope(&self, scope: &str) -> bool {
+        // #5516: a peer-bound `replicate` credential satisfies only the two
+        // artifact-mutation scopes, and only on a request carrying the
+        // replication marker. Repository scoping stays with `can_access_repo`;
+        // the replication-specific exemptions stay with
+        // `trusted_peer_replication`. A JWT exchanged from this token has no
+        // peer id, so it never takes this branch.
+        if self.replication_marked
+            && self.is_peer_replication_credential()
+            && matches!(scope, "write:artifacts" | "delete:artifacts")
+        {
+            return true;
+        }
         match &self.scopes {
             None => true,
             // Delegate the wildcard-aware scope decision to the single
@@ -193,6 +214,26 @@ impl AuthExtension {
     /// See [`read_principal`].
     pub fn reads_artifacts(&self) -> bool {
         self.has_scope(READ_ARTIFACTS_SCOPE) || self.has_scope(WRITE_ARTIFACTS_SCOPE)
+    }
+
+    /// Whether this principal is a receiver-side peer replication credential.
+    /// Both halves are required: a `replicate` scope without a peer binding is
+    /// refused at validation, and a peer id without the scope cannot be built.
+    pub(crate) fn is_peer_replication_credential(&self) -> bool {
+        self.replication_peer_id.is_some()
+            && self
+                .scopes
+                .as_ref()
+                .is_some_and(|scopes| crate::services::token_service::has_replicate_scope(scopes))
+    }
+
+    /// Stamp the request's replication marker onto the authenticated principal.
+    /// Called at every point an `AuthExtension` enters the request extensions so
+    /// handlers see one consistent, middleware-owned marker.
+    pub(crate) fn with_replication_marker(mut self, headers: &HeaderMap) -> Self {
+        self.replication_marked = crate::api::handlers::is_replication_request(headers);
+        self
+    }
     }
 
     /// Repo-scope authorization decision for this principal, as an explicit
@@ -428,6 +469,9 @@ impl From<Claims> for AuthExtension {
             // exchanged from an API token — enforced by `has_scope`.
             scopes: claims.scopes,
             allowed_repo_ids: AccessScope::from(claims.allowed_repo_ids),
+            // A JWT never carries peer identity (#5516).
+            replication_peer_id: None,
+            replication_marked: false,
             iat_ms,
         }
         // No-op for interactive/CI JWTs (`scopes = None`); demotes an
@@ -447,6 +491,8 @@ impl From<User> for AuthExtension {
             is_service_account: user.is_service_account,
             scopes: None,
             allowed_repo_ids: AccessScope::Admin,
+            replication_peer_id: None,
+            replication_marked: false,
             // Basic username/password auth carries no JWT `iat`.
             iat_ms: None,
         }
@@ -1472,6 +1518,7 @@ pub async fn auth_middleware(
             // That surfaced as a 500 instead of the canonical 403 for a
             // read-scope service-account token on POST /api/v1/permissions.
             // See #1438 (B10).
+            let ext = ext.with_replication_marker(request.headers());
             record_request_user(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
@@ -1489,6 +1536,7 @@ pub async fn auth_middleware(
             // Same dual-shape insertion as the header-auth path above so
             // `Extension<Option<AuthExtension>>` handlers resolve under a
             // ticket-authenticated request too (#1438 / B10).
+            let ext = ext.with_replication_marker(request.headers());
             record_request_user(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
@@ -1608,6 +1656,8 @@ async fn validate_api_token_with_scopes(
         is_service_account: validation.user.is_service_account,
         scopes: Some(validation.scopes),
         allowed_repo_ids: validation.allowed_repo_ids,
+        replication_peer_id: validation.replication_peer_id,
+        replication_marked: false,
         // API tokens are not JWTs and carry no `iat`.
         iat_ms: None,
     }
@@ -2620,6 +2670,9 @@ pub async fn optional_auth_middleware(
         return unauthorized_response_for(request.headers());
     }
 
+    if let Some(ext) = auth_ext.take() {
+        auth_ext = Some(ext.with_replication_marker(request.headers()));
+    }
     record_request_user(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext);
     if authed_via_ticket {
@@ -2747,6 +2800,9 @@ pub async fn repository_download_auth_middleware(
         }
     }
 
+    if let Some(ext) = auth_ext.take() {
+        auth_ext = Some(ext.with_replication_marker(request.headers()));
+    }
     record_request_user(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext);
     if authed_via_ticket {
@@ -2872,6 +2928,7 @@ pub async fn admin_middleware(
         return must_change_password_response();
     }
 
+    let auth_ext = auth_ext.with_replication_marker(request.headers());
     record_request_user(Some(&auth_ext));
     request.extensions_mut().insert(auth_ext);
     next.run(request).await
@@ -4176,6 +4233,9 @@ pub async fn repo_visibility_middleware(
     }
 
     // Insert auth extension for downstream handlers.
+    if let Some(ext) = auth_ext.take() {
+        auth_ext = Some(ext.with_replication_marker(request.headers()));
+    }
     record_request_user(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext.clone());
     if authed_via_ticket {
@@ -4328,7 +4388,14 @@ pub async fn repo_visibility_middleware(
                 action_for_method(request.method())
             };
 
-            if is_write && !non_mutating_post {
+            // #5516: a marked peer credential takes the replication exemption
+            // in place of a repo role. The repo-scope gate above has already
+            // confined it to its allow-list, and the shared decision refuses
+            // an ordinary service account that merely carries the header.
+            let replication_trusted = ext.replication_marked
+                && crate::api::handlers::trusted_peer_replication_marked(ext, true);
+
+            if is_write && !non_mutating_post && !replication_trusted {
                 // #2603 G1: writes and deletes route through the single
                 // canonical action choke-point, DENY-BY-DEFAULT. `is_public`
                 // confers a read baseline only and never satisfies a write, and
@@ -5246,6 +5313,8 @@ mod tests {
     /// apply the same construction-time fold the production path applies.
     fn admin_owned_token_ext(scopes: Vec<String>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "adminowner".to_string(),
             email: "adminowner@example.com".to_string(),
@@ -5336,6 +5405,8 @@ mod tests {
     fn test_non_admin_scoped_token_is_not_admin() {
         // Owner is a non-admin: the fold is a no-op (already `false`).
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@example.com".to_string(),
@@ -5406,6 +5477,8 @@ mod tests {
 
     fn make_api_token_ext(scopes: Vec<String>, repo_ids: Option<Vec<Uuid>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "apiuser".to_string(),
             email: "api@example.com".to_string(),
@@ -5554,6 +5627,8 @@ mod tests {
     #[test]
     fn test_has_scope_jwt_always_passes() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "jwtuser".to_string(),
             email: "jwt@example.com".to_string(),
@@ -5568,6 +5643,68 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // #5516: the peer credential carries one narrow scope (`replicate`) and
+    // gets the two artifact-mutation action scopes only on a marked request.
+    // Peer identity never crosses into a JWT exchanged from that credential.
+    // -----------------------------------------------------------------------
+
+    fn peer_replication_ext(marked: bool) -> AuthExtension {
+        AuthExtension {
+            user_id: Uuid::new_v4(),
+            username: "peer".to_string(),
+            email: "peer@example.com".to_string(),
+            is_admin: false,
+            is_api_token: true,
+            is_service_account: false,
+            scopes: Some(vec!["replicate".to_string()]),
+            allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+            replication_peer_id: Some(Uuid::new_v4()),
+            replication_marked: marked,
+            iat_ms: None,
+        }
+    }
+
+    #[test]
+    fn peer_replication_scope_is_limited_to_marked_artifact_writes() {
+        let marked = peer_replication_ext(true);
+        assert!(marked.is_peer_replication_credential());
+        assert!(marked.has_scope("write:artifacts"));
+        assert!(marked.has_scope("delete:artifacts"));
+        assert!(!marked.has_scope("read:artifacts"));
+        assert!(!marked.has_scope("write:repositories"));
+        assert!(!marked.has_scope("admin"));
+
+        let unmarked = peer_replication_ext(false);
+        assert!(unmarked.is_peer_replication_credential());
+        assert!(!unmarked.has_scope("write:artifacts"));
+        assert!(!unmarked.has_scope("delete:artifacts"));
+
+        let exchanged = AuthExtension {
+            replication_peer_id: None,
+            ..marked
+        };
+        assert!(!exchanged.is_peer_replication_credential());
+        assert!(!exchanged.has_scope("write:artifacts"));
+    }
+
+    #[test]
+    fn replication_marker_is_stamped_from_the_request_headers() {
+        let ext = peer_replication_ext(false);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-artifact-keeper-replication",
+            "true".parse().expect("header value"),
+        );
+        assert!(!ext.has_scope("write:artifacts"));
+        let marked = ext.clone().with_replication_marker(&headers);
+        assert!(marked.replication_marked);
+        assert!(marked.has_scope("write:artifacts"));
+        let unmarked = ext.with_replication_marker(&HeaderMap::new());
+        assert!(!unmarked.replication_marked);
+        assert!(!unmarked.has_scope("write:artifacts"));
+    }
+
+    // -----------------------------------------------------------------------
     // #2430: `has_scope` keys on the `scopes` ceiling, NOT `is_api_token`, so a
     // JWT exchanged from a scoped API token (is_api_token = false, but
     // scopes = Some(ceiling)) cannot launder up to write/delete.
@@ -5578,6 +5715,8 @@ mod tests {
     /// action-scope ceiling.
     fn make_exchanged_jwt_ext(scopes: Option<Vec<String>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "exchanged".to_string(),
             email: "exchanged@example.com".to_string(),
@@ -5696,6 +5835,8 @@ mod tests {
     fn test_require_auth_basic_scope_jwt_passes() {
         // JWT sessions (is_api_token = false) must pass the scope gate.
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "jwtuser".to_string(),
             email: "jwt@example.com".to_string(),
@@ -5780,6 +5921,8 @@ mod tests {
     fn test_require_scope_response_jwt_passes() {
         // JWT extension (no scopes set, is_api_token = false) must pass.
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "jwtuser".to_string(),
             email: "jwt@example.com".to_string(),
@@ -5815,6 +5958,8 @@ mod tests {
     #[test]
     fn test_auth_extension_clone_and_debug() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::nil(),
             username: "user".to_string(),
             email: "user@x.com".to_string(),
@@ -5880,6 +6025,8 @@ mod tests {
     #[test]
     fn test_require_auth_basic_some() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@test.com".to_string(),
@@ -7817,6 +7964,8 @@ mod tests {
     #[test]
     fn test_can_access_repo_jwt_always_unrestricted() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "jwtuser".to_string(),
             email: "jwt@example.com".to_string(),
@@ -7836,6 +7985,8 @@ mod tests {
     #[test]
     fn test_require_admin_passes_for_admin() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -7852,6 +8003,8 @@ mod tests {
     #[test]
     fn test_require_admin_fails_for_non_admin() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "regular".to_string(),
             email: "user@example.com".to_string(),
@@ -7869,6 +8022,8 @@ mod tests {
     #[test]
     fn test_require_admin_api_token_admin() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "bot".to_string(),
             email: "bot@example.com".to_string(),
@@ -7885,6 +8040,8 @@ mod tests {
     #[test]
     fn test_require_admin_api_token_non_admin() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "bot".to_string(),
             email: "bot@example.com".to_string(),
@@ -7905,6 +8062,8 @@ mod tests {
 
     fn self_or_admin_fixture(user_id: Uuid, is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: "caller".to_string(),
             email: "caller@example.com".to_string(),
@@ -8238,6 +8397,8 @@ mod tests {
     #[test]
     fn test_permission_admin_bypasses_all_checks() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -8345,6 +8506,8 @@ mod tests {
     #[test]
     fn test_permission_admin_api_token_bypasses_checks() {
         let ext = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "bot".to_string(),
             email: "bot@example.com".to_string(),
@@ -10121,6 +10284,8 @@ mod tests {
 
         fn sample_ext() -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id: Uuid::new_v4(),
                 username: "sa-dual".to_string(),
                 email: "sa@example.com".to_string(),

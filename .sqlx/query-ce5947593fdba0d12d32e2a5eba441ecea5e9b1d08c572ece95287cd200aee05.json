@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at)\n            VALUES ($1, $2, $3, $4, $5, $6)\n            RETURNING id\n            ",
+  "query": "\n            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at, peer_instance_id)\n            VALUES ($1, $2, $3, $4, $5, $6, $7)\n            RETURNING id\n            ",
   "describe": {
     "columns": [
       {
@@ -22,12 +22,13 @@
         "Varchar",
         "Bpchar",
         "VarcharArray",
-        "Timestamptz"
+        "Timestamptz",
+        "Uuid"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "5bc6ad57ca5fefc6538f41ee656823261797cc22acd7cc945a77e065d21e3caf"
+  "hash": "ce5947593fdba0d12d32e2a5eba441ecea5e9b1d08c572ece95287cd200aee05"
 }
