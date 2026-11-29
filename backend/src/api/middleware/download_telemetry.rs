@@ -123,6 +123,8 @@ mod tests {
 
     fn auth_ext(user_id: Uuid) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: "downloader".to_string(),
             email: "downloader@test.com".to_string(),

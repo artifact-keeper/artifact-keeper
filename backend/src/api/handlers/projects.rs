@@ -973,6 +973,8 @@ mod tests {
 
     fn non_admin_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "member".to_string(),
             email: "member@example.com".to_string(),

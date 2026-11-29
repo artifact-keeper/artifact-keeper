@@ -117,6 +117,8 @@ async fn create_lfs_repo(pool: &PgPool, label: &str) -> (Uuid, String) {
 
 fn auth_for(user_id: Uuid, username: &str) -> AuthExtension {
     AuthExtension {
+        replication_peer_id: None,
+        replication_marked: false,
         user_id,
         username: username.to_string(),
         email: format!("{}@test.local", username),

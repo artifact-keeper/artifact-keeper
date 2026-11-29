@@ -175,6 +175,10 @@ pub struct ApiTokenValidation {
     /// Repository-scope authorization decision for this token.
     /// `Admin` = unrestricted; `Restricted(v)` = allowlist; `Restricted(vec![])` = deny-all.
     pub allowed_repo_ids: AccessScope,
+    /// The registered peer this credential was minted for (#5516). `Some` only
+    /// on a peer-bound `replicate` token; the auth middleware turns it into a
+    /// replication identity. Never carried by JWTs.
+    pub replication_peer_id: Option<Uuid>,
     /// When the underlying API token expires (`None` = never). Carried so
     /// exchange surfaces (`/v2/token`) can cap any bearer they mint at the
     /// credential's own expiry — an exchanged JWT must not outlive the token
@@ -625,6 +629,39 @@ struct CachedApiTokenEntry {
     validation: ApiTokenValidation,
     token_id: Uuid,
     expires_at: Option<DateTime<Utc>>,
+}
+
+/// Fail closed on a `replicate` token that is not bound to a live peer and a
+/// non-empty repository allow-list (#5516). Mint time enforces both; this check
+/// also covers cached validations and any row written before the constraint
+/// existed. A peer credential never carries admin or wildcard authority.
+fn check_api_token_invariants(validation: &ApiTokenValidation) -> Result<()> {
+    let has_peer = validation.replication_peer_id.is_some();
+    let has_replicate = crate::services::token_service::has_replicate_scope(&validation.scopes);
+    if !has_peer && !has_replicate {
+        return Ok(());
+    }
+    if !has_peer {
+        return Err(AppError::Authentication(
+            "Replication token is not bound to a peer".to_string(),
+        ));
+    }
+    if !has_replicate {
+        return Err(AppError::Authentication(
+            "Peer-bound token does not carry the replicate scope".to_string(),
+        ));
+    }
+    if validation.scopes.len() != 1 || validation.scopes[0] != "replicate" {
+        return Err(AppError::Authentication(
+            "Replication token must carry only the replicate scope".to_string(),
+        ));
+    }
+    if !matches!(&validation.allowed_repo_ids, AccessScope::Restricted(ids) if !ids.is_empty()) {
+        return Err(AppError::Authentication(
+            "Replication token must be restricted to repositories".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// In-memory fast-path cache for the DB-backed credential-invalidation
@@ -3690,7 +3727,11 @@ impl AuthService {
                 "User account is deactivated".to_string(),
             )));
         }
-        Some(Ok((entry.validation.clone(), entry.token_id)))
+        let validation = entry.validation.clone();
+        if let Err(error) = check_api_token_invariants(&validation) {
+            return Some(Err(error));
+        }
+        Some(Ok((validation, entry.token_id)))
     }
 
     /// #4987: audit rows written for this request name the token.
@@ -3768,7 +3809,7 @@ impl AuthService {
             r#"
             SELECT at.id, at.token_hash, at.user_id, at.scopes, at.expires_at,
                    at.repo_selector, at.revoked_at, at.last_used_at,
-                   at.repository_restricted
+                   at.repository_restricted, at.peer_instance_id
             FROM api_tokens at
             WHERE at.token_prefix = $1
             ORDER BY at.revoked_at IS NOT NULL
@@ -3909,8 +3950,10 @@ impl AuthService {
             user,
             scopes: stored_token.scopes,
             allowed_repo_ids: AccessScope::from(allowed_repo_ids),
+            replication_peer_id: stored_token.peer_instance_id,
             expires_at: stored_token.expires_at,
         };
+        check_api_token_invariants(&validation)?;
 
         // Populate cache; evict stale entries on write to keep memory bounded.
         if let Ok(mut cache) = self.token_cache.write() {
@@ -3970,6 +4013,41 @@ impl AuthService {
         expires_in_days: Option<i64>,
         value: Option<String>,
     ) -> Result<MintedApiToken> {
+        self.generate_api_token_with_peer(user_id, name, scopes, expires_in_days, value, None)
+            .await
+    }
+
+    /// Mint the receiver-side peer credential (#5516). The peer binding is
+    /// mandatory here and nowhere else: a `replicate` token minted by any other
+    /// path has no peer identity and is refused at validation.
+    pub async fn generate_peer_replication_token(
+        &self,
+        user_id: Uuid,
+        peer_instance_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_in_days: Option<i64>,
+    ) -> Result<MintedApiToken> {
+        self.generate_api_token_with_peer(
+            user_id,
+            name,
+            scopes,
+            expires_in_days,
+            None,
+            Some(peer_instance_id),
+        )
+        .await
+    }
+
+    async fn generate_api_token_with_peer(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_in_days: Option<i64>,
+        value: Option<String>,
+        peer_instance_id: Option<Uuid>,
+    ) -> Result<MintedApiToken> {
         if scopes.len() > 50 {
             return Err(AppError::Validation("Too many scopes (max 50)".to_string()));
         }
@@ -3987,6 +4065,22 @@ impl AuthService {
         // every colon-form child of that action (#2989).
         crate::services::token_service::validate_scopes_pure(&scopes)
             .map_err(AppError::Validation)?;
+        // #5516: `replicate` is not an ordinary scope a user may add to a
+        // personal or service-account token. A peer binding and the exact
+        // `["replicate"]` scope set are inseparable; any other combination
+        // fails closed here and again at validation.
+        let has_peer = peer_instance_id.is_some();
+        let has_replicate = crate::services::token_service::has_replicate_scope(&scopes);
+        if has_peer != has_replicate {
+            return Err(AppError::Validation(
+                "The replicate scope requires exactly one registered peer instance".to_string(),
+            ));
+        }
+        if has_peer && (scopes.len() != 1 || scopes[0] != "replicate") {
+            return Err(AppError::Validation(
+                "A peer replication token may carry only the replicate scope".to_string(),
+            ));
+        }
 
         let token = match value {
             Some(value) => {
@@ -4052,8 +4146,8 @@ impl AuthService {
 
         let record = sqlx::query!(
             r#"
-            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at, peer_instance_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id
             "#,
             user_id,
@@ -4061,7 +4155,8 @@ impl AuthService {
             token_hash,
             prefix,
             &scopes,
-            expires_at
+            expires_at,
+            peer_instance_id
         )
         .fetch_one(&self.db)
         .await
@@ -5057,6 +5152,208 @@ mod tests {
         assert!(matches!(err, AppError::Authentication(_)), "{err:?}");
     }
 
+    // -----------------------------------------------------------------------
+    // #5516: a peer credential is the pair (peer binding, exact `replicate`
+    // scope, non-empty repository allow-list). Half-built credentials must
+    // fail closed both at mint time and at validation/cached validation.
+    // -----------------------------------------------------------------------
+
+    fn peer_validation(
+        scopes: Vec<String>,
+        peer_id: Option<Uuid>,
+        allowed_repo_ids: AccessScope,
+    ) -> ApiTokenValidation {
+        ApiTokenValidation {
+            user: make_test_user(),
+            scopes,
+            allowed_repo_ids,
+            replication_peer_id: peer_id,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn api_token_invariants_require_a_complete_peer_credential_5516() {
+        let peer_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let scoped = || AccessScope::Restricted(vec![repo_id]);
+
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["read:artifacts".into()],
+            None,
+            scoped(),
+        ))
+        .is_ok());
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["replicate".into()],
+            Some(peer_id),
+            scoped(),
+        ))
+        .is_ok());
+
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["replicate".into()],
+            None,
+            scoped(),
+        ))
+        .is_err());
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["read:artifacts".into()],
+            Some(peer_id),
+            scoped(),
+        ))
+        .is_err());
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["replicate".into(), "admin".into()],
+            Some(peer_id),
+            scoped(),
+        ))
+        .is_err());
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["replicate".into()],
+            Some(peer_id),
+            AccessScope::Admin,
+        ))
+        .is_err());
+        assert!(check_api_token_invariants(&peer_validation(
+            vec!["replicate".into()],
+            Some(peer_id),
+            AccessScope::Restricted(vec![]),
+        ))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_peer_validation_fails_closed_on_a_broken_credential_5516() {
+        let svc = AuthService::new(
+            crate::api::handlers::test_db_helpers::lazy_pool(),
+            Arc::new(Config::test_config()),
+        );
+        let cache_key = "5516-broken-cache";
+        let entry = CachedApiTokenEntry {
+            validation: peer_validation(
+                vec!["replicate".into()],
+                None,
+                AccessScope::Restricted(vec![Uuid::new_v4()]),
+            ),
+            token_id: Uuid::new_v4(),
+            expires_at: None,
+        };
+        svc.token_cache
+            .write()
+            .expect("cache lock")
+            .insert(cache_key.to_string(), (entry, Instant::now()));
+
+        assert!(matches!(
+            svc.cached_api_token(cache_key),
+            Some(Err(AppError::Authentication(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_replication_token_is_bound_validated_and_revoked_5516() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _username) = tdh::create_user(&pool).await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "validate").await;
+        let (repo_id, _repo_key, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+
+        let unbound = svc
+            .generate_api_token(user_id, "5516-unbound", vec!["replicate".into()], None)
+            .await;
+        assert!(
+            matches!(unbound, Err(AppError::Validation(_))),
+            "a generic mint must not issue a replicate token: {unbound:?}"
+        );
+        let extra_scope = svc
+            .generate_peer_replication_token(
+                user_id,
+                peer_id,
+                "5516-extra",
+                vec!["replicate".into(), "admin".into()],
+                None,
+            )
+            .await;
+        assert!(
+            matches!(extra_scope, Err(AppError::Validation(_))),
+            "a peer token must carry only replicate: {extra_scope:?}"
+        );
+
+        let minted = svc
+            .generate_peer_replication_token(
+                user_id,
+                peer_id,
+                "5516-peer",
+                vec!["replicate".into()],
+                None,
+            )
+            .await
+            .expect("mint peer replication token");
+        let unbound_validation = svc.validate_api_token(&minted.token).await;
+        assert!(
+            matches!(unbound_validation, Err(AppError::Authentication(_))),
+            "a token not yet pinned to repositories must fail closed: {unbound_validation:?}"
+        );
+
+        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+            .bind(minted.id)
+            .execute(&pool)
+            .await
+            .expect("restrict token to repositories");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(minted.id)
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("pin token to its repository");
+
+        let validation = svc
+            .validate_api_token(&minted.token)
+            .await
+            .expect("the pinned peer token validates");
+        assert_eq!(validation.user.id, user_id);
+        assert_eq!(validation.scopes, vec!["replicate".to_string()]);
+        assert_eq!(validation.replication_peer_id, Some(peer_id));
+        assert_eq!(
+            validation.allowed_repo_ids,
+            AccessScope::Restricted(vec![repo_id])
+        );
+
+        sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await
+            .expect("delete the peer");
+        let revoked_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT revoked_at FROM api_tokens WHERE id = $1")
+                .bind(minted.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the token revocation");
+        assert!(revoked_at.is_some(), "peer deletion must revoke its tokens");
+
+        // A fresh service stands in for another replica receiving the
+        // `api_token_revoked` notification: the DB row, not a stale local
+        // cache entry, must decide the credential's fate.
+        let fresh = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let after_delete = fresh.validate_api_token(&minted.token).await;
+        assert!(
+            after_delete.is_err(),
+            "deleting the peer must revoke its token immediately: {after_delete:?}"
+        );
+
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+            .bind(minted.id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
     /// #5642: a token minted in the canonical `<8 hex>_<32 hex>` shape also
     /// validates with the separator removed, the spelling classic conda's
     /// URL-token regex can carry. Both spellings resolve to the same row.
@@ -5283,6 +5580,7 @@ mod tests {
             user: make_test_user(),
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(None::<Vec<Uuid>>),
+            replication_peer_id: None,
             expires_at,
         };
 
@@ -6016,6 +6314,7 @@ mod tests {
             user: make_test_user(),
             scopes: vec!["*".to_string()],
             allowed_repo_ids: AccessScope::from(None::<Vec<Uuid>>),
+            replication_peer_id: None,
             expires_at: None,
         };
         assert_eq!(unrestricted.allowed_repo_ids, AccessScope::Admin);
@@ -6028,6 +6327,7 @@ mod tests {
             user: make_test_user(),
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(Some(vec![repo_a])),
+            replication_peer_id: None,
             expires_at: None,
         };
         assert_eq!(
@@ -6043,6 +6343,7 @@ mod tests {
             user: make_test_user(),
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(Some(Vec::<Uuid>::new())),
+            replication_peer_id: None,
             expires_at: None,
         };
         assert_eq!(empty.allowed_repo_ids, AccessScope::Restricted(vec![]));
@@ -7293,6 +7594,7 @@ mod tests {
                 },
                 scopes,
                 allowed_repo_ids: AccessScope::Admin,
+                replication_peer_id: None,
                 expires_at: None,
             },
             token_id: Uuid::nil(),
@@ -7424,6 +7726,7 @@ mod tests {
                 },
                 scopes: vec![],
                 allowed_repo_ids: AccessScope::Admin,
+                replication_peer_id: None,
                 expires_at: None,
             },
             token_id: Uuid::new_v4(),
@@ -7463,6 +7766,7 @@ mod tests {
                 },
                 scopes: vec![],
                 allowed_repo_ids: AccessScope::Admin,
+                replication_peer_id: None,
                 expires_at: None,
             },
             token_id: Uuid::new_v4(),
@@ -8299,6 +8603,7 @@ mod tests {
                     },
                     scopes: vec![],
                     allowed_repo_ids: AccessScope::Admin,
+                    replication_peer_id: None,
                     expires_at: None,
                 },
                 token_id: Uuid::new_v4(),
@@ -8399,6 +8704,7 @@ mod tests {
                     },
                     scopes: vec![],
                     allowed_repo_ids: AccessScope::Admin,
+                    replication_peer_id: None,
                     expires_at: None,
                 },
                 token_id: Uuid::new_v4(),

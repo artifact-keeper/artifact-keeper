@@ -533,6 +533,8 @@ mod tests {
 
     fn auth_with_admin(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "ci-admin-test".to_string(),
             email: "ci-admin-test@example.com".to_string(),

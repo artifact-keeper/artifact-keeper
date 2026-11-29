@@ -1,5 +1,7 @@
 //! Peer instance management handlers.
 
+use std::collections::HashSet;
+
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{get, post},
@@ -28,6 +30,7 @@ pub fn router() -> Router<SharedState> {
         .route("/identity", get(get_identity))
         .route("/:id", get(get_peer).delete(unregister_peer))
         .route("/:id/heartbeat", post(heartbeat))
+        .route("/:id/replication-token", post(create_replication_token))
         .route("/:id/sync", post(trigger_sync))
         .route("/:id/sync/tasks", get(get_sync_tasks))
         .route(
@@ -188,6 +191,32 @@ impl From<crate::models::peer_instance::PeerRepoSubscription> for SubscriptionRe
 pub struct RunNowResponse {
     pub status: String,
     pub tasks_queued: i64,
+}
+
+/// Mint the receiver-side credential this peer pushes with (#5516).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateReplicationTokenRequest {
+    pub name: String,
+    /// The exact repositories this credential may replicate. Must be
+    /// non-empty: an unrestricted replication token is never issued.
+    pub repository_ids: Vec<Uuid>,
+    pub expires_in_days: Option<i64>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreateReplicationTokenResponse {
+    pub id: Uuid,
+    #[schema(write_only)]
+    pub token: String,
+    pub name: String,
+    pub peer_instance_id: Uuid,
+    /// Always `["replicate"]`; the scope is fixed by the mint endpoint.
+    pub scopes: Vec<String>,
+    pub repository_ids: Vec<Uuid>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub policy_applied: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -862,6 +891,132 @@ async fn get_identity(
     }))
 }
 
+/// Mint a peer-bound replication credential for this registered peer (#5516).
+///
+/// The scope set is fixed to `["replicate"]`; the caller cannot add `admin`,
+/// action scopes, or a broader repository set. The token is stored against
+/// `peer_instances.id` and pinned to the listed repositories before it can
+/// authenticate, so a partial mint fails closed.
+#[utoipa::path(
+    post,
+    path = "/{id}/replication-token",
+    context_path = "/api/v1/peers",
+    tag = "peers",
+    params(("id" = Uuid, Path, description = "Peer instance ID")),
+    request_body = CreateReplicationTokenRequest,
+    responses(
+        (status = 200, description = "Peer replication token created (value shown once)", body = CreateReplicationTokenResponse),
+        (status = 400, description = "Local peer or an empty/unknown repository list"),
+        (status = 403, description = "Caller is not an instance administrator"),
+        (status = 404, description = "Peer instance not found"),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn create_replication_token(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<CreateReplicationTokenRequest>,
+) -> Result<Json<CreateReplicationTokenResponse>> {
+    auth.require_admin()?;
+
+    let peer = PeerInstanceService::new(state.db.clone())
+        .get_by_id(id)
+        .await?;
+    if peer.is_local {
+        return Err(crate::error::AppError::Validation(
+            "A replication token cannot be bound to the local instance".to_string(),
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    let repository_ids: Vec<Uuid> = payload
+        .repository_ids
+        .into_iter()
+        .filter(|repo_id| seen.insert(*repo_id))
+        .collect();
+    if repository_ids.is_empty() {
+        return Err(crate::error::AppError::Validation(
+            "repository_ids must name at least one repository".to_string(),
+        ));
+    }
+    let found = sqlx::query_scalar::<_, Uuid>("SELECT id FROM repositories WHERE id = ANY($1)")
+        .bind(&repository_ids)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    if found.len() != repository_ids.len() {
+        return Err(crate::error::AppError::Validation(
+            "repository_ids names an unknown repository".to_string(),
+        ));
+    }
+
+    let auth_service = crate::services::auth_service::AuthService::new(
+        state.db.clone(),
+        std::sync::Arc::new(state.config.clone()),
+    );
+    let minted = auth_service
+        .generate_peer_replication_token(
+            auth.user_id,
+            id,
+            &payload.name,
+            vec!["replicate".to_string()],
+            payload.expires_in_days,
+        )
+        .await?;
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    sqlx::query(
+        "UPDATE api_tokens SET repository_restricted = true, created_by_user_id = $1, \
+         description = $2 WHERE id = $3",
+    )
+    .bind(auth.user_id)
+    .bind(&payload.description)
+    .bind(minted.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    for repo_id in &repository_ids {
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(minted.id)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+
+    crate::services::audit_service::audit_fire_and_forget(
+        state.db.clone(),
+        crate::services::audit_service::api_token_mint_audit_entry(
+            auth.user_id,
+            minted.id,
+            Some(&payload.name),
+            "peer_replication",
+            minted.expires_at,
+            minted.policy_applied,
+        ),
+    )
+    .await;
+
+    Ok(Json(CreateReplicationTokenResponse {
+        id: minted.id,
+        token: minted.token,
+        name: payload.name,
+        peer_instance_id: id,
+        scopes: vec!["replicate".to_string()],
+        repository_ids,
+        expires_at: minted.expires_at,
+        policy_applied: minted.policy_applied,
+    }))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -877,6 +1032,7 @@ async fn get_identity(
         unassign_repo,
         get_subscription,
         run_subscription_now,
+        create_replication_token,
         announce_peer,
         get_identity,
     ),
@@ -888,6 +1044,8 @@ async fn get_identity(
         AssignRepoRequest,
         SubscriptionResponse,
         RunNowResponse,
+        CreateReplicationTokenRequest,
+        CreateReplicationTokenResponse,
         SyncTaskResponse,
         AnnouncePeerRequest,
         IdentityResponse,
@@ -899,7 +1057,9 @@ pub struct PeersApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
     use crate::error::AppError;
+    use axum::http::StatusCode;
     use serde_json::json;
 
     // -----------------------------------------------------------------------
@@ -1436,6 +1596,8 @@ mod tests {
     #[test]
     fn test_require_admin_passes_for_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -1452,6 +1614,8 @@ mod tests {
     #[test]
     fn test_require_admin_rejects_non_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "regular-user".to_string(),
             email: "user@example.com".to_string(),
@@ -1473,6 +1637,8 @@ mod tests {
     #[test]
     fn test_require_admin_rejects_non_admin_api_token() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "api-user".to_string(),
             email: "api@example.com".to_string(),
@@ -1489,6 +1655,8 @@ mod tests {
     #[test]
     fn test_require_admin_passes_for_admin_api_token() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin-api".to_string(),
             email: "admin-api@example.com".to_string(),
@@ -1505,6 +1673,8 @@ mod tests {
     #[test]
     fn test_require_admin_rejects_service_account_without_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "svc-peer-sync".to_string(),
             email: "svc@example.com".to_string(),
@@ -1525,6 +1695,8 @@ mod tests {
     #[test]
     fn test_get_identity_rejects_non_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@example.com".to_string(),
@@ -1550,6 +1722,8 @@ mod tests {
     #[test]
     fn test_get_identity_allows_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -1776,6 +1950,8 @@ mod tests {
     /// Build an [`AuthExtension`] for a non-admin caller.
     fn non_admin_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "victor.user".to_string(),
             email: "victor@example.com".to_string(),
@@ -1791,6 +1967,8 @@ mod tests {
     /// Build an [`AuthExtension`] for an admin caller.
     fn admin_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -1980,5 +2158,195 @@ mod tests {
             assert_eq!(listings[2].1, StatusCode::OK);
             assert!(listings[2].3, "an admin lists the peer");
         }
+    }
+
+    // -------------------------------------------------------------------
+    // #5516: the receiver mints a peer-bound `replicate` credential. Its
+    // repository allow-list is mandatory, the scope set is fixed, and the
+    // token is usable only after it is pinned to those repositories.
+    // -------------------------------------------------------------------
+
+    fn peer_mint_admin_auth(user_id: Uuid, username: &str) -> AuthExtension {
+        AuthExtension {
+            is_admin: true,
+            ..tdh::make_auth(user_id, username)
+        }
+    }
+
+    fn mint_request(uri: String, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("build replication-token request")
+    }
+
+    #[tokio::test]
+    async fn replication_token_mint_is_admin_only_and_requires_valid_repositories_5516() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "mint-gate").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let uri = format!("/{peer_id}/replication-token");
+        let valid = json!({
+            "name": "5516-gate",
+            "repository_ids": [repo_id],
+            "expires_in_days": null,
+            "description": null,
+        });
+
+        let (status, _) = tdh::send(
+            tdh::router_with_auth_ext(router(), state.clone(), tdh::make_auth(user_id, &username)),
+            mint_request(uri.clone(), valid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "only an admin may mint");
+
+        for (label, body) in [
+            (
+                "empty allow-list",
+                json!({"name": "5516-empty", "repository_ids": []}),
+            ),
+            (
+                "unknown repository",
+                json!({"name": "5516-unknown", "repository_ids": [Uuid::new_v4()]}),
+            ),
+        ] {
+            let (status, response) = tdh::send(
+                tdh::router_with_auth_ext(
+                    router(),
+                    state.clone(),
+                    peer_mint_admin_auth(user_id, &username),
+                ),
+                mint_request(uri.clone(), body),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{label}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+
+        sqlx::query("UPDATE peer_instances SET is_local = true WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await
+            .expect("mark the peer local");
+        let (status, response) = tdh::send(
+            tdh::router_with_auth_ext(router(), state, peer_mint_admin_auth(user_id, &username)),
+            mint_request(uri, valid),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the local instance is not a peer: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn replication_token_mint_binds_and_validates_the_peer_credential_5516() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        use crate::services::auth_service::AuthService;
+        use std::sync::Arc;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "mint-success").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let body = json!({
+            "name": "5516-peer",
+            "repository_ids": [repo_id, repo_id],
+            "expires_in_days": null,
+            "description": "receiver-side replication",
+        });
+
+        let (status, response) = tdh::send(
+            tdh::router_with_auth_ext(router(), state, peer_mint_admin_auth(user_id, &username)),
+            mint_request(format!("/{peer_id}/replication-token"), body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "mint failed: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&response).expect("JSON response");
+        let token_id = Uuid::parse_str(value["id"].as_str().expect("token id")).unwrap();
+        let token = value["token"].as_str().expect("token value").to_string();
+        assert_eq!(value["scopes"], json!(["replicate"]));
+        assert_eq!(value["repository_ids"], json!([repo_id]));
+        assert_eq!(value["peer_instance_id"], json!(peer_id));
+
+        let stored: (Option<Uuid>, Vec<String>, bool, Option<Uuid>) = sqlx::query_as(
+            "SELECT peer_instance_id, scopes, repository_restricted, created_by_user_id \
+             FROM api_tokens WHERE id = $1",
+        )
+        .bind(token_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read minted token");
+        assert_eq!(stored.0, Some(peer_id));
+        assert_eq!(stored.1, vec!["replicate".to_string()]);
+        assert!(stored.2, "a peer token must be repository-restricted");
+        assert_eq!(stored.3, Some(user_id));
+        let pinned = sqlx::query_scalar::<_, Uuid>(
+            "SELECT repo_id FROM api_token_repositories WHERE token_id = $1",
+        )
+        .bind(token_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read repository allow-list");
+        assert_eq!(pinned, vec![repo_id]);
+
+        let validation =
+            AuthService::new(pool.clone(), Arc::new(crate::config::Config::test_config()))
+                .validate_api_token(&token)
+                .await
+                .expect("the pinned peer token authenticates");
+        assert_eq!(validation.replication_peer_id, Some(peer_id));
+        assert_eq!(validation.scopes, vec!["replicate".to_string()]);
+        assert_eq!(
+            validation.allowed_repo_ids,
+            AccessScope::Restricted(vec![repo_id])
+        );
+
+        assert_eq!(
+            tdh::audit_count_eventually(&pool, token_id, "API_TOKEN_CREATED", 1).await,
+            1,
+            "the mint is audited against the token, never its secret"
+        );
+
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+            .bind(token_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }

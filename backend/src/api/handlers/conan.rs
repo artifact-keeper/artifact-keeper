@@ -5761,6 +5761,8 @@ mod tests {
         /// note on injection semantics.
         pub fn make_auth(user_id: Uuid, username: &str) -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id,
                 username: username.to_string(),
                 email: format!("{}@test.local", username),
