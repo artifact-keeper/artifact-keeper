@@ -5667,7 +5667,13 @@ impl UpstreamClient {
 
         // #6400: one meter per response; a Remote that has read its daily
         // upstream budget is refused before anything is sent.
-        let meter = self.ledger.meter(repo_id).await;
+        // A streamed body is also cut off at the overall stream deadline
+        // when one is configured (`PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+        let meter = self
+            .ledger
+            .meter(repo_id)
+            .await
+            .with_deadline(self.timeouts.stream_deadline());
         meter.admit().await?;
 
         let response = self

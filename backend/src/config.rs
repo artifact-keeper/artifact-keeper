@@ -639,6 +639,14 @@ pub struct ProxyUpstreamSettings {
     /// Env: `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`; only `false` or `0`
     /// turns it off.
     pub finish_fill_on_disconnect: bool,
+    /// Overall deadline of one streamed upstream body, in seconds, counted
+    /// from the request to the upstream (#6400). The read timeout restarts on
+    /// every chunk, so without it an upstream that trickles bytes holds a
+    /// client-attached stream for as long as its socket stays open. A body
+    /// still streaming at the deadline is aborted, and the abort is logged
+    /// and counted. Env: `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, clamped to
+    /// 0..=604800. Default 0, no deadline (the behaviour before #6400).
+    pub stream_deadline_secs: u64,
 }
 
 impl Default for ProxyUpstreamSettings {
@@ -649,6 +657,7 @@ impl Default for ProxyUpstreamSettings {
             fetch_deadline_secs: 600,
             max_detached_fills: 16,
             finish_fill_on_disconnect: true,
+            stream_deadline_secs: 0,
         }
     }
 }
@@ -675,7 +684,19 @@ impl ProxyUpstreamSettings {
                     .ok()
                     .as_deref(),
             ),
+            stream_deadline_secs: env_parse(
+                "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
+                d.stream_deadline_secs,
+            )
+            .clamp(0, 604_800),
         }
+    }
+
+    /// The overall deadline of a streamed upstream body (#6400), or `None`
+    /// when none is configured.
+    pub fn stream_deadline(&self) -> Option<std::time::Duration> {
+        (self.stream_deadline_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.stream_deadline_secs))
     }
 
     /// The connect timeout as a [`std::time::Duration`].
@@ -5532,6 +5553,7 @@ mod tests {
             "PROXY_UPSTREAM_FETCH_DEADLINE_SECS",
             "PROXY_UPSTREAM_MAX_DETACHED_FILLS",
             "PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT",
+            "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
         ];
         let saved: Vec<Option<String>> = KEYS.iter().map(|k| env::var(k).ok()).collect();
 
@@ -5547,8 +5569,9 @@ mod tests {
             std::time::Duration::from_secs(600)
         );
         assert_eq!(defaults.max_detached_fills, 16);
-        // #6400: fills still finish after a disconnect by default.
+        // #6400: both opt-ins keep the earlier behaviour by default.
         assert!(defaults.finish_fill_on_disconnect);
+        assert_eq!(defaults.stream_deadline(), None);
 
         env::set_var("PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS", "5");
         env::set_var("PROXY_UPSTREAM_READ_TIMEOUT_SECS", "30");
@@ -5566,11 +5589,18 @@ mod tests {
         );
 
         env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "false");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "900");
         let opted = ProxyUpstreamSettings::from_env();
         assert!(!opted.finish_fill_on_disconnect);
+        assert_eq!(
+            opted.stream_deadline(),
+            Some(std::time::Duration::from_secs(900))
+        );
         env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "maybe");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "99999999");
         let odd = ProxyUpstreamSettings::from_env();
         assert!(odd.finish_fill_on_disconnect, "only false/0 turns it off");
+        assert_eq!(odd.stream_deadline_secs, 604_800);
 
         // Zero would disable a timeout outright and a huge value would pin a
         // stalled connection; both are clamped. Garbage keeps the default.

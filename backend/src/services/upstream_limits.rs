@@ -28,6 +28,13 @@
 //! in memory and added to `remote_upstream_usage` (one row per Remote) every
 //! [`FLUSH_BYTES`] and at the end of each read, so every replica sees the
 //! others' reads within [`USAGE_REFRESH`].
+//!
+//! A streamed body can also carry an overall deadline
+//! (`PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, off by default): the read timeout
+//! restarts on every chunk, so without it an upstream that trickles bytes
+//! holds the stream for as long as its socket stays open. A body still
+//! streaming at the deadline is cut off with an error, logged at WARN and
+//! counted as `ak_proxy_upstream_refusals_total{reason="stream_deadline"}`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -496,6 +503,8 @@ pub(crate) struct UpstreamMeter {
     entry: Option<Arc<RepoEntry>>,
     /// Bytes this read took so far.
     read: u64,
+    /// When a streamed body is cut off, and the deadline it stands for.
+    deadline: Option<(tokio::time::Instant, Duration)>,
 }
 
 impl UpstreamMeter {
@@ -503,7 +512,19 @@ impl UpstreamMeter {
         Self {
             entry: Some(entry),
             read: 0,
+            deadline: None,
         }
+    }
+
+    /// Cut a streamed body off `deadline` from now (#6400); `None` keeps it
+    /// unbounded.
+    pub(crate) fn with_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.deadline = deadline.map(|d| (tokio::time::Instant::now() + d, d));
+        self
+    }
+
+    fn key(&self) -> &str {
+        self.entry.as_ref().map(|e| e.key.as_str()).unwrap_or("")
     }
 
     /// A meter that counts nothing, for a read that belongs to no Remote.
@@ -517,7 +538,7 @@ impl UpstreamMeter {
     }
 
     fn too_large(&self, what: String, limit: u64) -> AppError {
-        let key = self.entry.as_ref().map(|e| e.key.as_str()).unwrap_or("");
+        let key = self.key();
         crate::services::metrics_service::record_proxy_upstream_refusal(key, "max_object_size");
         tracing::warn!(
             repository = %key,
@@ -602,13 +623,17 @@ impl UpstreamMeter {
         self,
         body: BoxStream<'static, Result<Bytes>>,
     ) -> BoxStream<'static, Result<Bytes>> {
-        if self.entry.is_none() {
+        if self.entry.is_none() && self.deadline.is_none() {
             return body;
         }
+        let deadline = self
+            .deadline
+            .map(|(at, _)| Box::pin(tokio::time::sleep_until(at)));
         Box::pin(MeteredBody {
             body,
             meter: self,
             ended: false,
+            deadline,
         })
     }
 }
@@ -632,6 +657,27 @@ struct MeteredBody {
     meter: UpstreamMeter,
     /// The body was cut off at a limit; nothing more is read.
     ended: bool,
+    /// Fires at the stream deadline.
+    deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl MeteredBody {
+    fn deadline_passed(&self) -> AppError {
+        let key = self.meter.key();
+        let secs = self.meter.deadline.map(|(_, d)| d.as_secs()).unwrap_or(0);
+        crate::services::metrics_service::record_proxy_upstream_refusal(key, "stream_deadline");
+        tracing::warn!(
+            repository = %key,
+            deadline_secs = secs,
+            bytes_read = self.meter.read,
+            "a streamed upstream body was still being read at \
+             PROXY_UPSTREAM_STREAM_DEADLINE_SECS; aborted (#6400)"
+        );
+        AppError::BadGateway(format!(
+            "Upstream stream aborted: still streaming after the {secs}-second \
+             PROXY_UPSTREAM_STREAM_DEADLINE_SECS"
+        ))
+    }
 }
 
 impl futures::Stream for MeteredBody {
@@ -644,6 +690,12 @@ impl futures::Stream for MeteredBody {
         let this = &mut *self;
         if this.ended {
             return std::task::Poll::Ready(None);
+        }
+        if let Some(deadline) = this.deadline.as_mut() {
+            if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                this.ended = true;
+                return std::task::Poll::Ready(Some(Err(this.deadline_passed())));
+            }
         }
         let item = futures::ready!(this.body.as_mut().poll_next(cx));
         if let Some(Ok(chunk)) = &item {
@@ -844,6 +896,43 @@ mod tests {
         .await
         .expect("count");
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_body_is_cut_off_at_the_stream_deadline() {
+        // One chunk a second, for ever.
+        let trickle = futures::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some((Ok(Bytes::from_static(b"x")), ()))
+        });
+        let meter = UpstreamMeter::none().with_deadline(Some(Duration::from_secs(5)));
+        let mut body = meter.wrap(Box::pin(trickle));
+        let mut ok = 0;
+        let err = loop {
+            match body.next().await {
+                Some(Ok(_)) => ok += 1,
+                Some(Err(e)) => break e,
+                None => panic!("the body ended without the deadline error"),
+            }
+        };
+        assert!(
+            matches!(err, AppError::BadGateway(ref m) if m.contains("STREAM_DEADLINE")),
+            "{err:?}"
+        );
+        assert!((4..=5).contains(&ok), "chunks before the deadline: {ok}");
+        assert!(body.next().await.is_none(), "nothing after the abort");
+    }
+
+    #[tokio::test]
+    async fn without_a_deadline_or_a_remote_the_body_is_not_wrapped() {
+        let body: BoxStream<'static, Result<Bytes>> =
+            Box::pin(futures::stream::iter(vec![Ok(Bytes::from_static(b"a"))]));
+        let out: Vec<_> = UpstreamMeter::none()
+            .with_deadline(None)
+            .wrap(body)
+            .collect()
+            .await;
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

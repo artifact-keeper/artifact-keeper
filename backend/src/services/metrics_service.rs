@@ -410,8 +410,10 @@ pub fn proxy_upstream_bytes_counter(repo_key: &str) -> metrics::Counter {
 }
 
 /// An upstream fetch of Remote `repo_key` refused or cut off at one of its
-/// upstream limits (#6400), by `reason`: `max_object_size` (an object over
-/// `upstream_max_object_bytes`).
+/// upstream limits (#6400), by `reason`: `budget` (the Remote spent its
+/// `upstream_bytes_per_day`), `max_object_size` (an object over
+/// `upstream_max_object_bytes`) or `stream_deadline` (a streamed body cut off
+/// at `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
 pub fn record_proxy_upstream_refusal(repo_key: &str, reason: &'static str) {
     counter!(
         "ak_proxy_upstream_refusals_total",
