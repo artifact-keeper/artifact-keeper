@@ -27,6 +27,25 @@ came due and for rows enqueued on other replicas.
   every result is written only under that token. A claim whose owner died
   expires after 120 s.
 
+## Events and severity filters
+
+The producer maps the dotted EventBus names to the underscore-form names used
+in `webhooks.events`. Alongside the artifact, repository, user, build and
+age-gate events, `proxy_scan.vulnerable` maps to `proxy_scan_vulnerable`
+(#5160). This event is published by scan-on-proxy only when a `vulnerable`
+verdict is new for a digest or changes on a rescan, not on every pull served
+from a cached verdict. Its flattened payload contains the repository key and
+format, the package name/version or image/tag, the digest, `max_severity`, the
+per-severity counts, the effective `action`, and the first 20 CVE ids; see
+[scan-on-proxy notifications](../security/scan-on-proxy.md#notifying-on-verdicts).
+
+A webhook can set `min_severity` to `critical`, `high`, `medium`, `low` or
+`info` to filter these events by the verdict's highest severity. The ordering
+is severity ordering, not text ordering, so `high` also admits `critical`.
+`null` (the default) means no filter, and an event with no recorded severity is
+delivered under every filter. The filter is applied before the delivery rows
+are enqueued, so filtered-out verdicts never appear in the delivery log.
+
 ## Failures and backoff
 
 Each delivery keeps its own retry schedule (30 s, 60 s, 120 s, 300 s, ... up
