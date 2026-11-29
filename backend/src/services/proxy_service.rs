@@ -5505,7 +5505,7 @@ impl UpstreamClient {
         response: reqwest::Response,
         url: &str,
         max: usize,
-        meter: crate::services::upstream_limits::UpstreamMeter,
+        mut meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamResponse> {
         let status = response.status();
         let effective_url = response.url().to_string();
@@ -5516,6 +5516,9 @@ impl UpstreamClient {
         // path does. Previously this inlined a "non-2xx -> Storage" rule
         // that surfaced raw upstream 502/503/504 to clients as 502.
         validate_upstream_response_status(status, response.headers(), url)?;
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read.
+        meter.check_length(response.content_length())?;
 
         let content_type = response
             .headers()
@@ -5573,7 +5576,7 @@ impl UpstreamClient {
             })?;
             // #6400: every byte read off the connection counts, also the
             // chunk that is about to be refused for the ceiling.
-            meter.record(chunk.len());
+            meter.record(chunk.len())?;
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
                     "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
@@ -5847,6 +5850,10 @@ impl UpstreamClient {
     ) -> Result<UpstreamStream> {
         validate_upstream_response_status(response.status(), response.headers(), url)?;
         let headers = extract_streaming_headers(response.headers());
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read; one without a length is cut off
+        // by the meter at the limit.
+        meter.check_length(headers.content_length)?;
 
         let body = response.bytes_stream().map(|r| {
             r.map_err(|e| {
@@ -11135,6 +11142,13 @@ impl ProxyService {
     /// (other replicas pick it up within [`TTL_POLICY_CACHE_TTL`]).
     pub async fn invalidate_cache_ttl_override(&self, repo_id: Uuid) {
         self.ttl_policy_cache.overrides.invalidate(&repo_id).await;
+    }
+
+    /// Drop this process's cached upstream limits of `repo_id` (#6400), so a
+    /// change made through the API applies to the next fetch here (other
+    /// replicas read them again within a minute).
+    pub fn invalidate_upstream_limits(&self, repo_id: Uuid) {
+        self.upstream_client.ledger().invalidate(repo_id);
     }
 
     /// Drop this process's cached `on_upstream_not_found` policy for `repo_id`
@@ -27686,6 +27700,77 @@ mod tests {
         let hits = server.received_requests().await.expect("recording").len();
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
+    }
+
+    /// #6400: an upstream object over the Remote's `upstream_max_object_bytes`
+    /// is refused with `502 UPSTREAM_OBJECT_TOO_LARGE` on the streaming and the
+    /// buffered path, before its body is read; an object under it is served.
+    #[tokio::test]
+    async fn test_upstream_object_over_max_object_bytes_is_refused_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        for (p, len) in [("/big.bin", 4096usize), ("/small.bin", 10)] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/octet-stream")
+                        .set_body_bytes(vec![7u8; len]),
+                )
+                .mount(&server)
+                .await;
+        }
+        let (repo_id, key, _dir) = tdh::create_repo(&pool, "remote", "generic").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(server.uri())
+            .execute(&pool)
+            .await
+            .expect("point the Remote at the mock");
+        crate::services::upstream_limits::save_limits(
+            &pool,
+            repo_id,
+            crate::services::upstream_limits::RemoteUpstreamLimits {
+                max_object_bytes: Some(1024),
+            },
+        )
+        .await
+        .expect("save limits");
+        let tmp = std::env::temp_dir().join(format!("max-object-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let mut repo = wiremock_remote_repo(&key, &server.uri(), tmp.to_str().unwrap());
+        repo.id = repo_id;
+
+        let too_large = |r: &Result<()>| {
+            matches!(
+                r,
+                Err(AppError::CodedBadGateway { code, .. })
+                    if *code == crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE
+            )
+        };
+        let streamed = proxy
+            .fetch_artifact_streaming(&repo, "big.bin")
+            .await
+            .map(|_| ());
+        assert!(too_large(&streamed), "streaming: {streamed:?}");
+        let buffered = proxy.fetch_artifact(&repo, "big.bin").await.map(|_| ());
+        assert!(too_large(&buffered), "buffered: {buffered:?}");
+        let small = proxy
+            .fetch_artifact_streaming(&repo, "small.bin")
+            .await
+            .expect("an object under the limit is served")
+            .collect()
+            .await
+            .expect("body");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(small.len(), 10);
     }
 
     /// #5220: a buffered upstream fetch is bounded by the fetch deadline, not

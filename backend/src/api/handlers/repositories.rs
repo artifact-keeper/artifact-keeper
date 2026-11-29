@@ -55,6 +55,7 @@ use crate::services::rpm_repodata_builder::{self, RepodataMode};
 use crate::services::signing_service::SigningService;
 use crate::services::upload_service;
 use crate::services::upstream_filter::{self, UpstreamFilter};
+use crate::services::upstream_limits;
 use crate::services::upstream_mode::{self, UpstreamMode};
 use crate::services::upstream_not_found_policy::OnUpstreamNotFound;
 
@@ -931,6 +932,11 @@ pub fn router() -> Router<SharedState> {
         .route(
             "/:key/on-upstream-not-found",
             put(set_on_upstream_not_found).get(get_on_upstream_not_found),
+        )
+        // Upstream transfer limits of proxy/remote repositories (#6400)
+        .route(
+            "/:key/upstream-limits",
+            put(set_upstream_limits).get(get_upstream_limits),
         )
         // Declared cache-only (offline) mode for proxy/remote repositories (#5282)
         .route(
@@ -3236,6 +3242,118 @@ pub async fn get_on_upstream_not_found(
         repository_key: key,
         on_upstream_not_found: policy,
     }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetUpstreamLimitsRequest {
+    /// Largest object this remote (proxy) repository reads from its
+    /// upstream, in bytes. An upstream response that advertises a larger
+    /// `Content-Length` is refused before its body is read, and a body
+    /// without one is cut off once it passes the limit; either way the client
+    /// gets `502 UPSTREAM_OBJECT_TOO_LARGE`. Cached content is not affected.
+    /// `null`, `0` or an omitted field is no limit (the default).
+    #[serde(default)]
+    pub max_object_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UpstreamLimitsResponse {
+    pub repository_key: String,
+    /// Largest upstream object, in bytes, or `null` for no limit.
+    pub max_object_bytes: Option<u64>,
+}
+
+impl UpstreamLimitsResponse {
+    fn new(repository_key: String, limits: upstream_limits::RemoteUpstreamLimits) -> Self {
+        Self {
+            repository_key,
+            max_object_bytes: limits.max_object_bytes,
+        }
+    }
+}
+
+/// Set the upstream transfer limits of a remote (proxy) repository (#6400)
+#[utoipa::path(
+    put,
+    path = "/{key}/upstream-limits",
+    context_path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+    ),
+    request_body = SetUpstreamLimitsRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Upstream limits updated", body = UpstreamLimitsResponse),
+        (status = 400, description = "Invalid value, or not a remote repository"),
+        (status = 401, description = "Authentication required"),
+        (status = 404, description = "Repository not found"),
+    )
+)]
+pub async fn set_upstream_limits(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+    Json(payload): Json<SetUpstreamLimitsRequest>,
+) -> Result<Json<UpstreamLimitsResponse>> {
+    let auth = require_auth(auth)?;
+    auth.require_scope("write:repositories")?;
+
+    let service = RepositoryService::new(state.db.clone());
+    let repo = service.get_by_key(&key).await?;
+    require_repo_write_access(&auth, &repo, &service).await?;
+    // Same administrative tier as `upstream_mode`: a pull-through proxy
+    // control. Refused to a caller who cannot read the repository, it is the
+    // unknown-key 404 (#5645).
+    let admin = require_repo_admin(&auth, repo.id, &state.permission_service).await;
+    hide_write_denial_from_non_readers(admin, &auth, &repo, &service).await?;
+    if repo.repo_type != RepositoryType::Remote {
+        return Err(AppError::Validation(
+            "upstream limits are only configurable on remote (proxy) repositories".to_string(),
+        ));
+    }
+
+    let limits = upstream_limits::RemoteUpstreamLimits {
+        max_object_bytes: payload.max_object_bytes.filter(|v| *v > 0),
+    };
+    upstream_limits::save_limits(&state.db, repo.id, limits).await?;
+    // The proxy caches the limits per process for a minute; this process
+    // applies the new ones at once, other replicas within that minute.
+    if let Some(proxy_service) = state.proxy_service.as_ref() {
+        proxy_service.invalidate_upstream_limits(repo.id);
+    }
+    audit_remote_setting_change(&state, &auth, &repo, |_| {}).await;
+
+    Ok(Json(UpstreamLimitsResponse::new(key, limits)))
+}
+
+/// Get the upstream transfer limits of a repository (#6400)
+#[utoipa::path(
+    get,
+    path = "/{key}/upstream-limits",
+    context_path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+    ),
+    responses(
+        (status = 200, description = "Current upstream limits", body = UpstreamLimitsResponse),
+        (status = 404, description = "Repository not found"),
+    )
+)]
+// GET stays permissive for any repo_type (mirrors `get_upstream_mode`): a
+// non-Remote repository reports no limits.
+pub async fn get_upstream_limits(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+) -> Result<Json<UpstreamLimitsResponse>> {
+    let service = RepositoryService::new(state.db.clone());
+    let repo = service.get_by_key(&key).await?;
+    // #4815: a repository the caller may not read answers like a missing key.
+    require_visible(&repo, &auth, &service).await?;
+    let limits = upstream_limits::load_limits(&state.db, repo.id).await?;
+    Ok(Json(UpstreamLimitsResponse::new(key, limits)))
 }
 
 /// Reject `upstream_mode` writes against non-Remote repositories (#5282): only
@@ -16585,6 +16703,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         get_on_upstream_not_found,
         set_upstream_mode,
         get_upstream_mode,
+        set_upstream_limits,
+        get_upstream_limits,
         set_stale_if_error_grace,
         get_stale_if_error_grace,
         invalidate_cache,
@@ -16639,6 +16759,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         SetUpstreamModeRequest,
         UpstreamModeResponse,
         UpstreamMode,
+        SetUpstreamLimitsRequest,
+        UpstreamLimitsResponse,
         proxy_helpers::VirtualMemberFallback,
         SetStaleIfErrorGraceRequest,
         StaleIfErrorGraceResponse,
@@ -23713,6 +23835,7 @@ mod tests {
             "cache-ttl",
             "on-upstream-not-found",
             "upstream-mode",
+            "upstream-limits",
             "stale-if-error-grace",
             "routing-rules",
             "pypi-tracks",

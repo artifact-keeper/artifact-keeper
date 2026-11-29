@@ -409,6 +409,18 @@ pub fn proxy_upstream_bytes_counter(repo_key: &str) -> metrics::Counter {
     )
 }
 
+/// An upstream fetch of Remote `repo_key` refused or cut off at one of its
+/// upstream limits (#6400), by `reason`: `max_object_size` (an object over
+/// `upstream_max_object_bytes`).
+pub fn record_proxy_upstream_refusal(repo_key: &str, reason: &'static str) {
+    counter!(
+        "ak_proxy_upstream_refusals_total",
+        "repository" => repo_key.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// A request that waited on another request's buffered fill, whose upstream
 /// fetch then hit `PROXY_UPSTREAM_FETCH_DEADLINE_SECS`, took that verdict
 /// (the stale copy, or the error) instead of fetching again (#5617).
