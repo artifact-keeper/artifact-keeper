@@ -671,6 +671,26 @@ pub fn record_conda_index_stamp_failure(site: &'static str) {
     counter!("ak_conda_index_stamp_failures_total", "site" => site).increment(1);
 }
 
+/// The delayed shard re-mark that follows a failed first-listing stamp
+/// (#6525) failed as well (#6561). The rows it would have marked stay out of
+/// the stored shards and repodata until something else changes the channel,
+/// so any increase is worth an alert.
+pub fn record_conda_index_remark_failure() {
+    counter!("ak_conda_index_remark_failures_total").increment(1);
+}
+
+/// Publish `ak_conda_index_remark_failures_total` at 0 at startup (#6561), so
+/// an alert on its increase has a series to compare against before the first
+/// failure. `increment(0)` creates the series without changing it.
+pub fn register_conda_index_counters() {
+    metrics::describe_counter!(
+        "ak_conda_index_remark_failures_total",
+        "Shard re-marks after a failed conda first-listing stamp that failed too; \
+         the rows stay unlisted until the channel next changes."
+    );
+    counter!("ak_conda_index_remark_failures_total").increment(0);
+}
+
 /// Record a lookup against the npm attestation negative cache (#3764),
 /// which memoises the `404`s that `npm audit signatures` provokes on the
 /// `/-/npm/v1/attestations/{pkg}@{ver}` proxy path.

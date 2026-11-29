@@ -455,6 +455,13 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
                     Ok(n) => tracing::debug!("Swept {n} sync task(s) of removed artifacts"),
                     Err(e) => tracing::warn!("{e}"),
                 }
+                match cancel_rejected_unlisted_pushes(&db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!(
+                        "Cancelled {n} push(es) of conda packages rejected before they were listed"
+                    ),
+                    Err(e) => tracing::warn!("{e}"),
+                }
             }
 
             // Queue due `mirror` passes before dispatch so their tasks go
@@ -505,6 +512,43 @@ async fn sweep_orphaned_sync_tasks(db: &PgPool) -> Result<u64, String> {
     .await
     .map(|r| r.rows_affected())
     .map_err(|e| format!("Failed to sweep orphaned sync tasks: {e}"))
+}
+
+/// Cancel the pushes of hosted conda packages rejected before they were ever
+/// listed (#6561). The claim never picks such a push (the peer would serve
+/// a package the source refuses, #6527), and a rejection is final: no
+/// release applies to it. So the task stayed `pending` for good, a small
+/// backlog that only grew. A new upload to the path re-arms the push as for
+/// any cancelled task. Rejections are written from many places (an
+/// administrator, a scan policy, a scanner), so they are swept here rather
+/// than at each. Bounded per pass, as [`sweep_orphaned_sync_tasks`] is.
+async fn cancel_rejected_unlisted_pushes(db: &PgPool) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'cancelled',
+            completed_at = NOW(),
+            -- A failed task keeps the error of its last transfer attempt.
+            error_message = CASE WHEN status = 'failed' THEN error_message
+                                 ELSE 'artifact rejected before it was listed' END
+        WHERE id IN (
+            SELECT st.id
+            FROM sync_tasks st
+            JOIN artifacts a ON a.id = st.artifact_id
+            WHERE st.task_type <> 'delete'
+              AND st.status IN ('pending', 'failed')
+              AND a.index_pending
+              AND a.quarantine_status = 'rejected'
+              AND a.quarantine_until IS NULL
+            LIMIT $1
+        )
+        "#,
+    )
+    .bind(ORPHAN_SWEEP_BATCH)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to cancel pushes of rejected conda packages: {e}"))
 }
 
 /// Detect peers that have not sent a heartbeat within the threshold and
@@ -7484,6 +7528,83 @@ mod tests {
                 ),
             ],
             "the delete runs everywhere; the pushed peer's push waits for it"
+        );
+    }
+
+    /// #6561: a push of a package rejected before it was ever listed is never
+    /// claimed, so the sweep cancels it; a push of a held (not rejected) row,
+    /// and of a rejected row that was listed before, is left alone.
+    #[tokio::test]
+    async fn pushes_of_rejected_unlisted_rows_are_cancelled_6561() {
+        let Some(f) = setup_claim_fixture(3).await else {
+            return;
+        };
+        let artifact_of = |task: Uuid| {
+            sqlx::query_scalar::<_, Uuid>("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(task)
+                .fetch_one(&f.pool)
+        };
+        let (rejected, held, listed) = (
+            artifact_of(f.task_ids[0]).await.unwrap(),
+            artifact_of(f.task_ids[1]).await.unwrap(),
+            artifact_of(f.task_ids[2]).await.unwrap(),
+        );
+        // A failed push of the rejected row keeps its transfer error.
+        let failed: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, priority, task_type, \
+                                     error_message) \
+             VALUES ($1, $2, 'failed', 0, 'replicate', 'peer answered 500') RETURNING id",
+        )
+        .bind(f.peer_id)
+        .bind(rejected)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        for (id, status, pending) in [
+            (rejected, "rejected", true),
+            (held, "quarantined", true),
+            (listed, "rejected", false),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
+                        index_pending = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(pending)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        while cancel_rejected_unlisted_pushes(&f.pool)
+            .await
+            .expect("sweep")
+            > 0
+        {}
+        let mut statuses = Vec::new();
+        for task in &f.task_ids {
+            let status: String =
+                sqlx::query_scalar("SELECT status::text FROM sync_tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            statuses.push(status);
+        }
+        let failed_row: (String, Option<String>) =
+            sqlx::query_as("SELECT status::text, error_message FROM sync_tasks WHERE id = $1")
+                .bind(failed)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        teardown_claim_fixture(&f).await;
+        assert_eq!(statuses, ["cancelled", "pending", "pending"]);
+        assert_eq!(
+            failed_row,
+            (
+                "cancelled".to_string(),
+                Some("peer answered 500".to_string())
+            )
         );
     }
 
