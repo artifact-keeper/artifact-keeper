@@ -741,6 +741,8 @@ mod tests {
 
     fn make_auth(is_admin: bool, scopes: Option<Vec<String>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "tester".to_string(),
             email: "test@example.com".to_string(),

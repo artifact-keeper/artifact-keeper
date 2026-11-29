@@ -1409,6 +1409,8 @@ mod tests {
     #[test]
     fn test_require_auth_passes_with_some() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@example.com".to_string(),
@@ -1465,6 +1467,8 @@ mod tests {
 
     fn sample_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "builder".to_string(),
             email: "builder@example.com".to_string(),

@@ -3946,6 +3946,8 @@ mod tests {
     /// Build an `AuthExtension` for `user_id` as an admin caller.
     fn admin_auth(user_id: Uuid, username: &str) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: username.to_string(),
             email: format!("{username}@test.local"),

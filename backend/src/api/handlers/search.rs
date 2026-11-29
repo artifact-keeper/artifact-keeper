@@ -1852,6 +1852,8 @@ mod tests {
 
     fn make_auth(is_admin: bool, is_service_account: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
@@ -1985,6 +1987,8 @@ mod tests {
     fn test_classify_repo_access_preserves_user_id() {
         let specific_id = Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
         let auth = Some(AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: specific_id,
             username: "specific-user".to_string(),
             email: "specific@example.com".to_string(),

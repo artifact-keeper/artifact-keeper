@@ -293,6 +293,8 @@ mod tests {
     #[test]
     fn test_auth_extension_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -310,6 +312,8 @@ mod tests {
     #[test]
     fn test_auth_extension_api_token_user() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "ci-bot".to_string(),
             email: "ci@example.com".to_string(),

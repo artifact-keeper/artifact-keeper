@@ -6253,6 +6253,7 @@ fn api_token_exchange_response(
         scopes,
         allowed_repo_ids,
         expires_at,
+        ..
     } = validation;
     let allowed_repo_ids: Option<Vec<Uuid>> = allowed_repo_ids.into();
     let tokens = match auth_service.generate_tokens_with_scope_capped(

@@ -5318,6 +5318,8 @@ mod tests {
 
         fn admin_ext(user_id: Uuid) -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id,
                 username: "pr1940-admin".to_string(),
                 email: "pr1940-admin@test.local".to_string(),
@@ -5336,6 +5338,8 @@ mod tests {
         /// applies via the user's per-repo role grants.
         fn scoped_token_ext(user_id: Uuid, scopes: &[&str]) -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id,
                 username: "pr2042-sa".to_string(),
                 email: "pr2042-sa@test.local".to_string(),
