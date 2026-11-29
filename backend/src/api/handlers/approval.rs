@@ -2732,6 +2732,8 @@ mod tests {
 
         fn admin_ext(user_id: Uuid) -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id,
                 username: "pr1940-admin".to_string(),
                 email: "pr1940-admin@test.local".to_string(),

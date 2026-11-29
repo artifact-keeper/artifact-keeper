@@ -512,6 +512,8 @@ mod tests {
     fn principal_key_prefers_the_authenticated_user() {
         let user = uuid::Uuid::new_v4();
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: user,
             username: "u".into(),
             email: "u@test.local".into(),
@@ -533,6 +535,8 @@ mod tests {
         let (hold, held) = (release.clone(), entered.clone());
         let admission = UploadAdmission::new(1);
         let user = |id: uuid::Uuid| AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: id,
             username: "u".into(),
             email: "u@test.local".into(),

@@ -3012,6 +3012,8 @@ mod tests {
     /// HTTP 403.
     fn auth_with_scopes(scopes: Vec<&str>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "tester".to_string(),
             email: "tester@example.test".to_string(),

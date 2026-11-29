@@ -1427,6 +1427,8 @@ mod totp_token_invalidation_regression_tests {
         let code = totp.generate_current().expect("generate code");
 
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("test-{user_id}"),
             email: format!("test-{user_id}@example.test"),
@@ -1520,6 +1522,8 @@ mod totp_token_invalidation_regression_tests {
         // The calling JWT's issued-at now travels on `AuthExtension::iat_ms`
         // (folded from the former separate `TokenIat` extension, #1394).
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("test-{user_id}"),
             email: format!("test-{user_id}@example.test"),
@@ -1599,6 +1603,8 @@ mod totp_token_invalidation_regression_tests {
         let code = totp.generate_current().expect("generate code");
 
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("test-{user_id}"),
             email: format!("test-{user_id}@example.test"),
@@ -1689,6 +1695,8 @@ mod totp_token_invalidation_regression_tests {
         // The calling JWT's issued-at now travels on `AuthExtension::iat_ms`
         // (folded from the former separate `TokenIat` extension, #1394).
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("test-{user_id}"),
             email: format!("test-{user_id}@example.test"),
@@ -2458,6 +2466,8 @@ mod totp_audit_tests {
             .expect("code");
 
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: fx.user.id,
             username: fx.user.username.clone(),
             email: fx.user.email.clone(),

@@ -76,6 +76,8 @@ struct Harness {
 
 fn admin_auth(user_id: Uuid) -> AuthExtension {
     AuthExtension {
+        replication_peer_id: None,
+        replication_marked: false,
         user_id,
         username: "mcp-admin".into(),
         email: "mcp-admin@test.local".into(),

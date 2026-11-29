@@ -28978,6 +28978,8 @@ mod tests {
 
     fn nonadmin_auth(user_id: Uuid) -> crate::api::middleware::auth::AuthExtension {
         crate::api::middleware::auth::AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: "u1804".to_string(),
             email: "u1804@test.local".to_string(),

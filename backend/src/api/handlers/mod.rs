@@ -26,13 +26,12 @@ pub(crate) fn is_replication_request(headers: &HeaderMap) -> bool {
 /// The one decision for every such exemption (#5455), so the chunked, raw,
 /// multipart, delete and immutability paths cannot drift apart. The
 /// replication header is client-set, so it must accompany an independently
-/// authenticated peer identity. Nothing binds an inbound credential to a
-/// registered peer (`peer_instances.api_key` is the key this instance
-/// presents to that peer, not the one the peer presents here); a peer link
-/// is set up with an instance administrator's token on the receiving side,
-/// and an administrator can already override every one of these checks, so
-/// the administrator is the peer identity. A service account is an ordinary
-/// writer: with the header it gets exactly what it gets without it.
+/// authenticated peer identity. Since #5516 that is a receiver-minted
+/// `replicate` token bound to one registered peer and a non-empty repository
+/// allow-list. Administrator tokens remain valid during the deprecation
+/// window; an administrator can already override every one of these checks.
+/// A service account is an ordinary writer: with the header it gets exactly
+/// what it gets without it.
 ///
 /// Fan-out suppression (not queuing a replicated write back out to peers)
 /// stays keyed on the raw header ([`is_replication_request`]) by design. A
@@ -54,10 +53,24 @@ pub(crate) fn trusted_peer_replication_marked(
     auth: &crate::api::middleware::auth::AuthExtension,
     marked: bool,
 ) -> bool {
-    if marked && !auth.is_admin {
-        warn_ignored_replication_header(auth);
+    if !marked {
+        return false;
     }
-    marked && auth.is_admin
+    if auth.is_admin {
+        // Deprecated fallback: an administrator can already perform every
+        // operation an exemption unlocks. Kept until peer links have all been
+        // migrated to bound credentials (#5516).
+        return true;
+    }
+    // A peer credential takes replication gates only on a request the auth
+    // middleware saw carrying the marker. A chunked commit may inherit the
+    // session's marker for an admin, but must not promote a peer token whose
+    // own request arrived unmarked.
+    if auth.replication_marked && auth.is_peer_replication_credential() {
+        return true;
+    }
+    warn_ignored_replication_header(auth);
+    false
 }
 
 /// Seconds between two [`warn_ignored_replication_header`] lines, so a peer
@@ -73,10 +86,10 @@ fn throttled_warn_due(last: i64, now: i64, interval: i64) -> bool {
     last == i64::MIN || now.saturating_sub(last) >= interval
 }
 
-/// Rate-limited operator hint (#5455): a request carried the replication
-/// header under a credential that is not an administrator's, so it was
-/// handled as an ordinary write. Usually a peer link whose key here is a
-/// service-account token.
+/// Rate-limited operator hint (#5455, #5516): a request carried the
+/// replication header under a credential that is neither an administrator's
+/// nor a bound peer credential, so it was handled as an ordinary write.
+/// Usually a peer link whose key here is a service-account token.
 fn warn_ignored_replication_header(auth: &crate::api::middleware::auth::AuthExtension) {
     use std::sync::atomic::Ordering;
     let now = chrono::Utc::now().timestamp();
@@ -94,8 +107,8 @@ fn warn_ignored_replication_header(auth: &crate::api::middleware::auth::AuthExte
         user_id = %auth.user_id,
         username = %auth.username,
         service_account = auth.is_service_account,
-        "replication header from non-admin principal ignored; re-issue the peer key as an \
-         administrator token"
+        "replication header from non-admin, non-peer principal ignored; re-issue the peer key \
+         as a peer-bound replicate token"
     );
 }
 
@@ -3370,15 +3383,19 @@ mod replication_peer_identity_gate_5455 {
         ("api/handlers/pypi.rs", 1),
         ("api/handlers/repositories.rs", 2),
         ("api/handlers/upload.rs", 1),
+        ("api/middleware/auth.rs", 1),
     ];
 
     /// `(file, fn)` of every replication exemption: each must decide through
     /// the shared helper, directly or through `mcp_generic_mutation_refusal`
-    /// (itself pinned here). `delete_artifact`'s immutability guard needs
-    /// none: the helper implies an admin, who is exempt anyway.
+    /// (itself pinned here). The marker is stamped onto the authenticated
+    /// principal in the middleware, so every site that grants a peer token
+    /// authority is pinned too.
     const EXEMPTION_SITES: &[(&str, &str)] = &[
         ("api/handlers/upload.rs", "create_session"),
         ("api/handlers/upload.rs", "complete_session_commit"),
+        ("api/handlers/repositories.rs", "tenant_write_gate"),
+        ("api/handlers/repositories.rs", "require_repo_action"),
         (
             "api/handlers/repositories.rs",
             "persist_generic_staged_upload",
@@ -3388,6 +3405,7 @@ mod replication_peer_identity_gate_5455 {
             "mcp_generic_mutation_refusal",
         ),
         ("api/handlers/repositories.rs", "delete_artifact"),
+        ("api/middleware/auth.rs", "repo_visibility_middleware"),
     ];
 
     fn relative(path: &std::path::Path) -> String {
