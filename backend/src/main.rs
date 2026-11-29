@@ -1319,6 +1319,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         runtime_shutdown_token.clone(),
     );
 
+    // #5005: remove the shard synthesis spill directories a previous process
+    // killed mid-synthesis (SIGKILL, OOM) left in TMPDIR. Off the startup
+    // path; only directories untouched for an hour.
+    let _conda_spill_sweep =
+        artifact_keeper_backend::api::handlers::conda::sweep_conda_shard_synth_spills();
+
     // Instance quotas: add this replica's download transfer count to the
     // shared monthly counter, and keep the quota gauges current.
     let _transfer_quota_flusher = state.transfer_meter.spawn_flusher();

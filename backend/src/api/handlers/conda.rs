@@ -94,6 +94,7 @@ mod shard_synth_tests;
 mod virtual_merge;
 
 pub use shard_store::spawn_backfill as spawn_conda_shard_backfill;
+pub use shard_synth::sweep_leftover_spills as sweep_conda_shard_synth_spills;
 
 /// Drop this process's kept documents of `repo_id`'s `subdirs` (every subdir
 /// when empty): the cross-replica half of a shard rebuild (#4174).
