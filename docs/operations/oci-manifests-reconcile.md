@@ -57,7 +57,9 @@ that keep `oci_manifests` exact:
 
 - a 1.11.x replica serving pushes or deletes during a rolling upgrade (a
   pre-268 replica writes no row at all);
-- the lifecycle tag prune, which removes the tags of expired images;
+- the lifecycle tag prune, which removes the tags of expired images (since
+  1.13.0 the sweep also removes their rows and edges itself, see below; the
+  reconcile retires what a failed unwind left);
 - the startup orphan-tag reconciliation of migrated repositories.
 
 Without a repair, the table would claim manifests that answer 404 by digest,
@@ -139,6 +141,25 @@ the last tag of an index that a tagged index of indexes references drops the
 middle index's child edges, so its children lose their rows at the next
 reconcile and their blob protection. Avoid deleting nested index tags until
 the rollout is finished.
+
+## Lifecycle sweeps unwind their manifests (1.13.0)
+
+Since 1.13.0 a lifecycle sweep removes the index rows of the manifests it
+leaves untagged right after its tag prune, as a delete does (#6581): the
+`oci_manifest_refs`, `manifest_blob_refs` and `oci_manifest_subjects` edges
+and the `oci_manifests` row. A manifest that is still tagged or stored by a
+live row is left alone, and a child that a live index still references keeps
+its row. Storage GC can then reclaim the swept manifests at once instead of
+after the next reconcile.
+
+The unwind runs 500 digests per transaction. Each transaction holds one
+transaction-level advisory lock per digest (the per-manifest lock pushes,
+deletes and promotions also take), so up to 500 at once. That fits the
+default shared lock table (`max_locks_per_transaction` 64 x `max_connections`
+100). If you lowered either, or many sweeps run at once next to other
+lock-heavy work, raise `max_locks_per_transaction`: running out fails the
+chunk with "out of shared memory", the chunk is logged and skipped, and the
+reconcile retires its rows later.
 
 ## Schedule
 

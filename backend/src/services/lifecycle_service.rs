@@ -1728,6 +1728,31 @@ impl LifecycleService {
         // policy that removed an npm package's tagged version left `latest`
         // naming it (ETARGET for clients) and the catalog's Latest on it.
         if result.artifacts_removed > 0 {
+            // The rest of the OCI index unwind a delete does once a
+            // manifest's last tag is gone (#6581): its ref, blob-ref and
+            // subject edges and its `oci_manifests` record. Best-effort: the
+            // reconcile retires whatever this leaves.
+            match crate::api::handlers::oci_v2::unwind_swept_manifests(
+                &self.db,
+                repository_id,
+                deleted_at,
+            )
+            .await
+            {
+                Ok(u) if u.manifests == 0 => {}
+                Ok(u) => tracing::info!(
+                    repository_id = %repository_id,
+                    manifests = u.manifests,
+                    records_removed = u.records_removed,
+                    records_kept = u.records_kept,
+                    "Lifecycle: unwound the OCI index rows of swept manifests"
+                ),
+                Err(e) => tracing::warn!(
+                    "Lifecycle: failed to list the swept manifests of repository {}: {}",
+                    repository_id,
+                    e
+                ),
+            }
             self.retract_swept_versions(repository_id, deleted_at).await;
             self.invalidate_swept_packuments(repository_id, deleted_at)
                 .await;
@@ -2577,6 +2602,8 @@ mod conditions;
 mod regexes;
 pub use proxy_cache::ProxyCacheExecutionResult;
 pub use regexes::warn_invalid_lifecycle_regexes;
+// #6581: bulk soft deletes outside a sweep owe the same derived-state step.
+pub(crate) use derived_state::{finish_pending_fanouts_of, owe_fanout_in_tx};
 #[cfg(test)]
 pub(crate) use regexes::{
     compile_in_postgres, has_backspace_escape, invalid_regex_policies, postgres_regex_error,
@@ -4153,6 +4180,328 @@ mod tests {
             vec![format!("oci-manifests/{temp_digest}")],
             "only the expired image is reclaimable; the tagged index's children stay protected"
         );
+    }
+
+    /// Push `body` as `image:reference` the way `handle_put_manifest` records
+    /// it (index rows, `oci_manifests`, the `artifacts` row), aged
+    /// `age_days`.
+    async fn push_oci_manifest_6581(
+        pool: &sqlx::PgPool,
+        repository_id: Uuid,
+        image: &str,
+        reference: &str,
+        body: &[u8],
+        age_days: i64,
+    ) -> String {
+        use crate::api::handlers::oci_v2::{classify_manifest, ManifestClass};
+        let digest = crate::api::handlers::oci_digest::compute_sha256(body);
+        let class = classify_manifest(body);
+        let content_type = match class {
+            ManifestClass::Index => "application/vnd.oci.image.index.v1+json",
+            _ => "application/vnd.oci.image.manifest.v1+json",
+        };
+        crate::api::handlers::oci_v2::persist_tag_and_refs(
+            pool,
+            repository_id,
+            image,
+            reference,
+            &digest,
+            content_type,
+            &class,
+            body,
+        )
+        .await
+        .expect("persist tag and refs");
+        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+            pool,
+            repository_id,
+            image,
+            reference,
+            &digest,
+            content_type,
+            &format!("oci-manifests/{digest}"),
+            i64::try_from(body.len()).unwrap(),
+            None,
+            None,
+        )
+        .await
+        .expect("upsert manifest artifact");
+        let then = Utc::now() - chrono::Duration::days(age_days);
+        for sql in [
+            "UPDATE artifacts SET created_at = $3 WHERE repository_id = $1 \
+             AND path = 'v2/' || $2",
+            "UPDATE oci_tags SET created_at = $3, updated_at = $3 WHERE repository_id = $1 \
+             AND name || '/manifests/' || tag = $2",
+            "UPDATE oci_manifests SET created_at = $3, last_referenced_at = $3 \
+             WHERE repository_id = $1 AND digest = (SELECT manifest_digest FROM oci_tags \
+             WHERE repository_id = $1 AND name || '/manifests/' || tag = $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(repository_id)
+                .bind(format!("{image}/manifests/{reference}"))
+                .bind(then)
+                .execute(pool)
+                .await
+                .expect("age the push");
+        }
+        digest
+    }
+
+    /// The OCI index rows a manifest still has in a repository: its
+    /// `oci_manifests` record, its `oci_manifest_refs` edges (as parent or
+    /// child), its `manifest_blob_refs` and its `oci_manifest_subjects` edge.
+    async fn oci_index_footprint_6581(
+        pool: &sqlx::PgPool,
+        repository_id: Uuid,
+        digest: &str,
+    ) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT \
+               (SELECT COUNT(*) FROM oci_manifests WHERE repository_id = $1 AND digest = $2), \
+               (SELECT COUNT(*) FROM oci_manifest_refs WHERE repository_id = $1 \
+                  AND (parent_digest = $2 OR child_digest = $2)), \
+               (SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 \
+                  AND manifest_digest = $2), \
+               (SELECT COUNT(*) FROM oci_manifest_subjects WHERE repository_id = $1 \
+                  AND manifest_digest = $2)",
+        )
+        .bind(repository_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .expect("read the OCI index footprint")
+    }
+
+    /// #6581 (from #6489): a sweep unwinds the OCI index of the manifests it
+    /// leaves untagged the way a delete does. An expired multi-arch index
+    /// (two children pushed by digest) and an expired signed image lose their
+    /// `oci_manifests` records and their ref, blob-ref and subject edges, so
+    /// storage GC lists every swept manifest at once. On main the records
+    /// kept all of them out of the orphan set until the reconcile ran. A
+    /// fresh image in the same repository, and a fresh index still holding an
+    /// expired child, keep everything.
+    #[tokio::test]
+    async fn test_sweep_unwinds_oci_index_of_untagged_manifests_6581() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::storage_gc_service::StorageGcService;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        let repo = fixture.repo_id;
+        let image_body = |label: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{c}","size":2}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{l}","size":3}}],"annotations":{{"t":"{label}"}}}}"#,
+                c = oci_test_digest(repo, &format!("c{}", label.len())),
+                l = oci_test_digest(repo, &format!("1{}", label.len())),
+            )
+            .into_bytes()
+        };
+        let index_body = |children: &[&str]| {
+            let entries: Vec<String> = children
+                .iter()
+                .map(|d| {
+                    format!(
+                        r#"{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{d}","size":10}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{}]}}"#,
+                entries.join(",")
+            )
+            .into_bytes()
+        };
+
+        // Expired: app:multi (an index of two children pushed by digest),
+        // app:solo and its signature (pushed by digest, subject app:solo).
+        let amd = image_body("amd64");
+        let arm = image_body("arm64v8");
+        let amd_d = crate::api::handlers::oci_digest::compute_sha256(&amd);
+        let arm_d = crate::api::handlers::oci_digest::compute_sha256(&arm);
+        for (body, d) in [(&amd, &amd_d), (&arm, &arm_d)] {
+            push_oci_manifest_6581(&pool, repo, "app", d, body, 30).await;
+        }
+        let multi_d = push_oci_manifest_6581(
+            &pool,
+            repo,
+            "app",
+            "multi",
+            &index_body(&[&amd_d, &arm_d]),
+            30,
+        )
+        .await;
+        let solo_d =
+            push_oci_manifest_6581(&pool, repo, "app", "solo", &image_body("solo"), 30).await;
+        let sig = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"application/vnd.example.sig","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"{c}","size":2}},"layers":[],"subject":{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{solo_d}","size":10}}}}"#,
+            c = oci_test_digest(repo, "e0"),
+        )
+        .into_bytes();
+        let sig_d = crate::api::handlers::oci_digest::compute_sha256(&sig);
+        push_oci_manifest_6581(&pool, repo, "app", &sig_d, &sig, 30).await;
+        // Fresh: app:keep, and app:live, an index over an expired child
+        // pushed by digest (the child stays pullable through it).
+        let keep_d =
+            push_oci_manifest_6581(&pool, repo, "app", "keep", &image_body("keeper"), 0).await;
+        let held = image_body("held-child");
+        let held_d = crate::api::handlers::oci_digest::compute_sha256(&held);
+        push_oci_manifest_6581(&pool, repo, "app", &held_d, &held, 30).await;
+        let live_d =
+            push_oci_manifest_6581(&pool, repo, "app", "live", &index_body(&[&held_d]), 0).await;
+
+        let lifecycle = LifecycleService::new(pool.clone());
+        let policy = max_age_policy(&lifecycle, repo).await;
+        let execution = lifecycle
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute lifecycle policy");
+
+        let mut swept = Vec::new();
+        for d in [&multi_d, &amd_d, &arm_d, &solo_d, &sig_d] {
+            swept.push((d.clone(), oci_index_footprint_6581(&pool, repo, d).await));
+        }
+        let keep = oci_index_footprint_6581(&pool, repo, &keep_d).await;
+        let live = oci_index_footprint_6581(&pool, repo, &live_d).await;
+        let held_after = oci_index_footprint_6581(&pool, repo, &held_d).await;
+        let gc = StorageGcService::new(pool.clone(), fixture.state.storage_registry.clone());
+        let candidates = storage_gc_candidate_keys(&gc, repo).await;
+
+        fixture.teardown().await;
+
+        assert_eq!(
+            execution.artifacts_removed, 6,
+            "multi, its two children, solo, its signature and the held child expire"
+        );
+        for (d, footprint) in &swept {
+            assert_eq!(
+                *footprint,
+                (0, 0, 0, 0),
+                "the swept manifest {d} keeps OCI index rows (record, refs, blob refs, subject)"
+            );
+        }
+        let mut want: Vec<String> = [&multi_d, &amd_d, &arm_d, &solo_d, &sig_d]
+            .iter()
+            .map(|d| format!("oci-manifests/{d}"))
+            .collect();
+        want.sort();
+        assert_eq!(
+            candidates, want,
+            "storage GC lists every swept manifest except the child a live index holds"
+        );
+        assert_eq!(
+            keep,
+            (1, 0, 2, 0),
+            "the fresh image keeps its record and blob refs"
+        );
+        assert_eq!(
+            live,
+            (1, 1, 0, 0),
+            "the fresh index keeps its record and edge"
+        );
+        assert_eq!(
+            held_after,
+            (1, 1, 2, 0),
+            "the expired child of a live index keeps its record, edge and blob refs"
+        );
+    }
+
+    /// #6581 review: a re-push of a swept manifest that is in flight while
+    /// the sweep's unwind runs. The push writes its tag and blob refs
+    /// (`ON CONFLICT DO NOTHING`, so the existing refs are not locked) before
+    /// its `oci_manifests` record, and here the record is already gone, so
+    /// the record's row lock serializes nothing. Without the per-(repository,
+    /// digest) manifest lock the unwind does not see the uncommitted tag,
+    /// deletes the blob refs and commits first, leaving a tagged image with no
+    /// blob refs once the push commits. With it the unwind waits for the push,
+    /// sees its tag and leaves everything in place.
+    #[tokio::test]
+    async fn test_sweep_unwind_waits_for_an_in_flight_repush_6581() {
+        use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, ManifestClass};
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        let repo = fixture.repo_id;
+        let body = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{c}","size":2}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{l}","size":3}}]}}"#,
+            c = oci_test_digest(repo, "c9"),
+            l = oci_test_digest(repo, "19"),
+        )
+        .into_bytes();
+        let digest = push_oci_manifest_6581(&pool, repo, "app", "re", &body, 30).await;
+        // What a sweep of app:re leaves once its record is retired: the row
+        // in the trash, no tag, no record, the blob refs.
+        let deleted_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE artifacts SET is_deleted = true, deleted_at = NOW() \
+             WHERE repository_id = $1 AND path = 'v2/app/manifests/re' RETURNING deleted_at",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .expect("trash the manifest row");
+        for sql in [
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+            "DELETE FROM oci_manifests WHERE repository_id = $1 AND digest = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(repo)
+                .bind(&digest)
+                .execute(&pool)
+                .await
+                .expect("stage the swept state");
+        }
+
+        // The re-push, held open across the unwind.
+        let mut push = pool.begin().await.expect("begin the push");
+        persist_tag_and_refs_in_tx(
+            &mut push,
+            repo,
+            "app",
+            "re",
+            &digest,
+            "application/vnd.oci.image.manifest.v1+json",
+            &ManifestClass::Image,
+            &body,
+        )
+        .await
+        .expect("re-push");
+        let unwind = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                crate::api::handlers::oci_v2::unwind_swept_manifests(&pool, repo, deleted_at).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let unwound_before_the_push_committed = unwind.is_finished();
+        push.commit().await.expect("commit the push");
+        let unwind = unwind.await.expect("join the unwind").expect("unwind");
+        let footprint = oci_index_footprint_6581(&pool, repo, &digest).await;
+        let tagged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(repo)
+        .bind(&digest)
+        .fetch_one(&pool)
+        .await
+        .expect("count tags");
+
+        fixture.teardown().await;
+
+        assert!(
+            !unwound_before_the_push_committed,
+            "the unwind must wait for the in-flight push of the same digest"
+        );
+        assert_eq!(tagged, 1);
+        assert_eq!(
+            footprint,
+            (1, 0, 2, 0),
+            "the re-pushed image keeps its record and both blob refs"
+        );
+        assert_eq!(unwind.manifests, 0, "the re-pushed manifest is held");
     }
 
     /// A pre-#2457 migrated manifest keeps a live `artifacts` row at a
