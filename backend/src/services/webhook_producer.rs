@@ -61,6 +61,9 @@ pub const BUS_TO_WEBHOOK_EVENT: &[(&str, &str)] = &[
     // subscribers that saw the approval/rejection never learn it was
     // reopened — the gap #2264's review-identity work rides along with.
     ("age_gate.reopened", "age_gate_reopened"),
+    // #5160: a scan-on-proxy verdict that is new or changed for a digest. The
+    // producer emits only from the verdict-write path, never from cached pulls.
+    ("proxy_scan.vulnerable", "proxy_scan_vulnerable"),
 ];
 
 /// Map an EventBus event type (e.g. "artifact.created", "repository.deleted")
@@ -77,18 +80,18 @@ pub fn map_event_type(event_type: &str) -> Option<&'static str> {
         .map(|(_, webhook)| *webhook)
 }
 
-/// Build the v1 JSON payload that gets stored in `webhook_deliveries.payload`.
+/// Build the JSON payload that gets stored in `webhook_deliveries.payload`.
 ///
-/// The shape is intentionally minimal in v1.1.9. E4 will add
-/// `event_schema_version` and richer event-specific fields. Consumers that
-/// rely on these fields today should pin to a specific producer version.
-///
-/// v1 OMITS the `payload` key entirely (rather than serialising it as
-/// `null`) when no enriched payload is available yet, so receivers can
-/// distinguish "v1 producer with no enrichment" from "v2 producer that
-/// chose to emit a null payload". E4 will populate the key.
+/// The envelope (`event`, `entity_id`, `actor`, `timestamp`) is common to every
+/// event. Events that publish structured detail through [`DomainEvent::data`]
+/// (#5160) have that object flattened into the envelope; the reserved envelope
+/// keys are written last so a producer cannot shadow them. Events with no
+/// detail keep the exact v1 shape: there is no `data` or `payload` key at all.
 pub fn build_event_payload(event: &DomainEvent, mapped_event: &str) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
+    let mut map = match &event.data {
+        Some(serde_json::Value::Object(data)) => data.clone(),
+        _ => serde_json::Map::new(),
+    };
     map.insert(
         "event".into(),
         serde_json::Value::String(mapped_event.into()),
@@ -108,14 +111,34 @@ pub fn build_event_payload(event: &DomainEvent, mapped_event: &str) -> serde_jso
         "timestamp".into(),
         serde_json::Value::String(event.timestamp.clone()),
     );
-    // v1 omits `payload` when not yet enriched; v2 (E4) will populate it.
     serde_json::Value::Object(map)
+}
+
+/// Whether a webhook's configured `min_severity` accepts the highest severity
+/// recorded on the event (#5160).
+///
+/// Mirrors the proxy-blocked listing's `meets_min_severity`: no configured
+/// filter accepts everything, and a verdict with no recorded severity is
+/// delivered under every filter (the serve gate blocks it under every
+/// policy). Severities are compared through [`Severity`]'s ordering, never as
+/// strings, so `high` admits `critical` as well.
+fn webhook_accepts_severity(min_severity: Option<&str>, max_severity: Option<&str>) -> bool {
+    use crate::models::security::Severity;
+
+    let Some(min) = min_severity.and_then(Severity::from_str_loose) else {
+        return true;
+    };
+    let Some(max) = max_severity.and_then(Severity::from_str_loose) else {
+        return true;
+    };
+    max.meets_threshold(min)
 }
 
 /// Row type for the webhook lookup query.
 #[derive(Debug)]
 struct MatchingWebhookRow {
     id: uuid::Uuid,
+    min_severity: Option<String>,
 }
 
 /// SQL used to batch-insert webhook delivery rows.
@@ -138,6 +161,11 @@ const BATCH_INSERT_DELIVERIES_SQL: &str = r#"
 /// per-row metric loop counts the same number of rows that were bound.
 fn collect_webhook_ids(webhooks: &[MatchingWebhookRow]) -> Vec<uuid::Uuid> {
     webhooks.iter().map(|w| w.id).collect()
+}
+
+/// The event's highest severity, when the producer published one (#5160).
+fn event_max_severity(event: &DomainEvent) -> Option<&str> {
+    event.data.as_ref()?.get("max_severity")?.as_str()
 }
 
 /// Emit per-row enqueue metrics for a completed batch insert.
@@ -232,8 +260,9 @@ pub fn start_webhook_producer(
 ///
 /// Looks up enabled webhooks whose `events` array contains the mapped event
 /// type and whose `repository_id` is either NULL (global) or matches the
-/// event's `repository_id` field. For each match, INSERTs a row into
-/// `webhook_deliveries` with `attempts = 0`, `next_retry_at = NOW()`,
+/// event's `repository_id` field. A webhook's optional `min_severity` also
+/// gates events that carry a `max_severity` (#5160). For each match, INSERTs a
+/// row into `webhook_deliveries` with `attempts = 0`, `next_retry_at = NOW()`,
 /// `success = false`, then wakes the delivery worker on this replica.
 ///
 /// # Repository scoping (#948)
@@ -262,7 +291,7 @@ async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Res
 
     let raw_rows = sqlx::query(
         r#"
-        SELECT id
+        SELECT id, min_severity
         FROM webhooks
         WHERE is_enabled = true
           AND $1 = ANY(events)
@@ -275,9 +304,17 @@ async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Res
     .await
     .map_err(|e| format!("Failed to query webhooks: {}", e))?;
 
+    // Severity ordering is not lexical (`critical` < `high` in the enum), so
+    // the filter is applied here rather than in SQL. See
+    // `webhook_accepts_severity`.
+    let max_severity = event_max_severity(event);
     let webhooks: Vec<MatchingWebhookRow> = raw_rows
         .into_iter()
-        .map(|row| MatchingWebhookRow { id: row.get("id") })
+        .map(|row| MatchingWebhookRow {
+            id: row.get("id"),
+            min_severity: row.get("min_severity"),
+        })
+        .filter(|row| webhook_accepts_severity(row.min_severity.as_deref(), max_severity))
         .collect();
 
     if webhooks.is_empty() {
@@ -352,6 +389,7 @@ const MAPPED_EVENT_TYPES: &[&str] = &[
     "age_gate.approved",
     "age_gate.rejected",
     "age_gate.reopened",
+    "proxy_scan.vulnerable",
 ];
 
 /// Mapped event types that NOTHING in the tree emits, each with the reason it
@@ -450,6 +488,7 @@ mod tests {
         const CALLS: &[&str] = &[
             ".emit(",
             ".emit_for_repo(",
+            ".emit_for_repo_with_data(",
             ".emit_repository_event(",
             ".emit_artifact_event(",
             "DomainEvent::now(",
@@ -724,6 +763,7 @@ mod tests {
             repository_id: None,
             actor: Some("alice".into()),
             timestamp: "2026-04-08T12:00:00Z".into(),
+            data: None,
         }
     }
 
@@ -829,6 +869,9 @@ mod tests {
                 WebhookEvent::AgeGateApproved => ("age_gate.approved", "age_gate_approved"),
                 WebhookEvent::AgeGateRejected => ("age_gate.rejected", "age_gate_rejected"),
                 WebhookEvent::AgeGateReopened => ("age_gate.reopened", "age_gate_reopened"),
+                WebhookEvent::ProxyScanVulnerable => {
+                    ("proxy_scan.vulnerable", "proxy_scan_vulnerable")
+                }
             }
         }
 
@@ -849,6 +892,8 @@ mod tests {
             WebhookEvent::AgeGateQueued,
             WebhookEvent::AgeGateApproved,
             WebhookEvent::AgeGateRejected,
+            WebhookEvent::AgeGateReopened,
+            WebhookEvent::ProxyScanVulnerable,
         ];
 
         for variant in &all_variants {
@@ -926,6 +971,7 @@ mod tests {
             repository_id: None,
             actor: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         };
         let payload = build_event_payload(&event, "user_deleted");
         assert!(payload["actor"].is_null());
@@ -949,9 +995,63 @@ mod tests {
             repository_id: None,
             actor: Some("ci".into()),
             timestamp: "2026-04-27T16:30:00.123456789Z".into(),
+            data: None,
         };
         let payload = build_event_payload(&event, "build_failed");
         assert_eq!(payload["timestamp"], "2026-04-27T16:30:00.123456789Z");
+    }
+
+    #[test]
+    fn test_build_event_payload_flattens_producer_data() {
+        // #5160: structured detail is flattened into the envelope so receivers
+        // see one object. The reserved keys win if a producer tries to shadow
+        // them.
+        let mut event = sample_event("proxy_scan.vulnerable");
+        event.data = Some(serde_json::json!({
+            "repository_key": "remote",
+            "max_severity": "critical",
+            "event": "spoofed",
+        }));
+        let payload = build_event_payload(&event, "proxy_scan_vulnerable");
+        assert_eq!(payload["event"], "proxy_scan_vulnerable");
+        assert_eq!(payload["repository_key"], "remote");
+        assert_eq!(payload["max_severity"], "critical");
+        assert!(payload.get("data").is_none());
+    }
+
+    #[test]
+    fn test_event_max_severity_reads_only_from_data() {
+        let mut event = sample_event("proxy_scan.vulnerable");
+        assert_eq!(event_max_severity(&event), None);
+        event.data = Some(serde_json::json!({"max_severity": "high"}));
+        assert_eq!(event_max_severity(&event), Some("high"));
+        event.data = Some(serde_json::json!({"max_severity": 42}));
+        assert_eq!(event_max_severity(&event), None);
+    }
+
+    #[test]
+    fn test_webhook_min_severity_ordering() {
+        // Severity is an enum ordering (Critical=0 .. Info=4), not lexical.
+        // A threshold admits anything at least as severe as itself, so a
+        // `high` threshold admits `critical` but rejects `medium`, and a
+        // `low` threshold admits `critical` but rejects `info`.
+        assert!(webhook_accepts_severity(Some("high"), Some("critical")));
+        assert!(webhook_accepts_severity(Some("high"), Some("high")));
+        assert!(!webhook_accepts_severity(Some("high"), Some("medium")));
+        assert!(webhook_accepts_severity(Some("low"), Some("critical")));
+        assert!(!webhook_accepts_severity(Some("low"), Some("info")));
+        assert!(webhook_accepts_severity(Some("info"), Some("info")));
+    }
+
+    #[test]
+    fn test_webhook_min_severity_absent_values_pass() {
+        // No configured filter accepts everything, and a verdict with no
+        // recorded severity is delivered under every filter (the serve gate
+        // blocks an ungraded verdict under every policy too).
+        assert!(webhook_accepts_severity(None, Some("critical")));
+        assert!(webhook_accepts_severity(Some("critical"), None));
+        // An alias recognized by `Severity::from_str_loose` is accepted too.
+        assert!(webhook_accepts_severity(Some("moderate"), Some("high")));
     }
 
     // -----------------------------------------------------------------------
@@ -1057,9 +1157,18 @@ mod tests {
         let b = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
         let c = uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
         let rows = vec![
-            MatchingWebhookRow { id: a },
-            MatchingWebhookRow { id: b },
-            MatchingWebhookRow { id: c },
+            MatchingWebhookRow {
+                id: a,
+                min_severity: None,
+            },
+            MatchingWebhookRow {
+                id: b,
+                min_severity: Some("high".into()),
+            },
+            MatchingWebhookRow {
+                id: c,
+                min_severity: None,
+            },
         ];
         let ids = collect_webhook_ids(&rows);
         assert_eq!(ids, vec![a, b, c]);
@@ -1071,7 +1180,16 @@ mod tests {
         // duplicate ids the producer would bind them all. Make sure the
         // helper does not silently de-dup either.
         let a = uuid::Uuid::parse_str("44444444-4444-4444-4444-444444444444").unwrap();
-        let rows = vec![MatchingWebhookRow { id: a }, MatchingWebhookRow { id: a }];
+        let rows = vec![
+            MatchingWebhookRow {
+                id: a,
+                min_severity: None,
+            },
+            MatchingWebhookRow {
+                id: a,
+                min_severity: None,
+            },
+        ];
         let ids = collect_webhook_ids(&rows);
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], a);
@@ -1112,6 +1230,11 @@ mod tests {
             "build.started",
             "build.completed",
             "build.failed",
+            "age_gate.queued",
+            "age_gate.approved",
+            "age_gate.rejected",
+            "age_gate.reopened",
+            "proxy_scan.vulnerable",
         ] {
             let mapped = map_event_type(ev).expect("mapper must cover this event");
             record_batch_enqueue_outcome(mapped, 1, true);

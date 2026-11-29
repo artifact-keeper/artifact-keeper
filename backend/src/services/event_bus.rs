@@ -22,6 +22,10 @@ pub struct DomainEvent {
     pub actor: Option<String>,
     /// ISO 8601 timestamp
     pub timestamp: String,
+    /// Structured detail for events whose payload carries more than an entity
+    /// id (#5160). Deliberately optional: existing events keep their v1 shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl DomainEvent {
@@ -58,6 +62,24 @@ impl DomainEvent {
             repository_id,
             actor,
             timestamp: chrono::Utc::now().to_rfc3339(),
+            data: None,
+        }
+    }
+
+    fn with_repo_data(
+        event_type: impl Into<String>,
+        entity_id: impl Into<String>,
+        repository_id: Uuid,
+        actor: Option<String>,
+        data: serde_json::Value,
+    ) -> Self {
+        Self {
+            event_type: event_type.into(),
+            entity_id: entity_id.into(),
+            repository_id: Some(repository_id),
+            actor,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            data: Some(data),
         }
     }
 }
@@ -190,6 +212,26 @@ impl EventBus {
         ));
     }
 
+    /// Like [`Self::emit_for_repo`] but carries structured detail for the
+    /// webhook payload (#5160). Use only for events whose shape is documented
+    /// by the producer, so receivers can rely on the extra fields.
+    pub fn emit_for_repo_with_data(
+        &self,
+        event_type: &str,
+        entity_id: impl ToString,
+        repository_id: Uuid,
+        actor: Option<String>,
+        data: serde_json::Value,
+    ) {
+        self.publish(DomainEvent::with_repo_data(
+            event_type,
+            entity_id.to_string(),
+            repository_id,
+            actor,
+            data,
+        ));
+    }
+
     /// Publish `artifact.uploaded` for an `artifacts` row the caller has just
     /// written and whose id it already holds (#3939).
     ///
@@ -240,6 +282,7 @@ mod tests {
             repository_id: None,
             actor: Some("admin".into()),
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         });
 
         let event = rx.recv().await.unwrap();
@@ -277,6 +320,7 @@ mod tests {
             repository_id: None,
             actor: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         });
     }
 
@@ -293,6 +337,7 @@ mod tests {
                 repository_id: None,
                 actor: None,
                 timestamp: "2026-01-01T00:00:00Z".into(),
+                data: None,
             });
         }
 
@@ -315,6 +360,7 @@ mod tests {
             repository_id: None,
             actor: Some("alice".into()),
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         });
 
         let e1 = rx1.recv().await.unwrap();
@@ -384,6 +430,7 @@ mod tests {
             repository_id: None,
             actor: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""type":"user.deleted""#));
