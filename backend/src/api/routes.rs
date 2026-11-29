@@ -592,35 +592,47 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
 }
 
 pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+
     if is_byte_transfer_path(path) {
         return true;
     }
-    if *method != axum::http::Method::PUT {
+
+    // Conda package uploads can take longer than the request deadline (#6568).
+    // Strip the upload suffix first so a plain channel named `t` also works.
+    let channel = match *method {
+        Method::PUT => {
+            let Some((subdir_path, filename)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let Some((channel, subdir)) = subdir_path.rsplit_once('/') else {
+                return false;
+            };
+            if subdir.is_empty() || !handlers::conda::is_conda_package(filename) {
+                return false;
+            }
+            channel
+        }
+        Method::POST => {
+            let Some(channel) = path.strip_suffix("/upload") else {
+                return false;
+            };
+            channel
+        }
+        _ => return false,
+    };
+    let Some((prefix, repo)) = channel.rsplit_once('/') else {
+        return false;
+    };
+    if repo.is_empty() {
         return false;
     }
 
-    // Conda package uploads can take longer than the request deadline (#6568).
-    // Match the package route in each supported channel URL layout.
-    let mut segments = path.split('/').skip(1);
-    match segments.next() {
-        Some("conda") => {
-            if segments.clone().next() == Some("t") && segments.clone().count() == 5 {
-                segments.nth(1);
-            }
-        }
-        Some("t") => {
-            if segments.nth(1) != Some("conda") {
-                return false;
-            }
-        }
-        _ => return false,
-    }
-    matches!(
-        (segments.next(), segments.next(), segments.next(), segments.next()),
-        (Some(repo), Some(subdir), Some(filename), None)
-            if !repo.is_empty() && !subdir.is_empty()
-                && handlers::conda::is_conda_package(filename)
-    )
+    prefix == "/conda"
+        || prefix
+            .strip_prefix("/conda/t/")
+            .or_else(|| prefix.strip_prefix("/t/")?.strip_suffix("/conda"))
+            .is_some_and(|token| !token.is_empty() && !token.contains('/'))
 }
 
 /// The exact 503 body the timeout backstop has always produced. Kept as a
@@ -2539,6 +2551,7 @@ mod tests {
 
         for path in [
             "/conda/local/linux-64/package.conda",
+            "/conda/t/linux-64/package.conda",
             "/conda/t/example/local/noarch/package.tar.bz2",
             "/t/example/conda/local/linux-64/package.conda",
         ] {
@@ -2565,6 +2578,87 @@ mod tests {
                 !super::is_byte_transfer_request(&Method::PUT, path),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn conda_package_posts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/upload",
+            "/conda/t/upload",
+            "/conda/t/example/local/upload",
+            "/t/example/conda/local/upload",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/warm",
+            "/conda/local/notices.json",
+            "/conda/local/upload/extra",
+            "/conda/local/noarch/upload",
+            "/conda//upload",
+            "/conda/t//local/upload",
+            "/t/example/other/local/upload",
+            "/api/v1/conda/local/upload",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conda_uploads_bypass_the_global_request_timeout() {
+        use axum::http::{Method, StatusCode};
+        use axum::routing::{post, put};
+        use tower::ServiceExt;
+
+        async fn delayed_response() -> StatusCode {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            StatusCode::OK
+        }
+
+        let router = axum::Router::new()
+            .route(
+                "/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/conda/:repo/upload", post(delayed_response));
+        let app = super::apply_global_backstop(router, 0, 1);
+        for (method, path, expected) in [
+            (
+                Method::PUT,
+                "/conda/local/linux-64/package.conda",
+                StatusCode::OK,
+            ),
+            (Method::POST, "/conda/local/upload", StatusCode::OK),
+            (
+                Method::GET,
+                "/conda/local/linux-64/repodata.json",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
         }
     }
 
