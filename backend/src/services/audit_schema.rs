@@ -359,6 +359,7 @@ mod tests {
             scan_on_upload: false,
             scan_on_proxy: true,
             block_on_policy_violation: false,
+            block_only_if_fix_available: false,
             severity_threshold: "high".into(),
             proxy_scan_action: action.into(),
         };

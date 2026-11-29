@@ -28,7 +28,9 @@ use tracing::{debug, info};
 
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
-use crate::models::security::{RawFinding, RawPackage, Severity};
+use crate::models::security::{
+    normalize_evidence_token, RawFinding, RawPackage, Severity, UNKNOWN_EVIDENCE,
+};
 use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
@@ -70,6 +72,18 @@ pub struct GrypeMatch {
     /// "CVE-2019-10744".
     #[serde(default, rename = "relatedVulnerabilities")]
     pub related_vulnerabilities: Vec<GrypeRelatedVulnerability>,
+    /// How Grype decided this match, e.g. `exact-direct-match` or `cpe-match`
+    /// (#5233). The first reported type is the one surfaced as evidence; an
+    /// absent or empty list is `unknown` rather than a guess.
+    #[serde(default, rename = "matchDetails")]
+    pub match_details: Vec<GrypeMatchDetail>,
+}
+
+/// One element of Grype's `matchDetails` array (#5233).
+#[derive(Debug, Deserialize)]
+pub struct GrypeMatchDetail {
+    #[serde(default, rename = "type")]
+    pub match_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1765,6 +1779,22 @@ impl GrypeScanner {
                         .fix
                         .as_ref()
                         .and_then(|f| f.versions.first().cloned()),
+                    // #5233: keep the scanner's own evidence so an operator can
+                    // tell an exact distribution match from a CPE/NVD guess,
+                    // and a fix that exists from one that does not.
+                    fix_state: m
+                        .vulnerability
+                        .fix
+                        .as_ref()
+                        .and_then(|f| f.state.as_deref())
+                        .map(normalize_evidence_token)
+                        .unwrap_or_else(|| UNKNOWN_EVIDENCE.to_string()),
+                    match_type: m
+                        .match_details
+                        .first()
+                        .and_then(|d| d.match_type.as_deref())
+                        .map(normalize_evidence_token)
+                        .unwrap_or_else(|| UNKNOWN_EVIDENCE.to_string()),
                     source: Some("grype".to_string()),
                     source_url: m
                         .vulnerability
@@ -3737,6 +3767,7 @@ mod tests {
     fn test_convert_findings_basic() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2023-99999".to_string(),
                     severity: "Critical".to_string(),
@@ -3783,6 +3814,50 @@ mod tests {
             .contains("nvd.nist.gov"));
     }
 
+    /// #5233: the evidence Grype already emits must survive conversion. The
+    /// first `matchDetails.type` is the match basis shown to an operator, and
+    /// `fix.state` says whether a fix exists even when no version was given.
+    /// Absent evidence is `unknown`, never an empty string.
+    #[test]
+    fn test_convert_findings_preserves_fix_and_match_evidence() {
+        let report: GrypeReport = serde_json::from_str(
+            r#"{
+                "matches": [
+                    {
+                        "vulnerability": {
+                            "id": "CVE-2026-32316",
+                            "severity": "High",
+                            "fix": { "versions": ["1.8.1"], "state": "Fixed" }
+                        },
+                        "artifact": { "name": "jq", "version": "1.8.0", "type": "deb" },
+                        "matchDetails": [
+                            { "type": "exact-direct-match" },
+                            { "type": "cpe-match" }
+                        ]
+                    },
+                    {
+                        "vulnerability": {
+                            "id": "CVE-2026-0000",
+                            "severity": "Medium",
+                            "fix": { "versions": [], "state": "WONT-FIX" }
+                        },
+                        "artifact": { "name": "curl", "version": "8.0.0", "type": "deb" }
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse grype evidence report");
+
+        let findings = GrypeScanner::convert_findings(&report);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].fix_state, "fixed");
+        assert_eq!(findings[0].match_type, "exact-direct-match");
+        assert_eq!(findings[0].fixed_version.as_deref(), Some("1.8.1"));
+        assert_eq!(findings[1].fix_state, "wont-fix");
+        assert_eq!(findings[1].match_type, UNKNOWN_EVIDENCE);
+        assert_eq!(findings[1].fixed_version, None);
+    }
+
     /// Regression test for #1311. Grype's image-scanner code path (via
     /// registry mode #1160) historically wrapped `affected_component` as
     /// `"<name> (<artifact_type>)"`, e.g. `"log4j-core (java-archive)"`.
@@ -3795,6 +3870,7 @@ mod tests {
     fn test_convert_findings_emits_bare_package_name_for_typed_artifact() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2021-44228".to_string(),
                     severity: "Critical".to_string(),
@@ -3836,6 +3912,7 @@ mod tests {
     fn test_convert_findings_no_fix() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "GHSA-abcd-1234-efgh".to_string(),
                     severity: "Medium".to_string(),
@@ -3878,6 +3955,7 @@ mod tests {
     fn test_convert_findings_prefers_related_cve_over_ghsa() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "GHSA-jf85-cpcp-j695".to_string(),
                     severity: "Critical".to_string(),
@@ -3929,6 +4007,7 @@ mod tests {
     fn test_convert_findings_keeps_primary_cve_id() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2021-44228".to_string(),
                     severity: "Critical".to_string(),
@@ -4103,6 +4182,7 @@ mod tests {
     fn grype_report_with_severity(id: &str, severity: &str) -> GrypeReport {
         GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: id.to_string(),
                     severity: severity.to_string(),
@@ -5029,6 +5109,7 @@ mod tests {
     fn test_convert_packages_emits_inventory_for_each_match() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2021-44228".to_string(),
                     severity: "Critical".to_string(),
@@ -5077,6 +5158,7 @@ mod tests {
     #[test]
     fn test_convert_packages_dedupes_by_name_and_version() {
         let mk_match = |cve: &str| GrypeMatch {
+            match_details: Vec::new(),
             vulnerability: GrypeVulnerability {
                 id: cve.to_string(),
                 severity: "High".to_string(),
@@ -5118,6 +5200,7 @@ mod tests {
     fn test_convert_packages_prefers_native_grype_purl() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2024-0001".to_string(),
                     severity: "Medium".to_string(),
@@ -5152,6 +5235,7 @@ mod tests {
     fn test_convert_packages_drops_empty_name() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2024-0002".to_string(),
                     severity: "Low".to_string(),
@@ -5180,6 +5264,7 @@ mod tests {
     fn test_convert_packages_unknown_type_drops_purl_keeps_row() {
         let report = GrypeReport {
             matches: vec![GrypeMatch {
+                match_details: Vec::new(),
                 vulnerability: GrypeVulnerability {
                     id: "CVE-2024-0003".to_string(),
                     severity: "Medium".to_string(),
