@@ -4864,6 +4864,9 @@ pub(crate) struct UpstreamClient {
     /// admitted through them. In memory, per replica; kept across a rebuild
     /// with new timeouts.
     circuits: Arc<crate::services::upstream_circuit::UpstreamCircuits>,
+    /// Per-Remote accounting of the bytes read from upstream (#6400). Kept
+    /// across a rebuild with new timeouts, like `circuits`.
+    ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
 }
 
 /// Why [`UpstreamClient::send`] produced no response (#5013).
@@ -4965,6 +4968,9 @@ impl UpstreamClient {
     /// `ProxyService::new` initialization exactly).
     pub(crate) fn new(db: PgPool, http_client: Client) -> Self {
         Self {
+            ledger: Arc::new(crate::services::upstream_limits::UpstreamLedger::new(
+                db.clone(),
+            )),
             db,
             http_client,
             token_cache: RwLock::new(HashMap::new()),
@@ -4976,6 +4982,21 @@ impl UpstreamClient {
             audit_mode: UpstreamFetchAuditMode::Off,
             circuits: Arc::new(crate::services::upstream_circuit::UpstreamCircuits::from_env()),
         }
+    }
+
+    /// Share `ledger` (#6400) with this client: the ledger of the client it
+    /// replaces.
+    fn with_ledger(
+        mut self,
+        ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
+    ) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// This client's per-Remote upstream byte ledger (#6400).
+    pub(crate) fn ledger(&self) -> &Arc<crate::services::upstream_limits::UpstreamLedger> {
+        &self.ledger
     }
 
     /// Share `circuits` (#5013) with this client: the breaker state of the
@@ -5399,7 +5420,8 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_capped(retry_response, url, max).await;
+                let meter = self.ledger.meter(repo_id).await;
+                return Self::read_upstream_response_capped(retry_response, url, max, meter).await;
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5409,7 +5431,8 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_capped(response, url, max).await
+        let meter = self.ledger.meter(repo_id).await;
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Send an uncached JSON POST to a configured upstream and buffer its
@@ -5461,7 +5484,8 @@ impl UpstreamClient {
                 })
             })?;
 
-        Self::read_upstream_response_capped(response, url, max).await
+        let meter = self.ledger.meter(repo_id).await;
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Extract content, content-type, etag, effective URL, and Link header from
@@ -5481,6 +5505,7 @@ impl UpstreamClient {
         response: reqwest::Response,
         url: &str,
         max: usize,
+        meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamResponse> {
         let status = response.status();
         let effective_url = response.url().to_string();
@@ -5546,6 +5571,9 @@ impl UpstreamClient {
                     e.without_url()
                 ))
             })?;
+            // #6400: every byte read off the connection counts, also the
+            // chunk that is about to be refused for the ceiling.
+            meter.record(chunk.len());
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
                     "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
@@ -5647,7 +5675,8 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_streaming(retry_response, url);
+                let meter = self.ledger.meter(repo_id).await;
+                return Self::read_upstream_response_streaming(retry_response, url, meter);
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5657,7 +5686,8 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_streaming(response, url)
+        let meter = self.ledger.meter(repo_id).await;
+        Self::read_upstream_response_streaming(response, url, meter)
     }
 
     /// Shared OCI 401 Bearer-challenge state machine, extracted ONCE from the
@@ -5813,6 +5843,7 @@ impl UpstreamClient {
     fn read_upstream_response_streaming(
         response: reqwest::Response,
         url: &str,
+        meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamStream> {
         validate_upstream_response_status(response.status(), response.headers(), url)?;
         let headers = extract_streaming_headers(response.headers());
@@ -5827,7 +5858,8 @@ impl UpstreamClient {
         });
 
         Ok(UpstreamStream {
-            body: Box::pin(body),
+            // #6400: counted as it comes off the connection, whoever reads it.
+            body: meter.wrap(Box::pin(body)),
             content_type: headers.content_type,
             etag: headers.etag,
             content_encoding: headers.content_encoding,
@@ -6781,7 +6813,8 @@ impl ProxyService {
             UpstreamClient::new(self.db.clone(), build_upstream_http_client(&timeouts))
                 .with_timeouts(timeouts)
                 .with_audit_mode(self.upstream_client.audit_mode)
-                .with_circuits(Arc::clone(&self.upstream_client.circuits)),
+                .with_circuits(Arc::clone(&self.upstream_client.circuits))
+                .with_ledger(Arc::clone(&self.upstream_client.ledger)),
         );
         self.detached_fill_permits = Arc::new(Semaphore::new(timeouts.max_detached_fills));
         crate::services::metrics_service::record_proxy_detached_fills_limit(
@@ -10512,10 +10545,12 @@ impl ProxyService {
                         return Ok(None);
                     }
                     validate_upstream_status(retry_response.status(), url)?;
+                    let meter = self.upstream_client.ledger().meter(repo_id).await;
                     let resp = UpstreamClient::read_upstream_response_capped(
                         retry_response,
                         url,
                         DEFAULT_METADATA_MAX_BYTES,
+                        meter,
                     )
                     .await?;
                     return Ok(Some(resp));
@@ -10529,10 +10564,12 @@ impl ProxyService {
             }
             _ => {
                 validate_upstream_status(status, url)?;
+                let meter = self.upstream_client.ledger().meter(repo_id).await;
                 let resp = UpstreamClient::read_upstream_response_capped(
                     response,
                     url,
                     DEFAULT_METADATA_MAX_BYTES,
+                    meter,
                 )
                 .await?;
                 Ok(Some(resp))

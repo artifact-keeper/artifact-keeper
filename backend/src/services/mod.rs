@@ -179,6 +179,7 @@ pub mod upstream_circuit;
 pub mod upstream_feed;
 pub mod upstream_fetch_audit;
 pub mod upstream_filter;
+pub mod upstream_limits;
 pub mod upstream_metadata;
 pub mod upstream_mode;
 pub mod upstream_not_found_policy;
