@@ -700,12 +700,18 @@ const DETACHED_KIND_STREAM_DRAIN: &str = "stream_drain";
 struct FinishFillLimits {
     permits: Arc<Semaphore>,
     deadline: Duration,
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` (#6400). Off, the body is
+    /// not wrapped: a client that stops reading stops the upstream read.
+    finish: bool,
 }
 
 impl FinishFillOnDrop {
     /// Wrap a leader handle that feeds a cache write; other handles (follower
     /// replays, the over-quota bypass) are returned unchanged.
     fn wrap(handle: StreamHandle, limits: FinishFillLimits) -> StreamHandle {
+        if !limits.finish {
+            return handle;
+        }
         let Some(cache_published) = handle.cache_published.clone() else {
             return handle;
         };
@@ -8044,11 +8050,18 @@ impl ProxyService {
         let on_timeout =
             || AppError::Storage(format!("{HYDRATION_WAIT_TIMEOUT_MESSAGE}: {}", cache_key));
 
-        if check.is_some() || deferred.is_some() {
+        if check.is_some()
+            || deferred.is_some()
+            || !self.upstream_timeouts.finish_fill_on_disconnect
+        {
             // A caller-supplied identity check (#4829) or a fill the scan
             // gate commits (#4514) is tied to the caller: the check is a
             // borrowed closure, and a deferred commit is published by the
             // caller once the gate decides. These fills stay in the request.
+            // So does every fill under
+            // `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` (#6400): it is
+            // cancelled with its request, so a client that disconnects stops
+            // the upstream read. A request waiting on it then fetches itself.
             return self
                 .coordinator
                 .coordinate(
@@ -8819,6 +8832,7 @@ impl ProxyService {
         FinishFillLimits {
             permits: Arc::clone(&self.detached_fill_permits),
             deadline: self.upstream_timeouts.fetch_deadline() + DETACHED_FILL_COMMIT_ALLOWANCE,
+            finish: self.upstream_timeouts.finish_fill_on_disconnect,
         }
     }
 
@@ -27712,6 +27726,72 @@ mod tests {
         assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
     }
 
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` the fill
+    /// runs in the request even with detached-fill permits free: dropping the
+    /// caller cancels it, nothing is cached, and the next request fetches
+    /// from upstream again.
+    #[tokio::test]
+    async fn test_buffered_fill_stays_in_the_request_with_finish_fill_off_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.tgz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(b"slow-body".as_ref())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("no-finish-fill-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+            pool,
+            tmp.to_str().unwrap(),
+        ))
+        .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+            finish_fill_on_disconnect: false,
+            ..Default::default()
+        });
+        let repo = wiremock_remote_repo("no-finish-fill", &server.uri(), tmp.to_str().unwrap());
+
+        let first = proxy.fetch_artifact(&repo, "slow.tgz");
+        let upstream_reached = async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            served = first => panic!("the upstream answers late, so the caller is dropped first: {served:?}"),
+            () = upstream_reached => {}
+        }
+        // Well past the upstream's answer: a detached fill would have
+        // committed by now.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let (body, _) = proxy
+            .fetch_artifact(&repo, "slow.tgz")
+            .await
+            .expect("the later request is served");
+        assert_eq!(body.as_ref(), b"slow-body");
+        let hits = server.received_requests().await.expect("recording").len();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
+    }
+
     /// #6400: an upstream object over the Remote's `upstream_max_object_bytes`
     /// is refused with `502 UPSTREAM_OBJECT_TOO_LARGE` on the streaming and the
     /// buffered path, before its body is read; an object under it is served.
@@ -32911,6 +32991,7 @@ mod finish_fill_on_drop_5509 {
         FinishFillLimits {
             permits: Arc::clone(permits),
             deadline: Duration::from_secs(30),
+            finish: true,
         }
     }
 
@@ -32950,6 +33031,25 @@ mod finish_fill_on_drop_5509 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` a body
+    /// its client stops reading is dropped, and no further chunk is read,
+    /// even with a permit free.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_body_dropped_mid_object_stops_reading_6400() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(read.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.available_permits(), 1, "no drain took a permit");
     }
 
     #[tokio::test]
@@ -33030,6 +33130,7 @@ mod finish_fill_on_drop_5509 {
             FinishFillLimits {
                 permits: Arc::clone(&permits),
                 deadline: Duration::from_millis(50),
+                finish: true,
             },
         );
         assert!(wrapped.body.next().await.unwrap().is_ok());
