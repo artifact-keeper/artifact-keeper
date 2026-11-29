@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
-use crate::models::security::{ProxyFinding, RawFinding, RawPackage, Severity, VulnDbProvenance};
+use crate::models::security::{
+    findings_fix_available, ProxyFinding, RawFinding, RawPackage, Severity, VulnDbProvenance,
+};
 use crate::models::user::User;
 use crate::services::advisory_exclusions::AdvisoryExclusions;
 use crate::services::auth_service::AuthService;
@@ -5013,6 +5015,7 @@ pub(crate) fn convert_trivy_findings(
                     source: Some(source_label.to_string()),
                     source_url: vuln.primary_url.clone(),
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    ..Default::default()
                 })
         })
         .collect()
@@ -6024,6 +6027,10 @@ pub struct ProxyScanVerdict {
     pub low_count: i32,
     /// Highest severity observed across all findings, for policy comparison.
     pub max_severity: Option<Severity>,
+    /// Whether the scan reported a fix for the findings that can block
+    /// (#5233). `Some(false)` means every blocking finding explicitly had no
+    /// fix; `None` means unknown and keeps blocking under the opt-in.
+    pub has_fix_available: Option<bool>,
     /// Scanner binary + CVE-DB version string (e.g.
     /// `grype-0.83.0+db-2026-08-10`, #3287), for CVE-DB freshness gating of a
     /// reused verdict.
@@ -6329,6 +6336,7 @@ pub fn aggregate_proxy_verdict(
         medium_count: count(Severity::Medium),
         low_count: count(Severity::Low),
         max_severity,
+        has_fix_available: findings_fix_available(findings),
         scanner_version,
         // Populated by `run_inline_proxy_scanners_target` after aggregation.
         // Kept out of this signature deliberately: the verdict contract
@@ -6380,6 +6388,8 @@ pub fn retain_proxy_findings(findings: &[RawFinding]) -> Vec<ProxyFinding> {
             package_name: f.affected_component.clone(),
             package_version: f.affected_version.clone(),
             fixed_version: f.fixed_version.clone(),
+            fix_state: f.fix_state.clone(),
+            match_type: f.match_type.clone(),
             title: (!f.title.trim().is_empty()).then(|| f.title.clone()),
         });
     }
@@ -9774,6 +9784,7 @@ impl DependencyScanner {
                     source: Some(source),
                     source_url: advisory_match.source_url,
                     finding_class,
+                    ..Default::default()
                 });
             }
         }
@@ -13144,6 +13155,8 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+
+                            ..Default::default()
                         }],
                         ..Default::default()
                     })
@@ -13165,6 +13178,8 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+
+                            ..Default::default()
                         }],
                     ))
                 }
@@ -19541,6 +19556,7 @@ mod tests {
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         let package = |name: &str, version: &str| RawPackage {
             name: name.to_string(),
@@ -23522,6 +23538,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         }
     }
 
@@ -23551,6 +23568,29 @@ tonic-build = "0.12"
         assert_eq!(verdict.critical_count, 1);
         assert_eq!(verdict.max_severity, Some(Severity::Critical));
         assert_eq!(verdict.max_severity_token(), Some("critical"));
+    }
+
+    /// #5233: the verdict carries the digest-level fix answer the gate reads,
+    /// and each retained CVE keeps the scanner's own evidence for display.
+    #[test]
+    fn test_proxy_verdict_fix_evidence_is_aggregated_and_retained() {
+        let mut no_fix = make_finding(Severity::High);
+        no_fix.cve_id = Some("CVE-2026-32316".to_string());
+        no_fix.fix_state = "wont-fix".to_string();
+        no_fix.match_type = "cpe-match".to_string();
+
+        let verdict = aggregate_proxy_verdict(&[no_fix.clone()], None);
+        assert_eq!(verdict.has_fix_available, Some(false));
+        assert_eq!(
+            aggregate_proxy_verdict(&[make_finding(Severity::High)], None).has_fix_available,
+            None,
+            "an unreported fix state must stay unknown so the gate fails closed"
+        );
+
+        let retained = retain_proxy_findings(&[no_fix]);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].fix_state, "wont-fix");
+        assert_eq!(retained[0].match_type, "cpe-match");
     }
 
     #[test]
@@ -23670,6 +23710,7 @@ tonic-build = "0.12"
             source: source.map(str::to_string),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         }
     }
 
@@ -24953,6 +24994,7 @@ tonic-build = "0.12"
             source: Some("trivy".to_string()),
             source_url: Some("https://trivy.dev/vuln/CVE-2024-0001".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "critical");
@@ -24978,6 +25020,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "info");
@@ -25023,6 +25066,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: Some("https://example.com".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         let cloned = finding.clone();
         assert_eq!(cloned.severity, finding.severity);
@@ -29052,6 +29096,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         }];
         let out = ScanOutput::findings_only(findings);
         assert_eq!(out.findings.len(), 1);
@@ -29921,6 +29966,7 @@ tonic-build = "0.12"
                         source: Some("grype".to_string()),
                         source_url: None,
                         finding_class: crate::models::security::FindingClass::Vulnerability,
+                        ..Default::default()
                     }])),
                 }
             }
@@ -30444,6 +30490,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }],
         })];
         let artifact = conda_artifact();
@@ -30505,6 +30552,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }],
         })];
         let verdict = run_inline_proxy_scanners_target(
@@ -31987,6 +32035,7 @@ tonic-build = "0.12"
                         source: None,
                         source_url: None,
                         finding_class: Default::default(),
+                        ..Default::default()
                     }],
                     packages: vec![RawPackage {
                         name: "libretry".to_string(),
@@ -33100,6 +33149,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         // Three catalog entries for the uploaded component (pin + shipped
         // lockfile + staged shrinkwrap) plus one genuine transitive at a
@@ -33184,6 +33234,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
 
         let scanner = Arc::new(PinRecordingScanner::new(vec![dup(), dup(), dup()]));
@@ -33316,6 +33367,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         })
         .collect();
 
@@ -33483,6 +33535,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }],
         });
         let service = scanner_service_with(&fx, scanner.clone());
@@ -35010,6 +35063,7 @@ tonic-build = "0.12"
                 source: Some("test".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }
         }
 
@@ -36962,6 +37016,7 @@ tonic-build = "0.12"
                 source: Some("osv (conda alias)".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }
         }
 
@@ -36979,6 +37034,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                ..Default::default()
             }
         }
 

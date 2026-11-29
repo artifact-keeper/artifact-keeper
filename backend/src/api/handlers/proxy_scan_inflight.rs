@@ -518,6 +518,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: None,
+            has_fix_available: None,
             scanner_version: None,
             packages: Vec::new(),
             scan_completeness: None,

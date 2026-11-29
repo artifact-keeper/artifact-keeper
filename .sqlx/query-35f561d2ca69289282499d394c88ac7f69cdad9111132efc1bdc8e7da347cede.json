@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,\n                   block_on_policy_violation, severity_threshold, proxy_scan_action,\n                   created_at, updated_at\n            FROM scan_configs\n            WHERE repository_id = $1\n            ",
+  "query": "\n            SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,\n                   block_on_policy_violation, block_only_if_fix_available,\n                   severity_threshold, proxy_scan_action, created_at, updated_at\n            FROM scan_configs\n            WHERE repository_id = $1\n            ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "block_only_if_fix_available",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "scan_configs",
+            "name": "block_only_if_fix_available"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "severity_threshold",
         "type_info": "Varchar",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "proxy_scan_action",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -129,8 +140,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "4700326444e77685316b7b94ff9968c71e5c6c5e0bd302906193df0ab2aed5d3"
+  "hash": "35f561d2ca69289282499d394c88ac7f69cdad9111132efc1bdc8e7da347cede"
 }
