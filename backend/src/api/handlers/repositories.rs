@@ -3254,6 +3254,15 @@ pub struct SetUpstreamLimitsRequest {
     /// `null`, `0` or an omitted field is no limit (the default).
     #[serde(default)]
     pub max_object_bytes: Option<u64>,
+    /// Bytes this remote (proxy) repository may read from its upstream per
+    /// UTC day, counted as they come off the upstream connection (detached
+    /// cache fills included). Once they are spent, a request that would
+    /// contact the upstream gets `429 UPSTREAM_BUDGET_EXCEEDED` with
+    /// `Retry-After` until the next UTC midnight; cached content keeps
+    /// serving. A fetch under way when the budget runs out finishes.
+    /// `null`, `0` or an omitted field is no budget (the default).
+    #[serde(default)]
+    pub bytes_per_day: Option<u64>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -3261,13 +3270,27 @@ pub struct UpstreamLimitsResponse {
     pub repository_key: String,
     /// Largest upstream object, in bytes, or `null` for no limit.
     pub max_object_bytes: Option<u64>,
+    /// Daily upstream byte budget, or `null` for none.
+    pub bytes_per_day: Option<u64>,
+    /// Bytes recorded against the budget today (UTC). Counted only while a
+    /// budget is set; reads still in flight are added within seconds.
+    pub bytes_today: u64,
+    /// When today's count starts over (the next UTC midnight).
+    pub resets_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl UpstreamLimitsResponse {
-    fn new(repository_key: String, limits: upstream_limits::RemoteUpstreamLimits) -> Self {
+    fn new(
+        repository_key: String,
+        limits: upstream_limits::RemoteUpstreamLimits,
+        bytes_today: u64,
+    ) -> Self {
         Self {
             repository_key,
             max_object_bytes: limits.max_object_bytes,
+            bytes_per_day: limits.bytes_per_day,
+            bytes_today,
+            resets_at: upstream_limits::next_reset(chrono::Utc::now()),
         }
     }
 }
@@ -3315,6 +3338,7 @@ pub async fn set_upstream_limits(
 
     let limits = upstream_limits::RemoteUpstreamLimits {
         max_object_bytes: payload.max_object_bytes.filter(|v| *v > 0),
+        bytes_per_day: payload.bytes_per_day.filter(|v| *v > 0),
     };
     upstream_limits::save_limits(&state.db, repo.id, limits).await?;
     // The proxy caches the limits per process for a minute; this process
@@ -3323,8 +3347,9 @@ pub async fn set_upstream_limits(
         proxy_service.invalidate_upstream_limits(repo.id);
     }
     audit_remote_setting_change(&state, &auth, &repo, |_| {}).await;
+    let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
 
-    Ok(Json(UpstreamLimitsResponse::new(key, limits)))
+    Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
 }
 
 /// Get the upstream transfer limits of a repository (#6400)
@@ -3353,7 +3378,8 @@ pub async fn get_upstream_limits(
     // #4815: a repository the caller may not read answers like a missing key.
     require_visible(&repo, &auth, &service).await?;
     let limits = upstream_limits::load_limits(&state.db, repo.id).await?;
-    Ok(Json(UpstreamLimitsResponse::new(key, limits)))
+    let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
+    Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
 }
 
 /// Reject `upstream_mode` writes against non-Remote repositories (#5282): only

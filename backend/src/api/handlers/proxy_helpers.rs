@@ -844,6 +844,20 @@ fn map_proxy_error_classified(
             response.extensions_mut().insert(UpstreamAuthFailure);
             response
         }
+        // #6400: the Remote's daily upstream budget is spent. A refusal, not
+        // an upstream failure: the 429 with `Retry-After` and the quota body
+        // goes to the client as it is, re-rendered for OCI and npm by the
+        // quota envelope like every other quota refusal.
+        crate::error::AppError::QuotaRefused(refusal) => {
+            tracing::info!(
+                repo_key = %repo_key,
+                path = %diagnostic_path,
+                code = refusal.code(),
+                "Proxy fetch refused by a quota: {}",
+                refusal.message
+            );
+            refusal.as_ref().clone().into_response()
+        }
         // #4759: a 502 that names its own cause (e.g. `UPSTREAM_SHORT_BODY`,
         // an upstream body that ended before its `Content-Length`). The
         // message was written for the client -- it names the repository and

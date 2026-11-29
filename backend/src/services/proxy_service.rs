@@ -5382,6 +5382,11 @@ impl UpstreamClient {
             request = request.header(reqwest::header::ACCEPT_ENCODING, coding);
         }
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget is refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5420,7 +5425,6 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                let meter = self.ledger.meter(repo_id).await;
                 return Self::read_upstream_response_capped(retry_response, url, max, meter).await;
             }
 
@@ -5431,7 +5435,6 @@ impl UpstreamClient {
             )));
         }
 
-        let meter = self.ledger.meter(repo_id).await;
         Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
@@ -5475,6 +5478,11 @@ impl UpstreamClient {
         }
         request = apply_custom_ua(request, custom_ua.as_deref());
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget is refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5484,7 +5492,6 @@ impl UpstreamClient {
                 })
             })?;
 
-        let meter = self.ledger.meter(repo_id).await;
         Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
@@ -5652,6 +5659,11 @@ impl UpstreamClient {
         // both the initial request and the retry. This asymmetry is deliberate
         // and MUST NOT be "unified" — do not add `Accept` here (#1618 S8 review).
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget is refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5678,7 +5690,6 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                let meter = self.ledger.meter(repo_id).await;
                 return Self::read_upstream_response_streaming(retry_response, url, meter);
             }
 
@@ -5689,7 +5700,6 @@ impl UpstreamClient {
             )));
         }
 
-        let meter = self.ledger.meter(repo_id).await;
         Self::read_upstream_response_streaming(response, url, meter)
     }
 
@@ -27738,6 +27748,7 @@ mod tests {
             repo_id,
             crate::services::upstream_limits::RemoteUpstreamLimits {
                 max_object_bytes: Some(1024),
+                bytes_per_day: None,
             },
         )
         .await
