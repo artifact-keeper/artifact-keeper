@@ -275,6 +275,8 @@ async fn link_release_target(pool: &PgPool, staging: &Repo, release: &Repo) {
 /// separate and needs `grant_repo`.
 fn principal(user_id: Uuid, is_admin: bool) -> AuthExtension {
     AuthExtension {
+        replication_peer_id: None,
+        replication_marked: false,
         user_id,
         username: format!("stgpromo-{}", &user_id.to_string()[..8]),
         email: "stgpromo@test.local".to_string(),

@@ -533,24 +533,28 @@ are matched by `fileSha256`, not by name, and are not checked this way.
 Server versions enter an MCP repository only through `POST .../publish`. The
 generic artifact upload routes (`PUT`/`POST /api/v1/repositories/{key}/artifacts/...`
 and `/api/v1/uploads`) refuse an MCP repository with `400`, except for a
-peer replication under an instance administrator's token (an administrator
-sending the replication header, which is how a peer link is set up). A
-service account does not qualify, for this or any other format: the header is
-client-set and nothing binds a credential to a registered peer, so "a service
-account plus the header" let any CI account with `write` claim a
-`name@version` in another team's namespace with an unvalidated, unpinned
-document (#5368, #5455). A server.json replicated this way writes the
-`MCP_SERVER_PUBLISHED` audit row, with the peer's principal as its actor.
+trusted peer replication: a credential minted with
+`POST /api/v1/peers/{id}/replication-token`, bound to that registered peer and
+pinned to the target repository, sending the replication header. An instance
+administrator's token with `admin` is a deprecated fallback for this
+exemption. A service account does not qualify, for this or any other format:
+the header is client-set and a credential without a peer binding remains an
+ordinary writer, so "a service account plus the header" cannot let any CI
+account with `write` claim a `name@version` in another team's namespace with
+an unvalidated, unpinned document (#5368, #5455, #5516). A server.json
+replicated this way writes the `MCP_SERVER_PUBLISHED` audit row, with the
+peer's principal as its actor.
 Likewise a server version (or a bundle) leaves an MCP
 repository only through `DELETE .../servers/{serverName}/versions/{version}`
 (the soft delete below) and, after it, the administrator
 [purge](#post-versionsversionpurge-admin-purge): the generic
 `DELETE /api/v1/repositories/{key}/artifacts/...` refuses an MCP repository
 with `400`, administrators included, after its access checks, with the same
-replication exemption (an administrator's token with the header; a service
-account is refused). The generic route knows nothing of namespaces, so it
-would let a writer of one namespace delete another's server.json. Lifecycle
-policies skip MCP repositories altogether (see
+replication exemption (a bound `replicate` token or the deprecated
+administrator fallback, in both cases with the header; a service account is
+refused). The generic route knows nothing of namespaces, so it would let a
+writer of one namespace delete another's server.json. Lifecycle policies skip
+MCP repositories altogether (see
 [Lifecycle policy assignments](lifecycle-policy-assignments.md#execution)).
 
 To publish a server under either policy, publish (or pull through a Remote) its

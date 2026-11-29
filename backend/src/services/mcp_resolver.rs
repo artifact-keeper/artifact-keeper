@@ -926,6 +926,8 @@ async fn publisher(db: &PgPool, user_id: Uuid) -> Option<crate::models::user::Us
 /// The publisher's credential for a fill, narrowed to the recorded scope.
 fn auth_of(user: &crate::models::user::User, scope: &RequestedScope) -> AuthExtension {
     scope.apply(AuthExtension {
+        replication_peer_id: None,
+        replication_marked: false,
         user_id: user.id,
         username: user.username.clone(),
         email: user.email.clone(),
