@@ -12793,8 +12793,8 @@ fn scan_file_in_flight(
         };
         ticket.report(ScanProgress::Running(tokio::time::Instant::now()));
         let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
-        let observed = match pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await {
-            Ok(row) => row.map(|row| row.scanned_at),
+        let stored_row = match pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await {
+            Ok(row) => row,
             Err(e) => {
                 tracing::warn!(
                     repo_id = %repo_id, file = %synthetic.name, error = %e,
@@ -12804,6 +12804,10 @@ fn scan_file_in_flight(
                 return;
             }
         };
+        let observed = stored_row.as_ref().map(|row| row.scanned_at);
+        // #5160: keep the verdict too, so an identical vulnerable result on a
+        // later scan of the same digest does not re-notify.
+        let previous_verdict = stored_row.map(|row| row.verdict);
         let scanned = run_scan_within(
             &state,
             repo_id,
@@ -12857,6 +12861,23 @@ fn scan_file_in_flight(
             );
             ticket.report(ScanProgress::Done(Err(ProxyScanInconclusive::ScanFailed)));
             return;
+        }
+        if matches!(recorded, Ok(true))
+            && proxy_scan_verdict_is_notifiable(
+                previous_verdict.as_deref(),
+                verdict.verdict_token(),
+            )
+        {
+            emit_proxy_scan_vulnerable(
+                &state,
+                repo_id,
+                &digest,
+                &verdict,
+                expected.as_ref(),
+                &ProxyScanMode::File,
+                &synthetic.name,
+            )
+            .await;
         }
         // Only what the gate's decision reads goes to the requests waiting.
         ticket.report(ScanProgress::Done(Ok(
@@ -13085,7 +13106,10 @@ async fn scan_and_record(
 
     let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
-    if rescan {
+    // #5160: the verdict is keyed on the digest and shared across repos, so
+    // the notification decision needs the value that was stored before this
+    // write. A repeated identical vulnerable verdict is not a new alert.
+    let previous_verdict = if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
         let stored = match pss.lookup_verdict_catalog(digest, PROXY_SCAN_TYPE).await {
@@ -13098,6 +13122,7 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
+        let previous = stored.as_ref().map(|(v, _, _, _)| v.clone());
         let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
@@ -13124,8 +13149,19 @@ async fn scan_and_record(
                 return Err(reason);
             }
         }
-    }
-    record_verdict_row(
+        previous
+    } else {
+        // #5160: a first scan has no rescan lookup above, so read the verdict
+        // that a concurrent or earlier scan may already have stored. A failed
+        // read is treated as "none" — the write below still stands, and the
+        // worst case is one extra notification, never a missed pull.
+        pss.lookup_verdict(digest, PROXY_SCAN_TYPE)
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.verdict)
+    };
+    let written = record_verdict_row(
         &pss,
         repo_id,
         digest,
@@ -13136,7 +13172,184 @@ async fn scan_and_record(
     )
     .await;
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
+    if written
+        && proxy_scan_verdict_is_notifiable(previous_verdict.as_deref(), verdict.verdict_token())
+    {
+        emit_proxy_scan_vulnerable(state, repo_id, digest, &verdict, expected, mode, &filename)
+            .await;
+    }
     Ok(verdict)
+}
+
+// ---------------------------------------------------------------------------
+// proxy_scan.vulnerable notification (#5160)
+// ---------------------------------------------------------------------------
+
+/// Most CVE ids included in a `proxy_scan.vulnerable` payload. Enough to make
+/// the alert actionable without turning the webhook into a full CVE export.
+const PROXY_SCAN_NOTIFY_MAX_CVES: usize = 20;
+
+/// Whether a verdict just written to the digest-keyed row warrants a
+/// `proxy_scan.vulnerable` notification (#5160).
+///
+/// Only a vulnerable verdict that is new for the digest or replaces a
+/// *different* verdict does. A repeated identical vulnerable verdict — a
+/// rescan that found the same thing, or a later refusal served from the
+/// cached row — must not deliver the same alert again. This is what keeps the
+/// shared digest verdict from flooding receivers on every refused pull.
+fn proxy_scan_verdict_is_notifiable(previous: Option<&str>, new_verdict: &str) -> bool {
+    new_verdict == crate::services::proxy_scan_service::VERDICT_VULNERABLE
+        && previous != Some(new_verdict)
+}
+
+/// The identity of the thing that was scanned, for the webhook payload.
+#[derive(Debug, PartialEq, Eq)]
+struct ScannedSubject<'a> {
+    package_name: Option<&'a str>,
+    package_version: Option<&'a str>,
+    image: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+/// Derive package/version or image/tag from the scan context (#5160).
+///
+/// A first-scan file path carries its coordinate in `expected`; a rescan
+/// intentionally does not pin one, so its package fields are absent. OCI
+/// scans name the manifest `image:reference` in `filename` and carry the
+/// image in the mode's context.
+fn scanned_subject<'a>(
+    expected: Option<&'a crate::services::scanner_service::ExpectedComponent>,
+    mode: &'a ProxyScanMode,
+    filename: &'a str,
+) -> ScannedSubject<'a> {
+    if let ProxyScanMode::OciImage(ctx) = mode {
+        return ScannedSubject {
+            package_name: None,
+            package_version: None,
+            image: Some(&ctx.image),
+            tag: filename.rsplit_once(':').map(|(_, tag)| tag),
+        };
+    }
+    ScannedSubject {
+        package_name: expected.map(|e| e.name.as_str()),
+        package_version: expected.map(|e| e.version.as_str()),
+        image: None,
+        tag: None,
+    }
+}
+
+/// The `action` token reported in a `proxy_scan.vulnerable` payload (#5160).
+///
+/// This is the policy that applies to the repository, computed from the same
+/// severity gate the serve path uses: record-only never blocks, a configured
+/// threshold can let a lower-severity verdict through, everything else blocks.
+fn proxy_scan_notification_action(
+    gate: crate::services::proxy_scan_service::ProxySeverityGate,
+    max_severity: Option<crate::models::security::Severity>,
+) -> &'static str {
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    match gate {
+        ProxySeverityGate::RecordOnly => "served_record_only",
+        gate if gate.blocks(max_severity) => "blocked",
+        _ => "served_below_threshold",
+    }
+}
+
+/// Publish `proxy_scan.vulnerable` after a successful verdict write (#5160).
+///
+/// Best-effort and off the request's critical path: a failed metadata read
+/// must never turn a recorded verdict into a failed pull. The repository
+/// key/format and the effective action are read from the DB so the payload
+/// describes the policy that actually applies to this repo. Repository
+/// scoping rides on `emit_for_repo_with_data`, so only webhooks for this
+/// repository (or global ones) receive it.
+#[allow(clippy::too_many_arguments)]
+async fn emit_proxy_scan_vulnerable(
+    state: &crate::api::SharedState,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &crate::services::scanner_service::ProxyScanVerdict,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    mode: &ProxyScanMode,
+    filename: &str,
+) {
+    #[derive(sqlx::FromRow)]
+    struct ScanContextRow {
+        repository_key: String,
+        repository_format: String,
+        proxy_scan_action: String,
+        block_on_policy_violation: bool,
+        severity_threshold: String,
+    }
+
+    let row: Option<ScanContextRow> = sqlx::query_as(
+        r#"SELECT r.key AS repository_key, r.format::text AS repository_format,
+                  COALESCE(sc.proxy_scan_action, 'fail_open') AS proxy_scan_action,
+                  COALESCE(sc.block_on_policy_violation, false) AS block_on_policy_violation,
+                  COALESCE(sc.severity_threshold, 'high') AS severity_threshold
+           FROM repositories r
+           LEFT JOIN scan_configs sc ON sc.repository_id = r.id
+           WHERE r.id = $1"#,
+    )
+    .bind(repo_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(row) = row else {
+        tracing::warn!(
+            repo_id = %repo_id, digest = %digest,
+            "could not read repository context for proxy_scan.vulnerable webhook; skipping it"
+        );
+        return;
+    };
+
+    let gate = crate::services::scan_config_service::proxy_severity_gate_for_row(
+        row.block_on_policy_violation,
+        &row.severity_threshold,
+        &row.proxy_scan_action,
+    );
+    let subject = scanned_subject(expected, mode, filename);
+    // The stored counts exclude info findings; `findings_count` includes
+    // them, so the difference is the info count (floored against inconsistent
+    // legacy rows).
+    let info_count = (verdict.findings_count
+        - verdict.critical_count
+        - verdict.high_count
+        - verdict.medium_count
+        - verdict.low_count)
+        .max(0);
+    let cve_ids: Vec<&str> = verdict
+        .findings
+        .iter()
+        .take(PROXY_SCAN_NOTIFY_MAX_CVES)
+        .map(|f| f.cve_id.as_str())
+        .collect();
+
+    let data = serde_json::json!({
+        "repository_key": row.repository_key,
+        "repository_format": row.repository_format,
+        "filename": filename,
+        "package_name": subject.package_name,
+        "package_version": subject.package_version,
+        "image": subject.image,
+        "tag": subject.tag,
+        "digest": digest,
+        "max_severity": verdict.max_severity_token(),
+        "findings_count": verdict.findings_count,
+        "critical_count": verdict.critical_count,
+        "high_count": verdict.high_count,
+        "medium_count": verdict.medium_count,
+        "low_count": verdict.low_count,
+        "info_count": info_count,
+        "action": proxy_scan_notification_action(gate, verdict.max_severity),
+        "cve_ids": cve_ids,
+    });
+
+    state
+        .event_bus
+        .emit_for_repo_with_data("proxy_scan.vulnerable", digest, repo_id, None, data);
 }
 
 /// Run the scanners over `bytes` within `budget`, under `slot` when the caller
@@ -16875,6 +17088,115 @@ mod tests {
         assert!(!claim_backfill_enqueue(repo, "d1").await);
         assert!(claim_backfill_enqueue(repo, "d2").await);
         assert!(claim_backfill_enqueue(Uuid::new_v4(), "d1").await);
+    }
+
+    // -----------------------------------------------------------------------
+    // proxy_scan.vulnerable notification (#5160)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_vulnerable_verdict_notifies_only_when_new_or_changed() {
+        use crate::services::proxy_scan_service::VERDICT_VULNERABLE;
+
+        assert!(proxy_scan_verdict_is_notifiable(None, VERDICT_VULNERABLE));
+        assert!(proxy_scan_verdict_is_notifiable(
+            Some("clean"),
+            VERDICT_VULNERABLE
+        ));
+        assert!(proxy_scan_verdict_is_notifiable(
+            Some("error"),
+            VERDICT_VULNERABLE
+        ));
+        // A repeated identical verdict is the cached-pull / unchanged-rescan
+        // case and must never re-notify.
+        assert!(!proxy_scan_verdict_is_notifiable(
+            Some(VERDICT_VULNERABLE),
+            VERDICT_VULNERABLE
+        ));
+        // Only vulnerable verdicts notify at all.
+        assert!(!proxy_scan_verdict_is_notifiable(None, "clean"));
+        assert!(!proxy_scan_verdict_is_notifiable(Some("clean"), "clean"));
+        assert!(!proxy_scan_verdict_is_notifiable(
+            Some(VERDICT_VULNERABLE),
+            "clean"
+        ));
+    }
+
+    #[test]
+    fn scanned_subject_reports_either_a_package_or_an_image() {
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
+
+        let npm = ExpectedComponent::new(ComponentEcosystem::Npm, "minimist", "1.2.5");
+        assert_eq!(
+            scanned_subject(Some(&npm), &ProxyScanMode::File, "minimist-1.2.5.tgz"),
+            ScannedSubject {
+                package_name: Some("minimist"),
+                package_version: Some("1.2.5"),
+                image: None,
+                tag: None,
+            }
+        );
+        // A rescan has no pin, so the package identity is absent rather than
+        // guessed from the file name.
+        assert_eq!(
+            scanned_subject(None, &ProxyScanMode::File, "minimist-1.2.5.tgz"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: None,
+                tag: None,
+            }
+        );
+
+        let oci = ProxyScanMode::OciImage(OciImageScanCtx {
+            repo_id: Uuid::nil(),
+            repo_key: "docker".to_string(),
+            repo_type: "remote".to_string(),
+            location: crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: "/tmp/proxy".to_string(),
+            },
+            image: "library/alpine".to_string(),
+            upstream_url: None,
+        });
+        assert_eq!(
+            scanned_subject(None, &oci, "library/alpine:3.19"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: Some("library/alpine"),
+                tag: Some("3.19"),
+            }
+        );
+    }
+
+    #[test]
+    fn notification_action_mirrors_the_serve_gate() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+
+        assert_eq!(
+            proxy_scan_notification_action(ProxySeverityGate::RecordOnly, Some(Severity::Critical)),
+            "served_record_only"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(ProxySeverityGate::BlockOnAny, None),
+            "blocked"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(
+                ProxySeverityGate::Threshold(Severity::High),
+                Some(Severity::Critical)
+            ),
+            "blocked"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(
+                ProxySeverityGate::Threshold(Severity::High),
+                Some(Severity::Medium)
+            ),
+            "served_below_threshold"
+        );
     }
 
     #[test]

@@ -343,6 +343,11 @@ pub enum WebhookEvent {
     /// that saw `age_gate_approved` / `age_gate_rejected` also see the
     /// decision being voided (#2264 rides this along).
     AgeGateReopened,
+    /// A scan-on-proxy verdict recording a vulnerable digest, published only
+    /// when the verdict is new or changes on a rescan (#5160). The payload
+    /// carries the repository, package/image identity, digest, severities,
+    /// action and CVE ids; `min_severity` filters it per webhook.
+    ProxyScanVulnerable,
 }
 
 impl WebhookEvent {
@@ -350,7 +355,7 @@ impl WebhookEvent {
     /// stores the [`Display`](std::fmt::Display) form of these (e.g.
     /// `artifact_uploaded`); the producer matches deliveries on exactly that
     /// string, so any other name can never fire (#4419).
-    pub const ALL: [WebhookEvent; 13] = [
+    pub const ALL: [WebhookEvent; 14] = [
         WebhookEvent::ArtifactUploaded,
         WebhookEvent::ArtifactDeleted,
         WebhookEvent::RepositoryCreated,
@@ -364,6 +369,7 @@ impl WebhookEvent {
         WebhookEvent::AgeGateApproved,
         WebhookEvent::AgeGateRejected,
         WebhookEvent::AgeGateReopened,
+        WebhookEvent::ProxyScanVulnerable,
     ];
 
     /// The subscribable event names, in [`WebhookEvent::ALL`] order.
@@ -402,6 +408,24 @@ fn validate_webhook_events(events: &[String]) -> Result<()> {
     )))
 }
 
+/// Normalize the optional per-webhook severity filter (#5160).
+///
+/// `None` and an empty string mean "no filter". A configured value is
+/// canonicalized through [`Severity::from_str_loose`] so aliases such as
+/// `moderate` are stored as `medium`, matching the database CHECK constraint.
+fn normalize_min_severity(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    crate::models::security::Severity::from_str_loose(raw)
+        .map(|severity| Some(severity.as_str().to_string()))
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "invalid min_severity '{raw}'; allowed values are critical, high, medium, low, info"
+            ))
+        })
+}
+
 impl std::fmt::Display for WebhookEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -418,6 +442,7 @@ impl std::fmt::Display for WebhookEvent {
             WebhookEvent::AgeGateApproved => write!(f, "age_gate_approved"),
             WebhookEvent::AgeGateRejected => write!(f, "age_gate_rejected"),
             WebhookEvent::AgeGateReopened => write!(f, "age_gate_reopened"),
+            WebhookEvent::ProxyScanVulnerable => write!(f, "proxy_scan_vulnerable"),
         }
     }
 }
@@ -439,8 +464,15 @@ pub struct CreateWebhookRequest {
     /// `repository_deleted`, `user_created`, `user_deleted`,
     /// `build_started`, `build_completed`, `build_failed`,
     /// `age_gate_queued`, `age_gate_approved`, `age_gate_rejected`,
-    /// `age_gate_reopened`. Any other name is rejected with HTTP 400.
+    /// `age_gate_reopened`, `proxy_scan_vulnerable`. Any other name is rejected
+    /// with HTTP 400.
     pub events: Vec<String>,
+    /// Only for `proxy_scan_vulnerable`: deliver verdicts whose highest
+    /// severity is at or above this level (`critical`, `high`, `medium`,
+    /// `low`, `info`). A verdict with no recorded severity is always
+    /// delivered. `null` or an empty value means no filter.
+    #[serde(default)]
+    pub min_severity: Option<String>,
     /// Optional caller-supplied secret. When omitted the server generates a
     /// fresh `whsec_*` secret. Either way the raw value is returned in the
     /// 201 response body exactly once and is unrecoverable thereafter.
@@ -475,6 +507,8 @@ pub struct WebhookResponse {
     pub name: String,
     pub url: String,
     pub events: Vec<String>,
+    /// Minimum severity for `proxy_scan_vulnerable` deliveries, or `null`.
+    pub min_severity: Option<String>,
     pub is_enabled: bool,
     pub repository_id: Option<Uuid>,
     #[schema(value_type = Option<Object>)]
@@ -684,7 +718,7 @@ pub async fn list_webhooks(
 
     let webhooks = sqlx::query(sqlx::AssertSqlSafe(&*format!(
         r#"
-        SELECT id, name, url, events, is_enabled, repository_id, headers,
+        SELECT id, name, url, events, min_severity, is_enabled, repository_id, headers,
                payload_template, event_schema_version, signing_mode, secret_digest,
                secret_previous_expires_at, last_triggered_at, created_at
         FROM webhooks
@@ -739,6 +773,7 @@ pub async fn list_webhooks(
                 name: w.get("name"),
                 url: w.get("url"),
                 events: w.get("events"),
+                min_severity: w.get("min_severity"),
                 is_enabled: w.get("is_enabled"),
                 repository_id: w.get("repository_id"),
                 headers: redact_header_values(w.get("headers")),
@@ -803,6 +838,7 @@ pub async fn create_webhook(
 
     // Validate events: non-empty, and every name one the producer emits.
     validate_webhook_events(&payload.events)?;
+    let min_severity = normalize_min_severity(payload.min_severity.as_deref())?;
 
     let event_version = payload
         .event_schema_version
@@ -838,11 +874,11 @@ pub async fn create_webhook(
     let webhook = sqlx::query(
         r#"
         INSERT INTO webhooks
-            (name, url, events, repository_id, headers, payload_template,
+            (name, url, events, min_severity, repository_id, headers, payload_template,
              secret_encrypted, secret_digest, event_schema_version, created_by,
              signing_mode)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        RETURNING id, name, url, events, is_enabled, repository_id, headers,
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING id, name, url, events, min_severity, is_enabled, repository_id, headers,
                   payload_template, event_schema_version, signing_mode, secret_digest,
                   secret_previous_expires_at, last_triggered_at, created_at
         "#,
@@ -850,6 +886,7 @@ pub async fn create_webhook(
     .bind(&payload.name)
     .bind(&payload.url)
     .bind(&payload.events)
+    .bind(&min_severity)
     .bind(payload.repository_id)
     .bind(&payload.headers)
     .bind(&template_str)
@@ -870,6 +907,7 @@ pub async fn create_webhook(
         name: webhook.get("name"),
         url: webhook.get("url"),
         events: webhook.get("events"),
+        min_severity: webhook.get("min_severity"),
         is_enabled: webhook.get("is_enabled"),
         repository_id: webhook.get("repository_id"),
         headers: webhook.get("headers"),
@@ -1081,7 +1119,7 @@ pub async fn get_webhook(
 
     let webhook = sqlx::query(
         r#"
-        SELECT id, name, url, events, is_enabled, repository_id, headers,
+        SELECT id, name, url, events, min_severity, is_enabled, repository_id, headers,
                payload_template, event_schema_version, signing_mode, secret_digest,
                secret_previous_expires_at, last_triggered_at, created_at
         FROM webhooks
@@ -1102,6 +1140,7 @@ pub async fn get_webhook(
         name: webhook.get("name"),
         url: webhook.get("url"),
         events: webhook.get("events"),
+        min_severity: webhook.get("min_severity"),
         is_enabled: webhook.get("is_enabled"),
         repository_id: webhook.get("repository_id"),
         headers: redact_header_values(webhook.get("headers")),
@@ -3716,8 +3755,48 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Per-webhook severity filter (#5160)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn normalize_min_severity_accepts_canonical_values_and_aliases() {
+        assert_eq!(normalize_min_severity(None).unwrap(), None);
+        assert_eq!(normalize_min_severity(Some("  ")).unwrap(), None);
+        for (raw, expected) in [
+            ("critical", "critical"),
+            ("HIGH", "high"),
+            (" moderate ", "medium"),
+            ("low", "low"),
+            ("informational", "info"),
+        ] {
+            assert_eq!(
+                normalize_min_severity(Some(raw)).unwrap(),
+                Some(expected.to_string()),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_min_severity_rejects_unknown_values() {
+        let err = normalize_min_severity(Some("severe")).expect_err("unknown severity");
+        assert!(
+            matches!(err, AppError::Validation(_)),
+            "expected a validation error, got {err:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // WebhookEvent Display
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_webhook_event_display_proxy_scan_vulnerable() {
+        assert_eq!(
+            WebhookEvent::ProxyScanVulnerable.to_string(),
+            "proxy_scan_vulnerable"
+        );
+    }
 
     #[test]
     fn test_webhook_event_display_artifact_uploaded() {
@@ -4076,6 +4155,7 @@ mod tests {
             name: "test".to_string(),
             url: "https://example.com/hook".to_string(),
             events: vec!["artifact_uploaded".to_string()],
+            min_severity: None,
             is_enabled: true,
             repository_id: None,
             headers: None,
@@ -4108,6 +4188,7 @@ mod tests {
             name: "test".to_string(),
             url: "https://example.com/hook".to_string(),
             events: vec!["artifact_uploaded".to_string()],
+            min_severity: None,
             is_enabled: true,
             repository_id: None,
             headers: None,
@@ -7195,6 +7276,7 @@ mod tests {
                     name: format!("created-by-{}", &creator.to_string()[..8]),
                     url: "http://198.51.100.9/hook".to_string(),
                     events: vec!["artifact_uploaded".to_string()],
+                    min_severity: None,
                     repository_id: None,
                     headers: None,
                     secret: None,
@@ -7253,6 +7335,7 @@ mod tests {
                     name: format!("audit4710-{}", &admin.to_string()[..8]),
                     url: "http://198.51.100.9/hook?token=leak4710".to_string(),
                     events: vec!["artifact_uploaded".to_string()],
+                    min_severity: None,
                     repository_id: None,
                     headers: None,
                     secret: None,
@@ -7397,6 +7480,7 @@ mod tests {
                     name: "nonadmin-denied".to_string(),
                     url: "http://198.51.100.9/hook".to_string(),
                     events: vec!["artifact_uploaded".to_string()],
+                    min_severity: None,
                     repository_id: None,
                     headers: None,
                     secret: None,
@@ -7500,6 +7584,7 @@ mod tests {
                     name: format!("asym-{}", &admin.to_string()[..8]),
                     url: "http://198.51.100.9/hook".to_string(),
                     events: vec!["artifact_uploaded".to_string()],
+                    min_severity: None,
                     repository_id: None,
                     headers: None,
                     secret: None,
