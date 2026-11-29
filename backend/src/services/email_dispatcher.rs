@@ -349,17 +349,19 @@ mod tests {
             repository_id: None,
             actor: Some("alice".into()),
             timestamp: "2026-05-09T12:00:00Z".into(),
+            data: None,
         }
     }
 
     /// Build a sample event with no actor (typical for system-driven events).
     fn sample_event_no_actor() -> DomainEvent {
         DomainEvent {
-            event_type: "scan.completed".into(),
+            event_type: "proxy_scan.vulnerable".into(),
             entity_id: "repo-key-abc".into(),
             repository_id: None,
             actor: None,
             timestamp: "2026-05-09T13:00:00Z".into(),
+            data: None,
         }
     }
 
@@ -405,7 +407,7 @@ mod tests {
     fn test_build_email_subject_no_actor() {
         let event = sample_event_no_actor();
         let subject = build_email_subject(&event);
-        assert!(subject.contains("scan.completed"));
+        assert!(subject.contains("proxy_scan.vulnerable"));
         assert!(subject.contains("repo-key-abc"));
     }
 
@@ -417,6 +419,7 @@ mod tests {
             repository_id: None,
             actor: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
+            data: None,
         };
         assert_eq!(
             build_email_subject(&event),
