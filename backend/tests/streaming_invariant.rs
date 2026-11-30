@@ -118,10 +118,10 @@ use std::path::{Path, PathBuf};
 /// capped `axum::body::to_bytes`, so npm.rs drops one exempt site.
 /// Phase progress: npm.rs 6 -> 5, total 33 -> 32.
 ///
-/// #5005 (#6586): synthesised Remote conda shards replay the response the
-/// shard module built itself when the synthesis fails (one line of text, read
+/// #5005 (#6586): synthesised Remote conda shards replay a failed synthesis's
+/// local error response (a one-line body, mostly from map_proxy_error, read
 /// once under a 64 KiB bound) to each waiting request; it never touches an
-/// artifact or a metadata document. New file conda/shard_synth.rs: 1,
+/// upstream body, an artifact or a metadata document. New file conda/shard_synth.rs: 1,
 /// total 32 -> 33.
 const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/handlers/conda/merge_gate.rs", 1),
