@@ -3662,7 +3662,7 @@ async fn guard_foreign_storage_key_unless_same_bytes(
     let foreign: Option<Uuid> = sqlx::query_scalar(
         "SELECT repository_id FROM artifacts \
          WHERE storage_key = $1 AND repository_id <> ALL($2) \
-           AND ($3::TEXT IS NULL OR checksum_sha256 IS DISTINCT FROM $3) \
+           AND ($3::TEXT IS NULL OR LOWER(checksum_sha256) IS DISTINCT FROM LOWER($3)) \
          LIMIT 1",
     )
     .bind(storage_key)
@@ -5384,13 +5384,25 @@ mod tests {
         let (dev, _, _) = tdh::create_repo(&pool, "staging", "docker").await;
         let (stage, _, _) = tdh::create_repo(&pool, "local", "docker").await;
         let (prod, _, _) = tdh::create_repo(&pool, "local", "docker").await;
-        let key = format!("oci-manifests/sha256:{}", "6546".repeat(16));
+        let id = Uuid::new_v4().simple().to_string();
+        let key = format!("oci-manifests/sha256:{id}{id}");
         seed_artifact(&pool, dev, "v2/app/manifests/1.0", &key).await;
         seed_artifact(&pool, stage, "v2/app/manifests/1.0", &key).await;
 
         guard_foreign_storage_key_for_promotion(&pool, prod, stage, "s3", &key, &ZERO_SHA)
             .await
             .expect("the second hop rewrites the bytes dev already holds");
+
+        // The same digest in another hex case is the same bytes
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE repository_id = $2")
+            .bind("ab".repeat(32))
+            .bind(dev)
+            .execute(&pool)
+            .await
+            .unwrap();
+        guard_foreign_storage_key_for_promotion(&pool, prod, stage, "s3", &key, &"AB".repeat(32))
+            .await
+            .expect("a digest is compared without regard to hex case");
 
         let err = guard_foreign_storage_key_for_promotion(
             &pool,
