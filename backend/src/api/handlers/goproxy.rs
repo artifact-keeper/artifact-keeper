@@ -4873,6 +4873,61 @@ mod virtual_collation_tests {
             "a module no member can resolve is still a 404"
         );
     }
+
+    /// #6577: an untagged module's empty `@v/list` is cached like a non-empty
+    /// one, so repeated reads do not each go to the upstream
+    #[tokio::test]
+    async fn an_empty_version_list_is_cached_6577() {
+        const UNTAGGED: &str = "example.com/untagged-6577";
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{UNTAGGED}/@v/list")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=UTF-8")
+                    .set_body_bytes(Vec::new()),
+            )
+            .mount(&upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at its upstream");
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), &fx.storage_dir.to_string_lossy(), proxy);
+
+        let uri = format!("/{}/{UNTAGGED}/@v/list", fx.repo_key);
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            answers.push(
+                tdh::send(
+                    tdh::router_anon(super::router(), state.clone()),
+                    tdh::get(uri.clone()),
+                )
+                .await,
+            );
+        }
+        let fetched = upstream.received_requests().await.unwrap_or_default().len();
+        fx.teardown().await;
+
+        for (status, body) in &answers {
+            assert_eq!(*status, axum::http::StatusCode::OK);
+            assert!(body.is_empty());
+        }
+        assert_eq!(
+            fetched, 1,
+            "the empty list is served from the cache after the first read"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
