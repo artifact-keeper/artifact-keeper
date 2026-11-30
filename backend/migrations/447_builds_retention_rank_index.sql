@@ -1,5 +1,5 @@
 -- no-transaction
--- 448_builds_retention_rank_index.sql
+-- 447_builds_retention_rank_index.sql
 -- #6099: the `build_retention_keep_last` pass keeps the newest builds of each
 -- build name and owner. It walks one (name, created_by) group at a time, newest
 -- first, and this index serves that walk without sorting the table.
