@@ -559,6 +559,17 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
         return true;
     }
 
+    // Conda package files and the multipart upload, under the plain and the
+    // two token-prefixed mounts: a 592 MB `.conda` was cut off at the timeout
+    // mid-body (#6568). Repodata, shards and attestations stay bounded.
+    let conda =
+        path.starts_with("/conda/") || (path.starts_with("/t/") && path.contains("/conda/"));
+    if conda
+        && (path.ends_with("/upload") || path.ends_with(".conda") || path.ends_with(".tar.bz2"))
+    {
+        return true;
+    }
+
     // Repo-scoped artifact bytes:
     //   PUT/POST/GET/DELETE /api/v1/repositories/{key}/artifacts[/{path}]
     //   GET                 /api/v1/repositories/{key}/download/{path}
@@ -2476,6 +2487,12 @@ mod tests {
             "/incus/images-local/1.0/images/abc",
             "/lxc/images-local/1.0/images/abc",
             "/lfs/repo/objects/abc",
+            // Conda package files and uploads, plain and token-prefixed (#6568).
+            "/conda/conda-local/linux-64/pkg-1.0-0.conda",
+            "/conda/conda-local/noarch/pkg-1.0-0.tar.bz2",
+            "/conda/conda-local/upload",
+            "/conda/t/tok/conda-local/linux-64/pkg-1.0-0.conda",
+            "/t/tok/conda/conda-local/linux-64/pkg-1.0-0.conda",
         ];
         for path in exempt {
             assert!(
@@ -2509,12 +2526,56 @@ mod tests {
             "/api/v1/uploadsomething",
             "/incus-something/x",
             "/lfsx/objects/abc",
+            // Conda metadata stays bounded (#6568).
+            "/conda/conda-local/linux-64/repodata.json",
+            "/conda/conda-local/linux-64/repodata.json.zst",
+            "/conda/conda-local/channeldata.json",
+            "/conda/conda-local/linux-64/pkg-1.0-0.conda/attestation",
         ] {
             assert!(
                 !is_byte_transfer_path(path),
                 "{path} must stay under the global request timeout"
             );
         }
+    }
+
+    /// #6568: through the global backstop, a conda package upload that takes
+    /// longer than the request timeout completes, while a slow repodata read
+    /// is still cut off at it
+    #[tokio::test]
+    async fn a_slow_conda_upload_outlives_the_request_timeout_6568() {
+        use axum::http::StatusCode;
+        use axum::routing::{get, put};
+        use tower::ServiceExt;
+
+        let slow = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            "done"
+        };
+        let router = axum::Router::new()
+            .route("/conda/:repo/:subdir/:file", put(slow))
+            .route("/conda/:repo/:subdir/repodata.json", get(slow));
+        let app = super::apply_global_backstop(router, 8, 1);
+        let request = |method: &str, uri: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        let upload = app
+            .clone()
+            .oneshot(request("PUT", "/conda/c/linux-64/pkg-1.0-0.conda"))
+            .await
+            .unwrap();
+        let repodata = app
+            .oneshot(request("GET", "/conda/c/linux-64/repodata.json"))
+            .await
+            .unwrap();
+
+        assert_eq!(upload.status(), StatusCode::OK);
+        assert_eq!(repodata.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// GHSA-9f9r-c4w8-rjv9: health and readiness must answer while every
