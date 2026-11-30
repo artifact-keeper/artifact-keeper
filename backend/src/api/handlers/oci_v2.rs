@@ -7552,6 +7552,18 @@ const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// check is claimed at most once per interval rather than on every pull.
 const PRESIGNED_REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Upper bound on concurrent presigned background blob reads (#5217). After a
+/// deploy every row is eligible, so a cold hot set must not start one full
+/// object read per layer at once.
+const PRESIGNED_REPAIR_MAX_CONCURRENT_READS: usize = 4;
+
+static PRESIGNED_REPAIR_READ_PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            PRESIGNED_REPAIR_MAX_CONCURRENT_READS,
+        ))
+    });
+
 /// Process-local "checked recently" gate in front of the DB claim (#5217).
 /// A hot blob's pulls skip the claim query entirely until the short TTL elapses.
 static PRESIGNED_REPAIR_RECENTLY_CHECKED: std::sync::LazyLock<
@@ -7825,6 +7837,9 @@ fn schedule_presigned_repair_check(
             mark_presigned_repair_recently_checked(blob_id);
             return;
         }
+        let Ok(_permit) = PRESIGNED_REPAIR_READ_PERMITS.acquire().await else {
+            return;
+        };
         let stream = match storage.get_stream(&repair.storage_key).await {
             Ok(stream) => stream,
             Err(e) => {
