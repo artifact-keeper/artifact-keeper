@@ -7784,6 +7784,23 @@ fn rewrite_npm_tarball_urls(
                     d.insert("tarball".to_string(), serde_json::Value::String(url));
                 }
             }
+            // #6572: npm keeps only the pathname of `dist.attestations.url`
+            // and resolves it against the registry's origin, so an upstream
+            // URL sends `npm audit signatures` outside the repository prefix
+            if let Some(url) = dist
+                .get_mut("attestations")
+                .and_then(|a| a.get_mut("url"))
+                .filter(|u| u.is_string())
+            {
+                let spec = url
+                    .as_str()
+                    .and_then(|u| u.split_once("/-/npm/v1/attestations/"))
+                    .map(|(_, spec)| spec.to_string())
+                    .unwrap_or_else(|| format!("{}@{version}", pkg_name.replace('/', "%2f")));
+                *url = serde_json::Value::String(format!(
+                    "{base_url}/npm/{repo_key}/-/npm/v1/attestations/{spec}"
+                ));
+            }
         }
     }
 }
@@ -19048,6 +19065,95 @@ mod tests {
         // `expect(1)` is verified when the mock server drops: the second
         // request was answered from cache.
         fx.teardown().await;
+    }
+
+    /// #6572: a proxied packument's `dist.attestations.url` points under the
+    /// repository, so the pathname npm keeps reaches this repository's
+    /// attestation endpoint instead of `/-/npm/v1/...` at the origin
+    #[tokio::test]
+    async fn test_remote_packument_attestation_url_stays_in_the_repository_6572() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let upstream = server.uri();
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/@babel(%2[fF]|/)traverse$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@babel/traverse",
+                "dist-tags": {"latest": "7.29.15"},
+                "versions": {"7.29.15": {
+                    "name": "@babel/traverse",
+                    "version": "7.29.15",
+                    "dist": {
+                        "tarball": format!("{upstream}/@babel/traverse/-/traverse-7.29.15.tgz"),
+                        "attestations": {
+                            "url": format!("{upstream}/-/npm/v1/attestations/@babel%2ftraverse@7.29.15"),
+                            "provenance": {"predicateType": "https://slsa.dev/provenance/v1"}
+                        }
+                    }
+                }}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/-/npm/v1/attestations/@babel(%2[fF]|/)traverse@7\.29\.15$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"attestations": []})),
+            )
+            .mount(&server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(&upstream)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the repo at the mock upstream");
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), &fx.storage_dir.to_string_lossy(), proxy);
+
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state.clone()),
+            tdh::get(format!("/{}/@babel%2ftraverse", fx.repo_key)),
+        )
+        .await;
+        let doc: serde_json::Value = serde_json::from_slice(&body).expect("packument JSON");
+        let url = doc["versions"]["7.29.15"]["dist"]["attestations"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // What npm requests: the URL's pathname, here relative to `/npm`
+        let in_repo = url
+            .split_once("/npm/")
+            .map(|(_, rest)| format!("/{rest}"))
+            .unwrap_or_default();
+        let (attestation_status, _) = tdh::send(
+            tdh::router_anon(super::router(), state),
+            tdh::get(in_repo.clone()),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!url.starts_with(&upstream), "still the upstream: {url}");
+        assert_eq!(
+            in_repo,
+            format!(
+                "/{}/-/npm/v1/attestations/@babel%2ftraverse@7.29.15",
+                fx.repo_key
+            )
+        );
+        assert_eq!(attestation_status, StatusCode::OK);
     }
 }
 
