@@ -236,15 +236,97 @@ fn is_claim_glob(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 
+/// Build a claim-filter glob matcher.
+///
+/// Globs are case-sensitive. `*` and `?` do not cross `/` or `@`.
+/// Treating `/` as a separator keeps path-shaped claims scoped to one
+/// segment; treating `@` as a separator prevents a `*` in a GitHub
+/// `job_workflow_ref` filter from swallowing the `workflow@ref` boundary
+/// (a branch name may itself contain `@`). The pattern is compiled into a
+/// DFA, so matching is linear in the input length.
+fn build_claim_glob(pattern: &str) -> std::result::Result<globset::GlobMatcher, globset::Error> {
+    // globset supports a single literal_separator. Treat both `/` and `@` as
+    // separators by mapping `@` to `/` for the match; the same mapping is
+    // applied to candidate values in `CompiledClaimString::is_match`.
+    let normalized = pattern.replace('@', "/");
+    globset::GlobBuilder::new(&normalized)
+        .literal_separator(true)
+        .case_insensitive(false)
+        .backslash_escape(false)
+        .build()
+        .map(|g| g.compile_matcher())
+}
+
 /// Compile a claim-filter glob, if the pattern is one.
 ///
 /// Patterns without `*` or `?` keep the original exact-equality path, so an
 /// existing filter containing a literal `[` or `{` is not reinterpreted.
-fn compile_claim_glob(pattern: &str) -> std::result::Result<Option<Glob>, globset::Error> {
+fn compile_claim_glob(
+    pattern: &str,
+) -> std::result::Result<Option<globset::GlobMatcher>, globset::Error> {
     if !is_claim_glob(pattern) {
         return Ok(None);
     }
-    Glob::new(pattern).map(Some)
+    build_claim_glob(pattern).map(Some)
+}
+
+/// A compiled string claim filter: exact comparison, or a precompiled glob.
+#[derive(Clone)]
+enum CompiledClaimString {
+    Exact(String),
+    Glob(globset::GlobMatcher),
+}
+
+impl CompiledClaimString {
+    fn compile(pattern: &str) -> std::result::Result<Self, globset::Error> {
+        match compile_claim_glob(pattern)? {
+            Some(glob) => Ok(Self::Glob(glob)),
+            None => Ok(Self::Exact(pattern.to_owned())),
+        }
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Exact(expected) => expected == value,
+            // `@` is treated as a separator (see build_claim_glob) so map it
+            // the same way on the candidate value.
+            Self::Glob(glob) => glob.is_match(value.replace('@', "/")),
+        }
+    }
+}
+
+/// One compiled claim-filter value. Compiled once when a mapping is evaluated
+/// so exchange checks do not rebuild glob DFAs on every request.
+#[derive(Clone)]
+enum CompiledClaimFilter {
+    String(CompiledClaimString),
+    Array(Vec<CompiledClaimFilter>),
+    Exact(serde_json::Value),
+}
+
+impl CompiledClaimFilter {
+    fn compile(expected: &serde_json::Value) -> std::result::Result<Self, globset::Error> {
+        match expected {
+            serde_json::Value::String(pattern) => {
+                CompiledClaimString::compile(pattern).map(Self::String)
+            }
+            serde_json::Value::Array(allowed) => allowed
+                .iter()
+                .map(Self::compile)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map(Self::Array),
+            other => Ok(Self::Exact(other.clone())),
+        }
+    }
+
+    fn is_match(&self, actual: &serde_json::Value) -> bool {
+        match (self, actual) {
+            (Self::String(expected), serde_json::Value::String(value)) => expected.is_match(value),
+            (Self::Array(allowed), _) => allowed.iter().any(|candidate| candidate.is_match(actual)),
+            (Self::Exact(expected), _) => actual == expected,
+            _ => false,
+        }
+    }
 }
 
 /// Compare one configured filter value with the claim presented in a JWT.
@@ -253,18 +335,9 @@ fn compile_claim_glob(pattern: &str) -> std::result::Result<Option<Glob>, globse
 /// including strings with other glob metacharacters, compares exactly. Arrays
 /// keep their any-of semantics and apply the same rule to each element.
 fn claim_matches(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
-    match (expected, actual) {
-        (serde_json::Value::String(pattern), serde_json::Value::String(value)) => {
-            match compile_claim_glob(pattern) {
-                Ok(Some(glob)) => glob.compile_matcher().is_match(value),
-                _ => pattern == value,
-            }
-        }
-        (serde_json::Value::Array(allowed), _) => allowed
-            .iter()
-            .any(|candidate| claim_matches(candidate, actual)),
-        _ => actual == expected,
-    }
+    CompiledClaimFilter::compile(expected)
+        .map(|filter| filter.is_match(actual))
+        .unwrap_or(false)
 }
 
 /// Validate a `claim_filters` document when it is saved.
@@ -2599,6 +2672,42 @@ mod tests {
             json!({"/kubernetes.io/namespace": "payments-*"}),
             &k8s_claims("billing", "api")
         ));
+    }
+
+    #[tokio::test]
+    async fn claim_filter_globs_do_not_cross_separator_boundaries() {
+        // `*` and `?` must not cross `@` or `/`. Git refs can contain `@`, so a
+        // branch named `x@refs/tags/v9` would otherwise let a tag-pinned filter
+        // match a branch ref.
+        let crafted = json!({
+            "job_workflow_ref":
+                "octo-org/shared-workflows/.github/workflows/deploy.yml@refs/heads/x@refs/tags/v9"
+        });
+        assert!(
+            !matches(
+                json!({"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}),
+                &crafted
+            ),
+            "a wildcard must not swallow the workflow@ref boundary"
+        );
+
+        let nested_path = json!({
+            "job_workflow_ref":
+                "octo-org/shared-workflows/.github/workflows/nested/deploy.yml@refs/tags/v1"
+        });
+        assert!(
+            !matches(
+                json!({"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}),
+                &nested_path
+            ),
+            "a wildcard must not cross '/' inside the workflow path"
+        );
+
+        let ref_with_at = json!({"ref": "refs/heads/feature@v9"});
+        assert!(
+            !matches(json!({"ref": "refs/heads/*"}), &ref_with_at),
+            "a wildcard must not cross '@' inside a ref"
+        );
     }
 
     #[tokio::test]
