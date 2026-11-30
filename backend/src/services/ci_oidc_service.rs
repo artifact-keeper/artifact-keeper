@@ -2105,10 +2105,7 @@ impl CiOidcService {
         }
 
         for mapping in mappings {
-            if self
-                .check_claim_policy(&mapping.claim_filters, claims)
-                .is_ok()
-            {
+            if self.check_claim_policy(&mapping, claims).is_ok() {
                 return Ok(mapping);
             }
         }
@@ -2489,16 +2486,14 @@ impl CiOidcService {
     /// operator visibility without exposing it in API responses.
     fn check_claim_policy(
         &self,
-        policy: &serde_json::Value,
+        mapping: &CiOidcIdentityMapping,
         claims: &serde_json::Value,
     ) -> Result<()> {
-        let map = policy
-            .as_object()
-            .ok_or_else(|| AppError::Internal("claim_filters must be a JSON object".into()))?;
+        let compiled = Self::compiled_claim_filters(mapping)?;
 
-        for (key, expected) in map {
+        for (key, expected) in &compiled {
             let actual = claim_value(claims, key).unwrap_or(&serde_json::Value::Null);
-            if !claim_matches(expected, actual) {
+            if !expected.is_match(actual) {
                 tracing::debug!(
                     claim = %key,
                     "CI JWT claim did not match required value(s) for this mapping"
@@ -2662,7 +2657,8 @@ mod tests {
             "ref_type": "branch"
         });
 
-        assert!(svc.check_claim_policy(&policy, &claims).is_ok());
+        let mapping = sample_mapping_with_filters("exact-array", policy);
+        assert!(svc.check_claim_policy(&mapping, &claims).is_ok());
     }
 
     #[tokio::test]
@@ -2777,11 +2773,11 @@ mod tests {
     #[tokio::test]
     async fn check_claim_policy_rejects_non_object_policy() {
         let svc = test_service();
-        let policy = json!("not-an-object");
+        let mapping = sample_mapping_with_filters("bad", json!("not-an-object"));
         let claims = json!({"sub": "ci:job"});
 
         let err = svc
-            .check_claim_policy(&policy, &claims)
+            .check_claim_policy(&mapping, &claims)
             .expect_err("non-object policy must fail");
         assert!(err
             .to_string()
@@ -2791,11 +2787,11 @@ mod tests {
     #[tokio::test]
     async fn check_claim_policy_rejects_mismatched_claim_value() {
         let svc = test_service();
-        let policy = json!({"ref": "refs/heads/main"});
+        let mapping = sample_mapping_with_filters("mismatch", json!({"ref": "refs/heads/main"}));
         let claims = json!({"ref": "refs/heads/feature"});
 
         let err = svc
-            .check_claim_policy(&policy, &claims)
+            .check_claim_policy(&mapping, &claims)
             .expect_err("mismatched claims must fail");
         assert!(err
             .to_string()
@@ -2821,7 +2817,8 @@ mod tests {
     }
 
     fn matches(policy: serde_json::Value, claims: &serde_json::Value) -> bool {
-        test_service().check_claim_policy(&policy, claims).is_ok()
+        let mapping = sample_mapping_with_filters("policy", policy);
+        test_service().check_claim_policy(&mapping, claims).is_ok()
     }
 
     #[tokio::test]
