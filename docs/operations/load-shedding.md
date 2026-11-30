@@ -280,12 +280,47 @@ own acquire timeout applies. Remote and Virtual package requests make further
 database calls after the lookup (cache catalog, member resolution, download
 records) on the normal pool.
 
-Sizing for a fleet. These figures are reasoned from the request path and
-the defaults, not measured: unlike the table under Measured behaviour, no
-fleet run has confirmed them yet. The fleet measurements are tracked in
-#4188; treat the numbers below as a starting point and check them against
-`ak_conda_package_requests_shed_total` and the pool metrics on your own
-deployment.
+Measured (#4182, #4188). The `conda-fleet-3k` tier in artifact-keeper-test
+runs 24 installers at once, each installing the same locked 3,000-package
+environment from a cold client cache through the stock Caddy, against one
+backend capped at 2 CPU / 2 GiB with the default pool (50) and Postgres
+`max_connections` 100. Backend main `d2d5f22a`, November 2026:
+
+| Run | Installs done | 5xx | Pool active peak / Postgres peak | Package GET p50 / p99 | RSS over idle |
+|---|---|---|---|---|---|
+| 8 pixi x 1k, defaults | 0 / 8 | 11,540 (37 x 500 from EMFILE, 11,503 x 503) | 2 / 33 | 211 / 2,125 ms | +53 MiB |
+| 24 pixi x 3k, defaults | 0 / 24 | 49,159 (4,922 x 500 from EMFILE, 44,237 x 503) | 2 / 51 | 237 / 1,670 ms | +52 MiB |
+| 24 micromamba x 3k (50 downloads each), open-file limit 65536, defaults | 5 / 24 | 2,182 x 503 (1,350 package gate, the rest the backstop) | 20 / 51 | 45 / 971 ms | +72 MiB |
+| the same, `GLOBAL_MAX_CONCURRENCY=0`, `CONDA_PACKAGE_DB_WAIT_MS=0` | 24 / 24 | 0 | 3 / 52 | 47 / 777 ms | +29 MiB |
+| 24 pixi x 3k, the same settings | 0 / 24 | 64,520 x 503 (46,880 database admission gate) | 18 / 39 | 2,519 / 8,089 ms | +1,751 MiB |
+
+What this shows:
+
+- **The database pool is not the budget.** Its active peak stayed between 2
+  and 20 of 50, and Postgres never passed 52 of 100 connections, in every
+  run. A hosted package lookup holds a connection for one short query.
+- **The open-file limit was.** Before #4182's fix the backend kept the
+  container's soft limit of 1024: `accept` failed with EMFILE and storage
+  reads answered 500. It now raises the soft limit to the hard limit at
+  startup (`ak_process_open_files_limit`).
+- **Shedding fails the install.** conda, mamba and pixi retry a 503 only a
+  few times on their own schedule (above), so a fleet that is shed a few
+  thousand times loses installs. The same bounded fleet (1,200 requests in
+  flight) completes when nothing sheds. The backstop's own 503s are counted
+  in `ak_http_requests_shed_total` since #4182; before, they were the one
+  503 no metric counted.
+- **pixi 0.81 does not bound its package fetches.** `install --frozen`
+  ignored `--concurrent-downloads` (279 requests in flight from one installer
+  at a setting of 5, against a plain static server) and opened a new TCP
+  connection per package, so 24 pixi installers put tens of thousands of
+  requests in flight. No server setting made that fleet succeed on 2 CPUs.
+- **Latency on 2 CPUs.** With nothing shed, the package GET p99 was 777 ms,
+  above the #4172 target of 500 ms.
+
+Until the shedding policy for package downloads is settled, a fleet of
+bounded clients on one replica is better served by
+`GLOBAL_MAX_CONCURRENCY=0` (or a value above the fleet's requests in flight)
+and `CONDA_PACKAGE_DB_WAIT_MS=0`, with the open-file limit raised.
 
 - **Pool per replica.** A hosted lookup holds a connection for about one
   round trip (well under 5 ms on a local network), so a pool of 50 serves on

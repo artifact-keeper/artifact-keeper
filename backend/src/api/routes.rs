@@ -497,8 +497,21 @@ async fn global_concurrency_backstop(
     }
     match permits.try_acquire_owned() {
         Ok(_permit) => next.run(req).await,
-        Err(_) => overloaded_response(),
+        Err(_) => {
+            record_backstop_shed("global_concurrency");
+            overloaded_response()
+        }
     }
+}
+
+/// Counter of requests the router-wide backstop answered `503` itself, by
+/// `reason` (`global_concurrency`, `request_timeout`). Before #4182 these
+/// sheds were the one kind of 503 no metric counted, so a fleet shed by
+/// `GLOBAL_MAX_CONCURRENCY` looked like an unexplained 5xx rate.
+pub(crate) const BACKSTOP_SHED_METRIC: &str = "ak_http_requests_shed_total";
+
+fn record_backstop_shed(reason: &'static str) {
+    metrics::counter!(BACKSTOP_SHED_METRIC, "reason" => reason).increment(1);
 }
 
 /// Native-protocol path prefixes whose own routers already declare that they
@@ -608,7 +621,10 @@ async fn conditional_request_timeout(
         .scope(answer_by, next.run(req));
     match tokio::time::timeout(timeout, request).await {
         Ok(response) => response,
-        Err(_) => request_timed_out_response(),
+        Err(_) => {
+            record_backstop_shed("request_timeout");
+            request_timed_out_response()
+        }
     }
 }
 
@@ -2587,6 +2603,88 @@ mod tests {
         assert_eq!(held.status(), StatusCode::OK);
         let after = app.oneshot(get_req("/other")).await.unwrap();
         assert_eq!(after.status(), StatusCode::OK, "the permit is released");
+    }
+
+    /// #4182: every 503 the backstop answers itself is counted by reason, so
+    /// a fleet shed by `GLOBAL_MAX_CONCURRENCY` (or cut by the request
+    /// timeout) shows up in metrics instead of as an unexplained 5xx rate.
+    #[tokio::test]
+    async fn backstop_sheds_are_counted_by_reason() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use tower::ServiceExt;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (hold, held) = (release.clone(), entered.clone());
+        let router = axum::Router::new()
+            .route("/other", get(|| async { "other" }))
+            .route(
+                "/slow",
+                get(move || {
+                    let (hold, held) = (hold.clone(), held.clone());
+                    async move {
+                        held.notify_one();
+                        hold.notified().await;
+                        "slow"
+                    }
+                }),
+            )
+            .route(
+                "/stuck",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    "late"
+                }),
+            );
+        let get_req = |p: &str| {
+            axum::http::Request::builder()
+                .uri(p)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // One permit, held: the next two requests are shed.
+        let app = super::apply_global_backstop(router.clone(), 1, 120);
+        let holder = tokio::spawn(app.clone().oneshot(get_req("/slow")));
+        entered.notified().await;
+        for _ in 0..2 {
+            let shed = app.clone().oneshot(get_req("/other")).await.unwrap();
+            assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        release.notify_one();
+        assert_eq!(holder.await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // A one-second request timeout cuts the five-second handler.
+        let timed = super::apply_global_backstop(router, 0, 1);
+        let cut = timed.oneshot(get_req("/stuck")).await.unwrap();
+        assert_eq!(cut.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // A snapshot drains every counter, so take exactly one.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted = |reason: &str| {
+            snapshot
+                .iter()
+                .find(|(key, ..)| {
+                    key.key().name() == super::BACKSTOP_SHED_METRIC
+                        && key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == reason)
+                })
+                .map(|(.., value)| match value {
+                    DebugValue::Counter(n) => *n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(counted("global_concurrency"), 2);
+        assert_eq!(counted("request_timeout"), 1);
     }
 
     /// GHSA-9f9r-c4w8-rjv9 end to end, through the production router and a
