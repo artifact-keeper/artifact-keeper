@@ -398,6 +398,31 @@ pub fn record_proxy_detached_fills_limit(limit: usize) {
     gauge!("ak_proxy_detached_fills_limit").set(limit as f64);
 }
 
+/// The counter of bytes a Remote read from its upstream (#6400):
+/// `ak_proxy_upstream_bytes_total{repository}`. Counted where the bytes come
+/// off the upstream connection, so detached fills and drains count too. The
+/// handle is taken once per Remote and incremented per chunk.
+pub fn proxy_upstream_bytes_counter(repo_key: &str) -> metrics::Counter {
+    counter!(
+        "ak_proxy_upstream_bytes_total",
+        "repository" => repo_key.to_string()
+    )
+}
+
+/// An upstream fetch of Remote `repo_key` refused or cut off at one of its
+/// upstream limits (#6400), by `reason`: `budget` (the Remote spent its
+/// `upstream_bytes_per_day`), `max_object_size` (an object over
+/// `upstream_max_object_bytes`) or `stream_deadline` (a streamed body cut off
+/// at `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+pub fn record_proxy_upstream_refusal(repo_key: &str, reason: &'static str) {
+    counter!(
+        "ak_proxy_upstream_refusals_total",
+        "repository" => repo_key.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// A request that waited on another request's buffered fill, whose upstream
 /// fetch then hit `PROXY_UPSTREAM_FETCH_DEADLINE_SECS`, took that verdict
 /// (the stale copy, or the error) instead of fetching again (#5617).
@@ -1280,6 +1305,24 @@ mod tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, record);
         handle.render()
+    }
+
+    #[test]
+    fn test_proxy_upstream_bytes_counter_sums_by_repository_6400() {
+        let out = render_with_production_recorder(|| {
+            let c = proxy_upstream_bytes_counter("npm-remote");
+            c.increment(1000);
+            c.increment(24);
+            proxy_upstream_bytes_counter("other").increment(5);
+        });
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"npm-remote\"} 1024"),
+            "unexpected exposition: {out}"
+        );
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"other\"} 5"),
+            "unexpected exposition: {out}"
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //! | monthly transfer quota | 429 + `Retry-After` | `TRANSFER_QUOTA_EXCEEDED` | `TOOMANYREQUESTS` |
 //! | upload size | 413 | `PAYLOAD_TOO_LARGE` | `SIZE_INVALID` |
 //! | disk usage threshold | 403 | `DISK_THRESHOLD_EXCEEDED` | `DENIED` |
+//! | Remote's daily upstream budget | 429 + `Retry-After` | `UPSTREAM_BUDGET_EXCEEDED` | `TOOMANYREQUESTS` |
 //!
 //! Why 403 for storage rather than 413 or 507: 413 means "this payload is too
 //! large", which is false for a small package pushed into a full registry
@@ -54,6 +55,8 @@ pub enum RefusalKind {
     UploadSize,
     /// The storage volume is at `STORAGE_DISK_BLOCK_PERCENT` (#5191).
     Disk,
+    /// A Remote spent its `upstream_bytes_per_day` (#6400).
+    UpstreamBudget,
 }
 
 impl RefusalKind {
@@ -65,6 +68,7 @@ impl RefusalKind {
             Self::Transfer => "transfer",
             Self::UploadSize => "upload_size",
             Self::Disk => "disk",
+            Self::UpstreamBudget => "upstream_budget",
         }
     }
 }
@@ -298,6 +302,33 @@ impl QuotaRefusal {
         }
     }
 
+    /// A Remote's daily upstream byte budget refuses a cache miss (#6400).
+    pub fn upstream_budget(
+        repository: &str,
+        budget_bytes: u64,
+        used_bytes: u64,
+        period_end: DateTime<Utc>,
+        retry_after_seconds: u64,
+    ) -> Self {
+        let message = format!(
+            "Upstream transfer budget of repository '{}' reached: {} fetched from upstream \
+             today against a budget of {} per day. Cached content is still served; fetches \
+             from upstream resume on {} UTC or when the budget is raised.",
+            repository,
+            format_bytes(used_bytes),
+            format_bytes(budget_bytes),
+            period_end.format("%Y-%m-%d %H:%M"),
+        );
+        Self {
+            scope: Some("repository"),
+            repository: Some(repository.to_owned()),
+            used_bytes: Some(used_bytes),
+            period_end: Some(period_end),
+            retry_after_seconds: Some(retry_after_seconds),
+            ..Self::base(RefusalKind::UpstreamBudget, message, budget_bytes)
+        }
+    }
+
     /// `MAX_UPLOAD_SIZE` refuses an upload.
     pub fn upload_size(limit_bytes: u64, content_length: Option<u64>) -> Self {
         let message = match content_length {
@@ -322,7 +353,7 @@ impl QuotaRefusal {
             RefusalKind::Storage | RefusalKind::Repository | RefusalKind::Disk => {
                 StatusCode::FORBIDDEN
             }
-            RefusalKind::Transfer => StatusCode::TOO_MANY_REQUESTS,
+            RefusalKind::Transfer | RefusalKind::UpstreamBudget => StatusCode::TOO_MANY_REQUESTS,
             RefusalKind::UploadSize => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
@@ -335,6 +366,7 @@ impl QuotaRefusal {
             RefusalKind::Transfer => "TRANSFER_QUOTA_EXCEEDED",
             RefusalKind::UploadSize => "PAYLOAD_TOO_LARGE",
             RefusalKind::Disk => "DISK_THRESHOLD_EXCEEDED",
+            RefusalKind::UpstreamBudget => "UPSTREAM_BUDGET_EXCEEDED",
         }
     }
 
@@ -342,7 +374,7 @@ impl QuotaRefusal {
     pub fn oci_code(&self) -> &'static str {
         match self.kind {
             RefusalKind::Storage | RefusalKind::Repository | RefusalKind::Disk => "DENIED",
-            RefusalKind::Transfer => "TOOMANYREQUESTS",
+            RefusalKind::Transfer | RefusalKind::UpstreamBudget => "TOOMANYREQUESTS",
             RefusalKind::UploadSize => "SIZE_INVALID",
         }
     }
@@ -355,6 +387,7 @@ impl QuotaRefusal {
             RefusalKind::Transfer => b"Transfer Quota Exceeded",
             RefusalKind::UploadSize => b"Payload Too Large",
             RefusalKind::Disk => b"Disk Threshold Exceeded",
+            RefusalKind::UpstreamBudget => b"Upstream Budget Exceeded",
         }
     }
 
@@ -712,6 +745,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Downloads resume on 2026-12-01 00:00 UTC"));
+    }
+
+    #[tokio::test]
+    async fn upstream_budget_refusal_is_a_429_with_retry_after_6400() {
+        let end = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let refusal = QuotaRefusal::upstream_budget("npm-remote", GIB, GIB + 5, end, 120);
+        assert_eq!(refusal.oci_code(), "TOOMANYREQUESTS");
+        let response = refusal.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "120");
+        let (status, body) = json_of(response).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["code"], "UPSTREAM_BUDGET_EXCEEDED");
+        assert_eq!(body["repository"], "npm-remote");
+        assert_eq!(body["limit_bytes"], GIB);
+        assert_eq!(body["used_bytes"], GIB + 5);
+        assert_eq!(body["retry_after_seconds"], 120);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cached content is still served"));
     }
 
     #[tokio::test]

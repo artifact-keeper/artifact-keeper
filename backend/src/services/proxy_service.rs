@@ -700,6 +700,13 @@ const DETACHED_KIND_STREAM_DRAIN: &str = "stream_drain";
 struct FinishFillLimits {
     permits: Arc<Semaphore>,
     deadline: Duration,
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` (#6400). Off, a body its
+    /// client stops reading is dropped, which stops the upstream read, unless
+    /// another request is following this leader's stream (`lease_key`): then
+    /// it is finished as with the setting on, so the follower is served.
+    finish: bool,
+    /// The streaming single-flight key of the leader, when it has one.
+    lease_key: Option<String>,
 }
 
 impl FinishFillOnDrop {
@@ -768,6 +775,18 @@ impl futures::Stream for FinishFillOnDrop {
 impl Drop for FinishFillOnDrop {
     fn drop(&mut self) {
         if !self.unfinished() {
+            return;
+        }
+        // #6400: with PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false the fill
+        // is cancelled with its client, unless a request in this process is
+        // following the stream and would otherwise be cut off.
+        if !self.limits.finish
+            && self
+                .limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
             return;
         }
         let Some(body) = self.body.take() else {
@@ -4864,6 +4883,9 @@ pub(crate) struct UpstreamClient {
     /// admitted through them. In memory, per replica; kept across a rebuild
     /// with new timeouts.
     circuits: Arc<crate::services::upstream_circuit::UpstreamCircuits>,
+    /// Per-Remote accounting of the bytes read from upstream (#6400). Kept
+    /// across a rebuild with new timeouts, like `circuits`.
+    ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
 }
 
 /// Why [`UpstreamClient::send`] produced no response (#5013).
@@ -4965,6 +4987,9 @@ impl UpstreamClient {
     /// `ProxyService::new` initialization exactly).
     pub(crate) fn new(db: PgPool, http_client: Client) -> Self {
         Self {
+            ledger: Arc::new(crate::services::upstream_limits::UpstreamLedger::new(
+                db.clone(),
+            )),
             db,
             http_client,
             token_cache: RwLock::new(HashMap::new()),
@@ -4976,6 +5001,21 @@ impl UpstreamClient {
             audit_mode: UpstreamFetchAuditMode::Off,
             circuits: Arc::new(crate::services::upstream_circuit::UpstreamCircuits::from_env()),
         }
+    }
+
+    /// Share `ledger` (#6400) with this client: the ledger of the client it
+    /// replaces.
+    fn with_ledger(
+        mut self,
+        ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
+    ) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// This client's per-Remote upstream byte ledger (#6400).
+    pub(crate) fn ledger(&self) -> &Arc<crate::services::upstream_limits::UpstreamLedger> {
+        &self.ledger
     }
 
     /// Share `circuits` (#5013) with this client: the breaker state of the
@@ -5361,6 +5401,13 @@ impl UpstreamClient {
             request = request.header(reqwest::header::ACCEPT_ENCODING, coding);
         }
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5399,7 +5446,7 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_capped(retry_response, url, max).await;
+                return Self::read_upstream_response_capped(retry_response, url, max, meter).await;
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5409,7 +5456,7 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_capped(response, url, max).await
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Send an uncached JSON POST to a configured upstream and buffer its
@@ -5452,6 +5499,13 @@ impl UpstreamClient {
         }
         request = apply_custom_ua(request, custom_ua.as_deref());
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5461,7 +5515,7 @@ impl UpstreamClient {
                 })
             })?;
 
-        Self::read_upstream_response_capped(response, url, max).await
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Extract content, content-type, etag, effective URL, and Link header from
@@ -5481,6 +5535,7 @@ impl UpstreamClient {
         response: reqwest::Response,
         url: &str,
         max: usize,
+        mut meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamResponse> {
         let status = response.status();
         let effective_url = response.url().to_string();
@@ -5491,6 +5546,9 @@ impl UpstreamClient {
         // path does. Previously this inlined a "non-2xx -> Storage" rule
         // that surfaced raw upstream 502/503/504 to clients as 502.
         validate_upstream_response_status(status, response.headers(), url)?;
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read.
+        meter.check_length(response.content_length())?;
 
         let content_type = response
             .headers()
@@ -5546,6 +5604,9 @@ impl UpstreamClient {
                     e.without_url()
                 ))
             })?;
+            // #6400: every byte read off the connection counts, also the
+            // chunk that is about to be refused for the ceiling.
+            meter.record(chunk.len())?;
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
                     "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
@@ -5621,6 +5682,19 @@ impl UpstreamClient {
         // both the initial request and the retry. This asymmetry is deliberate
         // and MUST NOT be "unified" — do not add `Accept` here (#1618 S8 review).
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget is refused before anything is sent.
+        // A streamed body is also cut off at the overall stream deadline
+        // when one is configured (`PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+        let meter = self
+            .ledger
+            .meter(repo_id)
+            .await
+            .for_url(url)
+            .with_deadline(self.timeouts.stream_deadline());
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5647,7 +5721,7 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_streaming(retry_response, url);
+                return Self::read_upstream_response_streaming(retry_response, url, meter);
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5657,7 +5731,7 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_streaming(response, url)
+        Self::read_upstream_response_streaming(response, url, meter)
     }
 
     /// Shared OCI 401 Bearer-challenge state machine, extracted ONCE from the
@@ -5813,9 +5887,14 @@ impl UpstreamClient {
     fn read_upstream_response_streaming(
         response: reqwest::Response,
         url: &str,
+        meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamStream> {
         validate_upstream_response_status(response.status(), response.headers(), url)?;
         let headers = extract_streaming_headers(response.headers());
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read; one without a length is cut off
+        // by the meter at the limit.
+        meter.check_length(headers.content_length)?;
 
         let body = response.bytes_stream().map(|r| {
             r.map_err(|e| {
@@ -5827,7 +5906,8 @@ impl UpstreamClient {
         });
 
         Ok(UpstreamStream {
-            body: Box::pin(body),
+            // #6400: counted as it comes off the connection, whoever reads it.
+            body: meter.wrap(Box::pin(body)),
             content_type: headers.content_type,
             etag: headers.etag,
             content_encoding: headers.content_encoding,
@@ -6781,7 +6861,8 @@ impl ProxyService {
             UpstreamClient::new(self.db.clone(), build_upstream_http_client(&timeouts))
                 .with_timeouts(timeouts)
                 .with_audit_mode(self.upstream_client.audit_mode)
-                .with_circuits(Arc::clone(&self.upstream_client.circuits)),
+                .with_circuits(Arc::clone(&self.upstream_client.circuits))
+                .with_ledger(Arc::clone(&self.upstream_client.ledger)),
         );
         self.detached_fill_permits = Arc::new(Semaphore::new(timeouts.max_detached_fills));
         crate::services::metrics_service::record_proxy_detached_fills_limit(
@@ -7994,11 +8075,18 @@ impl ProxyService {
         let on_timeout =
             || AppError::Storage(format!("{HYDRATION_WAIT_TIMEOUT_MESSAGE}: {}", cache_key));
 
-        if check.is_some() || deferred.is_some() {
+        if check.is_some()
+            || deferred.is_some()
+            || !self.upstream_timeouts.finish_fill_on_disconnect
+        {
             // A caller-supplied identity check (#4829) or a fill the scan
             // gate commits (#4514) is tied to the caller: the check is a
             // borrowed closure, and a deferred commit is published by the
             // caller once the gate decides. These fills stay in the request.
+            // So does every fill under
+            // `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` (#6400): it is
+            // cancelled with its request, so a client that disconnects stops
+            // the upstream read. A request waiting on it then fetches itself.
             return self
                 .coordinator
                 .coordinate(
@@ -8769,6 +8857,8 @@ impl ProxyService {
         FinishFillLimits {
             permits: Arc::clone(&self.detached_fill_permits),
             deadline: self.upstream_timeouts.fetch_deadline() + DETACHED_FILL_COMMIT_ALLOWANCE,
+            finish: self.upstream_timeouts.finish_fill_on_disconnect,
+            lease_key: None,
         }
     }
 
@@ -8827,7 +8917,10 @@ impl ProxyService {
         match handle {
             Some(handle) => Ok(Some(StreamingFetchResult::from(FinishFillOnDrop::wrap(
                 handle,
-                self.finish_fill_limits(),
+                FinishFillLimits {
+                    lease_key: Some(stream_lease_key),
+                    ..self.finish_fill_limits()
+                },
             )))),
             None => {
                 forget_cached_sidecar_miss(&metadata_key).await;
@@ -10479,6 +10572,18 @@ impl ProxyService {
             request = crate::services::upstream_auth::apply_upstream_auth(request, auth);
         }
 
+        // #6400: a revalidation that may return a body is an upstream fetch:
+        // refused once the budget is spent, so the caller serves its stale
+        // copy, or answers the 429 when it has none.
+        let meter = self
+            .upstream_client
+            .ledger()
+            .meter(repo_id)
+            .await
+            .for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .upstream_client
             .send(request, Some(repo_id), UpstreamCaller::Revalidate)
@@ -10516,6 +10621,7 @@ impl ProxyService {
                         retry_response,
                         url,
                         DEFAULT_METADATA_MAX_BYTES,
+                        meter,
                     )
                     .await?;
                     return Ok(Some(resp));
@@ -10533,6 +10639,7 @@ impl ProxyService {
                     response,
                     url,
                     DEFAULT_METADATA_MAX_BYTES,
+                    meter,
                 )
                 .await?;
                 Ok(Some(resp))
@@ -11098,6 +11205,13 @@ impl ProxyService {
     /// (other replicas pick it up within [`TTL_POLICY_CACHE_TTL`]).
     pub async fn invalidate_cache_ttl_override(&self, repo_id: Uuid) {
         self.ttl_policy_cache.overrides.invalidate(&repo_id).await;
+    }
+
+    /// Drop this process's cached upstream limits of `repo_id` (#6400), so a
+    /// change made through the API applies to the next fetch here (other
+    /// replicas read them again within a minute).
+    pub fn invalidate_upstream_limits(&self, repo_id: Uuid) {
+        self.upstream_client.ledger().invalidate(repo_id);
     }
 
     /// Drop this process's cached `on_upstream_not_found` policy for `repo_id`
@@ -27670,6 +27784,180 @@ mod tests {
         assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
     }
 
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` the fill
+    /// runs in the request even with detached-fill permits free: dropping the
+    /// caller cancels it, nothing is cached, and the next request fetches
+    /// from upstream again.
+    #[tokio::test]
+    async fn test_buffered_fill_stays_in_the_request_with_finish_fill_off_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.tgz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(b"slow-body".as_ref())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("no-finish-fill-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+            pool,
+            tmp.to_str().unwrap(),
+        ))
+        .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+            finish_fill_on_disconnect: false,
+            ..Default::default()
+        });
+        let repo = wiremock_remote_repo("no-finish-fill", &server.uri(), tmp.to_str().unwrap());
+
+        let first = proxy.fetch_artifact(&repo, "slow.tgz");
+        let upstream_reached = async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            served = first => panic!("the upstream answers late, so the caller is dropped first: {served:?}"),
+            () = upstream_reached => {}
+        }
+        // Well past the upstream's answer: a detached fill would have
+        // committed by now.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let (body, _) = proxy
+            .fetch_artifact(&repo, "slow.tgz")
+            .await
+            .expect("the later request is served");
+        assert_eq!(body.as_ref(), b"slow-body");
+        let hits = server.received_requests().await.expect("recording").len();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
+    }
+
+    /// #6400: an upstream object over the Remote's `upstream_max_object_bytes`
+    /// is refused with `502 UPSTREAM_OBJECT_TOO_LARGE` on the streaming and the
+    /// buffered path, before its body is read; an object under it is served.
+    #[tokio::test]
+    async fn test_upstream_object_over_max_object_bytes_is_refused_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        for (p, len) in [
+            ("/big.bin", 4096usize),
+            ("/big2.bin", 4096),
+            ("/small.bin", 10),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/octet-stream")
+                        .set_body_bytes(vec![7u8; len]),
+                )
+                .mount(&server)
+                .await;
+        }
+        let (repo_id, key, _dir) = tdh::create_repo(&pool, "remote", "generic").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(server.uri())
+            .execute(&pool)
+            .await
+            .expect("point the Remote at the mock");
+        crate::services::upstream_limits::save_limits(
+            &pool,
+            repo_id,
+            crate::services::upstream_limits::RemoteUpstreamLimits {
+                max_object_bytes: Some(1024),
+                bytes_per_day: None,
+            },
+        )
+        .await
+        .expect("save limits");
+        let tmp = std::env::temp_dir().join(format!("max-object-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let mut repo = wiremock_remote_repo(&key, &server.uri(), tmp.to_str().unwrap());
+        repo.id = repo_id;
+
+        let too_large = |r: &Result<()>| {
+            matches!(
+                r,
+                Err(AppError::CodedBadGateway { code, .. })
+                    if *code == crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE
+            )
+        };
+        let streamed = proxy
+            .fetch_artifact_streaming(&repo, "big.bin")
+            .await
+            .map(|_| ());
+        assert!(too_large(&streamed), "streaming: {streamed:?}");
+        let buffered = proxy.fetch_artifact(&repo, "big.bin").await.map(|_| ());
+        assert!(too_large(&buffered), "buffered: {buffered:?}");
+        let hits = |p: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r.url.path() == p)
+                    .count()
+            }
+        };
+        assert_eq!(
+            hits("/big.bin").await,
+            1,
+            "the repeat request takes the remembered verdict without a fetch"
+        );
+        // Concurrent requests: the followers of the refused leader take its
+        // verdict instead of each fetching again.
+        let concurrent = futures::future::join_all(
+            (0..4).map(|_| proxy.fetch_artifact_streaming(&repo, "big2.bin")),
+        )
+        .await;
+        for r in concurrent {
+            let r = r.map(|_| ());
+            assert!(too_large(&r), "concurrent: {r:?}");
+        }
+        assert_eq!(
+            hits("/big2.bin").await,
+            1,
+            "one upstream request for four clients"
+        );
+        let small = proxy
+            .fetch_artifact_streaming(&repo, "small.bin")
+            .await
+            .expect("an object under the limit is served")
+            .collect()
+            .await
+            .expect("body");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(small.len(), 10);
+    }
+
     /// #5220: a buffered upstream fetch is bounded by the fetch deadline, not
     /// only by the read timeout that restarts on every chunk.
     #[tokio::test]
@@ -32818,6 +33106,8 @@ mod finish_fill_on_drop_5509 {
         FinishFillLimits {
             permits: Arc::clone(permits),
             deadline: Duration::from_secs(30),
+            finish: true,
+            lease_key: None,
         }
     }
 
@@ -32857,6 +33147,48 @@ mod finish_fill_on_drop_5509 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` a body
+    /// its client stops reading is dropped, and no further chunk is read,
+    /// even with a permit free.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_body_dropped_mid_object_stops_reading_6400() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(read.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.available_permits(), 1, "no drain took a permit");
+    }
+
+    /// #6400: with the setting off, a leader body that another request is
+    /// following is still finished, so the follower is served.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_followed_body_is_still_finished_6400() {
+        let key = format!("proxy-stream:finish-off-{}", Uuid::new_v4());
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            lease_key: Some(key.clone()),
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        assert_eq!(
+            read_eventually(&read, 8).await,
+            8,
+            "drained for the follower"
+        );
     }
 
     #[tokio::test]
@@ -32937,6 +33269,8 @@ mod finish_fill_on_drop_5509 {
             FinishFillLimits {
                 permits: Arc::clone(&permits),
                 deadline: Duration::from_millis(50),
+                finish: true,
+                lease_key: None,
             },
         );
         assert!(wrapped.body.next().await.unwrap().is_ok());
