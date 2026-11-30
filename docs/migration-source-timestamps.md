@@ -31,7 +31,7 @@ Every imported date is capped at the current time, so a source with a skewed clo
 
 `updated_at` stays "last changed in this instance": incremental backups and peer sync use it as a change cursor, and a date in the past would leave migrated artifacts out of the next incremental backup.
 
-OCI images keep the import time.
+OCI images and conda packages keep the import time. A conda package's CEP 47 `indexed_timestamp` falls back to `created_at`, and a value clients have already seen must not change. A re-run whose source dates match what is stored writes nothing.
 
 ## The last-download marker row
 

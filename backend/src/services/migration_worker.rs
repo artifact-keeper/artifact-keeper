@@ -368,8 +368,9 @@ impl MigrationWorker {
                 a.content_type,
                 a.size_bytes,
                 a.created_at,
-                (SELECT COUNT(*) FROM download_statistics ds WHERE ds.artifact_id = a.id)
-                    AS download_count,
+                CASE WHEN $3 THEN (SELECT COUNT(*) FROM download_statistics ds
+                                   WHERE ds.artifact_id = a.id)
+                     ELSE 0 END AS download_count,
                 r.key AS repository_key,
                 r.name AS repository_name,
                 r.format::text AS format,
@@ -382,6 +383,9 @@ impl MigrationWorker {
         )
         .bind(repository_id)
         .bind(path)
+        // Only an imported last-download marker gives a migrated row a count
+        // (#6519), so a migration without it indexes 0 as before
+        .bind(self.config.import_source_timestamps)
         .fetch_optional(&self.db)
         .await;
 
@@ -1812,7 +1816,11 @@ impl MigrationWorker {
     /// Both only move one way (earlier, later) and are clamped to now, so a
     /// re-run never adds a second marker row and a skewed source clock never
     /// dates anything in the future. Only rows the migration wrote
-    /// (`origin.kind = 'migration'`) are touched; OCI is out of scope.
+    /// (`origin.kind = 'migration'`) are touched, and the search document is
+    /// rewritten only when a value changed. OCI is out of scope, and so is
+    /// conda: its `indexed_timestamp` falls back to `created_at` (CEP 47), so
+    /// moving that after the row was listed would change a value clients have
+    /// already seen.
     async fn import_source_timestamps(
         &self,
         target_key: &str,
@@ -1821,7 +1829,10 @@ impl MigrationWorker {
         debian_component: Option<&str>,
         source: &crate::services::artifactory_client::AqlResult,
     ) {
-        if !self.config.import_source_timestamps || is_oci_package_type(package_type) {
+        if !self.config.import_source_timestamps
+            || is_oci_package_type(package_type)
+            || matches!(package_type, "conda" | "conda_native")
+        {
             return;
         }
         let parse = |raw: &Option<String>| {
@@ -1842,22 +1853,27 @@ impl MigrationWorker {
                  WHERE r.key = $1 AND a.path = $2 AND a.is_deleted = false \
                    AND a.origin->>'kind' = 'migration' \
              ), dated AS ( \
-                 UPDATE artifacts a SET created_at = LEAST(a.created_at, $3, NOW()) \
+                 UPDATE artifacts a SET created_at = LEAST($3, NOW()) \
                  FROM target t WHERE a.id = t.id AND $3::TIMESTAMPTZ IS NOT NULL \
+                   AND LEAST($3, NOW()) < a.created_at \
+                 RETURNING a.id \
              ), moved AS ( \
-                 UPDATE download_statistics ds \
-                 SET downloaded_at = GREATEST(ds.downloaded_at, LEAST($4, NOW())) \
+                 UPDATE download_statistics ds SET downloaded_at = LEAST($4, NOW()) \
                  FROM target t \
                  WHERE ds.artifact_id = t.id AND ds.user_agent = $5 \
-                   AND $4::TIMESTAMPTZ IS NOT NULL \
+                   AND $4::TIMESTAMPTZ IS NOT NULL AND LEAST($4, NOW()) > ds.downloaded_at \
+                 RETURNING ds.artifact_id \
              ), marked AS ( \
                  INSERT INTO download_statistics (artifact_id, user_agent, downloaded_at) \
                  SELECT t.id, $5, LEAST($4, NOW()) FROM target t \
                  WHERE $4::TIMESTAMPTZ IS NOT NULL AND NOT EXISTS ( \
                      SELECT 1 FROM download_statistics ds \
                      WHERE ds.artifact_id = t.id AND ds.user_agent = $5) \
+                 RETURNING artifact_id \
              ) \
-             SELECT repository_id FROM target",
+             SELECT repository_id FROM target \
+             WHERE EXISTS (SELECT 1 FROM dated) OR EXISTS (SELECT 1 FROM moved) \
+                OR EXISTS (SELECT 1 FROM marked)",
         )
         .bind(target_key)
         .bind(&stored_path)
@@ -13318,6 +13334,68 @@ mod tests {
         assert_eq!(markers_after, 0);
 
         cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// A re-run whose source dates match what is stored writes nothing (the
+    /// row keeps its `xmin`), and conda rows are never re-dated (CEP 47)
+    #[tokio::test]
+    async fn test_source_timestamps_rerun_writes_nothing_and_skip_conda_6519() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (mut worker, storage, _tmp, repo_id, repo_key) =
+            setup_repo_for_import(&pool, "mig6519-rerun", "maven").await;
+        worker.config.import_source_timestamps = true;
+        let path = format!("{}/{}", DatedSource::DIR, DatedSource::NAME);
+        let mut files = std::collections::HashMap::new();
+        files.insert(path.clone(), bytes::Bytes::from_static(b"jar"));
+        transfer_one(&worker, &storage, &files, &repo_key, "maven", &path)
+            .await
+            .expect("maven transfer must succeed");
+        let listed = crate::services::artifactory_client::AqlResult {
+            possible_duplicate: false,
+            repo: repo_key.clone(),
+            path: DatedSource::DIR.to_string(),
+            name: DatedSource::NAME.to_string(),
+            size: Some(3),
+            created: Some("2001-01-01T00:00:00Z".to_string()),
+            modified: None,
+            last_downloaded: Some("2002-01-01T00:00:00Z".to_string()),
+            sha256: None,
+            actual_sha1: None,
+        };
+        let versions = || async {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT a.xmin::text, (SELECT ds.xmin::text FROM download_statistics ds \
+                     WHERE ds.artifact_id = a.id) FROM artifacts a \
+                 WHERE a.repository_id = $1 AND a.is_deleted = false",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("row versions")
+        };
+
+        let before_conda = versions().await;
+        worker
+            .import_source_timestamps(&repo_key, "conda", &path, None, &listed)
+            .await;
+        let after_conda = versions().await;
+        worker
+            .import_source_timestamps(&repo_key, "maven", &path, None, &listed)
+            .await;
+        let first = versions().await;
+        worker
+            .import_source_timestamps(&repo_key, "maven", &path, None, &listed)
+            .await;
+        let second = versions().await;
+        cleanup_repo(&pool, repo_id).await;
+
+        assert_eq!(before_conda, after_conda, "a conda row is left as it is");
+        assert_ne!(first, before_conda, "the first import writes the dates");
+        assert!(first.1.is_some(), "and the marker row");
+        assert_eq!(second, first, "an unchanged re-run writes nothing");
     }
 
     /// #3927 end to end through `process_job`: the first run records the
