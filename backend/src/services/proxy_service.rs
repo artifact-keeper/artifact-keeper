@@ -2038,6 +2038,13 @@ fn head_only_result(headers: UpstreamHeaders) -> StreamingFetchResult {
     }
 }
 
+/// Whether an empty upstream body is itself the answer for `artifact_path`,
+/// so it is cached like any other: a Go module with no tagged version lists
+/// no versions (`@v/list`, #6577)
+fn empty_body_is_an_answer(artifact_path: &str) -> bool {
+    artifact_path.ends_with("/@v/list")
+}
+
 /// Whether a freshly streamed proxy-cache write should be committed or
 /// rejected. A rejected object is deleted (and its metadata sidecar skipped)
 /// so the next request refetches upstream and self-heals.
@@ -3891,7 +3898,7 @@ impl CachePersister {
         // refetches from upstream; the caller treats a cache miss as the
         // normal path. The streaming sibling [`Self::tee_stream`] applies
         // the same guard after `put_stream`.
-        if content.is_empty() {
+        if content.is_empty() && !empty_body_is_an_answer(artifact_path) {
             tracing::warn!(
                 cache_key = %cache_key,
                 "proxy upstream returned an empty body; not caching the zero-byte \
@@ -20669,6 +20676,16 @@ mod tests {
             metadata.storage_etag.is_none(),
             "no backend ETag means no pin (pre-#1051 semantics)"
         );
+    }
+
+    #[test]
+    fn only_a_go_version_list_caches_an_empty_body_6577() {
+        assert!(empty_body_is_an_answer("go-proxy/golang.org/x/exp/@v/list"));
+        assert!(!empty_body_is_an_answer(
+            "go-proxy/golang.org/x/exp/@v/v1.0.0.zip"
+        ));
+        assert!(!empty_body_is_an_answer("repo/path"));
+        assert!(!empty_body_is_an_answer("npm/left-pad"));
     }
 
     /// #1618 S9 / #1365: an empty body must NOT be cached on the buffered
