@@ -1755,10 +1755,11 @@ pub struct Config {
     /// `RATE_LIMIT_REGISTRY_PER_MIN`. Default: 100000.
     pub rate_limit_registry_per_window: u32,
     /// Per-client-IP request cap for native package-format routes and the OCI
-    /// registry. Applied together with
-    /// [`Self::rate_limit_registry_per_window`] for authenticated callers, so a
-    /// shared token cannot bypass it by rotating source IPs, and on its own for
-    /// anonymous callers. Env var: `RATE_LIMIT_REGISTRY_PER_IP_PER_MIN`.
+    /// registry. Anonymous callers are always charged against this bucket.
+    /// Authenticated callers are charged against it only when
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS` is configured, so a shared ingress or
+    /// NAT without trusted proxy attribution does not collapse every caller
+    /// into one IP bucket. Env var: `RATE_LIMIT_REGISTRY_PER_IP_PER_MIN`.
     /// Default: 50000.
     pub rate_limit_registry_per_ip_per_window: u32,
     pub rate_limit_search_per_window: u32,

@@ -173,9 +173,11 @@ pub struct RateLimitState {
 
 /// State for the native package-format and OCI request-rate limiter (#6401).
 ///
-/// Two buckets are checked together for authenticated callers: one keyed by
-/// the verified principal and one by the resolved client IP. Anonymous callers
-/// have no principal bucket and are charged only against the IP bucket.
+/// Authenticated callers are always charged against the per-principal bucket.
+/// The per-client-IP bucket is applied to authenticated callers only when
+/// trusted proxy CIDRs are configured, because without them every caller
+/// behind a shared ingress collapses to the proxy IP. Anonymous callers have
+/// no principal bucket and are always charged against the IP bucket.
 #[derive(Debug, Clone)]
 pub struct RegistryRateLimitState {
     pub principal: Arc<RateLimiter>,
@@ -611,6 +613,20 @@ pub(crate) async fn enforce_registry_rate_limit(
             return registry_too_many_requests(retry_after, &state.principal, oci);
         }
     };
+
+    // Behind a shared ingress without trusted proxy CIDRs every authenticated
+    // caller resolves to the same proxy IP, so the per-IP bucket would become a
+    // deployment-wide shared budget (#6401 review). Only apply it to
+    // authenticated callers when trusted proxies are configured and can
+    // attribute requests to real client IPs. Anonymous callers still use the
+    // IP bucket above because they have no principal bucket.
+    if state.trusted_proxies.is_empty() {
+        return tag_allowed(
+            next.run(request).await,
+            state.principal.max_requests,
+            principal_remaining,
+        );
+    }
 
     let ip_remaining = match state.ip.check_rate_limit(&ip_key).await {
         Ok(remaining) => remaining,
@@ -2564,12 +2580,22 @@ mod tests {
         exemptions: RateLimitExemptions,
         enabled: bool,
     ) -> RegistryRateLimitState {
+        registry_state_with_proxies(principal_cap, ip_cap, exemptions, enabled, Vec::new())
+    }
+
+    fn registry_state_with_proxies(
+        principal_cap: u32,
+        ip_cap: u32,
+        exemptions: RateLimitExemptions,
+        enabled: bool,
+        trusted_proxies: Vec<CidrRange>,
+    ) -> RegistryRateLimitState {
         RegistryRateLimitState {
             principal: Arc::new(RateLimiter::new(principal_cap, 60).named("registry_principal")),
             ip: Arc::new(RateLimiter::new(ip_cap, 60).named("registry_ip")),
             exemptions: Arc::new(exemptions),
             enabled,
-            trusted_proxies: Arc::new(Vec::new()),
+            trusted_proxies: Arc::new(trusted_proxies),
         }
     }
 
@@ -2632,12 +2658,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_ip_refusal_refunds_the_principal_reservation() {
+    async fn registry_ip_bucket_is_skipped_for_authenticated_callers_without_trusted_proxies() {
         use axum::routing::get;
+        // Without trusted proxy CIDRs, XFF cannot be attributed to a real
+        // client IP. Applying the per-IP bucket to authenticated callers would
+        // collapse everyone behind a shared ingress onto one bucket (#6401
+        // review).
         let app = axum::Router::new()
             .route("/", get(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(
-                registry_state(2, 1, RateLimitExemptions::new(Vec::new(), false), true),
+                registry_state(10, 1, RateLimitExemptions::new(Vec::new(), false), true),
+                registry_rate_limit_middleware,
+            ))
+            .layer(axum::middleware::from_fn(inject_auth));
+
+        assert_eq!(
+            registry_request(&app, "alice", "203.0.113.7", "/")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            registry_request(&app, "bob", "203.0.113.7", "/")
+                .await
+                .status(),
+            StatusCode::OK,
+            "authenticated callers must not share one IP bucket when trusted proxies are unconfigured"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_ip_refusal_refunds_the_principal_reservation() {
+        use axum::routing::get;
+        let mut state = registry_state(2, 1, RateLimitExemptions::new(Vec::new(), false), true);
+        state.trusted_proxies = Arc::new(vec![CidrRange::parse("203.0.113.0/24").unwrap()]);
+        let app = axum::Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
                 registry_rate_limit_middleware,
             ))
             .layer(axum::middleware::from_fn(inject_auth));
@@ -2656,7 +2714,7 @@ mod tests {
         // second and final principal unit, and Alice's next request from a
         // fresh IP would be refused even though her own bucket should allow it.
         assert_eq!(
-            registry_request(&app, "alice", "198.51.100.9", "/")
+            registry_request(&app, "alice", "203.0.113.9", "/")
                 .await
                 .status(),
             StatusCode::OK
