@@ -973,12 +973,16 @@ async fn warm_item_with<O: WarmOps>(
             match expected {
                 // A mismatch left by a late commit from an earlier attempt of
                 // this item is safe to remove now: this lookup proves the
-                // entry is fully present (#6488). A mismatch in an entry this
-                // job did not write (e.g. cached by a client pull) is reported
-                // but not evicted, so a read-only warm cannot delete cache
-                // entries it does not own.
+                // entry is fully present (#6488). An item whose first claim
+                // never fetched (restart, lapsed lease, budget-spent requeue)
+                // may have attempts > 1 without ever writing, so key eviction on
+                // bytes recorded for this item from the same remote. A mismatch
+                // in an entry this job did not write (e.g. cached by a client
+                // pull) is reported but not evicted, so a read-only warm cannot
+                // delete cache entries it does not own.
                 Some(want) if !entry.sha256.is_empty() && entry.sha256 != want => {
-                    let wrote_it = item.attempts > 1;
+                    let wrote_it =
+                        item.bytes.unwrap_or(0) > 0 && item.remote_repository_id == Some(remote.id);
                     let evicted = if wrote_it {
                         match ops.evict(remote, &cache_key).await {
                             Ok(()) => "removed from the cache".to_string(),
@@ -1286,12 +1290,24 @@ mod tests {
         }
     }
 
-    fn item(url: &str, sha: Option<&str>, attempts: i32) -> ClaimedItem {
+    fn item(url: &str, sha: Option<&str>, attempts: i32, bytes: Option<i64>) -> ClaimedItem {
+        item_from(url, sha, attempts, bytes, None)
+    }
+
+    fn item_from(
+        url: &str,
+        sha: Option<&str>,
+        attempts: i32,
+        bytes: Option<i64>,
+        remote_repository_id: Option<Uuid>,
+    ) -> ClaimedItem {
         ClaimedItem {
             id: 1,
             url: url.into(),
             expected_sha256: sha.map(str::to_string),
             attempts,
+            bytes,
+            remote_repository_id,
         }
     }
 
@@ -1307,7 +1323,7 @@ mod tests {
     }
 
     async fn run(fake: &Fake, scope: &Scope, sha: Option<&str>) -> ItemOutcome {
-        warm_item_with(fake, scope, &item(URL, sha, 1), T, &job_bytes()).await
+        warm_item_with(fake, scope, &item(URL, sha, 1, None), T, &job_bytes()).await
     }
 
     #[tokio::test]
@@ -1318,7 +1334,7 @@ mod tests {
             "https://elsewhere.example/ch/linux-64/a-1.0-0.conda",
             "https://ak.example/conda/fleet/linux-64/README.md",
         ] {
-            let out = warm_item_with(&fake, &s, &item(url, None, 1), T, &job_bytes()).await;
+            let out = warm_item_with(&fake, &s, &item(url, None, 1, None), T, &job_bytes()).await;
             assert_eq!(out.0, ItemStatus::NotRemote, "{url}");
         }
         // A URL on the route of the Virtual's hosted member.
@@ -1494,12 +1510,48 @@ mod tests {
             .into(),
             ..Fake::default()
         };
-        // attempts > 1 means a prior attempt of this item wrote the entry.
-        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 2), T, &job_bytes()).await;
+        // This item recorded bytes from an earlier attempt of the same remote:
+        // a late commit is safe to evict.
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item_from(URL, Some(SHA), 2, Some(1024), Some(id)),
+            T,
+            &job_bytes(),
+        )
+        .await;
         assert_eq!(out.0, ItemStatus::ChecksumMismatch);
         let detail = out.3.unwrap();
         assert!(detail.contains("removed from the cache"), "{detail}");
         assert_eq!(fake.evicted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_from_a_never_fetched_retry_is_not_evicted() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // attempts > 1 but this item never recorded fetched bytes (restart,
+        // lapsed lease, budget-spent requeue): the cached entry may belong to a
+        // client pull and must not be evicted.
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 2, None), T, &job_bytes()).await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(
+            detail.contains("not removed from the cache because this job did not write it"),
+            "{detail}"
+        );
+        assert!(fake.evicted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1512,7 +1564,7 @@ mod tests {
             fetch_bytes: Some(17),
             ..Fake::default()
         };
-        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1), T, &job_bytes).await;
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1, None), T, &job_bytes).await;
         assert_eq!((out.0, out.2), (ItemStatus::Blocked, Some(17)));
         assert_eq!(job_bytes.load(Ordering::Relaxed), 17);
 
@@ -1522,7 +1574,7 @@ mod tests {
             fetch_bytes: Some(9),
             ..Fake::default()
         };
-        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1), T, &retry_bytes).await;
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1, None), T, &retry_bytes).await;
         assert_eq!((out.0, out.2), (ItemStatus::Pending, Some(9)));
         assert_eq!(retry_bytes.load(Ordering::Relaxed), 9);
     }
@@ -1541,7 +1593,7 @@ mod tests {
         let out = warm_item_with(
             &fake,
             &s,
-            &item(URL, Some(SHA), 1),
+            &item(URL, Some(SHA), 1, None),
             Duration::from_secs(5),
             &job_bytes,
         )
@@ -1635,7 +1687,7 @@ mod tests {
         let out = warm_item_with(
             &fake,
             &s,
-            &item(URL, Some(SHA), 1),
+            &item(URL, Some(SHA), 1, None),
             Duration::from_secs(5),
             &job_bytes(),
         )

@@ -375,6 +375,12 @@ pub struct ClaimedItem {
     pub url: String,
     pub expected_sha256: Option<String>,
     pub attempts: i32,
+    /// Bytes already fetched and recorded for this item. Used to distinguish a
+    /// late-commit mismatch from this item's own earlier attempt (which is
+    /// safe to evict) from an entry a client cached earlier (#6488).
+    pub bytes: Option<i64>,
+    /// The Remote this item last fetched from, when bytes were recorded.
+    pub remote_repository_id: Option<Uuid>,
 }
 
 /// An item that did not warm, for the progress report.
@@ -631,7 +637,7 @@ impl WarmService {
              UPDATE conda_warm_items i SET status = 'in_progress', claimed_at = now(), \
                attempts = i.attempts + 1 \
              FROM candidates c WHERE i.id = c.id \
-             RETURNING i.id, i.url, i.expected_sha256, i.attempts",
+             RETURNING i.id, i.url, i.expected_sha256, i.attempts, i.bytes, i.remote_repository_id",
         )
         .bind(job_id)
         .bind(limit)
