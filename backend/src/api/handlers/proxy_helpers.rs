@@ -12881,9 +12881,6 @@ fn scan_file_in_flight(
             }
         };
         let observed = stored_row.as_ref().map(|row| row.scanned_at);
-        // #5160: keep the verdict too, so an identical vulnerable result on a
-        // later scan of the same digest does not re-notify.
-        let previous_verdict = stored_row.map(|row| row.verdict);
         let scanned = run_scan_within(
             &state,
             repo_id,
@@ -12939,10 +12936,15 @@ fn scan_file_in_flight(
             return;
         }
         if matches!(recorded, Ok(true))
-            && proxy_scan_verdict_is_notifiable(
-                previous_verdict.as_deref(),
+            && verdict.verdict_token() == crate::services::proxy_scan_service::VERDICT_VULNERABLE
+            && claim_proxy_scan_notification(
+                &state.db,
+                repo_id,
+                &digest,
                 verdict.verdict_token(),
+                verdict.max_severity_token(),
             )
+            .await
         {
             emit_proxy_scan_vulnerable(
                 &state,
@@ -13182,10 +13184,9 @@ async fn scan_and_record(
 
     let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
-    // #5160: the verdict is keyed on the digest and shared across repos, so
-    // the notification decision needs the value that was stored before this
-    // write. A repeated identical vulnerable verdict is not a new alert.
-    let previous_verdict = if rescan {
+    // #5160: notification dedup is per (digest, repository) in
+    // proxy_scan_notifications, claimed by claim_proxy_scan_notification.
+    if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
         let stored = match pss.lookup_verdict_catalog(digest, PROXY_SCAN_TYPE).await {
@@ -13198,7 +13199,6 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
-        let previous = stored.as_ref().map(|(v, _, _, _)| v.clone());
         let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
@@ -13225,18 +13225,7 @@ async fn scan_and_record(
                 return Err(reason);
             }
         }
-        previous
-    } else {
-        // #5160: a first scan has no rescan lookup above, so read the verdict
-        // that a concurrent or earlier scan may already have stored. A failed
-        // read is treated as "none" — the write below still stands, and the
-        // worst case is one extra notification, never a missed pull.
-        pss.lookup_verdict(digest, PROXY_SCAN_TYPE)
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.verdict)
-    };
+    }
     let written = record_verdict_row(
         &pss,
         repo_id,
@@ -13249,7 +13238,15 @@ async fn scan_and_record(
     .await;
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
     if written
-        && proxy_scan_verdict_is_notifiable(previous_verdict.as_deref(), verdict.verdict_token())
+        && verdict.verdict_token() == crate::services::proxy_scan_service::VERDICT_VULNERABLE
+        && claim_proxy_scan_notification(
+            &state.db,
+            repo_id,
+            digest,
+            verdict.verdict_token(),
+            verdict.max_severity_token(),
+        )
+        .await
     {
         emit_proxy_scan_vulnerable(state, repo_id, digest, &verdict, expected, mode, &filename)
             .await;
@@ -13268,14 +13265,80 @@ const PROXY_SCAN_NOTIFY_MAX_CVES: usize = 20;
 /// Whether a verdict just written to the digest-keyed row warrants a
 /// `proxy_scan.vulnerable` notification (#5160).
 ///
-/// Only a vulnerable verdict that is new for the digest or replaces a
-/// *different* verdict does. A repeated identical vulnerable verdict — a
-/// rescan that found the same thing, or a later refusal served from the
-/// cached row — must not deliver the same alert again. This is what keeps the
-/// shared digest verdict from flooding receivers on every refused pull.
-fn proxy_scan_verdict_is_notifiable(previous: Option<&str>, new_verdict: &str) -> bool {
-    new_verdict == crate::services::proxy_scan_service::VERDICT_VULNERABLE
-        && previous != Some(new_verdict)
+/// A vulnerable verdict notifies when it is new for this repository's
+/// (digest, repo) slot or when max severity escalates. Repository scoping is
+/// enforced by `claim_proxy_scan_notification`.
+fn proxy_scan_verdict_is_notifiable(
+    previous: Option<&str>,
+    previous_max_severity: Option<&str>,
+    new_verdict: &str,
+    new_max_severity: Option<&str>,
+) -> bool {
+    if new_verdict != crate::services::proxy_scan_service::VERDICT_VULNERABLE {
+        return false;
+    }
+    if previous != Some(new_verdict) {
+        return true;
+    }
+    severity_rank(new_max_severity) < severity_rank(previous_max_severity)
+}
+
+fn severity_rank(severity: Option<&str>) -> i32 {
+    match severity.and_then(crate::models::security::Severity::from_str_loose) {
+        Some(crate::models::security::Severity::Critical) => 0,
+        Some(crate::models::security::Severity::High) => 1,
+        Some(crate::models::security::Severity::Medium) => 2,
+        Some(crate::models::security::Severity::Low) => 3,
+        Some(crate::models::security::Severity::Info) => 4,
+        None => 5,
+    }
+}
+
+/// Claim the per-repo notification slot for a vulnerable digest (#5160).
+///
+/// Verdict rows are digest-keyed and shared across repositories, but webhook
+/// receivers are repo-scoped. Dedup is therefore per (digest, repository_id),
+/// and we also notify when max severity escalates on a rescan.
+async fn claim_proxy_scan_notification(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &str,
+    max_severity: Option<&str>,
+) -> bool {
+    let row = sqlx::query_scalar::<_, i32>(
+        r#"INSERT INTO proxy_scan_notifications (checksum_sha256, repository_id, verdict, max_severity, notified_at)
+           VALUES ($1, $2, $3, $4, now())
+           ON CONFLICT (checksum_sha256, repository_id) DO UPDATE
+           SET verdict = EXCLUDED.verdict,
+               max_severity = EXCLUDED.max_severity,
+               notified_at = now()
+           WHERE proxy_scan_notifications.verdict IS DISTINCT FROM EXCLUDED.verdict
+              OR CASE COALESCE(proxy_scan_notifications.max_severity, '__none__')
+                    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+                    WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 5 END
+               > CASE COALESCE(EXCLUDED.max_severity, '__none__')
+                    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+                    WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 5 END
+           RETURNING 1"#,
+    )
+    .bind(digest)
+    .bind(repo_id)
+    .bind(verdict)
+    .bind(max_severity)
+    .fetch_optional(db)
+    .await;
+    match row {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(
+                repo_id = %repo_id, digest = %digest, error = %e,
+                "could not claim proxy_scan.vulnerable notification dedup row; skipping notification"
+            );
+            false
+        }
+    }
 }
 
 /// The identity of the thing that was scanned, for the webhook payload.
@@ -17173,31 +17236,40 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn a_vulnerable_verdict_notifies_only_when_new_or_changed() {
+    fn a_vulnerable_verdict_notifies_only_when_new_changed_or_escalated() {
         use crate::services::proxy_scan_service::VERDICT_VULNERABLE;
 
-        assert!(proxy_scan_verdict_is_notifiable(None, VERDICT_VULNERABLE));
+        assert!(proxy_scan_verdict_is_notifiable(
+            None,
+            None,
+            VERDICT_VULNERABLE,
+            Some("high")
+        ));
         assert!(proxy_scan_verdict_is_notifiable(
             Some("clean"),
-            VERDICT_VULNERABLE
+            None,
+            VERDICT_VULNERABLE,
+            Some("high")
+        ));
+        assert!(!proxy_scan_verdict_is_notifiable(
+            Some(VERDICT_VULNERABLE),
+            Some("high"),
+            VERDICT_VULNERABLE,
+            Some("high")
         ));
         assert!(proxy_scan_verdict_is_notifiable(
-            Some("error"),
-            VERDICT_VULNERABLE
+            Some(VERDICT_VULNERABLE),
+            Some("high"),
+            VERDICT_VULNERABLE,
+            Some("critical")
         ));
-        // A repeated identical verdict is the cached-pull / unchanged-rescan
-        // case and must never re-notify.
         assert!(!proxy_scan_verdict_is_notifiable(
             Some(VERDICT_VULNERABLE),
-            VERDICT_VULNERABLE
+            Some("high"),
+            VERDICT_VULNERABLE,
+            Some("medium")
         ));
-        // Only vulnerable verdicts notify at all.
-        assert!(!proxy_scan_verdict_is_notifiable(None, "clean"));
-        assert!(!proxy_scan_verdict_is_notifiable(Some("clean"), "clean"));
-        assert!(!proxy_scan_verdict_is_notifiable(
-            Some(VERDICT_VULNERABLE),
-            "clean"
-        ));
+        assert!(!proxy_scan_verdict_is_notifiable(None, None, "clean", None));
     }
 
     #[test]
@@ -17244,6 +17316,15 @@ mod tests {
                 package_version: None,
                 image: Some("library/alpine"),
                 tag: Some("3.19"),
+            }
+        );
+        assert_eq!(
+            scanned_subject(None, &oci, "library/alpine@sha256:abcdef0123456789"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: Some("library/alpine"),
+                tag: None,
             }
         );
     }
