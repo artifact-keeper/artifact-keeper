@@ -4544,7 +4544,7 @@ async fn try_resolve_virtual_blob(
                     }
                     match fetched {
                         Ok(result) => {
-                            return Ok(Some(VirtualBlobResolution::RemoteStream { result }))
+                            return Ok(Some((VirtualBlobResolution::RemoteStream { result }, None)))
                         }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);

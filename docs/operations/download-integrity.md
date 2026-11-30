@@ -109,7 +109,12 @@ inline proxy scan), and it has an upstream to replace a corrupt copy from
   most once every 24 hours it claims a background check for that blob (#5217).
   The check hashes the stored object without delaying the redirect; on a
   mismatch it runs the same upstream repair, so the client's retry is served
-  good bytes. Hosted repositories have no upstream and are not checked.
+  good bytes. The redirect returns immediately; the check takes the blob id
+  from the lookup that served it, skips blobs checked recently in-process,
+  runs a bounded number of concurrent object reads, and records the check
+  after a successful hash. `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` controls
+  the interval (default 86400). Hosted repositories have no upstream and are
+  not checked.
 
 Hosted (local and staging) repositories have no upstream and keep the `502`.
 
