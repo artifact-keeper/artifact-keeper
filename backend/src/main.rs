@@ -228,6 +228,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // needs nothing from the database or the rest of startup.
     let metrics_handle = metrics_service::init_metrics();
     tracing::info!("Prometheus metrics recorder initialized");
+
+    // #4182: a container starts with an open-file soft limit of 1024; lift it
+    // to the hard limit before any listener or pool opens a descriptor.
+    artifact_keeper_backend::services::fd_limit::raise_open_files_limit();
     metrics_service::publish_build_info();
     metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();

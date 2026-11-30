@@ -13517,40 +13517,136 @@ fn parse_byte_range(header_value: Option<&str>, total: u64) -> RangeOutcome {
 /// skipping leading bytes and truncating trailing ones at chunk boundaries.
 /// Used to satisfy a 206 Partial Content response without buffering the whole
 /// artifact in memory.
-fn slice_byte_stream(
+///
+/// The source is dropped as soon as the window is complete, without polling
+/// it again (#4183 review): `bytes=0-9` of a 300 MB object reads the first
+/// chunk, not 300 MB. A proxy fill that tees the same upstream body into the
+/// cache keeps reading on its own (#5509); only this response stops.
+pub(crate) fn slice_byte_stream(
     body: futures::stream::BoxStream<'static, Result<Bytes>>,
     start: u64,
     end: u64,
 ) -> futures::stream::BoxStream<'static, Result<Bytes>> {
     use futures::StreamExt;
 
-    // Number of bytes to emit (inclusive range).
-    let mut remaining = end - start + 1;
-    // Number of leading bytes still to discard before the window begins.
-    let mut to_skip = start;
-
-    let stream = body.filter_map(move |chunk| {
-        let out = match chunk {
-            Ok(mut bytes) => {
-                if to_skip > 0 {
-                    let skip = (to_skip as usize).min(bytes.len());
-                    let _ = bytes.split_to(skip);
-                    to_skip -= skip as u64;
-                }
-                if remaining == 0 || bytes.is_empty() {
-                    None
-                } else {
+    // (source, leading bytes still to discard, bytes still to emit)
+    let state = (Some(body), start, end - start + 1);
+    futures::stream::unfold(state, |(body, mut to_skip, mut remaining)| async move {
+        let mut body = body?;
+        loop {
+            if remaining == 0 {
+                return None;
+            }
+            match body.next().await {
+                None => return None,
+                // An error ends the window: nothing after it can be trusted.
+                Some(Err(e)) => return Some((Err(e), (None, 0, 0))),
+                Some(Ok(mut bytes)) => {
+                    if to_skip > 0 {
+                        let skip = (to_skip as usize).min(bytes.len());
+                        let _ = bytes.split_to(skip);
+                        to_skip -= skip as u64;
+                    }
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     let take = (remaining as usize).min(bytes.len());
                     let slice = bytes.split_to(take);
                     remaining -= take as u64;
-                    Some(Ok(slice))
+                    // Drop the source with the last byte of the window.
+                    let next = (remaining > 0).then_some(body);
+                    return Some((Ok(slice), (next, to_skip, remaining)));
                 }
             }
-            Err(e) => Some(Err(e)),
-        };
-        async move { out }
-    });
-    stream.boxed()
+        }
+    })
+    .boxed()
+}
+
+/// Largest piece [`ranged_storage_stream`] asks the backend for at once.
+const RANGED_READ_PIECE: u64 = 1024 * 1024;
+
+/// The inclusive `[start, end]` window of the object at `key`, read with the
+/// backend's ranged read (`StorageBackend::get_range`) one piece at a time, so
+/// a range request reads only its window and holds at most one piece. The
+/// default `get_range` of a backend without native ranges still streams from
+/// byte 0 to the end of each piece.
+pub(crate) fn ranged_storage_stream(
+    storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
+    key: String,
+    start: u64,
+    end: u64,
+) -> futures::stream::BoxStream<'static, Result<Bytes>> {
+    use futures::StreamExt;
+    futures::stream::unfold(Some(start), move |next| {
+        let storage = storage.clone();
+        let key = key.clone();
+        async move {
+            let offset = next?;
+            let len = (end - offset + 1).min(RANGED_READ_PIECE);
+            match storage.get_range(&key, offset, len as usize).await {
+                Ok(bytes) if bytes.is_empty() => None,
+                Ok(bytes) => {
+                    let after = offset + bytes.len() as u64;
+                    Some((Ok(bytes), (after <= end).then_some(after)))
+                }
+                Err(e) => Some((Err(e), None)),
+            }
+        }
+    })
+    .boxed()
+}
+
+/// A stored object's response to a `Range` it can answer without reading the
+/// rest of the object: `Some((206, start))` for a proper sub-range, read with
+/// [`ranged_storage_stream`]; `Some((416, total))` for an unsatisfiable one;
+/// `None` when the whole object is to be served (no range, a malformed or
+/// multi-range one, or a window covering every byte), which the caller serves
+/// as it always has. `base_headers` go on the 206.
+pub(crate) fn ranged_storage_response(
+    storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
+    key: &str,
+    range_header: Option<&str>,
+    total: u64,
+    base_headers: Vec<(header::HeaderName, String)>,
+) -> Result<Option<(Response, u64)>> {
+    let mk_err =
+        |e: axum::http::Error| AppError::Internal(format!("failed to build response: {e}"));
+    match parse_byte_range(range_header, total) {
+        RangeOutcome::Full => Ok(None),
+        RangeOutcome::Satisfiable { start, end } if start == 0 && end + 1 == total => Ok(None),
+        RangeOutcome::Satisfiable { start, end } => {
+            let mut b = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ACCEPT_RANGES, "bytes");
+            for (name, value) in &base_headers {
+                b = b.header(name.clone(), value.clone());
+            }
+            let resp = b
+                .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {}-{}/{}", start, end, total),
+                )
+                .body(Body::from_stream(ranged_storage_stream(
+                    storage,
+                    key.to_string(),
+                    start,
+                    end,
+                )))
+                .map_err(mk_err)?;
+            Ok(Some((resp, start)))
+        }
+        RangeOutcome::Unsatisfiable => Ok(Some((
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                .body(Body::empty())
+                .map_err(mk_err)?,
+            total,
+        ))),
+    }
 }
 
 /// Build a range-aware streaming download response, shared by the generic
@@ -18679,6 +18775,154 @@ mod tests {
             .await
             .concat();
         assert_eq!(collected, b"defg");
+    }
+
+    /// #4183 review: the slicer stops reading its source once the window is
+    /// out. A 300-chunk "object" (300 MiB at 1 MiB a chunk) asked for
+    /// `bytes=0-9` is read for one chunk, and a window in chunk 3 for three.
+    #[tokio::test]
+    async fn slice_byte_stream_stops_reading_after_the_window() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const CHUNK: usize = 1024 * 1024;
+        let read = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = read.clone();
+        let body = futures::stream::iter(0..300u32)
+            .map(move |_| {
+                counter.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                Ok(Bytes::from(vec![7u8; CHUNK]))
+            })
+            .boxed();
+        let got: Vec<u8> = slice_byte_stream(body, 0, 9)
+            .filter_map(|r| async move { r.ok() })
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(got.len(), 10);
+        assert_eq!(read.load(Ordering::SeqCst), CHUNK as u64, "one chunk read");
+
+        let read = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = read.clone();
+        let body = futures::stream::iter(0..300u32)
+            .map(move |_| {
+                counter.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                Ok(Bytes::from(vec![7u8; CHUNK]))
+            })
+            .boxed();
+        let (start, end) = (2 * CHUNK as u64 + 5, 2 * CHUNK as u64 + 14);
+        let got: Vec<u8> = slice_byte_stream(body, start, end)
+            .filter_map(|r| async move { r.ok() })
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(got.len(), 10);
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            3 * CHUNK as u64,
+            "three chunks read"
+        );
+    }
+
+    /// A backend that serves `len` bytes (`byte i = i % 251`) and counts the
+    /// bytes each read path returned.
+    struct CountingBackend {
+        len: u64,
+        ranged: std::sync::atomic::AtomicU64,
+        whole: std::sync::atomic::AtomicU64,
+    }
+
+    impl CountingBackend {
+        fn byte(i: u64) -> u8 {
+            (i % 251) as u8
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for CountingBackend {
+        async fn put(&self, _key: &str, _content: Bytes) -> Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _key: &str) -> Result<Bytes> {
+            self.whole
+                .fetch_add(self.len, std::sync::atomic::Ordering::SeqCst);
+            Ok((0..self.len).map(Self::byte).collect::<Vec<u8>>().into())
+        }
+        async fn get_range(&self, _key: &str, offset: u64, length: usize) -> Result<Bytes> {
+            let end = (offset + length as u64).min(self.len);
+            self.ranged.fetch_add(
+                end.saturating_sub(offset),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok((offset..end).map(Self::byte).collect::<Vec<u8>>().into())
+        }
+        async fn exists(&self, _key: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn delete(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, Result<Bytes>>,
+        ) -> Result<crate::storage::PutStreamResult> {
+            crate::storage::buffered_put_stream_fallback(self, key, stream).await
+        }
+    }
+
+    /// #4183 review: a stored object's sub-range is answered from the
+    /// backend's ranged read: the 206 body is the window, the backend
+    /// returned only the window's bytes, and the whole object was never
+    /// read. A window over every byte, and no range, are left to the caller.
+    #[tokio::test]
+    async fn ranged_storage_response_reads_only_the_window() {
+        let total = 5 * RANGED_READ_PIECE + 123;
+        let backend = std::sync::Arc::new(CountingBackend {
+            len: total,
+            ranged: Default::default(),
+            whole: Default::default(),
+        });
+        let start = 3 * RANGED_READ_PIECE - 10;
+        let end = start + RANGED_READ_PIECE + 19; // spans two pieces
+        let range = format!("bytes={start}-{end}");
+        let (resp, at) = ranged_storage_response(backend.clone(), "k", Some(&range), total, vec![])
+            .unwrap()
+            .expect("a sub-range is answered here");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(at, start);
+        assert_eq!(
+            resp.headers()[header::CONTENT_RANGE],
+            format!("bytes {start}-{end}/{total}").as_str()
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let want: Vec<u8> = (start..=end).map(CountingBackend::byte).collect();
+        assert_eq!(&body[..], &want[..]);
+        let ord = std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(
+            backend.ranged.load(ord),
+            end - start + 1,
+            "only the window is read"
+        );
+        assert_eq!(backend.whole.load(ord), 0, "the whole object is never read");
+
+        let past = format!("bytes={total}-");
+        let (resp, _) = ranged_storage_response(backend.clone(), "k", Some(&past), total, vec![])
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert!(
+            ranged_storage_response(backend.clone(), "k", None, total, vec![])
+                .unwrap()
+                .is_none()
+        );
+        let all = format!("bytes=0-{}", total - 1);
+        assert!(
+            ranged_storage_response(backend, "k", Some(&all), total, vec![])
+                .unwrap()
+                .is_none()
+        );
     }
 
     // -----------------------------------------------------------------------
