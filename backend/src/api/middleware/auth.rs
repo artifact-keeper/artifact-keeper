@@ -4579,11 +4579,34 @@ pub async fn repo_visibility_middleware(
     // single seam that resolves the repo id for all format routes, so scoping
     // here gives every extractor call site per-tenant fairness without any
     // per-handler plumbing.
-    crate::util::bounded_archive::run_with_tenant_scope(
+    let browser = is_browser_request(request.headers());
+    let mut response = crate::util::bounded_archive::run_with_tenant_scope(
         crate::util::bounded_archive::TenantKey::Repo(repo.id),
         next.run(request),
     )
-    .await
+    .await;
+    // A handler's own challenge (a virtual's hidden members, #6494) cannot see
+    // the request headers, so the browser negotiation of
+    // `unauthorized_response_for` is applied here
+    if browser && response.status() == StatusCode::UNAUTHORIZED {
+        drop_basic_challenges(response.headers_mut());
+    }
+    response
+}
+
+/// Keep only the `Bearer` challenge of a 401, the form
+/// [`unauthorized_response_for`] gives a browser (#2936 / #3082)
+fn drop_basic_challenges(headers: &mut HeaderMap) {
+    let kept: Vec<_> = headers
+        .get_all(axum::http::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter(|v| v.as_bytes().starts_with(b"Bearer"))
+        .cloned()
+        .collect();
+    headers.remove(axum::http::header::WWW_AUTHENTICATE);
+    for v in kept {
+        headers.append(axum::http::header::WWW_AUTHENTICATE, v);
+    }
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -6566,6 +6589,20 @@ mod tests {
         assert!(
             challenges.iter().any(|v| v.starts_with("Bearer")),
             "browser 401 must keep the Bearer challenge, got: {challenges:?}"
+        );
+    }
+
+    /// #6494: a handler's headerless challenge, once the visibility
+    /// middleware has seen a browser request, is the browser form
+    #[test]
+    fn handler_challenge_for_a_browser_drops_basic_like_the_middleware_6494() {
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
+        let mut resp = unauthorized_response();
+        drop_basic_challenges(resp.headers_mut());
+        assert_eq!(
+            challenges_of(&resp),
+            challenges_of(&unauthorized_response_for(&headers))
         );
     }
 
