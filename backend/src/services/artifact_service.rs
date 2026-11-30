@@ -1231,6 +1231,7 @@ impl ArtifactService {
             None,
             CasRewrite::Bytes(data),
             commit_metadata,
+            None,
         )
         .await
     }
@@ -1348,6 +1349,50 @@ impl ArtifactService {
         precondition: Option<&WritePrecondition>,
         commit_metadata: Option<CommitMetadata<'_>>,
     ) -> Result<Artifact> {
+        self.upload_content_replicated(
+            repository_id,
+            path,
+            name,
+            version,
+            content_type,
+            content,
+            digests,
+            size_bytes,
+            uploaded_by,
+            enqueue_sync_tasks,
+            catalog,
+            precondition,
+            commit_metadata,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::upload_content_with_commit_metadata`] for a trusted peer's
+    /// replication PUT that carried when the source row entered its index
+    /// (`replicated_indexed_at`, #6527). The time is written onto the row in
+    /// the transaction that commits it (#6561), after the row's own indexing
+    /// time is settled, as the chunked completion does. Written after the
+    /// commit, the row briefly served (and a listing could cache) this
+    /// server's time, which the replicated one then rewrote.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_content_replicated(
+        &self,
+        repository_id: Uuid,
+        path: &str,
+        name: &str,
+        version: Option<&str>,
+        content_type: &str,
+        content: UploadContent,
+        digests: ContentDigests,
+        size_bytes: i64,
+        uploaded_by: Option<Uuid>,
+        enqueue_sync_tasks: bool,
+        catalog: CatalogRegistration<'_>,
+        precondition: Option<&WritePrecondition>,
+        commit_metadata: Option<CommitMetadata<'_>>,
+        replicated_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Artifact> {
         let storage_key = Self::storage_key_from_checksum(&digests.sha256);
 
         // #6318: one read of the repository row serves the preflight and the
@@ -1423,6 +1468,7 @@ impl ArtifactService {
                 precondition,
                 rewrite,
                 commit_metadata,
+                replicated_indexed_at,
             )
             .await;
         if finalized.is_err() && wrote_object {
@@ -1649,6 +1695,7 @@ impl ArtifactService {
         precondition: Option<&WritePrecondition>,
         rewrite: CasRewrite,
         commit_metadata: Option<CommitMetadata<'_>>,
+        replicated_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Artifact> {
         // #2367: for versioning-enabled Generic/Mlmodel repos, capture the
         // pre-upsert HEAD state so the history append below can (a) stay
@@ -1871,6 +1918,14 @@ impl ArtifactService {
         // with the row (the same bytes revived keep their indexing time).
         if let Some(hold_until) = conda_hold_until {
             crate::services::index_time::settle_written_row(&mut tx, artifact.id, hold_until)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+        // #6527, #6561: a trusted peer's replication carries when the source
+        // row entered its index. Kept in the row's own transaction, so the
+        // time settled just above is never committed (or served) first.
+        if let Some(at) = replicated_indexed_at {
+            crate::services::index_time::adopt_replicated(&mut tx, artifact.id, at)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
         }

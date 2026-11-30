@@ -229,6 +229,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let metrics_handle = metrics_service::init_metrics();
     tracing::info!("Prometheus metrics recorder initialized");
     metrics_service::publish_build_info();
+    metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
 
     // Connect to database
@@ -1317,6 +1318,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         db_pool.clone(),
         runtime_shutdown_token.clone(),
     );
+
+    // #5005: remove the shard synthesis spill directories a previous process
+    // killed mid-synthesis (SIGKILL, OOM) left in TMPDIR. Off the startup
+    // path; only directories untouched for an hour.
+    let _conda_spill_sweep =
+        artifact_keeper_backend::api::handlers::conda::sweep_conda_shard_synth_spills();
 
     // Instance quotas: add this replica's download transfer count to the
     // shared monthly counter, and keep the quota gauges current.

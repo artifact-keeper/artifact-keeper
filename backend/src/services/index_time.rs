@@ -226,15 +226,34 @@ const REMARK_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Not at once: a reader serves only a clean channel, so a mark written while
 /// the lock that failed the stamp is still held would only send the readers
 /// round the rebuild again.
+///
+/// A mark that fails too is logged and counted
+/// ([`record_remark_failure`], #6561): the rows then stay out of the stored
+/// build until the channel next changes, which an operator needs to see.
 pub fn remark_after_failure(db: &PgPool, ids: &[Uuid]) {
     let db = db.clone();
     let ids = ids.to_vec();
     tokio::spawn(async move {
         tokio::time::sleep(REMARK_DELAY).await;
-        if let Ok(mut conn) = db.acquire().await {
-            let _ = mark_conda_rows_dirty(&mut conn, &ids).await;
+        let marked = match db.acquire().await {
+            Ok(mut conn) => mark_conda_rows_dirty(&mut conn, &ids).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = marked {
+            record_remark_failure(ids.len(), &e);
         }
     });
+}
+
+/// Log and count a [`remark_after_failure`] mark that failed (#6561).
+fn record_remark_failure(rows: usize, error: &sqlx::Error) {
+    tracing::warn!(
+        rows,
+        error = %error,
+        "conda shard re-mark after a failed first-listing stamp failed; \
+         the rows stay unlisted until the channel next changes"
+    );
+    crate::services::metrics_service::record_conda_index_remark_failure();
 }
 
 /// Mark the stored conda shards of the package rows among `ids` for rebuild.

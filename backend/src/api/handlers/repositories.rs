@@ -12904,9 +12904,16 @@ async fn persist_generic_staged_upload(
     } else {
         crate::services::artifact_service::CatalogRegistration::Derive
     };
+    // #6527: a trusted peer's replication PUT carries when the source row
+    // entered its index; it is written in the upload's own transaction
+    // (#6561), so both peers serve the same CEP-47 `indexed_timestamp` and
+    // this server's own time is never committed first. An untrusted caller's
+    // header is ignored.
+    let replicated_indexed_at = crate::services::index_time::header_value(headers)
+        .filter(|_| super::trusted_peer_replication(auth, headers));
     let content = staged.upload_content().await?;
     let artifact = artifact_service
-        .upload_content_with_commit_metadata(
+        .upload_content_replicated(
             repo.id,
             &path,
             &name,
@@ -12922,29 +12929,13 @@ async fn persist_generic_staged_upload(
             commit_document.map(|(format, metadata)| {
                 crate::services::artifact_service::CommitMetadata { format, metadata }
             }),
+            replicated_indexed_at,
         )
         .await;
     // The staging copy is no longer needed once the service has consumed it,
     // whether or not the upload succeeded.
     staged.discard().await;
     let artifact = artifact.map_err(|e| e.into_response())?;
-    // #6527: a trusted peer's replication PUT carries when the source row
-    // entered its index; keep it so both peers serve the same CEP-47
-    // `indexed_timestamp`. Best-effort: the upload is committed, and without
-    // it the row keeps its own time, as before.
-    if let Some(at) = crate::services::index_time::header_value(headers)
-        .filter(|_| super::trusted_peer_replication(auth, headers))
-    {
-        let adopted = match state.db.acquire().await {
-            Ok(mut conn) => {
-                crate::services::index_time::adopt_replicated(&mut conn, artifact.id, at).await
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = adopted {
-            tracing::warn!(artifact_id = %artifact.id, error = %e, "replicated indexing time not kept");
-        }
-    }
     audit_generic_mcp_publish(&state.db, repo, auth.user_id, artifact.id, &artifact.path);
     let context = super::upload::format_finalize::FinalizeContext {
         repository_id: repo.id,
