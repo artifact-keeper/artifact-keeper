@@ -13257,12 +13257,11 @@ fn proxy_scan_notification_action(
 
 /// Publish `proxy_scan.vulnerable` after a successful verdict write (#5160).
 ///
-/// Best-effort and off the request's critical path: a failed metadata read
-/// must never turn a recorded verdict into a failed pull. The repository
-/// key/format and the effective action are read from the DB so the payload
-/// describes the policy that actually applies to this repo. Repository
-/// scoping rides on `emit_for_repo_with_data`, so only webhooks for this
-/// repository (or global ones) receive it.
+/// Best-effort: a failed metadata read must never turn a recorded verdict into
+/// a failed pull. The repository key/format and the effective action are read
+/// from the DB so the payload describes the policy that actually applies to
+/// this repo. Repository scoping rides on `emit_for_repo_with_data`, so only
+/// webhooks for this repository (or global ones) receive it.
 #[allow(clippy::too_many_arguments)]
 async fn emit_proxy_scan_vulnerable(
     state: &crate::api::SharedState,
