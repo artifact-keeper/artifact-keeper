@@ -3105,7 +3105,7 @@ impl RepositoryService {
     /// same-repo upload behind that scan (#2516 F1). This function does NOT
     /// charge the ledger itself: migration 182's row-level triggers on the
     /// source tables queue the delta when the caller performs its artifact
-    /// INSERT, and migration 332 applies it once at COMMIT, in repository-id
+    /// INSERT, and migration 446 applies it once at COMMIT, in repository-id
     /// order (#5084). The caller's INSERT and the COMMIT both happen while the
     /// `FOR UPDATE` lock taken here is still held, so the charge lands with
     /// the artifact row and rollback discards both — a subsequent admission
@@ -3334,7 +3334,7 @@ impl RepositoryService {
         // No manual charge here: the caller's artifact INSERT (same
         // transaction, made while the row locks taken above are still held)
         // fires migration 182's trigger, which queues the exact delta;
-        // migration 332 applies it to `hosted_bytes` at commit, before the
+        // migration 446 applies it to `hosted_bytes` at commit, before the
         // admission's row lock is released (#5084).
         Ok(QuotaAdmission {
             allowed: denied_by.is_none(),
@@ -3377,7 +3377,7 @@ impl RepositoryService {
     /// zero when nothing is queued (#5084).
     ///
     /// The row triggers queue every delta in `repository_usage_ledger_pending`
-    /// and migration 332 applies it at COMMIT. Admission still has to see the
+    /// and migration 446 applies it at COMMIT. Admission still has to see the
     /// rows an earlier statement of the *same* transaction wrote, so it adds
     /// the queued delta to the locked ledger counters (a primary-key lookup on
     /// `(backend_pid, repository_id)`, still O(1)). Other transactions' deltas
