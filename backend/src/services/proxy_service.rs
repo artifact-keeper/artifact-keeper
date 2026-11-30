@@ -658,29 +658,6 @@ impl From<StreamHandle> for StreamingFetchResult {
     }
 }
 
-/// A streaming leader's body that finishes its cache fill when the client
-/// stops reading it early (#5509).
-///
-/// The tee into the proxy cache is driven by the client. A ranged GET answered
-/// `206` from a cold fetch takes only its window, and hyper drops a body once
-/// `Content-Length` bytes are out, so a window ending before EOF dropped the
-/// tee mid-object: the cache write was rejected as truncated, the upstream
-/// fetch aborted and the followers sharing it started over. Only a window
-/// ending at EOF ever filled the cache.
-///
-/// Dropped after at least one chunk and before the body ended, the rest of the
-/// body is read on its own task, which runs the tee to EOF, so the fill
-/// commits and the followers receive the whole object. It stops early once
-/// the cache writer has finished (the #2928 ceiling abandoned the write).
-/// Bounded like the #5220 detached fills: from the same permits (with none
-/// free the body is dropped as before) and within the same deadline, the
-/// fetch deadline plus the commit allowance, because the read timeout restarts
-/// on every chunk and a trickling upstream would otherwise hold a permit for
-/// as long as its socket stays open. A body dropped before its first chunk (a
-/// HEAD or a client gone before any byte), or after every byte its
-/// `Content-Length` announced (hyper never polls a fixed-length body for its
-/// end), is dropped as before too.
-///
 /// What a streaming fetch does with its cache fill when its client goes away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingFillMode {
@@ -737,6 +714,28 @@ impl UpstreamByteMeter {
     }
 }
 
+/// A streaming leader's body that finishes its cache fill when the client
+/// stops reading it early (#5509).
+///
+/// The tee into the proxy cache is driven by the client. A ranged GET answered
+/// `206` from a cold fetch takes only its window, and hyper drops a body once
+/// `Content-Length` bytes are out, so a window ending before EOF dropped the
+/// tee mid-object: the cache write was rejected as truncated, the upstream
+/// fetch aborted and the followers sharing it started over. Only a window
+/// ending at EOF ever filled the cache.
+///
+/// Dropped after at least one chunk and before the body ended, the rest of the
+/// body is read on its own task, which runs the tee to EOF, so the fill
+/// commits and the followers receive the whole object. It stops early once
+/// the cache writer has finished (the #2928 ceiling abandoned the write).
+/// Bounded like the #5220 detached fills: from the same permits (with none
+/// free the body is dropped as before) and within the same deadline, the
+/// fetch deadline plus the commit allowance, because the read timeout restarts
+/// on every chunk and a trickling upstream would otherwise hold a permit for
+/// as long as its socket stays open. A body dropped before its first chunk (a
+/// HEAD or a client gone before any byte), or after every byte its
+/// `Content-Length` announced (hyper never polls a fixed-length body for its
+/// end), is dropped as before too.
 struct FinishFillOnDrop {
     body: Option<BoxStream<'static, Result<Bytes>>>,
     /// Bytes handed to the client so far.
@@ -33496,7 +33495,6 @@ mod finish_fill_on_drop_5509 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(read.load(Ordering::SeqCst), 1);
         assert_eq!(permits.available_permits(), 1);
-    }
     }
 
     #[tokio::test]

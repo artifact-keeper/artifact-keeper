@@ -971,13 +971,21 @@ async fn warm_item_with<O: WarmOps>(
                 return (ItemStatus::Held, Some(remote.id), None, None);
             }
             match expected {
-                // A mismatch the commit left behind (or a client cached
-                // earlier) is safe to remove now: this lookup proves the
-                // entry is fully present (#6488).
+                // A mismatch left by a late commit from an earlier attempt of
+                // this item is safe to remove now: this lookup proves the
+                // entry is fully present (#6488). A mismatch in an entry this
+                // job did not write (e.g. cached by a client pull) is reported
+                // but not evicted, so a read-only warm cannot delete cache
+                // entries it does not own.
                 Some(want) if !entry.sha256.is_empty() && entry.sha256 != want => {
-                    let evicted = match ops.evict(remote, &cache_key).await {
-                        Ok(()) => "removed from the cache".to_string(),
-                        Err(e) => format!("could not be removed from the cache: {e}"),
+                    let wrote_it = item.attempts > 1;
+                    let evicted = if wrote_it {
+                        match ops.evict(remote, &cache_key).await {
+                            Ok(()) => "removed from the cache".to_string(),
+                            Err(e) => format!("could not be removed from the cache: {e}"),
+                        }
+                    } else {
+                        "not removed from the cache because this job did not write it".to_string()
                     };
                     return (
                         ItemStatus::ChecksumMismatch,
@@ -1384,14 +1392,16 @@ mod tests {
         let same = entry(false, SHA);
         let out = run(&same, &s, Some(SHA)).await;
         assert_eq!((out.0, out.2), (ItemStatus::Cached, None));
-        // A mismatched entry left by a late commit (or a client's earlier
-        // pull) is removed once a lookup confirms it is present. A cached
-        // entry's own size never counts as fetched bytes.
+        // A mismatched entry this job did not write (cached by a client
+        // pull, or from a different provenance) is reported but not evicted,
+        // so a read-only warm cannot delete cache entries it does not own.
         let other = entry(false, OTHER);
         let out = run(&other, &s, Some(SHA)).await;
         assert_eq!((out.0, out.2), (ItemStatus::ChecksumMismatch, None));
-        assert!(out.3.unwrap().starts_with("cached sha256"));
-        assert_eq!(other.evicted.lock().unwrap().len(), 1);
+        let detail = out.3.unwrap();
+        assert!(detail.starts_with("cached sha256"), "{detail}");
+        assert!(detail.contains("not removed from the cache"), "{detail}");
+        assert!(other.evicted.lock().unwrap().is_empty());
         for f in [&held, &same, &other] {
             assert!(f.fetched.lock().unwrap().is_empty());
         }
@@ -1467,6 +1477,29 @@ mod tests {
         assert_eq!(out.0, ItemStatus::ChecksumMismatch);
         assert!(out.3.unwrap().contains("next lookup"));
         assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_left_by_own_late_commit_is_evicted_on_lookup() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // attempts > 1 means a prior attempt of this item wrote the entry.
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 2), T, &job_bytes()).await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("removed from the cache"), "{detail}");
+        assert_eq!(fake.evicted.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
