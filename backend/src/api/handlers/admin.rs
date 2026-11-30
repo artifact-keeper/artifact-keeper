@@ -2637,8 +2637,9 @@ pub async fn trigger_reindex(
         .as_ref()
         .ok_or_else(|| AppError::Internal("Search engine is not configured".to_string()))?;
 
-    let lease = crate::services::opensearch_service::try_acquire_reindex_lease(&state.db)
+    let lease = crate::services::opensearch_service::acquire_reindex_lease(&state.db)
         .await
+        .map_err(super::search::reindex_lease_unavailable)?
         .ok_or_else(super::search::reindex_running)?;
     let (artifacts, repositories) = search.full_reindex_leased(&state.db, lease).await?;
 

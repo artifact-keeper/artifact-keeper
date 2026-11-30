@@ -26,7 +26,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
-use crate::services::cluster_work::{try_acquire_scheduler_lease_quiet, SchedulerLease};
+use crate::services::cluster_work::{try_acquire_scheduler_lease, SchedulerLease, WorkerIdentity};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The one cluster-wide lease every full reindex runs under, the startup
@@ -44,9 +44,10 @@ const REINDEX_LEASE_TTL_SECS: f64 = 6.0 * 3600.0;
 /// get the lease
 static REINDEX_IN_PROCESS: AtomicBool = AtomicBool::new(false);
 
-/// The reindex lease and this process's claim on it, the claim ends on drop
+/// The reindex lease and this process's claim on it, both end on drop
 pub struct ReindexLease {
     lease: Option<SchedulerLease>,
+    db: PgPool,
 }
 
 impl ReindexLease {
@@ -60,19 +61,46 @@ impl ReindexLease {
 
 impl Drop for ReindexLease {
     fn drop(&mut self) {
+        // A reindex whose future was dropped (an admin request the caller or a
+        // proxy gave up on) never reached `release`: give the lease back here,
+        // or every replica answers 409 until its TTL
+        if let Some(lease) = self.lease.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let db = self.db.clone();
+                handle.spawn(async move { lease.release(&db).await });
+            }
+        }
         REINDEX_IN_PROCESS.store(false, Ordering::Release);
     }
 }
 
-/// The reindex lease, `None` while another replica or call holds it
-pub async fn try_acquire_reindex_lease(db: &PgPool) -> Option<ReindexLease> {
+/// The reindex lease, `Ok(None)` while another replica or call holds it, an
+/// error when the lease table cannot be read
+pub async fn acquire_reindex_lease(db: &PgPool) -> Result<Option<ReindexLease>> {
     if REINDEX_IN_PROCESS.swap(true, Ordering::AcqRel) {
-        return None;
+        return Ok(None);
     }
-    let mut claim = ReindexLease { lease: None };
-    claim.lease =
-        Some(try_acquire_scheduler_lease_quiet(db, REINDEX_LEASE, REINDEX_LEASE_TTL_SECS).await?);
-    Some(claim)
+    let mut claim = ReindexLease {
+        lease: None,
+        db: db.clone(),
+    };
+    claim.lease = try_acquire_scheduler_lease(
+        db,
+        REINDEX_LEASE,
+        WorkerIdentity::for_process().as_str(),
+        REINDEX_LEASE_TTL_SECS,
+    )
+    .await?;
+    let held = claim.lease.is_some();
+    Ok(held.then_some(claim))
+}
+
+/// [`acquire_reindex_lease`] for the startup reindex, which skips on an error
+pub async fn try_acquire_reindex_lease(db: &PgPool) -> Option<ReindexLease> {
+    acquire_reindex_lease(db).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reindex lease acquire failed; skipping");
+        None
+    })
 }
 use crate::models::access_scope::AccessScope;
 

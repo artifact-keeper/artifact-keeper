@@ -1333,8 +1333,9 @@ pub async fn trigger_reindex(
         .as_ref()
         .ok_or_else(|| AppError::Config("Search engine is not configured".to_string()))?;
 
-    let lease = crate::services::opensearch_service::try_acquire_reindex_lease(&state.db)
+    let lease = crate::services::opensearch_service::acquire_reindex_lease(&state.db)
         .await
+        .map_err(reindex_lease_unavailable)?
         .ok_or_else(reindex_running)?;
     let db = state.db.clone();
     let search = search.clone();
@@ -1360,6 +1361,12 @@ pub async fn trigger_reindex(
 /// The 409 every full-reindex trigger answers while one already runs (#6404)
 pub(crate) fn reindex_running() -> AppError {
     AppError::Conflict("A full reindex is already running".to_string())
+}
+
+/// The lease table could not be read: a retryable 503, not "already running"
+pub(crate) fn reindex_lease_unavailable(e: AppError) -> AppError {
+    tracing::warn!(error = %e, "reindex lease acquire failed");
+    AppError::ServiceUnavailable("Could not check whether a reindex is running".to_string())
 }
 
 #[derive(OpenApi)]
@@ -4001,6 +4008,7 @@ mod advanced_field_filter_db_tests {
     }
 }
 
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod reindex_single_flight_tests {
     use super::*;
@@ -4092,6 +4100,97 @@ mod reindex_single_flight_tests {
             matches!(second, Err(AppError::Conflict(_))),
             "the admin trigger during a running reindex must answer 409"
         );
+    }
+
+    fn search_state(pool: &sqlx::PgPool, dir: &std::path::Path, uri: &str) -> SharedState {
+        let mut state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        Arc::get_mut(&mut state)
+            .expect("state is not shared yet")
+            .set_search_service(Arc::new(
+                OpenSearchService::new(uri, None, None, false).expect("opensearch client"),
+            ));
+        state
+    }
+
+    /// Seconds until the reindex lease row lapses, negative once released
+    async fn lease_seconds_left(pool: &sqlx::PgPool) -> f64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(EXTRACT(EPOCH FROM lease_expires_at - NOW())::float8, -1) \
+             FROM scheduler_leases WHERE job_name = 'opensearch_bootstrap_reindex'",
+        )
+        .fetch_optional(pool)
+        .await
+        .expect("lease row")
+        .unwrap_or(-1.0)
+    }
+
+    /// #6404's own scenario: another replica holds the cluster lease (a row
+    /// with a foreign owner), not this process, and both triggers answer 409
+    #[tokio::test]
+    async fn a_lease_held_by_another_replica_answers_409_6404() {
+        let _serial = tdh::reindex_serial_lock().await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("reindex6404-{}", Uuid::new_v4()));
+        let server = MockServer::start().await;
+        let state = search_state(&pool, &dir, &server.uri());
+        sqlx::query(
+            "INSERT INTO scheduler_leases (job_name, owner_id, claim_token, lease_expires_at) \
+             VALUES ('opensearch_bootstrap_reindex', 'another-replica-6404', gen_random_uuid(), \
+                     NOW() + INTERVAL '1 hour') \
+             ON CONFLICT (job_name) DO UPDATE SET owner_id = EXCLUDED.owner_id, \
+                 claim_token = EXCLUDED.claim_token, lease_expires_at = EXCLUDED.lease_expires_at",
+        )
+        .execute(&pool)
+        .await
+        .expect("foreign lease");
+
+        let search = trigger_reindex(State(state.clone())).await;
+        let admin = crate::api::handlers::admin::trigger_reindex(
+            State(state),
+            axum::Extension(tdh::admin_auth(Uuid::new_v4(), "admin6404")),
+        )
+        .await;
+        sqlx::query("DELETE FROM scheduler_leases WHERE job_name = 'opensearch_bootstrap_reindex'")
+            .execute(&pool)
+            .await
+            .expect("drop the foreign lease");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            matches!(search, Err(AppError::Conflict(_))),
+            "search trigger"
+        );
+        assert!(matches!(admin, Err(AppError::Conflict(_))), "admin trigger");
+    }
+
+    /// A lease dropped without `release` (an inline admin reindex whose request
+    /// was abandoned) is still given back, not held for the 6 hour TTL
+    #[tokio::test]
+    async fn a_dropped_reindex_lease_is_given_back_6404() {
+        let _serial = tdh::reindex_serial_lock().await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let lease = try_acquire_reindex_lease(&pool)
+            .await
+            .expect("no other reindex holds the lease");
+        assert!(
+            lease_seconds_left(&pool).await > 3600.0,
+            "the lease is held"
+        );
+        drop(lease);
+
+        let mut left = lease_seconds_left(&pool).await;
+        for _ in 0..100 {
+            if left <= 0.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            left = lease_seconds_left(&pool).await;
+        }
+        assert!(left <= 0.0, "the dropped lease still has {left}s left");
     }
 
     /// A reindex that fails still gives the lease and the process claim back,
