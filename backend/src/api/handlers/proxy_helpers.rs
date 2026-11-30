@@ -13223,11 +13223,14 @@ fn scanned_subject<'a>(
     filename: &'a str,
 ) -> ScannedSubject<'a> {
     if let ProxyScanMode::OciImage(ctx) = mode {
+        let tag = filename
+            .strip_prefix(&format!("{}:", ctx.image))
+            .filter(|reference| crate::api::handlers::oci_v2::oci_reference_is_tag(reference));
         return ScannedSubject {
             package_name: None,
             package_version: None,
             image: Some(&ctx.image),
-            tag: filename.rsplit_once(':').map(|(_, tag)| tag),
+            tag,
         };
     }
     ScannedSubject {
