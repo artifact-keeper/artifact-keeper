@@ -1909,7 +1909,7 @@ fn run_db_migrate_subcommand_if_requested() {
     use artifact_keeper_backend::cli::db_migrate;
     let args: Vec<String> = std::env::args().collect();
     if db_migrate::requested(&args) {
-        std::process::exit(db_migrate::main());
+        std::process::exit(db_migrate::main(&args));
     }
 }
 

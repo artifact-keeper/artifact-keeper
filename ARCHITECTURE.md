@@ -214,8 +214,8 @@ Migrations live in `backend/migrations/` as numbered SQL files
 `sqlx::migrate!`. They run automatically at startup on a dedicated connection
 with raised statement and lock timeouts, unless `SKIP_MIGRATIONS=true`.
 `artifact-keeper db-migrate` runs the same step on its own and exits, for a
-deployment that migrates in a separate Job before the rollout. That
-flag is also the supported **rollback** mechanism: an older binary refuses to
+deployment that migrates in a separate Job before the rollout.
+`SKIP_MIGRATIONS=true` is also the supported **rollback** mechanism: an older binary refuses to
 start against a newer database because `sqlx` validates the applied ledger
 against the versions it embeds, and `SKIP_MIGRATIONS=true` takes a branch that
 never builds the `Migrator` at all. See

@@ -165,6 +165,13 @@ A replica that polls holds no snapshot between attempts. Do not run
 `sqlx migrate run` against a database while backend replicas are migrating
 it: the CLI waits in `pg_advisory_lock` and can deadlock a build the same way.
 
+`artifact-keeper db-migrate` polls for the same lock, with no limit on the
+wait. Run it as a Job (a Helm pre-upgrade hook) with `SKIP_MIGRATIONS=true` on
+the Deployment, so the server replicas never contend for the lock, and give the
+Job an `activeDeadlineSeconds` of at least 30 minutes, the migration
+`statement_timeout`. A Job that starts while another process holds the lock
+waits for it, so the deadline is what bounds a stuck upgrade.
+
 One index per migration. `CONCURRENTLY` cannot share a file with anything else,
 and a file that builds two indexes has two ways to fail half-way.
 

@@ -19,9 +19,18 @@ use crate::error::{AppError, Result};
 /// The argument that selects this subcommand: `artifact-keeper db-migrate`.
 pub const SUBCOMMAND: &str = "db-migrate";
 
+/// Printed when `db-migrate` is given anything after it.
+pub const USAGE: &str = "usage: artifact-keeper db-migrate\n\napply the pending database migrations and exit; reads DATABASE_URL (or DATABASE_URL_FILE), takes no arguments";
+
 /// Whether the process arguments (`argv[0]` included) ask for this subcommand.
 pub fn requested(args: &[String]) -> bool {
     args.get(1).map(String::as_str) == Some(SUBCOMMAND)
+}
+
+/// Exit status 2 for arguments after `db-migrate` (`--help` included), so a
+/// typo or a help request in a production pod never applies migrations.
+fn reject_extra_args(args: &[String]) -> Option<i32> {
+    (args.len() > 2).then_some(2)
 }
 
 /// The pool settings for `db-migrate`: two connections, and the server's
@@ -49,7 +58,11 @@ pub async fn run(database_url: &str) -> Result<()> {
 }
 
 /// The subcommand's entrypoint, returns the process exit status.
-pub fn main() -> i32 {
+pub fn main(args: &[String]) -> i32 {
+    if let Some(status) = reject_extra_args(args) {
+        eprintln!("{USAGE}");
+        return status;
+    }
     // Same as the server: rustls needs an explicit provider for a TLS
     // DATABASE_URL because more than one is compiled in.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -99,6 +112,21 @@ mod tests {
         assert!(!requested(&args(&["artifact-keeper", "healthcheck"])));
         assert!(!requested(&args(&["artifact-keeper"])));
         assert!(!requested(&args(&["db-migrate"])));
+    }
+
+    #[test]
+    fn any_argument_after_db_migrate_is_refused() {
+        assert_eq!(
+            reject_extra_args(&args(&["artifact-keeper", "db-migrate"])),
+            None
+        );
+        for extra in ["--help", "-h", "--dry-run", "now"] {
+            assert_eq!(
+                reject_extra_args(&args(&["artifact-keeper", "db-migrate", extra])),
+                Some(2),
+                "{extra} must not run migrations"
+            );
+        }
     }
 
     #[test]
