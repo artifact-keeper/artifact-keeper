@@ -267,6 +267,39 @@ fn oci_member_unavailable() -> Response {
     )
 }
 
+/// The `/v2` answer for a Remote's refusal by its own upstream limits
+/// (#6400, #6589): a spent `bytes_per_day` is `429 TOOMANYREQUESTS` with
+/// `Retry-After` (the quota envelope renders the refusal's OCI body), an
+/// object over `max_object_bytes` is `502 UPSTREAM_OBJECT_TOO_LARGE`. Either
+/// way the client is told what it can do, which the generic
+/// `503 UNAVAILABLE` did not: retry after the budget resets, or not at all.
+fn oci_limit_refusal(refusal: proxy_helpers::UpstreamLimitRefusal) -> Response {
+    match refusal {
+        proxy_helpers::UpstreamLimitRefusal::Budget(_) => refusal.into_response(),
+        proxy_helpers::UpstreamLimitRefusal::TooLarge(ref message) => {
+            let mut response = oci_error(
+                StatusCode::BAD_GATEWAY,
+                crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                message,
+            );
+            response
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            response.extensions_mut().insert(refusal);
+            response
+        }
+    }
+}
+
+/// The `/v2` answer of a walk, or a direct Remote fetch, that ended because a
+/// member could not answer: its limit refusal when it met one (#6589), else
+/// the generic `503 UNAVAILABLE`.
+fn oci_unavailable_answer(refusal: Option<proxy_helpers::UpstreamLimitRefusal>) -> Response {
+    refusal
+        .map(oci_limit_refusal)
+        .unwrap_or_else(oci_member_unavailable)
+}
+
 fn oci_internal_error(message: &str) -> Response {
     oci_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", message)
 }
@@ -4352,6 +4385,11 @@ async fn try_resolve_virtual_blob(
     // member served then answers `503 UNAVAILABLE` + `Retry-After`, not the
     // `404 BLOB_UNKNOWN` a client reports as a missing layer (#5504).
     let mut unavailable = false;
+    // #6589: member refusals by their own upstream limits (a spent budget, a
+    // blob over `max_object_bytes`). The walk answers the highest-priority
+    // one in place of that 503 when no member serves and no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
         let local = match sqlx::query!(
@@ -4418,6 +4456,7 @@ async fn try_resolve_virtual_blob(
                 let Some(_admission) = breaker.admit(member.id) else {
                     indeterminate = true;
                     unavailable = true;
+                    limit_refusals.mark_outage();
                     continue;
                 };
                 for image in candidate_upstream_images(image_name, upstream_url) {
@@ -4465,6 +4504,7 @@ async fn try_resolve_virtual_blob(
                                     // Not evidence the blob is absent (#3836).
                                     indeterminate = true;
                                     unavailable = true;
+                                    limit_refusals.mark_outage();
                                     break;
                                 }
                             }
@@ -4487,7 +4527,10 @@ async fn try_resolve_virtual_blob(
                         }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
-                            unavailable |= upstream_error_is_unavailable(&error);
+                            if upstream_error_is_unavailable(&error) {
+                                unavailable = true;
+                                limit_refusals.note(&error);
+                            }
                             continue;
                         }
                     }
@@ -4500,7 +4543,7 @@ async fn try_resolve_virtual_blob(
         return Err(resp);
     }
     if unavailable {
-        return Err(oci_member_unavailable());
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -4627,6 +4670,10 @@ async fn try_resolve_virtual_manifest(
     // answers `503 UNAVAILABLE` + `Retry-After` rather than the
     // `404 MANIFEST_UNKNOWN` docker and containerd report as "not found".
     let mut any_unavailable = false;
+    // #6589: member refusals by their own upstream limits, the highest
+    // priority one answered in place of that 503 when no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     // The `Accept` a Remote member's upstream is asked with: the client's,
     // supplemented with the canonical manifest media types as on the direct
@@ -4774,8 +4821,14 @@ async fn try_resolve_virtual_manifest(
             )
             .await;
             indeterminate |= outcome.is_indeterminate();
-            upstream_unavailable = matches!(outcome, UpstreamFetchOutcome::Unavailable);
+            upstream_unavailable = outcome.is_unavailable();
             any_unavailable |= upstream_unavailable;
+            if upstream_unavailable {
+                limit_refusals.note(&match outcome.limit_refusal() {
+                    Some(refusal) => refusal.into_response(),
+                    None => proxy_helpers::member_unavailable_response(),
+                });
+            }
             if let Some((content, content_type)) = outcome.into_fetched() {
                 // #1348 round 1, concern #3 (CRITICAL):
                 // When the manifest reference is itself a digest
@@ -4834,7 +4887,9 @@ async fn try_resolve_virtual_manifest(
                     reference = %reference,
                     "virtual member could not answer; strict member fallback ends the walk"
                 );
-                return Err(member_failure.unwrap_or_else(oci_member_unavailable));
+                return Err(
+                    member_failure.unwrap_or_else(|| oci_unavailable_answer(limit_refusals.take()))
+                );
             }
         }
         lookup_failed = earlier_failure.or(member_failure);
@@ -4844,7 +4899,7 @@ async fn try_resolve_virtual_manifest(
         return Err(resp);
     }
     if any_unavailable {
-        return Err(oci_member_unavailable());
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -5481,6 +5536,11 @@ enum UpstreamFetchOutcome {
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// [`Self::Unavailable`] because the Remote refused the fetch by its own
+    /// upstream limits (#6400): its daily budget is spent, or the manifest is
+    /// over `max_object_bytes`. A walk answers with it when no member serves
+    /// (#6589).
+    LimitRefused(proxy_helpers::UpstreamLimitRefusal),
 }
 
 impl UpstreamFetchOutcome {
@@ -5499,7 +5559,25 @@ impl UpstreamFetchOutcome {
             UpstreamFetchOutcome::Indeterminate
                 | UpstreamFetchOutcome::Unavailable
                 | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::LimitRefused(_)
         )
+    }
+
+    /// Whether the member could not answer at all: [`Self::Unavailable`] or
+    /// [`Self::LimitRefused`].
+    fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            UpstreamFetchOutcome::Unavailable | UpstreamFetchOutcome::LimitRefused(_)
+        )
+    }
+
+    /// The member's limit refusal, if this is one.
+    fn limit_refusal(&self) -> Option<proxy_helpers::UpstreamLimitRefusal> {
+        match self {
+            UpstreamFetchOutcome::LimitRefused(refusal) => Some(refusal.clone()),
+            _ => None,
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -5588,7 +5666,13 @@ async fn try_upstream_fetch_with_accept(
         }
         // #4527: a permanent refusal from the token endpoint (an anonymous
         // 401/403) is a miss, though it carries `MemberUnavailable`.
-        Err(error) if upstream_error_is_unavailable(&error) => UpstreamFetchOutcome::Unavailable,
+        // #6589: a refusal by the Remote's own limits is kept.
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
+                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
+                None => UpstreamFetchOutcome::Unavailable,
+            }
+        }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
     }
 }
@@ -5617,9 +5701,10 @@ async fn fetch_remote_manifest(
     if let Some(resp) = outcome.upstream_auth_error() {
         return Err(resp);
     }
-    // #6417: an upstream that could not answer is not a missing manifest.
-    if matches!(outcome, UpstreamFetchOutcome::Unavailable) {
-        return Err(oci_member_unavailable());
+    // #6417: an upstream that could not answer is not a missing manifest;
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    if outcome.is_unavailable() {
+        return Err(oci_unavailable_answer(outcome.limit_refusal()));
     }
     Ok(outcome.into_fetched())
 }
@@ -5807,10 +5892,13 @@ async fn try_upstream_fetch_streaming_blob_with_range(
     .await;
     // #6417: an upstream that could not answer is the retryable 503, not the
     // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
+    // #6589: a refusal by the Remote's own limits is answered as itself.
     let result = match result {
         Ok(result) => result,
         Err(error) if upstream_error_is_unavailable(&error) => {
-            return Some(oci_member_unavailable());
+            return Some(oci_unavailable_answer(
+                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
+            ));
         }
         Err(_) => return None,
     };
@@ -14735,7 +14823,9 @@ async fn fetch_upstream_tags_page(
         // #6417: an upstream that could not answer is the retryable 503,
         // marked so a virtual's tag walk can tell it from a refusal.
         _ if upstream_error_is_unavailable(&resp) => {
-            let mut unavailable = oci_member_unavailable();
+            // #6589: a refusal by the Remote's own limits as itself.
+            let mut unavailable =
+                oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&resp));
             unavailable
                 .extensions_mut()
                 .insert(proxy_helpers::MemberUnavailable);
@@ -20052,6 +20142,63 @@ mod tests {
             vec!["v1".to_string()]
         );
         assert!(virtual_tags_walk_result(vec![], false).unwrap().is_empty());
+    }
+
+    /// #6589: a walk (or a direct Remote fetch) that ended on a Remote's own
+    /// limit refusal answers it on `/v2`: a spent budget is the `429` with
+    /// `Retry-After` the quota envelope renders as `TOOMANYREQUESTS`, an
+    /// object over `max_object_bytes` the `502 UPSTREAM_OBJECT_TOO_LARGE`
+    /// envelope. With none it is still the generic `503 UNAVAILABLE`.
+    #[tokio::test]
+    async fn oci_unavailable_answer_is_the_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let generic = oci_unavailable_answer(None);
+        assert_eq!(generic.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let refusal = crate::services::quota::QuotaRefusal::upstream_budget(
+            "oci-remote",
+            10,
+            10,
+            chrono::Utc::now(),
+            300,
+        );
+        let budget = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::Budget(
+            Box::new(refusal.clone()),
+        )));
+        assert_eq!(budget.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budget.headers()[axum::http::header::RETRY_AFTER], "300");
+        assert_eq!(
+            budget
+                .extensions()
+                .get::<crate::services::quota::QuotaRefusal>(),
+            Some(&refusal),
+            "the quota envelope re-renders it as TOOMANYREQUESTS on /v2"
+        );
+        assert_eq!(refusal.oci_code(), "TOOMANYREQUESTS");
+
+        let large = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::TooLarge(
+            "over the limit".into(),
+        )));
+        assert_eq!(large.status(), StatusCode::BAD_GATEWAY);
+        assert!(proxy_helpers::is_member_unavailable_response(&large));
+        let body = large.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+        assert_eq!(body["errors"][0]["message"], "over the limit");
+    }
+
+    /// #6589: a buffered fetch refused by the Remote's own limits is an
+    /// unavailable, indeterminate outcome that carries the refusal.
+    #[test]
+    fn limit_refused_outcome_is_unavailable_6589() {
+        let outcome = UpstreamFetchOutcome::LimitRefused(
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("m".into()),
+        );
+        assert!(outcome.is_unavailable() && outcome.is_indeterminate());
+        assert!(outcome.limit_refusal().is_some());
+        assert!(UpstreamFetchOutcome::Unavailable.is_unavailable());
+        assert!(UpstreamFetchOutcome::Unavailable.limit_refusal().is_none());
+        assert!(!UpstreamFetchOutcome::Missing.is_unavailable());
     }
 
     /// #6417: only an upstream that could not answer is unavailable: not a
@@ -54696,5 +54843,173 @@ mod virtual_manifest_strict_fallback_5810 {
             assert!(!refusal(&token(status)), "{status}");
         }
         assert!(!refusal(&AppError::Storage("connection reset".into())));
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod virtual_limit_refusal_6589 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{self as tdh, RemoteLimit};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BLOB: &str = "sha256:6589000000000000000000000000000000000000000000000000000000000001";
+
+    /// An upstream answering every GET with `status` (a 4 KiB body on 200).
+    async fn upstream(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .set_body_bytes(vec![b'x'; 4096]),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        virt: Uuid,
+        repos: Vec<(Uuid, std::path::PathBuf)>,
+    }
+
+    impl Rig {
+        /// A docker virtual over Remotes `(upstream, limit)` in priority order.
+        async fn new(members: &[(&MockServer, RemoteLimit)]) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (virt, _, vdir) = tdh::create_repo(&pool, "virtual", "docker").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(virt)
+                .execute(&pool)
+                .await
+                .expect("public virtual");
+            let mut repos = vec![(virt, vdir.clone())];
+            for (priority, (server, limit)) in members.iter().enumerate() {
+                let (id, _, dir) =
+                    tdh::limited_remote(&pool, "docker", &server.uri(), *limit).await;
+                tdh::link_virtual_member(&pool, virt, id, priority as i32 + 1).await;
+                repos.push((id, dir));
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), vdir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), vdir.to_str().unwrap(), proxy);
+            Some(Self {
+                pool,
+                state,
+                virt,
+                repos,
+            })
+        }
+
+        async fn blob(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_blob(&self.state, None, self.virt, "myimage", BLOB, false)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the blob"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn manifest(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_manifest(&self.state, None, self.virt, "myimage", "v1", None)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the manifest"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn teardown(self) {
+            for (id, dir) in self.repos.iter().rev() {
+                tdh::cleanup_member_repo(&self.pool, *id, dir).await;
+            }
+        }
+    }
+
+    async fn oci_code(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let code = json["errors"][0]["code"]
+            .as_str()
+            .or(json["code"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        (status, code)
+    }
+
+    /// #6589 review: a virtual over [a Remote refused by its own limits, a
+    /// Remote whose upstream answers 503] answers the 503 (the outage may end
+    /// in seconds), not the refusal's 429/502, in either priority order, for
+    /// the blob and the manifest walk.
+    #[tokio::test]
+    async fn a_limit_refusal_does_not_mask_another_members_outage_6589() {
+        let ok = upstream(200).await;
+        let down = upstream(503).await;
+        for members in [
+            [(&ok, RemoteLimit::TooLarge), (&down, RemoteLimit::None)],
+            [(&down, RemoteLimit::None), (&ok, RemoteLimit::BudgetSpent)],
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(
+                    got,
+                    (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".to_string()),
+                    "{what} walk over {:?}",
+                    members.map(|(_, l)| l)
+                );
+            }
+        }
+    }
+
+    /// #6589: when every unavailable member was refused by its limits, the
+    /// walk answers the refusal of the highest-priority member.
+    #[tokio::test]
+    async fn every_member_refused_answers_the_highest_priority_refusal_6589() {
+        let ok = upstream(200).await;
+        for (members, want) in [
+            (
+                [
+                    (&ok, RemoteLimit::TooLarge),
+                    (&ok, RemoteLimit::BudgetSpent),
+                ],
+                (StatusCode::BAD_GATEWAY, "UPSTREAM_OBJECT_TOO_LARGE"),
+            ),
+            (
+                [
+                    (&ok, RemoteLimit::BudgetSpent),
+                    (&ok, RemoteLimit::TooLarge),
+                ],
+                (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_BUDGET_EXCEEDED"),
+            ),
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            // The budget refusal is the standard body here; the quota
+            // envelope renders it as TOOMANYREQUESTS on /v2.
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(got, (want.0, want.1.to_string()), "{what} walk");
+            }
+        }
     }
 }

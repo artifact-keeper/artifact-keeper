@@ -2381,6 +2381,57 @@ pub(crate) async fn cleanup_member_repo(pool: &PgPool, member_id: Uuid, dir: &st
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// How a Remote created by [`limited_remote`] refuses fetches by its own
+/// upstream limits (#6400, #6589).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteLimit {
+    /// No limit: the Remote answers whatever its upstream answers.
+    None,
+    /// `max_object_bytes` of 16: any real upstream body is refused with
+    /// `502 UPSTREAM_OBJECT_TOO_LARGE`.
+    TooLarge,
+    /// `bytes_per_day` of 1, already spent today: every fetch that would
+    /// contact the upstream is refused with `429 UPSTREAM_BUDGET_EXCEEDED`.
+    BudgetSpent,
+}
+
+/// A public Remote of `format` on `upstream_url` under `limit`, for the
+/// virtual-walk limit-refusal tests (#6589). Clean it up with
+/// [`cleanup_member_repo`].
+pub(crate) async fn limited_remote(
+    pool: &PgPool,
+    format: &str,
+    upstream_url: &str,
+    limit: RemoteLimit,
+) -> (Uuid, String, PathBuf) {
+    let (id, key, dir) = create_repo(pool, "remote", format).await;
+    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+        .bind(upstream_url)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("configure remote");
+    let limits = crate::services::upstream_limits::RemoteUpstreamLimits {
+        max_object_bytes: (limit == RemoteLimit::TooLarge).then_some(16),
+        bytes_per_day: (limit == RemoteLimit::BudgetSpent).then_some(1),
+    };
+    crate::services::upstream_limits::save_limits(pool, id, limits)
+        .await
+        .expect("save upstream limits");
+    if limit == RemoteLimit::BudgetSpent {
+        sqlx::query(
+            "INSERT INTO remote_upstream_usage (repository_id, day, bytes) \
+             VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, 4096) \
+             ON CONFLICT (repository_id) DO UPDATE SET bytes = 4096, day = EXCLUDED.day",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("spend the budget");
+    }
+    (id, key, dir)
+}
+
 /// Count `audit_log` rows for a given resource id + action string.
 ///
 /// Shared by the auth-event audit trail tests (#386 / #1617 Phase 1) across

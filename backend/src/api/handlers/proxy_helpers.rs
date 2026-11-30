@@ -756,7 +756,7 @@ fn map_proxy_error_classified(
     // timeout (the member may hold the object) from a permanent 4xx (a miss).
     // Both can render as the same 502.
     let unavailable = is_member_unavailable_error(&e);
-    let limit_refusal = crate::services::upstream_limits::is_limit_refusal(&e);
+    let limit_refusal = UpstreamLimitRefusal::of_error(&e);
     let token_refusal = crate::services::proxy_service::is_permanent_token_endpoint_refusal(&e);
     let mut response = match &e {
         crate::error::AppError::NotFound(_) => {
@@ -910,8 +910,8 @@ fn map_proxy_error_classified(
     if unavailable {
         response.extensions_mut().insert(MemberUnavailable);
     }
-    if limit_refusal {
-        response.extensions_mut().insert(UpstreamLimitRefusal);
+    if let Some(refusal) = limit_refusal {
+        response.extensions_mut().insert(refusal);
     }
     if token_refusal {
         response.extensions_mut().insert(TokenEndpointRefusal);
@@ -965,53 +965,240 @@ pub fn member_unavailable_response() -> Response {
 
 /// Response extension marking a member answer that is a refusal by the
 /// member's own upstream limits (#6400): its daily budget is spent (`429`) or
-/// the object is over its `max_object_bytes` (`502`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct UpstreamLimitRefusal;
+/// the object is over its `max_object_bytes` (`502`). It carries the refusal
+/// itself, so a walk that only holds the member's `Response` by reference can
+/// answer with it later (#6589).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UpstreamLimitRefusal {
+    /// The Remote's `upstream_bytes_per_day` is spent: `429
+    /// UPSTREAM_BUDGET_EXCEEDED` with `Retry-After`.
+    Budget(Box<crate::services::quota::QuotaRefusal>),
+    /// The object is over the Remote's `upstream_max_object_bytes`: `502
+    /// UPSTREAM_OBJECT_TOO_LARGE`, with the message written for the client.
+    TooLarge(String),
+}
 
-/// The first upstream-limit refusal (#6400) a virtual download walk met.
-/// Such a member counts as unavailable, so a lower member can still serve;
-/// when none does, the walk answers with the refusal (`429` with
-/// `Retry-After`, or `502 UPSTREAM_OBJECT_TOO_LARGE`) instead of the generic
-/// `503`, so the client learns when to retry, or that it should not.
-#[derive(Default)]
-pub(crate) struct LimitRefusalSlot(std::sync::Mutex<Option<Response>>);
-
-impl LimitRefusalSlot {
-    fn put(&self, response: Response) {
-        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_none() {
-            *slot = Some(response);
+impl UpstreamLimitRefusal {
+    /// The refusal `err` is, if it is one
+    /// ([`crate::services::upstream_limits::is_limit_refusal`]).
+    pub(crate) fn of_error(err: &crate::error::AppError) -> Option<Self> {
+        if !crate::services::upstream_limits::is_limit_refusal(err) {
+            return None;
+        }
+        match err {
+            crate::error::AppError::QuotaRefused(refusal) => Some(Self::Budget(refusal.clone())),
+            crate::error::AppError::CodedBadGateway { message, .. } => {
+                Some(Self::TooLarge(message.clone()))
+            }
+            _ => None,
         }
     }
 
-    /// Keep a member's mapped error when it is a limit refusal, handing the
-    /// walk the ordinary unavailable answer in its place.
-    pub(crate) fn keep(&self, result: Result<Response, Response>) -> Result<Response, Response> {
+    /// The refusal a member's mapped error `Response` carries, if any.
+    pub(crate) fn of_response(response: &Response) -> Option<Self> {
+        response.extensions().get::<Self>().cloned()
+    }
+
+    /// The refusal in the standard error body. The quota envelope re-renders
+    /// a budget refusal for `/v2` and npm, as on the direct Remote path. It
+    /// keeps both markers, so a walk nested in another passes it on. Not
+    /// counted again in `ak_quota_refusals_total`: the member's own refusal
+    /// was.
+    pub(crate) fn into_response(self) -> Response {
+        let mut response = match &self {
+            Self::Budget(refusal) => refusal.response_with_body(refusal.body()),
+            Self::TooLarge(message) => (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({
+                    "code": crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                    "message": message,
+                })),
+            )
+                .into_response(),
+        };
+        response.extensions_mut().insert(MemberUnavailable);
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+/// The answer of a virtual walk that ended because no member could answer:
+/// the member's own limit refusal when `response` is one (#6589), else the
+/// generic [`member_unavailable_response`]. For the walks that end at the
+/// first unavailable member (strict member fallback, #5810).
+pub(crate) fn member_unavailable_answer(response: &Response) -> Response {
+    UpstreamLimitRefusal::of_response(response)
+        .map(UpstreamLimitRefusal::into_response)
+        .unwrap_or_else(member_unavailable_response)
+}
+
+/// The upstream-limit refusals (#6400) a virtual walk met, and whether any
+/// member was unavailable for another reason. A refused member counts as
+/// unavailable, so a lower member can still serve. When none does, the walk
+/// answers with the refusal of the highest-priority refused member (`429`
+/// with `Retry-After`, or `502 UPSTREAM_OBJECT_TOO_LARGE`) instead of the
+/// generic `503`, so the client learns when to retry, or that it should not;
+/// but only when EVERY unavailable member was refused by its limits (#6589).
+/// A member that failed for another reason (an upstream 5xx, a timeout, a
+/// transport or storage fault, an open breaker, a deadline miss) may be back
+/// in seconds, so the walk then answers the `503` and its short
+/// `Retry-After`, never a budget's `Retry-After` of hours.
+///
+/// Members are identified by their priority rank (position in the walk), so
+/// the refusal chosen does not depend on which concurrent fetch finished
+/// first. [`Self::note`] ranks by call order, for the walks that visit
+/// members serially in priority order.
+#[derive(Debug, Default)]
+pub(crate) struct LimitRefusalSlot(std::sync::Mutex<LimitRefusals>);
+
+#[derive(Debug, Default)]
+pub(crate) struct LimitRefusals {
+    /// The refusal of the highest-priority (lowest-rank) refused member.
+    best: Option<(usize, UpstreamLimitRefusal)>,
+    /// Ranks of every refused member.
+    refused: Vec<usize>,
+    /// A member was unavailable for a reason other than its limits.
+    outage: bool,
+    /// The next rank [`LimitRefusalSlot::note`] assigns.
+    next: usize,
+}
+
+impl LimitRefusalSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LimitRefusals> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn put(&self, rank: usize, refusal: UpstreamLimitRefusal) {
+        let mut state = self.lock();
+        state.refused.push(rank);
+        if state.best.as_ref().is_none_or(|(best, _)| rank < *best) {
+            state.best = Some((rank, refusal));
+        }
+    }
+
+    /// A member was unavailable for a reason other than its own limits.
+    pub(crate) fn mark_outage(&self) {
+        self.lock().outage = true;
+    }
+
+    /// Keep the member at `rank`'s mapped error when it is a limit refusal,
+    /// handing the walk the ordinary unavailable answer in its place.
+    pub(crate) fn keep_at(
+        &self,
+        rank: usize,
+        result: Result<Response, Response>,
+    ) -> Result<Response, Response> {
         match result {
-            Err(resp) if resp.extensions().get::<UpstreamLimitRefusal>().is_some() => {
-                self.put(resp);
-                Err(member_unavailable_response())
-            }
+            Err(resp) => match UpstreamLimitRefusal::of_response(&resp) {
+                Some(refusal) => {
+                    self.put(rank, refusal);
+                    Err(member_unavailable_response())
+                }
+                None => Err(resp),
+            },
             other => other,
         }
     }
 
-    /// Keep a copy of a member's fetch error when it is a limit refusal.
-    pub(crate) fn keep_error(&self, member_key: &str, path: &str, err: &crate::error::AppError) {
-        if let Some(copy) = crate::services::upstream_limits::copy_limit_refusal(err) {
-            self.put(map_proxy_error(member_key, path, copy));
+    /// Keep a copy of the member at `rank`'s fetch error when it is a limit
+    /// refusal.
+    pub(crate) fn keep_error_at(&self, rank: usize, err: &crate::error::AppError) {
+        if let Some(refusal) = UpstreamLimitRefusal::of_error(err) {
+            self.put(rank, refusal);
         }
+    }
+
+    /// Note the member at `rank`'s mapped error: kept when it is a limit
+    /// refusal, an outage when it is any other unavailable answer. Returns
+    /// whether the member was unavailable ([`is_member_unavailable_response`]),
+    /// which every limit refusal is.
+    pub(crate) fn note_at(&self, rank: usize, response: &Response) -> bool {
+        let unavailable = is_member_unavailable_response(response);
+        match UpstreamLimitRefusal::of_response(response) {
+            Some(refusal) => self.put(rank, refusal),
+            None if unavailable => self.mark_outage(),
+            None => {}
+        }
+        unavailable
+    }
+
+    /// [`Self::note_at`] for a walk that visits members serially in priority
+    /// order: each call is the next rank.
+    pub(crate) fn note(&self, response: &Response) -> bool {
+        let rank = {
+            let mut state = self.lock();
+            state.next += 1;
+            state.next - 1
+        };
+        self.note_at(rank, response)
+    }
+
+    /// Settle the member at `rank`'s outcome in a two-phase walk: an
+    /// `Unavailable` that is not that member's limit refusal is an outage.
+    pub(crate) fn settle<T, E>(&self, rank: usize, outcome: Option<&MemberResolveOutcome<T, E>>) {
+        if matches!(outcome, Some(MemberResolveOutcome::Unavailable)) {
+            let mut state = self.lock();
+            if !state.refused.contains(&rank) {
+                state.outage = true;
+            }
+        }
+    }
+
+    /// The refusal a walk that ended unavailable answers: the highest-priority
+    /// one, and only when no member was unavailable for another reason.
+    pub(crate) fn take(&self) -> Option<UpstreamLimitRefusal> {
+        let mut state = self.lock();
+        if state.outage {
+            return None;
+        }
+        state.best.take().map(|(_, refusal)| refusal)
     }
 
     /// The answer of a walk that ended unavailable.
     pub(crate) fn unavailable(&self) -> Response {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        self.take()
+            .map(UpstreamLimitRefusal::into_response)
             .unwrap_or_else(member_unavailable_response)
     }
+}
+
+/// A two-phase walk's Pass-1 `probe` future, its outcome settled into
+/// `slot` (#6589): an unavailable member there is an outage.
+pub(crate) async fn settled_probe<T, E, F>(
+    slot: &LimitRefusalSlot,
+    rank: usize,
+    probe: F,
+) -> (MemberCacheClass, Option<MemberResolveOutcome<T, E>>)
+where
+    F: std::future::Future<Output = (MemberCacheClass, Option<MemberResolveOutcome<T, E>>)>,
+{
+    let probed = probe.await;
+    slot.settle(rank, probed.1.as_ref());
+    probed
+}
+
+/// A two-phase walk's Pass-2 `upstream` future, its outcome settled into
+/// `slot` (#6589): an unavailable member that was not refused by its own
+/// limits is an outage.
+pub(crate) async fn settled_upstream<T, E, F>(
+    slot: &LimitRefusalSlot,
+    rank: usize,
+    upstream: F,
+) -> MemberResolveOutcome<T, E>
+where
+    F: std::future::Future<Output = MemberResolveOutcome<T, E>>,
+{
+    let outcome = upstream.await;
+    slot.settle(rank, Some(&outcome));
+    outcome
+}
+
+/// The priority rank of `member` (an element of `members`) in a walk.
+pub(crate) fn member_rank(members: &[Repository], member: &Repository) -> usize {
+    members
+        .iter()
+        .position(|m| std::ptr::eq(m, member))
+        .unwrap_or(usize::MAX)
 }
 
 /// Response extension [`map_proxy_error`] attaches to the 502 it returns for
@@ -3792,6 +3979,10 @@ pub(crate) struct MemberWalk<'p> {
     /// [`MemberResolveOutcome::Unavailable`] ends the walk with
     /// `Some(Unavailable)` instead of letting a lower member serve.
     pub(crate) strict: bool,
+    /// Told when the walk itself passes a member over as unavailable (an
+    /// open breaker, a deadline miss), so a walk that answers a member's
+    /// limit refusal (#6589) knows another member had an outage.
+    pub(crate) outages: Option<&'p LimitRefusalSlot>,
 }
 
 impl<'p> MemberWalk<'p> {
@@ -3810,6 +4001,15 @@ impl<'p> MemberWalk<'p> {
                 .and_then(|p| virtual_member_download_deadline(p.upstream_read_timeout())),
             breaker: proxy_service.map(ProxyService::member_breaker),
             strict: fallback.is_strict(),
+            outages: None,
+        }
+    }
+
+    /// This walk, reporting the members it passes over to `slot`.
+    pub(crate) fn reporting_to(self, slot: &'p LimitRefusalSlot) -> Self {
+        Self {
+            outages: Some(slot),
+            ..self
         }
     }
 }
@@ -4088,6 +4288,9 @@ where
                         path = %redact_proxy_path_for_diagnostics(walk.path),
                         "virtual member's download breaker is open; trying the next member"
                     );
+                    if let Some(slot) = walk.outages {
+                        slot.mark_outage();
+                    }
                     return futures::future::Either::Left(std::future::ready(
                         MemberResolveOutcome::Unavailable,
                     ));
@@ -4112,6 +4315,9 @@ where
                     record_virtual_member_download_deadline_miss(&member.key, walk.path, deadline);
                     if let Some(breaker) = walk.breaker {
                         breaker.record(member.id, &member.key, true);
+                    }
+                    if let Some(slot) = walk.outages {
+                        slot.mark_outage();
                     }
                     MemberResolveOutcome::Unavailable
                 }
@@ -4869,137 +5075,157 @@ where
     // see `resolve_virtual_download_streaming` for why it is not recorded here.
     let limit_refusals = LimitRefusalSlot::default();
     let limit_refusals = &limit_refusals;
-    let outcome =
-        resolve_members_two_phase::<(VirtualDownload, VirtualServeOrigin), Response, _, _, _, _>(
-            &members,
-            |member| async move {
-                match virtual_member_fetch_strategy(
-                    &member.repo_type,
-                    proxy_service.is_some(),
-                    member.upstream_url.is_some(),
-                ) {
-                    VirtualMemberFetchStrategy::Local => {
-                        match local_fetch(member.id, member.storage_location()).await {
-                            Ok(result) => {
-                                let origin = VirtualServeOrigin::hosted(result.artifact_id);
-                                (
-                                    MemberCacheClass::DefiniteHit,
-                                    Some(MemberResolveOutcome::Hit((
-                                        VirtualDownload::Stream(result),
-                                        origin,
-                                    ))),
-                                )
-                            }
-                            // #3220 / #5574: a policy block is the member's own
-                            // download gate refusing an artifact it HOLDS, and a
-                            // storage fault means it could not answer; both are
-                            // carried by the shared classifier instead of being
-                            // flattened into a miss.
-                            Err(resp) => classify_local_fetch_failure(resp),
-                        }
-                    }
-                    VirtualMemberFetchStrategy::Proxy => match proxy_service {
-                        // The cache-only probe contacts no upstream; its result is
-                        // classified by the pure `classify_cache_probe`.
-                        Some(proxy) => {
-                            // #5129: a fresh entry every fast-path gate passes is
-                            // handed out as a presigned redirect, never streamed.
-                            if let (Some(state), Some(ctx)) = (redirect, ctx) {
-                                if let Some(response) =
-                                    member_cache_fresh_redirect(state, proxy, member, path, ctx)
-                                        .await
-                                {
-                                    return (
+    let member_list: &[Repository] = &members;
+    let outcome = resolve_members_two_phase::<
+        (VirtualDownload, VirtualServeOrigin),
+        Response,
+        _,
+        _,
+        _,
+        _,
+    >(
+        &members,
+        |member| {
+            settled_probe(
+                limit_refusals,
+                member_rank(member_list, member),
+                async move {
+                    match virtual_member_fetch_strategy(
+                        &member.repo_type,
+                        proxy_service.is_some(),
+                        member.upstream_url.is_some(),
+                    ) {
+                        VirtualMemberFetchStrategy::Local => {
+                            match local_fetch(member.id, member.storage_location()).await {
+                                Ok(result) => {
+                                    let origin = VirtualServeOrigin::hosted(result.artifact_id);
+                                    (
                                         MemberCacheClass::DefiniteHit,
                                         Some(MemberResolveOutcome::Hit((
-                                            VirtualDownload::Redirect(response),
-                                            VirtualServeOrigin::remote(member),
-                                        ))),
-                                    );
-                                }
-                            }
-                            let (class, outcome) = classify_cache_probe(
-                                proxy.streaming_cached_artifact_by_path(member, path).await,
-                            );
-                            (
-                                class,
-                                outcome.map(|o| {
-                                    o.map_hit(|result| {
-                                        (
                                             VirtualDownload::Stream(result),
-                                            VirtualServeOrigin::remote(member),
-                                        )
-                                    })
-                                }),
-                            )
-                        }
-                        None => (MemberCacheClass::DefiniteMiss, None),
-                    },
-                    VirtualMemberFetchStrategy::Skip => (MemberCacheClass::DefiniteMiss, None),
-                }
-            },
-            |member| async move {
-                // Only reached for Remote members the strategy resolved as Proxy, so
-                // a proxy service is guaranteed present.
-                match proxy_service {
-                    // #3952: a member with a resolved fetch URL (e.g. a cargo
-                    // member's `dl`-template download host) fetches upstream bytes
-                    // from that absolute URL while the cache stays keyed on `path`.
-                    Some(proxy) => {
-                        let fetch = match member_fetch_urls.get(&member.id) {
-                            Some(absolute_url) => {
-                                proxy
-                                    .fetch_artifact_streaming_with_cache_path(
-                                        member,
-                                        absolute_url,
-                                        path,
+                                            origin,
+                                        ))),
                                     )
-                                    .await
+                                }
+                                // #3220 / #5574: a policy block is the member's own
+                                // download gate refusing an artifact it HOLDS, and a
+                                // storage fault means it could not answer; both are
+                                // carried by the shared classifier instead of being
+                                // flattened into a miss.
+                                Err(resp) => classify_local_fetch_failure(resp),
                             }
-                            None => proxy.fetch_artifact_streaming(member, path).await,
-                        };
-                        // #5810: the member's answer, for its download breaker.
-                        proxy
-                            .member_breaker()
-                            .record_fetch(member.id, &member.key, &fetch);
-                        // #6400: a refusal by the member's own limits is what
-                        // the walk answers when no other member serves.
-                        if let Err(e) = &fetch {
-                            limit_refusals.keep_error(&member.key, path, e);
                         }
-                        // #6214: read a refusal of the member's own credentials
-                        // as unavailable, for a caller that asked for it.
-                        let refused = refusals_db.is_some()
-                            && fetch
-                                .as_ref()
-                                .err()
-                                .is_some_and(is_upstream_auth_refusal_error);
-                        let mut outcome = classify_stream_upstream(fetch, &member.key, path);
-                        if refused && matches!(outcome, MemberResolveOutcome::Miss) {
-                            if let (Some(db), Some(url)) =
-                                (refusals_db, member.upstream_url.as_deref())
-                            {
-                                if is_credentialed_upstream_refusal(db, member.id, url, true).await
+                        VirtualMemberFetchStrategy::Proxy => match proxy_service {
+                            // The cache-only probe contacts no upstream; its result is
+                            // classified by the pure `classify_cache_probe`.
+                            Some(proxy) => {
+                                // #5129: a fresh entry every fast-path gate passes is
+                                // handed out as a presigned redirect, never streamed.
+                                if let (Some(state), Some(ctx)) = (redirect, ctx) {
+                                    if let Some(response) =
+                                        member_cache_fresh_redirect(state, proxy, member, path, ctx)
+                                            .await
+                                    {
+                                        return (
+                                            MemberCacheClass::DefiniteHit,
+                                            Some(MemberResolveOutcome::Hit((
+                                                VirtualDownload::Redirect(response),
+                                                VirtualServeOrigin::remote(member),
+                                            ))),
+                                        );
+                                    }
+                                }
+                                let (class, outcome) = classify_cache_probe(
+                                    proxy.streaming_cached_artifact_by_path(member, path).await,
+                                );
+                                (
+                                    class,
+                                    outcome.map(|o| {
+                                        o.map_hit(|result| {
+                                            (
+                                                VirtualDownload::Stream(result),
+                                                VirtualServeOrigin::remote(member),
+                                            )
+                                        })
+                                    }),
+                                )
+                            }
+                            None => (MemberCacheClass::DefiniteMiss, None),
+                        },
+                        VirtualMemberFetchStrategy::Skip => (MemberCacheClass::DefiniteMiss, None),
+                    }
+                },
+            )
+        },
+        |member| {
+            settled_upstream(
+                limit_refusals,
+                member_rank(member_list, member),
+                async move {
+                    // Only reached for Remote members the strategy resolved as Proxy, so
+                    // a proxy service is guaranteed present.
+                    match proxy_service {
+                        // #3952: a member with a resolved fetch URL (e.g. a cargo
+                        // member's `dl`-template download host) fetches upstream bytes
+                        // from that absolute URL while the cache stays keyed on `path`.
+                        Some(proxy) => {
+                            let fetch = match member_fetch_urls.get(&member.id) {
+                                Some(absolute_url) => {
+                                    proxy
+                                        .fetch_artifact_streaming_with_cache_path(
+                                            member,
+                                            absolute_url,
+                                            path,
+                                        )
+                                        .await
+                                }
+                                None => proxy.fetch_artifact_streaming(member, path).await,
+                            };
+                            // #5810: the member's answer, for its download breaker.
+                            proxy
+                                .member_breaker()
+                                .record_fetch(member.id, &member.key, &fetch);
+                            // #6400: a refusal by the member's own limits is what
+                            // the walk answers when no other member serves.
+                            if let Err(e) = &fetch {
+                                limit_refusals.keep_error_at(member_rank(member_list, member), e);
+                            }
+                            // #6214: read a refusal of the member's own credentials
+                            // as unavailable, for a caller that asked for it.
+                            let refused = refusals_db.is_some()
+                                && fetch
+                                    .as_ref()
+                                    .err()
+                                    .is_some_and(is_upstream_auth_refusal_error);
+                            let mut outcome = classify_stream_upstream(fetch, &member.key, path);
+                            if refused && matches!(outcome, MemberResolveOutcome::Miss) {
+                                if let (Some(db), Some(url)) =
+                                    (refusals_db, member.upstream_url.as_deref())
                                 {
-                                    outcome = MemberResolveOutcome::Unavailable;
+                                    if is_credentialed_upstream_refusal(db, member.id, url, true)
+                                        .await
+                                    {
+                                        outcome = MemberResolveOutcome::Unavailable;
+                                    }
                                 }
                             }
+                            outcome.map_hit(|result| {
+                                (
+                                    VirtualDownload::Stream(result),
+                                    VirtualServeOrigin::remote(member),
+                                )
+                            })
                         }
-                        outcome.map_hit(|result| {
-                            (
-                                VirtualDownload::Stream(result),
-                                VirtualServeOrigin::remote(member),
-                            )
-                        })
+                        None => MemberResolveOutcome::Miss,
                     }
-                    None => MemberResolveOutcome::Miss,
-                }
-            },
-            // #5810: a hung member is passed over after the download deadline;
-            // in strict mode an unavailable member ends the walk.
-            MemberWalk::download(proxy_service, path, fallback),
-        )
-        .await;
+                },
+            )
+        },
+        // #5810: a hung member is passed over after the download deadline;
+        // in strict mode an unavailable member ends the walk.
+        MemberWalk::download(proxy_service, path, fallback).reporting_to(limit_refusals),
+    )
+    .await;
 
     match outcome {
         Some(MemberResolveOutcome::Hit((result, origin))) => {
@@ -5209,89 +5435,111 @@ where
     // candidate in Pass 2, so the origin is threaded to the outcome instead.
     let limit_refusals = LimitRefusalSlot::default();
     let limit_refusals = &limit_refusals;
+    let member_list: &[Repository] = &members;
     let outcome =
         resolve_members_two_phase::<(Response, VirtualServeOrigin), Response, _, _, _, _>(
             &members,
-            |member| async move {
-                match virtual_member_fetch_strategy(
-                    &member.repo_type,
-                    proxy_service.is_some(),
-                    member.upstream_url.is_some(),
-                ) {
-                    VirtualMemberFetchStrategy::Local => {
-                        let fetched = local_fetch(member.id, member.storage_location()).await;
-                        // Capture the local artifact id before `fetched` is consumed
-                        // into a Response by `classify_streaming_local`.
-                        let origin = VirtualServeOrigin::hosted(
-                            fetched.as_ref().ok().and_then(|r| r.artifact_id),
-                        );
-                        let (class, outcome) = classify_streaming_local(
-                            fetched,
-                            default_content_type,
-                            content_disposition_filename,
-                        );
-                        // #3220: `classify_streaming_local` may return a terminal
-                        // Quarantine here (the member's download gate refusing an
-                        // artifact it holds); `map_hit` threads the origin onto the
-                        // success arm only, leaving that rejection intact.
-                        (class, outcome.map(|o| o.map_hit(|resp| (resp, origin))))
-                    }
-                    VirtualMemberFetchStrategy::Proxy => match proxy_service {
-                        Some(proxy) => {
-                            // #1555: a fresh proxy-cache hit on a redirect-capable
-                            // backend is served as a presigned redirect, never
-                            // streamed through the backend.
-                            if let Some(redirect) =
-                                try_member_cache_redirect(state, proxy, member, path, ctx).await
-                            {
-                                (
-                                    MemberCacheClass::DefiniteHit,
-                                    Some(MemberResolveOutcome::Hit((
-                                        redirect,
-                                        VirtualServeOrigin::remote(member),
-                                    ))),
-                                )
-                            } else {
-                                let (class, outcome) = classify_streaming_cache_probe(
-                                    proxy.streaming_cached_artifact_by_path(member, path).await,
+            |member| {
+                settled_probe(
+                    limit_refusals,
+                    member_rank(member_list, member),
+                    async move {
+                        match virtual_member_fetch_strategy(
+                            &member.repo_type,
+                            proxy_service.is_some(),
+                            member.upstream_url.is_some(),
+                        ) {
+                            VirtualMemberFetchStrategy::Local => {
+                                let fetched =
+                                    local_fetch(member.id, member.storage_location()).await;
+                                // Capture the local artifact id before `fetched` is consumed
+                                // into a Response by `classify_streaming_local`.
+                                let origin = VirtualServeOrigin::hosted(
+                                    fetched.as_ref().ok().and_then(|r| r.artifact_id),
+                                );
+                                let (class, outcome) = classify_streaming_local(
+                                    fetched,
                                     default_content_type,
                                     content_disposition_filename,
                                 );
-                                (
-                                    class,
-                                    outcome.map(|o| {
-                                        o.map_hit(|resp| (resp, VirtualServeOrigin::remote(member)))
-                                    }),
-                                )
+                                // #3220: `classify_streaming_local` may return a terminal
+                                // Quarantine here (the member's download gate refusing an
+                                // artifact it holds); `map_hit` threads the origin onto the
+                                // success arm only, leaving that rejection intact.
+                                (class, outcome.map(|o| o.map_hit(|resp| (resp, origin))))
+                            }
+                            VirtualMemberFetchStrategy::Proxy => match proxy_service {
+                                Some(proxy) => {
+                                    // #1555: a fresh proxy-cache hit on a redirect-capable
+                                    // backend is served as a presigned redirect, never
+                                    // streamed through the backend.
+                                    if let Some(redirect) =
+                                        try_member_cache_redirect(state, proxy, member, path, ctx)
+                                            .await
+                                    {
+                                        (
+                                            MemberCacheClass::DefiniteHit,
+                                            Some(MemberResolveOutcome::Hit((
+                                                redirect,
+                                                VirtualServeOrigin::remote(member),
+                                            ))),
+                                        )
+                                    } else {
+                                        let (class, outcome) = classify_streaming_cache_probe(
+                                            proxy
+                                                .streaming_cached_artifact_by_path(member, path)
+                                                .await,
+                                            default_content_type,
+                                            content_disposition_filename,
+                                        );
+                                        (
+                                            class,
+                                            outcome.map(|o| {
+                                                o.map_hit(|resp| {
+                                                    (resp, VirtualServeOrigin::remote(member))
+                                                })
+                                            }),
+                                        )
+                                    }
+                                }
+                                None => (MemberCacheClass::DefiniteMiss, None),
+                            },
+                            VirtualMemberFetchStrategy::Skip => {
+                                (MemberCacheClass::DefiniteMiss, None)
                             }
                         }
-                        None => (MemberCacheClass::DefiniteMiss, None),
                     },
-                    VirtualMemberFetchStrategy::Skip => (MemberCacheClass::DefiniteMiss, None),
-                }
+                )
             },
-            |member| async move {
-                match proxy_service {
-                    Some(proxy) => classify_streaming_upstream(
-                        limit_refusals.keep(
-                            proxy_fetch_streaming_member(
-                                proxy,
-                                member,
-                                path,
-                                default_content_type,
-                                content_disposition_filename,
-                                ctx.is_head,
+            |member| {
+                settled_upstream(
+                    limit_refusals,
+                    member_rank(member_list, member),
+                    async move {
+                        match proxy_service {
+                            Some(proxy) => classify_streaming_upstream(
+                                limit_refusals.keep_at(
+                                    member_rank(member_list, member),
+                                    proxy_fetch_streaming_member(
+                                        proxy,
+                                        member,
+                                        path,
+                                        default_content_type,
+                                        content_disposition_filename,
+                                        ctx.is_head,
+                                    )
+                                    .await,
+                                ),
                             )
-                            .await,
-                        ),
-                    )
-                    .map_hit(|resp| (resp, VirtualServeOrigin::remote(member))),
-                    None => MemberResolveOutcome::Miss,
-                }
+                            .map_hit(|resp| (resp, VirtualServeOrigin::remote(member))),
+                            None => MemberResolveOutcome::Miss,
+                        }
+                    },
+                )
             },
             // #5810: a hung member is passed over after the download deadline;
             // in strict mode an unavailable member ends the walk.
-            MemberWalk::download(proxy_service, path, fallback),
+            MemberWalk::download(proxy_service, path, fallback).reporting_to(limit_refusals),
         )
         .await;
 
@@ -5430,6 +5678,12 @@ where
     // PyPI simple index, ...) classifies as mutable regardless of format, so the
     // synthesized `build_remote_repo` format in `proxy_fetch` changes nothing.
     let transform = &transform;
+    // #6589: a member refused by its own upstream limits is what the walk
+    // answers when no other member serves, in both modes: the refusal is
+    // this server's decision, not a missing document.
+    let limit_refusals = LimitRefusalSlot::default();
+    let limit_refusals = &limit_refusals;
+    let member_list: &[Repository] = &members;
     // Boxed (#6270): the walk's future is large, and holding it inline in
     // each caller's future overflows the stack of a debug-build test thread.
     let outcome = Box::pin(resolve_members_two_phase::<Response, Response, _, _, _, _>(
@@ -5498,7 +5752,7 @@ where
                 Err(_) => (MemberCacheClass::DefiniteMiss, None),
             }
         },
-        |member| async move {
+        |member| settled_upstream(limit_refusals, member_rank(member_list, member), async move {
             let (Some(proxy), Some(upstream_url)) = (proxy_service, member.upstream_url.as_deref())
             else {
                 return MemberResolveOutcome::Miss;
@@ -5555,6 +5809,16 @@ where
                         MemberResolveOutcome::Miss
                     }
                 },
+                // #6589: a refusal by the member's own limits.
+                Err(resp) if UpstreamLimitRefusal::of_response(&resp).is_some() => {
+                    limit_refusals.note_at(member_rank(member_list, member), &resp);
+                    tracing::debug!(
+                        member = %member.key,
+                        path = %path,
+                        "virtual metadata upstream fetch refused by the member's upstream limits"
+                    );
+                    MemberResolveOutcome::Unavailable
+                }
                 // #6214: a member whose upstream could not answer, or refused
                 // the credentials it has configured, is unavailable, not a
                 // miss.
@@ -5590,7 +5854,7 @@ where
                     MemberResolveOutcome::Miss
                 }
             }
-        },
+        }),
         // The `upstream` closure already bounds each member by the metadata
         // member deadline (#4508), whose miss ends the walk with a 502 naming
         // the member, so no download deadline applies on top (#5810).
@@ -5609,15 +5873,22 @@ where
         // that intent is enforced: if metadata quarantine surfacing is ever
         // added, the 409/403 propagates instead of silently collapsing to 404.
         Some(MemberResolveOutcome::Quarantine(response)) => Err(response),
-        Some(MemberResolveOutcome::Unavailable) if report_unavailable => {
-            Err(member_unavailable_response())
-        }
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            "Metadata not found in any member repository",
-        )
-            .into_response()),
+        Some(MemberResolveOutcome::Unavailable) => match limit_refusals.take() {
+            Some(refusal) => Err(refusal.into_response()),
+            None if report_unavailable => Err(member_unavailable_response()),
+            None => Err(metadata_walk_miss_response()),
+        },
+        _ => Err(metadata_walk_miss_response()),
     }
+}
+
+/// The `404` of a virtual metadata walk no member served.
+fn metadata_walk_miss_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Metadata not found in any member repository",
+    )
+        .into_response()
 }
 
 /// Environment variable bounding, in seconds, how long one Remote member of a
@@ -5981,6 +6252,7 @@ async fn apply_virtual_member_failures(
     path: &str,
     failed: &[VirtualMemberFailure],
     contributed: bool,
+    limit_refusals: &LimitRefusalSlot,
 ) -> Result<PartialMerge, Response> {
     if failed.is_empty() {
         return Ok(PartialMerge::default());
@@ -6030,8 +6302,10 @@ async fn apply_virtual_member_failures(
     // Nothing to serve and a member that could not answer (#5621): "no such
     // document" is unknowable, so the client is told to retry, as the
     // artifact walk does (#5504), never handed an empty index it would cache.
+    // A member refused by its own upstream limits answers with that refusal
+    // (#6589).
     if !contributed && failed.iter().any(VirtualMemberFailure::is_unavailable) {
-        return Err(member_unavailable_response());
+        return Err(limit_refusals.unavailable());
     }
     Ok(PartialMerge::of_members(
         failed.iter().map(|f| f.member.as_str()),
@@ -6106,69 +6380,80 @@ where
         .unwrap_or("unknown");
     let mut documents: Vec<(String, T)> = Vec::new();
     let mut failed: Vec<VirtualMemberFailure> = Vec::new();
-    for chunk in remote_members.chunks(MAX_VIRTUAL_FANOUT) {
-        let batch = futures::future::join_all(chunk.iter().copied().map(|member| async move {
-            let fail = |kind: &'static str, reason: String| {
-                Some(Err(VirtualMemberFailure {
-                    member: member.key.clone(),
-                    kind,
-                    reason,
-                }))
-            };
-            let Some(proxy) = proxy_service else {
-                return fail("fetch", "the proxy service is not available".to_string());
-            };
-            let Some(upstream_url) = member.upstream_url.as_deref() else {
-                return fail("fetch", "remote member has no upstream URL".to_string());
-            };
-            // Bounded by the member deadline (#4508): a member whose upstream
-            // is down must not hold the merge for the upstream's own timeout.
-            let fetched = match within_virtual_member_deadline(proxy_fetch(
-                proxy,
-                member.id,
-                &member.key,
-                upstream_url,
-                path,
-            ))
-            .await
-            {
-                Ok(fetched) => fetched,
-                Err(deadline) => {
-                    return fail("timeout", virtual_member_deadline_reason(path, deadline));
-                }
-            };
-            match fetched {
-                Ok((bytes, _ct)) => match extract(bytes, member.key.clone()).await {
-                    Ok(data) => Some(Ok((member.key.clone(), data))),
-                    Err(response) => fail(
-                        "parse",
-                        format!(
-                            "{path}: the upstream document could not be read ({})",
-                            response.status()
+    let limit_refusals = LimitRefusalSlot::default();
+    let limit_refusals = &limit_refusals;
+    for (chunk_no, chunk) in remote_members.chunks(MAX_VIRTUAL_FANOUT).enumerate() {
+        let batch =
+            futures::future::join_all(chunk.iter().copied().enumerate().map(|(i, member)| {
+                // #6589: the member's priority rank, so the refusal answered does
+                // not depend on which concurrent fetch finished first.
+                let rank = chunk_no * MAX_VIRTUAL_FANOUT + i;
+                async move {
+                    let fail = |kind: &'static str, reason: String| {
+                        Some(Err(VirtualMemberFailure {
+                            member: member.key.clone(),
+                            kind,
+                            reason,
+                        }))
+                    };
+                    let Some(proxy) = proxy_service else {
+                        limit_refusals.mark_outage();
+                        return fail("fetch", "the proxy service is not available".to_string());
+                    };
+                    let Some(upstream_url) = member.upstream_url.as_deref() else {
+                        limit_refusals.mark_outage();
+                        return fail("fetch", "remote member has no upstream URL".to_string());
+                    };
+                    // Bounded by the member deadline (#4508): a member whose upstream
+                    // is down must not hold the merge for the upstream's own timeout.
+                    let fetched = match within_virtual_member_deadline(proxy_fetch(
+                        proxy,
+                        member.id,
+                        &member.key,
+                        upstream_url,
+                        path,
+                    ))
+                    .await
+                    {
+                        Ok(fetched) => fetched,
+                        Err(deadline) => {
+                            limit_refusals.mark_outage();
+                            return fail("timeout", virtual_member_deadline_reason(path, deadline));
+                        }
+                    };
+                    match fetched {
+                        Ok((bytes, _ct)) => match extract(bytes, member.key.clone()).await {
+                            Ok(data) => Some(Ok((member.key.clone(), data))),
+                            Err(response) => fail(
+                                "parse",
+                                format!(
+                                    "{path}: the upstream document could not be read ({})",
+                                    response.status()
+                                ),
+                            ),
+                        },
+                        // A transient failure (#5504): the member may publish the
+                        // document, so the merge is partial without it.
+                        Err(response) if limit_refusals.note_at(rank, &response) => fail(
+                            "fetch",
+                            format!("{path}: upstream fetch failed with {}", response.status()),
                         ),
-                    ),
-                },
-                // A transient failure (#5504): the member may publish the
-                // document, so the merge is partial without it.
-                Err(response) if is_member_unavailable_response(&response) => fail(
-                    "fetch",
-                    format!("{path}: upstream fetch failed with {}", response.status()),
-                ),
-                // A 404 or other permanent answer (401/403/451, #5621): the
-                // member publishes no such document for us, so there is
-                // nothing to merge and nothing missing from the merge.
-                Err(response) => {
-                    tracing::debug!(
-                        member = %member.key,
-                        path = %path,
-                        status = %response.status(),
-                        "virtual member has no document to contribute (permanent answer)"
-                    );
-                    None
+                        // A 404 or other permanent answer (401/403/451, #5621): the
+                        // member publishes no such document for us, so there is
+                        // nothing to merge and nothing missing from the merge.
+                        Err(response) => {
+                            tracing::debug!(
+                                member = %member.key,
+                                path = %path,
+                                status = %response.status(),
+                                "virtual member has no document to contribute (permanent answer)"
+                            );
+                            None
+                        }
+                    }
                 }
-            }
-        }))
-        .await;
+            }))
+            .await;
         for outcome in batch.into_iter().flatten() {
             match outcome {
                 Ok(document) => documents.push(document),
@@ -6183,9 +6468,16 @@ where
         || members
             .iter()
             .any(|m| m.repo_type != RepositoryType::Remote);
-    let partial =
-        apply_virtual_member_failures(db, virtual_repo_id, format, path, &failed, contributed)
-            .await?;
+    let partial = apply_virtual_member_failures(
+        db,
+        virtual_repo_id,
+        format,
+        path,
+        &failed,
+        contributed,
+        limit_refusals,
+    )
+    .await?;
     Ok(VirtualMetadata { documents, partial })
 }
 
@@ -14826,6 +15118,13 @@ where
 pub(crate) struct MemberWalkFailures {
     unavailable: bool,
     strict: bool,
+    /// The first member refusal by its own upstream limits (#6589), in
+    /// priority order (members and runs are visited serially): the walk's
+    /// answer in place of the 503 when every unavailable member was refused.
+    refusal: Option<UpstreamLimitRefusal>,
+    /// A member or run was unavailable for another reason (#6589): the walk
+    /// answers the 503, whose short `Retry-After` fits an outage.
+    outage: bool,
 }
 
 impl MemberWalkFailures {
@@ -14834,6 +15133,31 @@ impl MemberWalkFailures {
         Self {
             unavailable: false,
             strict: fallback.is_strict(),
+            refusal: None,
+            outage: false,
+        }
+    }
+
+    /// The walk's unavailable answer: the kept limit refusal when no member
+    /// had an outage, or the 503.
+    fn unavailable_response(&mut self) -> Response {
+        if self.outage {
+            return member_unavailable_response();
+        }
+        self.refusal
+            .take()
+            .map(UpstreamLimitRefusal::into_response)
+            .unwrap_or_else(member_unavailable_response)
+    }
+
+    fn keep_refusal(&mut self, resp: &Response) {
+        match UpstreamLimitRefusal::of_response(resp) {
+            Some(refusal) => {
+                if self.refusal.is_none() {
+                    self.refusal = Some(refusal);
+                }
+            }
+            None => self.outage = true,
         }
     }
 
@@ -14846,7 +15170,10 @@ impl MemberWalkFailures {
         answer: Option<Result<Response, Response>>,
     ) -> Option<Result<Response, Response>> {
         match answer {
-            Some(Err(resp)) if is_member_unavailable_response(&resp) => self.unavailable(),
+            Some(Err(resp)) if is_member_unavailable_response(&resp) => {
+                self.keep_refusal(&resp);
+                self.unavailable()
+            }
             other => other,
         }
     }
@@ -14857,6 +15184,7 @@ impl MemberWalkFailures {
     #[must_use]
     pub(crate) fn note(&mut self, resp: &Response) -> Option<Result<Response, Response>> {
         if is_member_unavailable_response(resp) {
+            self.keep_refusal(resp);
             self.unavailable()
         } else {
             None
@@ -14867,7 +15195,11 @@ impl MemberWalkFailures {
     /// or the walk's 503 now in strict mode.
     fn unavailable(&mut self) -> Option<Result<Response, Response>> {
         self.unavailable = true;
-        self.strict.then(|| Err(member_unavailable_response()))
+        if self.strict {
+            Some(Err(self.unavailable_response()))
+        } else {
+            None
+        }
     }
 
     /// The walk's answer after its last run (`last`): that run's answer if
@@ -14878,7 +15210,7 @@ impl MemberWalkFailures {
     ) -> Result<Response, Response> {
         match self.run_answer(last) {
             Some(served) => served,
-            None if self.unavailable => Err(member_unavailable_response()),
+            None if self.unavailable => Err(self.unavailable_response()),
             None => Err(member_miss_response()),
         }
     }
@@ -18900,6 +19232,7 @@ mod tests {
             deadline: Some(after),
             breaker: None,
             strict: false,
+            outages: None,
         }
     }
 
@@ -19101,6 +19434,7 @@ mod tests {
                 deadline: Some(DEADLINE_5810),
                 breaker: Some(breaker),
                 strict: false,
+                outages: None,
             },
         )
         .await;
@@ -20128,7 +20462,7 @@ mod tests {
             ),
         ));
         let slot = LimitRefusalSlot::default();
-        let kept = slot.keep(Err(map_proxy_error("remote-a", "x.bin", budget)));
+        let kept = slot.keep_at(0, Err(map_proxy_error("remote-a", "x.bin", budget)));
         assert!(matches!(
             classify_streaming_upstream(kept),
             MemberResolveOutcome::Unavailable
@@ -20142,18 +20476,67 @@ mod tests {
             message: "too large".into(),
         };
         let slot = LimitRefusalSlot::default();
-        slot.keep_error("remote-b", "x.bin", &large);
-        slot.keep_error(
-            "remote-b",
-            "x.bin",
-            &crate::error::AppError::BadGateway("x".into()),
-        );
+        slot.keep_error_at(0, &large);
+        slot.keep_error_at(1, &crate::error::AppError::BadGateway("x".into()));
         assert_eq!(slot.unavailable().status(), StatusCode::BAD_GATEWAY);
         // An ordinary member error passes through untouched.
         let slot = LimitRefusalSlot::default();
-        let other = slot.keep(Err((StatusCode::NOT_FOUND, "gone").into_response()));
+        let other = slot.keep_at(0, Err((StatusCode::NOT_FOUND, "gone").into_response()));
         assert_eq!(other.unwrap_err().status(), StatusCode::NOT_FOUND);
         assert_eq!(slot.unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // #6589 review: another member's outage wins over a refusal, and the
+        // refusal kept is the highest-priority one whatever the order noted.
+        let slot = LimitRefusalSlot::default();
+        slot.keep_error_at(0, &large);
+        slot.settle::<(), ()>(0, Some(&MemberResolveOutcome::Unavailable));
+        assert_eq!(slot.unavailable().status(), StatusCode::BAD_GATEWAY);
+        let slot = LimitRefusalSlot::default();
+        slot.keep_error_at(0, &large);
+        slot.settle::<(), ()>(1, Some(&MemberResolveOutcome::Unavailable));
+        assert_eq!(slot.unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+        let budget = UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget("b", 1, 2, chrono::Utc::now(), 9),
+        ))
+        .into_response();
+        let slot = LimitRefusalSlot::default();
+        assert!(slot.note_at(1, &budget));
+        slot.keep_error_at(0, &large);
+        assert_eq!(slot.unavailable().status(), StatusCode::BAD_GATEWAY);
+        let slot = LimitRefusalSlot::default();
+        slot.note(&budget);
+        slot.note(&member_unavailable_response());
+        assert_eq!(slot.unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// #6589: the scan-aware walks (cargo, conda, VS Code) end on a member's
+    /// limit refusal instead of the 503, at once in strict mode.
+    #[test]
+    fn member_walk_failures_answer_a_member_limit_refusal_6589() {
+        let refusal = || UpstreamLimitRefusal::TooLarge("too large".into()).into_response();
+        let mut walk = MemberWalkFailures::new(VirtualMemberFallback::default());
+        assert!(walk.note(&refusal()).is_none());
+        assert_eq!(
+            walk.finish(None).unwrap_err().status(),
+            StatusCode::BAD_GATEWAY
+        );
+        let mut strict = MemberWalkFailures::new(VirtualMemberFallback::Strict);
+        let ended = strict.note(&refusal()).expect("strict ends the walk");
+        assert_eq!(ended.unwrap_err().status(), StatusCode::BAD_GATEWAY);
+        let mut plain = MemberWalkFailures::new(VirtualMemberFallback::default());
+        assert!(plain.note(&member_unavailable_response()).is_none());
+        assert_eq!(
+            plain.finish(None).unwrap_err().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            member_unavailable_answer(&refusal()).status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            member_unavailable_answer(&member_unavailable_response()).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]
@@ -33903,5 +34286,149 @@ mod spool_failure_tests {
         .expect("must fail");
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(err.headers().contains_key(axum::http::header::RETRY_AFTER));
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod virtual_limit_refusal_walk_tests_6589 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{self as tdh, RemoteLimit};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// `collect_virtual_metadata` over helm Remotes `(status, delay ms,
+    /// limit)` in priority order; the error status of a merge no member
+    /// contributed to.
+    async fn collect_over(members: &[(u16, u64, RemoteLimit)]) -> Option<StatusCode> {
+        let pool = tdh::try_pool().await?;
+        let (virt, _, vdir) = tdh::create_repo(&pool, "virtual", "helm").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(virt)
+            .execute(&pool)
+            .await
+            .expect("public virtual");
+        let mut repos = vec![(virt, vdir.clone())];
+        let mut servers = Vec::new();
+        for (priority, (status, delay_ms, limit)) in members.iter().enumerate() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(*status)
+                        .set_body_bytes(vec![b'x'; 4096])
+                        .set_delay(std::time::Duration::from_millis(*delay_ms)),
+                )
+                .mount(&server)
+                .await;
+            let (id, _, dir) = tdh::limited_remote(&pool, "helm", &server.uri(), *limit).await;
+            tdh::link_virtual_member(&pool, virt, id, priority as i32 + 1).await;
+            repos.push((id, dir));
+            servers.push(server);
+        }
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), vdir.to_str().unwrap());
+        let result = collect_virtual_metadata(
+            &pool,
+            None,
+            Some(&proxy),
+            virt,
+            "index.yaml",
+            |b, _| async move { Ok::<_, Response>(b) },
+        )
+        .await;
+        for (id, dir) in repos.iter().rev() {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        Some(
+            result
+                .map(|_| ())
+                .expect_err("no member contributes")
+                .status(),
+        )
+    }
+
+    /// #6589 review: a merged-index walk answers a member's limit refusal
+    /// only when no other member had an outage, and with every member
+    /// refused it answers the highest-priority refusal even when that
+    /// member's answer arrives last.
+    #[tokio::test]
+    async fn collect_virtual_metadata_answers_a_refusal_only_without_an_outage_6589() {
+        use RemoteLimit::{BudgetSpent, None as NoLimit, TooLarge};
+        for (members, want) in [
+            (
+                [(200, 0, BudgetSpent), (503, 0, NoLimit)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(503, 0, NoLimit), (200, 0, TooLarge)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            // The priority-1 refusal (headers after 600 ms) finishes after
+            // the priority-2 one (refused before any request).
+            (
+                [(200, 600, TooLarge), (200, 0, BudgetSpent)],
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                [(200, 0, BudgetSpent), (200, 600, TooLarge)],
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let Some(status) = collect_over(&members).await else {
+                return;
+            };
+            assert_eq!(status, want, "{members:?}");
+        }
+    }
+
+    /// #6589 review: the scan-aware walk Cargo, Conda and VS Code share
+    /// answers a scanning member's limit refusal only when no other member
+    /// was unavailable for another reason, and the first refusal in
+    /// priority order otherwise.
+    #[tokio::test]
+    async fn the_scan_aware_walk_answers_a_refusal_only_without_an_outage_6589() {
+        use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
+        const SCAN: Option<MemberScanPolicy> =
+            Some((ProxyScanAction::FailOpen, ProxySeverityGate::BlockOnAny));
+        fn answer(kind: &str) -> Response {
+            match kind {
+                "large" => UpstreamLimitRefusal::TooLarge("too large".into()).into_response(),
+                "budget" => UpstreamLimitRefusal::Budget(Box::new(
+                    crate::services::quota::QuotaRefusal::upstream_budget(
+                        "r",
+                        1,
+                        2,
+                        chrono::Utc::now(),
+                        3600,
+                    ),
+                ))
+                .into_response(),
+                _ => member_unavailable_response(),
+            }
+        }
+        for (kinds, want) in [
+            (["large", "down"], StatusCode::SERVICE_UNAVAILABLE),
+            (["down", "budget"], StatusCode::SERVICE_UNAVAILABLE),
+            (["large", "budget"], StatusCode::BAD_GATEWAY),
+            (["budget", "large"], StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let members: Vec<Repository> = kinds
+                .iter()
+                .map(|k| build_remote_repo(Uuid::new_v4(), k, "http://upstream.invalid"))
+                .collect();
+            let result = walk_members_with_policies(
+                members,
+                vec![SCAN, SCAN],
+                VirtualMemberFallback::Available,
+                |_run: Vec<Repository>| async { None },
+                |m: Repository, _policy: MemberScanPolicy| async move { Err(answer(&m.key)) },
+            )
+            .await;
+            let resp = result
+                .expect("the walk answers")
+                .expect_err("no member serves");
+            assert_eq!(resp.status(), want, "{kinds:?}");
+        }
     }
 }
