@@ -315,6 +315,85 @@ async fn hold_shared_layout_lock(
 }
 
 #[tokio::test]
+async fn depth_restore_layout_lock_timeout_maps_to_conflict_6517() {
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    rpm_layout::set_depth(&mut conn, f.repo_id, 1)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let writer = hold_shared_layout_lock(&f.pool, f.repo_id).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let mut layouts = std::collections::BTreeMap::new();
+    layouts.insert(f.repo_id, 1u32);
+    let err = super::validate_restore_layouts_with_timeout(&mut tx, &layouts, true, "100ms")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::Conflict(ref message) if message == "Repository layout is being changed; retry the operation"),
+        "lock timeout should map to the existing Conflict: {err:?}"
+    );
+    let lock_timeout: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_ne!(
+        lock_timeout, "100ms",
+        "restore lock timeout must not leak outside layout validation"
+    );
+    tx.rollback().await.unwrap();
+    writer.rollback().await.unwrap();
+    f.teardown().await;
+}
+
+#[tokio::test]
+async fn depth_restore_takes_layout_locks_in_sorted_order_6517() {
+    let Some(f_a) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    let Some(f_b) = tdh::Fixture::setup("local", "rpm").await else {
+        f_a.teardown().await;
+        return;
+    };
+    for f in [&f_a, &f_b] {
+        let mut conn = f.pool.acquire().await.unwrap();
+        rpm_layout::set_depth(&mut conn, f.repo_id, 1)
+            .await
+            .unwrap();
+    }
+
+    let mut layouts_ab = std::collections::BTreeMap::new();
+    layouts_ab.insert(f_a.repo_id, 1u32);
+    layouts_ab.insert(f_b.repo_id, 1u32);
+    let mut layouts_ba = std::collections::BTreeMap::new();
+    layouts_ba.insert(f_b.repo_id, 1u32);
+    layouts_ba.insert(f_a.repo_id, 1u32);
+
+    let pool_a = f_a.pool.clone();
+    let pool_b = f_b.pool.clone();
+    let a = tokio::spawn(async move {
+        let mut conn = pool_a.acquire().await.unwrap();
+        super::validate_restore_layouts_with_timeout(&mut conn, &layouts_ab, true, "5s").await
+    });
+    let b = tokio::spawn(async move {
+        let mut conn = pool_b.acquire().await.unwrap();
+        super::validate_restore_layouts_with_timeout(&mut conn, &layouts_ba, true, "5s").await
+    });
+
+    let (ra, rb) = tokio::join!(a, b);
+    ra.unwrap()
+        .expect("sorted-order restore lock A should succeed");
+    rb.unwrap()
+        .expect("sorted-order restore lock B should succeed");
+
+    f_b.teardown().await;
+    f_a.teardown().await;
+}
+
+#[tokio::test]
 async fn legacy_archive_restores_row_by_row_without_layout_locks_4216() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
