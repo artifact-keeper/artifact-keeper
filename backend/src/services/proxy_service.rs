@@ -746,6 +746,11 @@ struct FinishFillOnDrop {
     ended: bool,
     cache_published: tokio::sync::watch::Receiver<bool>,
     limits: FinishFillLimits,
+    /// `StopOnDrop` is used by callers with their own deadline (#6488): a
+    /// leader with no followers is dropped at the bound, but a leader that has
+    /// followers is drained so they are not cut off. The follower check runs in
+    /// `Drop`, so it sees followers that joined after the wrap.
+    mode: StreamingFillMode,
 }
 
 /// `kind` label of `ak_proxy_detached_fills_total` for a [`FinishFillOnDrop`]
@@ -778,21 +783,13 @@ impl FinishFillOnDrop {
     /// A caller that bounds the fetch itself drops its body at that bound. It
     /// must not hand the rest of the upstream body to the shared detached pool,
     /// which would keep downloading after the caller released its slot (#6488).
-    /// If another request is following the same leader stream, keep draining so
-    /// the follower is not cut off.
+    /// The body is still wrapped so a follower that joins after the leader
+    /// started can be served by the Drop-time drain check.
     fn wrap_with_mode(
         handle: StreamHandle,
         limits: FinishFillLimits,
         mode: StreamingFillMode,
     ) -> StreamHandle {
-        if mode == StreamingFillMode::StopOnDrop
-            && limits
-                .lease_key
-                .as_deref()
-                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
-        {
-            return handle;
-        }
         let Some(cache_published) = handle.cache_published.clone() else {
             return handle;
         };
@@ -804,6 +801,7 @@ impl FinishFillOnDrop {
                 ended: false,
                 cache_published,
                 limits,
+                mode,
             }),
             ..handle
         }
@@ -861,6 +859,19 @@ impl Drop for FinishFillOnDrop {
         // is cancelled with its client, unless a request in this process is
         // following the stream and would otherwise be cut off.
         if !self.limits.finish
+            && self
+                .limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
+            return;
+        }
+        // #6488: a caller-bounded warm fill must not outlive its deadline by
+        // draining in the detached pool, but a follower that joined after the
+        // leader started still needs the bytes. Check at drop time, not wrap
+        // time, so late followers are seen.
+        if self.mode == StreamingFillMode::StopOnDrop
             && self
                 .limits
                 .lease_key
@@ -33505,20 +33516,22 @@ mod finish_fill_on_drop_5509 {
     }
 
     /// A warm leader with a follower still drains to EOF so the follower is
-    /// not cut off.
+    /// not cut off, even if the follower joins after the leader started
+    /// (#6488). The Drop check sees late followers.
     #[tokio::test]
     async fn a_warm_body_with_followers_is_still_drained() {
         let key = format!("proxy-stream:warm-follower-{}", Uuid::new_v4());
-        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
         let permits = Arc::new(Semaphore::new(1));
         let (handle, read, _published) = leader(8);
         let limits = FinishFillLimits {
-            lease_key: Some(key),
+            lease_key: Some(key.clone()),
             ..limits(&permits)
         };
         let mut wrapped =
             FinishFillOnDrop::wrap_with_mode(handle, limits, StreamingFillMode::StopOnDrop);
         assert!(wrapped.body.next().await.unwrap().is_ok());
+        // Follower joins after the wrap/first chunk: Drop must still drain.
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
         drop(wrapped);
         assert_eq!(read_eventually(&read, 8).await, 8);
     }
