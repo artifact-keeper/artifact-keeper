@@ -944,8 +944,14 @@ async fn list_sboms(
         }
         qb.push(" ORDER BY created_at DESC LIMIT 100");
         let docs: Vec<SbomDocument> = qb.build_query_as().fetch_all(&state.db).await?;
-
-        docs.into_iter().map(SbomResponse::from).collect()
+        // #5253: an MCP server version readers are not served is withheld
+        // here as on the single-artifact SBOM routes.
+        let ids: Vec<Uuid> = docs.iter().map(|d| d.artifact_id).collect();
+        let withheld = mcp_withheld(&state, &auth, &ids).await?;
+        docs.into_iter()
+            .filter(|d| !withheld.contains(&d.artifact_id))
+            .map(SbomResponse::from)
+            .collect()
     };
 
     Ok(Json(sboms))
@@ -1353,10 +1359,7 @@ async fn get_cve_history(
             Ok(Json(entries))
         }
         CveHistoryPath::Cve(cve_id) => {
-            let entries = service
-                .get_cve_history_by_cve_id(&cve_id, readable_repo_scope(&state.db, &auth).await?)
-                .await?;
-            Ok(Json(entries))
+            Ok(Json(readable_cve_history(&state, &auth, &cve_id).await?))
         }
         CveHistoryPath::Invalid => Err(AppError::Validation(invalid_cve_history_path_message(&id))),
     }
@@ -1433,11 +1436,7 @@ async fn get_cve_history_by_cve(
     if !is_valid_vuln_id(&cve_id) {
         return Err(AppError::Validation(invalid_cve_id_route_message(&cve_id)));
     }
-    let service = SbomService::new(state.db.clone());
-    let entries = service
-        .get_cve_history_by_cve_id(&cve_id, readable_repo_scope(&state.db, &auth).await?)
-        .await?;
-    Ok(Json(entries))
+    Ok(Json(readable_cve_history(&state, &auth, &cve_id).await?))
 }
 
 /// Update CVE status
@@ -1599,7 +1598,6 @@ async fn update_cve_status_by_artifact_cve(
     params(GetCveTrendsQuery),
     responses(
         (status = 200, description = "CVE trends", body = CveTrends),
-        (status = 403, description = "Instance-wide trends require an unscoped admin", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1610,15 +1608,20 @@ async fn get_cve_trends(
     Query(query): Query<GetCveTrendsQuery>,
 ) -> Result<Json<CveTrends>> {
     // GHSA-m5cg-2v6v-hf7w: a repository's trends need read access to that
-    // repository (existence-hiding 404); the instance-wide form aggregates
-    // every repository, so it is admin-only like the security dashboard
-    // (#1034) and refuses a repository-scoped token (#4273).
-    match query.repository_id {
-        Some(repo_id) => ensure_repo_visibility(&state.db, &auth, repo_id).await?,
-        None => auth.require_unscoped_admin("instance-wide CVE trends")?,
-    }
+    // repository (existence-hiding 404). The instance-wide form aggregates
+    // over the repositories the caller may read; an unscoped admin keeps
+    // the whole instance.
     let service = SbomService::new(state.db.clone());
-    let trends = service.get_cve_trends(query.repository_id).await?;
+    let trends = match query.repository_id {
+        Some(repo_id) => {
+            ensure_repo_visibility(&state.db, &auth, repo_id).await?;
+            service.get_cve_trends(Some(repo_id)).await?
+        }
+        None => match readable_repo_scope(&state.db, &auth).await? {
+            AccessScope::Admin => service.get_cve_trends(None).await?,
+            AccessScope::Restricted(ids) => service.get_cve_trends_in(&ids).await?,
+        },
+    };
     Ok(Json(trends))
 }
 
@@ -2301,6 +2304,55 @@ async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<
             .filter(|id| auth.can_access_repo(*id))
             .collect(),
     ))
+}
+
+/// CVE history by CVE id, narrowed to the repositories the caller may read
+/// (GHSA-m5cg-2v6v-hf7w) and to the MCP versions it is served (#5253). Shared
+/// by the typed and the legacy route.
+async fn readable_cve_history(
+    state: &SharedState,
+    auth: &AuthExtension,
+    cve_id: &str,
+) -> Result<Vec<crate::models::sbom::CveHistoryEntry>> {
+    let scope = readable_repo_scope(&state.db, auth).await?;
+    let entries = SbomService::new(state.db.clone())
+        .get_cve_history_by_cve_id(cve_id, scope)
+        .await?;
+    let ids: Vec<Uuid> = entries.iter().map(|e| e.artifact_id).collect();
+    let withheld = mcp_withheld(state, auth, &ids).await?;
+    Ok(entries
+        .into_iter()
+        .filter(|e| !withheld.contains(&e.artifact_id))
+        .collect())
+}
+
+/// The artifacts among `artifact_ids` the MCP serve decision withholds from
+/// this caller (#5253): versions of an MCP registry that readers are not
+/// served, for a caller who does not hold the registry. One query finds the
+/// MCP artifacts; only those pay for the per-version decision.
+async fn mcp_withheld(
+    state: &SharedState,
+    auth: &AuthExtension,
+    artifact_ids: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+    let mut withheld = std::collections::HashSet::new();
+    if artifact_ids.is_empty() {
+        return Ok(withheld);
+    }
+    let mcp_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+         WHERE a.id = ANY($1) AND r.format = 'mcp'",
+    )
+    .bind(artifact_ids)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    for id in mcp_ids {
+        if !crate::api::handlers::artifacts::mcp_servable(state, Some(auth), id).await? {
+            withheld.insert(id);
+        }
+    }
+    Ok(withheld)
 }
 
 /// [`ensure_artifact_repo_access`] for a read, plus the MCP serve decision
@@ -5779,11 +5831,17 @@ package:
     }
 
     #[tokio::test]
-    async fn ghsa_m5cg_cve_trends_requires_access_db() {
+    async fn ghsa_m5cg_cve_trends_scoped_to_readable_repos_db() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
+        let cve = format!(
+            "CVE-2098-{}",
+            10000 + (Uuid::new_v4().as_u128() % 89999) as u32
+        );
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        seed_finding_for_handler(&fx.pool, artifact_id, fx.repo_id, &cve, "high").await;
         let (outsider, outname) = tdh::create_user(&fx.pool).await;
         let trends = |auth: AuthExtension, repository_id: Option<Uuid>| {
             super::get_cve_trends(
@@ -5795,41 +5853,113 @@ package:
                 }),
             )
         };
+        let scoped = |user: Uuid, name: &str, admin: bool, allowed: Vec<Uuid>| {
+            let mut auth = tdh::make_auth(user, name);
+            auth.is_admin = admin;
+            auth.is_api_token = true;
+            auth.allowed_repo_ids = AccessScope::Restricted(allowed);
+            auth
+        };
         let outsider_repo = trends(tdh::make_auth(outsider, &outname), Some(fx.repo_id)).await;
         let outsider_all = trends(tdh::make_auth(outsider, &outname), None).await;
-        let member_repo = trends(tdh::make_auth(fx.user_id, &fx.username), Some(fx.repo_id)).await;
         let member_all = trends(tdh::make_auth(fx.user_id, &fx.username), None).await;
         let admin_all = trends(admin_auth(outsider, &outname), None).await;
-        let mut scoped_admin = admin_auth(outsider, &outname);
-        scoped_admin.is_api_token = true;
-        scoped_admin.allowed_repo_ids = AccessScope::Restricted(vec![fx.repo_id]);
-        let scoped_admin_all = trends(scoped_admin, None).await;
+        let scoped_admin_elsewhere =
+            trends(scoped(outsider, &outname, true, vec![Uuid::new_v4()]), None).await;
+        let empty_allowlist = trends(scoped(fx.user_id, &fx.username, false, vec![]), None).await;
 
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        tdh::cleanup_user(&fx.pool, outsider).await;
+        fx.teardown().await;
+
+        let shows = |r: Result<Json<CveTrends>>| {
+            r.expect("instance-wide trends stay 200")
+                .0
+                .timeline
+                .iter()
+                .any(|t| t.cve_id.eq_ignore_ascii_case(&cve))
+        };
+        assert!(
+            matches!(outsider_repo, Err(AppError::NotFound(_))),
+            "a private repository's trends must be an existence-hiding 404"
+        );
+        assert!(
+            !shows(outsider_all),
+            "an outsider's trends leaked a private CVE"
+        );
+        assert!(
+            shows(member_all),
+            "a member's trends include its repository"
+        );
+        assert!(shows(admin_all), "an admin's trends cover the instance");
+        assert!(
+            !shows(scoped_admin_elsewhere),
+            "a scoped admin token sees only its allowlist"
+        );
+        let empty = empty_allowlist.expect("empty allowlist stays 200").0;
+        assert_eq!(empty.total_cves, 0, "an empty allowlist counts nothing");
+        assert!(
+            empty.timeline.is_empty(),
+            "an empty allowlist lists nothing"
+        );
+    }
+
+    /// #5253 on the aggregates: an MCP version readers are not served is
+    /// withheld from the unfiltered SBOM listing and the by-CVE lookups for
+    /// a caller who does not hold the registry, as on the single-artifact
+    /// routes. Its path names no served version, so only a holder sees it.
+    #[tokio::test]
+    async fn ghsa_m5cg_aggregates_withhold_unserved_mcp_versions_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "mcp").await else {
+            return;
+        };
+        set_repo_visibility(&fx.pool, fx.repo_id, RepositoryVisibility::Public).await;
+        let cve = format!(
+            "CVE-2097-{}",
+            10000 + (Uuid::new_v4().as_u128() % 89999) as u32
+        );
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        seed_finding_for_handler(&fx.pool, artifact_id, fx.repo_id, &cve, "high").await;
+        let (outsider, outname) = tdh::create_user(&fx.pool).await;
+
+        let listed = list_all_sboms(&fx, tdh::make_auth(outsider, &outname)).await;
+        let by_cve = super::get_cve_history_by_cve(
+            axum::extract::State(fx.state.clone()),
+            axum::Extension(tdh::make_auth(outsider, &outname)),
+            axum::extract::Path(cve.clone()),
+        )
+        .await;
+        let admin_listed = list_all_sboms(&fx, admin_auth(outsider, &outname)).await;
+
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await;
+        teardown_scans(&fx.pool, fx.repo_id).await;
         tdh::cleanup_user(&fx.pool, outsider).await;
         fx.teardown().await;
 
         assert!(
-            matches!(outsider_repo, Err(AppError::NotFound(_))),
-            "a private repository's trends must be an existence-hiding 404, got {:?}",
-            outsider_repo.err()
+            !listed.expect("listing").0.iter().any(|s| s.id == sbom_id),
+            "an unserved MCP version's SBOM must be withheld from a reader"
         );
         assert!(
-            matches!(outsider_all, Err(AppError::Authorization(_))),
-            "instance-wide trends are admin-only, got {:?}",
-            outsider_all.err()
+            !by_cve
+                .expect("by-cve")
+                .0
+                .iter()
+                .any(|e| e.artifact_id == artifact_id),
+            "an unserved MCP version must be withheld from by-CVE"
         );
         assert!(
-            member_repo.is_ok(),
-            "a member reads its repository's trends"
-        );
-        assert!(
-            matches!(member_all, Err(AppError::Authorization(_))),
-            "a member's grant on one repository does not open instance-wide trends"
-        );
-        assert!(admin_all.is_ok(), "an admin reads instance-wide trends");
-        assert!(
-            matches!(scoped_admin_all, Err(AppError::Authorization(_))),
-            "a repository-scoped admin token cannot read instance-wide trends"
+            admin_listed
+                .expect("admin listing")
+                .0
+                .iter()
+                .any(|s| s.id == sbom_id),
+            "a holder (admin) still sees it"
         );
     }
 
