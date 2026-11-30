@@ -244,11 +244,40 @@ fn is_claim_glob(pattern: &str) -> bool {
 /// `job_workflow_ref` filter from swallowing the `workflow@ref` boundary
 /// (a branch name may itself contain `@`). The pattern is compiled into a
 /// DFA, so matching is linear in the input length.
+fn push_literal_glob_char(out: &mut String, ch: char) {
+    match ch {
+        '[' => out.push_str("[[]"),
+        ']' => out.push_str("[]]"),
+        '{' => out.push_str("[{]"),
+        '}' => out.push_str("[}]"),
+        '\\' => out.push_str(r"[\\]"),
+        _ => out.push(ch),
+    }
+}
+
+/// Build a claim-filter glob matcher.
+///
+/// Globs are case-sensitive. `*` and `?` do not cross `/` or `@`.
+/// Treating `/` as a separator keeps path-shaped claims scoped to one
+/// segment; treating `@` as a separator prevents a `*` in a GitHub
+/// `job_workflow_ref` filter from swallowing the `workflow@ref` boundary
+/// (a branch name may itself contain `@`). Only `*` and `?` are
+/// metacharacters; `[ ] { } \` are matched literally so existing filters
+/// remain stable and backslash handling is not platform-dependent. The
+/// pattern is compiled into a DFA, so matching is linear in the input
+/// length.
 fn build_claim_glob(pattern: &str) -> std::result::Result<globset::GlobMatcher, globset::Error> {
     // globset supports a single literal_separator. Treat both `/` and `@` as
     // separators by mapping `@` to `/` for the match; the same mapping is
     // applied to candidate values in `CompiledClaimString::is_match`.
-    let normalized = pattern.replace('@', "/");
+    let mut normalized = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        match ch {
+            '@' => normalized.push('/'),
+            '*' | '?' => normalized.push(ch),
+            _ => push_literal_glob_char(&mut normalized, ch),
+        }
+    }
     globset::GlobBuilder::new(&normalized)
         .literal_separator(true)
         .case_insensitive(false)
@@ -2715,6 +2744,10 @@ mod tests {
         let claims = json!({"ref": "[main]", "sub": "ci:example"});
         assert!(matches(json!({"ref": "[main]"}), &claims));
         assert!(!matches(json!({"ref": "[a-z]"}), &claims));
+        assert!(
+            !matches(json!({"ref": "{main,dev}"}), &json!({"ref": "main"})),
+            "brace expansion must not be active"
+        );
         assert!(matches(
             json!({"sub": "ci:exampl?"}),
             &json!({"sub": "ci:example"})
@@ -2726,24 +2759,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_claim_filters_refuses_invalid_globs() {
-        for filters in [
+    fn validate_claim_filters_accepts_supported_globs_and_literal_metacharacters() {
+        // `[` `{` `\` are not glob metacharacters in claim filters; they compare
+        // literally. Patterns without `*` or `?` keep exact matching.
+        for ok in [
             json!({"job_workflow_ref": "octo-org/*[bad"}),
             json!({"job_workflow_ref": ["octo-org/*", "octo-org/*[bad"]}),
-        ] {
-            let err = super::validate_claim_filters(&filters)
-                .expect_err("an unclosed character class in a glob must be refused");
-            assert!(err.to_string().contains("job_workflow_ref"), "{err}");
-            assert_eq!(
-                axum::response::IntoResponse::into_response(err).status(),
-                axum::http::StatusCode::BAD_REQUEST
-            );
-        }
-
-        for ok in [
             json!({"job_workflow_ref": "octo-org/shared-workflows/*"}),
             json!({"/kubernetes.io/namespace": "payments-?"}),
             json!({"ref": ["refs/heads/*", "[main]"]}),
+            json!({"sub": "repo:org/app*"}),
         ] {
             super::validate_claim_filters(&ok).expect("valid filters pass");
         }
