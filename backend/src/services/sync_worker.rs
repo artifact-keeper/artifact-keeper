@@ -455,6 +455,13 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
                     Ok(n) => tracing::debug!("Swept {n} sync task(s) of removed artifacts"),
                     Err(e) => tracing::warn!("{e}"),
                 }
+                match cancel_rejected_unlisted_pushes(&db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!(
+                        "Cancelled {n} push(es) of conda packages rejected before they were listed"
+                    ),
+                    Err(e) => tracing::warn!("{e}"),
+                }
             }
 
             // Queue due `mirror` passes before dispatch so their tasks go
@@ -505,6 +512,43 @@ async fn sweep_orphaned_sync_tasks(db: &PgPool) -> Result<u64, String> {
     .await
     .map(|r| r.rows_affected())
     .map_err(|e| format!("Failed to sweep orphaned sync tasks: {e}"))
+}
+
+/// Cancel the pushes of hosted conda packages rejected before they were ever
+/// listed (#6561). The claim never picks such a push (the peer would serve
+/// a package the source refuses, #6527), and a rejection is final: no
+/// release applies to it. So the task stayed `pending` for good, a small
+/// backlog that only grew. A new upload to the path re-arms the push as for
+/// any cancelled task. Rejections are written from many places (an
+/// administrator, a scan policy, a scanner), so they are swept here rather
+/// than at each. Bounded per pass, as [`sweep_orphaned_sync_tasks`] is.
+async fn cancel_rejected_unlisted_pushes(db: &PgPool) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'cancelled',
+            completed_at = NOW(),
+            -- A failed task keeps the error of its last transfer attempt.
+            error_message = CASE WHEN status = 'failed' THEN error_message
+                                 ELSE 'artifact rejected before it was listed' END
+        WHERE id IN (
+            SELECT st.id
+            FROM sync_tasks st
+            JOIN artifacts a ON a.id = st.artifact_id
+            WHERE st.task_type <> 'delete'
+              AND st.status IN ('pending', 'failed')
+              AND a.index_pending
+              AND a.quarantine_status = 'rejected'
+              AND a.quarantine_until IS NULL
+            LIMIT $1
+        )
+        "#,
+    )
+    .bind(ORPHAN_SWEEP_BATCH)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to cancel pushes of rejected conda packages: {e}"))
 }
 
 /// Detect peers that have not sent a heartbeat within the threshold and
@@ -720,6 +764,70 @@ struct PeerHeartbeatRow {
     api_key: String,
 }
 
+/// How long a push of a conda package its scan policy still refuses waits
+/// before it is evaluated again (#6527).
+const PENDING_PUSH_RETRY_SECS: f64 = 300.0;
+
+/// Date a pending hosted conda package for its push (#6527): when it is
+/// listable now (no active hold, no scan-policy refusal, evaluated without a
+/// cache), stamp it as its first listing would and return the time. `None`
+/// when it is still refused, or the stamp failed; the push then waits.
+async fn date_pending_for_push(
+    db: &PgPool,
+    task: &Claimed<TaskRow>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let artifact_id = task.artifact_id?;
+    let repository_id = task.repository_id?;
+    let row: Option<(Option<String>, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT quarantine_status, quarantine_until FROM artifacts WHERE id = $1")
+            .bind(artifact_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let (status, until) = row?;
+    let candidate = crate::services::quarantine_service::ListingCandidate {
+        artifact_id,
+        quarantine_status: status.as_deref(),
+        quarantine_until: until,
+    };
+    let refused = crate::services::quarantine_service::listing_refusals_fresh(
+        db,
+        repository_id,
+        &[candidate],
+    )
+    .await
+    .ok()?;
+    if refused.contains(&artifact_id) {
+        return None;
+    }
+    match crate::services::index_time::stamp_first_listed(db, &[artifact_id], true).await {
+        Ok(stamped) => stamped.get(&artifact_id).copied(),
+        Err(e) => {
+            crate::services::index_time::record_stamp_failure("replication", &e);
+            None
+        }
+    }
+}
+
+/// Hand a claimed push back for [`PENDING_PUSH_RETRY_SECS`] without spending
+/// a retry: the package is not listable yet, which is not a transfer failure.
+async fn defer_pending_push(db: &PgPool, task: &Claimed<TaskRow>) {
+    let result = sqlx::query(
+        "UPDATE sync_tasks SET status = 'pending', started_at = NULL, claimed_by = NULL, \
+                claim_token = NULL, claim_expires_at = NOW() + make_interval(secs => $3) \
+          WHERE id = $1 AND claim_token = $2",
+    )
+    .bind(task.id)
+    .bind(task.claim_token())
+    .bind(PENDING_PUSH_RETRY_SECS)
+    .execute(db)
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(task_id = %task.id, error = %e, "could not defer the push of an unlisted conda package");
+    }
+}
+
 /// Lightweight projection of a pending sync task joined with the artifact.
 #[derive(Debug, Clone, sqlx::FromRow)]
 #[allow(dead_code)]
@@ -747,6 +855,13 @@ struct TaskRow {
     repository_storage_path: String,
     content_type: String,
     checksum_sha256: String,
+    /// When the source row entered its index (CEP 47 `indexed_timestamp`,
+    /// #6527): `index_time::REPLICATED_INDEXED_AT_SQL`. `None` while the
+    /// source has not listed it yet, or for a delete.
+    artifact_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The source row was never listed yet (#6527): a hosted conda package
+    /// still held or refused. Its push waits until it is listable.
+    artifact_index_pending: bool,
     task_type: String,
     replication_filter: Option<serde_json::Value>,
     retry_count: i32,
@@ -911,6 +1026,17 @@ async fn claim_pending_sync_tasks(
                   ))
                   OR (st.task_type <> 'delete' AND a.is_deleted = false)
               )
+              -- #6527: a hosted conda package not yet listed and still held
+              -- (quarantine or rejection) is not pushed: the peer would serve
+              -- it with its own receipt time while the source still holds it.
+              -- It is claimed once the hold lapses or is released, and
+              -- execute_transfer dates it on the source first.
+              AND NOT (
+                  st.task_type <> 'delete'
+                  AND COALESCE(a.index_pending, false)
+                  AND COALESCE(a.quarantine_status IN ('quarantined', 'rejected'), false)
+                  AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())
+              )
               AND (
                   st.task_type = 'delete'
                   OR NOT EXISTS (
@@ -1009,6 +1135,11 @@ async fn claim_pending_sync_tasks(
             COALESCE(r.storage_path, '') AS repository_storage_path,
             COALESCE(a.content_type, '') AS content_type,
             COALESCE(a.checksum_sha256, '') AS checksum_sha256,
+            -- #6527: the source's indexing time, kept by the receiving peer
+            -- (index_time::REPLICATED_INDEXED_AT_SQL).
+            CASE WHEN a.index_pending THEN NULL
+                 ELSE COALESCE(a.indexed_at, a.created_at) END AS artifact_indexed_at,
+            COALESCE(a.index_pending, false) AS artifact_index_pending,
             c.task_type,
             prs.replication_filter,
             c.retry_count,
@@ -1389,6 +1520,34 @@ async fn execute_transfer(
     peer_api_key: &str,
     retry_policy: SyncRetryPolicy,
 ) -> Result<(), String> {
+    // #6527: a hosted conda package the source never listed is dated here,
+    // by the same rule an index build uses, before it is pushed, so the peer
+    // keeps the source's time. One still refused waits.
+    let dated;
+    let task: &Claimed<TaskRow> = if task.task_type != "delete" && task.artifact_index_pending {
+        match date_pending_for_push(db, task).await {
+            Some(at) => {
+                dated = Claimed::from_claim_row(
+                    TaskRow {
+                        artifact_indexed_at: Some(at),
+                        artifact_index_pending: false,
+                        ..(**task).clone()
+                    },
+                    task.claim_token(),
+                    task.claimed_by().to_string(),
+                    task.claim_expires_at(),
+                );
+                &dated
+            }
+            None => {
+                defer_pending_push(db, task).await;
+                return Ok(());
+            }
+        }
+    } else {
+        task
+    };
+
     // 1. Increment active_transfers (the claim already marked the task
     //    in_progress and stamped the claim columns).
     sqlx::query(
@@ -3149,6 +3308,10 @@ fn build_chunked_upload_session_body(task: &TaskRow, chunk_size: i32) -> serde_j
         "checksum_sha256": task.checksum_sha256,
         "chunk_size": chunk_size,
         "content_type": task.content_type,
+        // #6527: optional; a receiver that does not know it ignores it.
+        "indexed_at": task
+            .artifact_indexed_at
+            .map(crate::services::index_time::format_replicated),
     })
 }
 
@@ -3160,7 +3323,7 @@ fn build_chunked_upload_session_body(task: &TaskRow, chunk_size: i32) -> serde_j
 /// re-verifies against the streamed bytes. A missing artifact version is sent as
 /// an empty string, matching the direct-upload contract.
 fn replication_put_headers(task: &TaskRow, peer_api_key: &str) -> Vec<(&'static str, String)> {
-    vec![
+    let mut headers = vec![
         ("Authorization", format!("Bearer {}", peer_api_key)),
         (
             REPLICATION_REQUEST_HEADER,
@@ -3174,7 +3337,15 @@ fn replication_put_headers(task: &TaskRow, peer_api_key: &str) -> Vec<(&'static 
         ),
         ("X-Artifact-Path", task.artifact_path.clone()),
         (CHECKSUM_SHA256_HEADER, task.checksum_sha256.clone()),
-    ]
+    ];
+    // #6527: optional, so a receiver of any version accepts the PUT.
+    if let Some(at) = task.artifact_indexed_at {
+        headers.push((
+            crate::services::index_time::INDEXED_AT_HEADER,
+            crate::services::index_time::format_replicated(at),
+        ));
+    }
+    headers
 }
 
 /// Extract the resumable upload session id from a peer's init response body.
@@ -3624,6 +3795,8 @@ mod tests {
             repository_storage_path: String::new(),
             content_type: "application/octet-stream".to_string(),
             checksum_sha256: "source-sha256".to_string(),
+            artifact_indexed_at: None,
+            artifact_index_pending: false,
             task_type: "push".to_string(),
             replication_filter: None,
             retry_count: 0,
@@ -7355,6 +7528,83 @@ mod tests {
                 ),
             ],
             "the delete runs everywhere; the pushed peer's push waits for it"
+        );
+    }
+
+    /// #6561: a push of a package rejected before it was ever listed is never
+    /// claimed, so the sweep cancels it; a push of a held (not rejected) row,
+    /// and of a rejected row that was listed before, is left alone.
+    #[tokio::test]
+    async fn pushes_of_rejected_unlisted_rows_are_cancelled_6561() {
+        let Some(f) = setup_claim_fixture(3).await else {
+            return;
+        };
+        let artifact_of = |task: Uuid| {
+            sqlx::query_scalar::<_, Uuid>("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(task)
+                .fetch_one(&f.pool)
+        };
+        let (rejected, held, listed) = (
+            artifact_of(f.task_ids[0]).await.unwrap(),
+            artifact_of(f.task_ids[1]).await.unwrap(),
+            artifact_of(f.task_ids[2]).await.unwrap(),
+        );
+        // A failed push of the rejected row keeps its transfer error.
+        let failed: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, priority, task_type, \
+                                     error_message) \
+             VALUES ($1, $2, 'failed', 0, 'replicate', 'peer answered 500') RETURNING id",
+        )
+        .bind(f.peer_id)
+        .bind(rejected)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        for (id, status, pending) in [
+            (rejected, "rejected", true),
+            (held, "quarantined", true),
+            (listed, "rejected", false),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
+                        index_pending = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(pending)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        while cancel_rejected_unlisted_pushes(&f.pool)
+            .await
+            .expect("sweep")
+            > 0
+        {}
+        let mut statuses = Vec::new();
+        for task in &f.task_ids {
+            let status: String =
+                sqlx::query_scalar("SELECT status::text FROM sync_tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            statuses.push(status);
+        }
+        let failed_row: (String, Option<String>) =
+            sqlx::query_as("SELECT status::text, error_message FROM sync_tasks WHERE id = $1")
+                .bind(failed)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        teardown_claim_fixture(&f).await;
+        assert_eq!(statuses, ["cancelled", "pending", "pending"]);
+        assert_eq!(
+            failed_row,
+            (
+                "cancelled".to_string(),
+                Some("peer answered 500".to_string())
+            )
         );
     }
 

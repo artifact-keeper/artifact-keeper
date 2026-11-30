@@ -605,6 +605,8 @@ fn spawn_migration_worker(
     let db = state.db.clone();
     let storage_registry = state.storage_registry.clone();
     let search_service = state.search_service.clone();
+    let event_bus = state.event_bus.clone();
+    let index_cache = state.index_cache.clone();
     let fail_db = state.db.clone();
     let shutdown_token = state.shutdown_token.clone();
     let job_id = job.id;
@@ -632,6 +634,8 @@ fn spawn_migration_worker(
         };
         let worker = MigrationWorker::new(db, storage_registry, worker_config, cancel_token)
             .with_search_service(search_service)
+            .with_event_bus(Some(event_bus))
+            .with_index_cache(Some(index_cache))
             .with_shutdown_token(shutdown_token.clone())
             .with_claim_lost_token(claim_lost.clone())
             .with_claim_token(Some(claim_token));

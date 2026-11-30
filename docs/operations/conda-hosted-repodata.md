@@ -95,13 +95,17 @@ client downloaded the whole index anyway.
   last saw) is answered `206` with only the new lines; a position past the
   end is `416` and the client fetches the whole file.
 - `AK_CONDA_JLAP_REVISIONS` (default 8, 1 to 1024) revisions are kept per
-  subdir and the JLAP keeps one patch line fewer. A client that last
-  refreshed more than that many changes ago finds no patch from its hash
-  and downloads `repodata.json`, as it would without JLAP. When the window
-  moves the oldest line is dropped and the IV line takes its chain value:
-  the kept lines' checksums do not change, but their offsets do, so a
-  client's next range request does not verify and it fetches the whole
-  (small) JLAP once, still without downloading the index. A value of 1
+  subdir and the JLAP keeps at least one patch line fewer. A client that
+  last refreshed more than that many changes ago may find no patch from its
+  hash and download `repodata.json`, as it would without JLAP. The window
+  is trimmed in batches (#5005): the JLAP grows to twice its patch lines
+  (14 by default) and is then cut back to them, the oldest lines dropped
+  and the IV line taking their chain value. The kept lines' checksums do
+  not change, but their offsets do, so a client's next range request after
+  a trim does not verify and it fetches the whole (small) JLAP once, still
+  without downloading the index. Between trims the file only grows at its
+  end, so that costs one refresh in N rather than every refresh once the
+  window is full. A value of 1
   keeps only the current document: the JLAP names its hash and carries no
   patches. Storage per subdir is about N compressed copies of its index.
 - A patch is not written when it would have more than 8192 operations (a
@@ -220,7 +224,22 @@ include that member instead of dropping to `repodata.json` for everyone.
   upstream document (path and SHA-256) they were built from. A rebuild writes
   the changed shards, deletes the names the upstream dropped and bumps the
   revision in one transaction, so a reader sees the old set or the new one.
-  Shards are checked against their address before they are served.
+  Shards are checked against their address before they are served. Since
+  1.13.0 (#5005) the document is parsed and every shard encoded to the spill
+  files before that transaction opens, so it holds a pooled connection only
+  for the writes (and is cut off by `idle_in_transaction_session_timeout =
+  60s` if a stuck task leaves it idle); the source is checked before the
+  parse and again under the subdir lock. Across replicas, a session advisory
+  lock (class `0x4179`) taken before the parse lets one replica parse an
+  upstream change while the others wait for it and then serve its shards,
+  instead of each parsing the same document. The builder holds one pooled
+  connection (not in a transaction) for the length of its parse; a waiting
+  replica checks every 0.5 s and holds none between checks. A waiting
+  request gives back the upstream document and its metadata budget and
+  holds no regeneration slot (`AK_CONDA_REGEN_CONCURRENCY`, shared with
+  hosted renders) while it waits, for at most 15 minutes, then answers
+  `503`; once the lock is free it starts over and usually finds the other
+  replica's shards.
 - **Refresh.** While the proxy cache entry of that document is fresh and
   still holds the recorded SHA-256, the stored shards are served with no read
   of the document. Past the entry's TTL (the remote's metadata TTL,
@@ -228,7 +247,14 @@ include that member instead of dropping to `repodata.json` for everyone.
   proxy: the same bytes change nothing; different bytes mark the subdir stale
   and rebuild it. A stale index is not served: the request waits for the
   rebuild like any other render (`AK_CONDA_REGEN_CONCURRENCY`,
-  `AK_CONDA_REGEN_WAIT_SECS`, then `503` with `Retry-After`).
+  `AK_CONDA_REGEN_WAIT_SECS`, then `503` with `Retry-After`). Concurrent
+  requests for one subdir that needs a rebuild make a single flight per
+  process (#5005): the first fetches the document and rebuilds, the others
+  wait for it (under the same wait bound) instead of each fetching and
+  holding the compressed document, and are counted in
+  `ak_conda_shard_synth_coalesced_total`. All of them get the flight's
+  outcome, including its failure (a `502` for an unusable upstream
+  document), rather than each retrying the fetch and parse.
 - **Bounds.** The decoded document is refused past
   `CONDA_VIRTUAL_MEMBER_MAX_DECODED_BYTES` (1 GiB by default, the virtual
   merge's member ceiling), one record past 16 MiB, and one package name whose
@@ -238,9 +264,17 @@ include that member instead of dropping to `repodata.json` for everyone.
   stale, so no index is served from it.
 - **Temporary space.** The spill files take about the decoded size of the
   document (about 460 MB for conda-forge linux-64) under `TMPDIR` while the
-  rebuild runs, in a directory named `ak-conda-shard-synth-*` that is removed
-  when the rebuild ends, fails or panics (a process killed outright leaves it
-  behind). A full, read-only or missing `TMPDIR` fails the rebuild with `500`
+  rebuild runs. Since 1.13.0 the encoded shards are spilled next to them
+  before the store (each partition's records are dropped once encoded), so
+  plan for the decoded size plus the encoded shards (about 530 MB for
+  conda-forge linux-64) at the peak, in a directory named `ak-conda-shard-synth-*` that is removed
+  when the rebuild ends, fails or panics. One a process killed outright left
+  behind is removed at the next startup once nothing in it has changed for
+  an hour (#5005), so a rebuild still running in another process sharing
+  `TMPDIR` is never touched. The age is read from file modification times,
+  so on a `TMPDIR` shared between hosts (an NFS or other network volume)
+  their clocks must agree to within that hour; a host clock far ahead could
+  remove another host's running spill. A full, read-only or missing `TMPDIR` fails the rebuild with `500`
   and an error log naming the spill files; nothing is stored.
 - An upstream that does publish a shard index, but one past the 64 MiB
   shard-index ceiling (#4612), is not synthesised: its shard index keeps
@@ -267,3 +301,11 @@ The kept documents report through the shared metadata-cache metrics with
 [repo-metadata-cache-metrics.md](repo-metadata-cache-metrics.md). A burst of
 cold requests after one upload moves
 `ak_repo_metadata_regenerations_total{format="conda",scope="subdir"}` by one.
+
+CEP 47 `indexed_timestamp` and synthesised shards add these counters:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `ak_conda_index_stamp_failures_total` | `site` | A first-listing stamp (#6525) that failed (a lock wait past 500 ms, or the database refusing writes). The rows wait for the next build. |
+| `ak_conda_index_remark_failures_total` | none | The delayed shard re-mark that follows a failed stamp failed too (#6561). The rows stay out of the stored shards and `repodata.json` until the channel next changes, so alert on any increase. Published at 0 from startup. |
+| `ak_conda_shard_synth_coalesced_total` | none | Requests that joined another request's synthesis flight for the same Remote subdir instead of fetching the upstream document themselves (#5005). |

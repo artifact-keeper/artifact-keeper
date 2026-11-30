@@ -86,7 +86,7 @@ not be edited.
 
 `ACCESS EXCLUSIVE` also queues: a statement waiting for it blocks every
 subsequent reader behind it, so a five-minute rewrite on `artifacts` stops reads
-too. `backend/src/main.rs` sets `lock_timeout = '5min'` and
+too. `db::with_migration_session` sets `lock_timeout = '5min'` and
 `statement_timeout = '30min'` for the migration session, which bounds the wait
 but not the hold.
 
@@ -135,7 +135,7 @@ The reset migration cannot help, because it was recorded on the first boot and
 does not run again.
 
 So the backend repairs it before migrating. On every start that runs
-migrations (not with `SKIP_MIGRATIONS=true`),
+migrations (not with `SKIP_MIGRATIONS=true`) and in `artifact-keeper db-migrate`,
 `migration_repair::run_startup_migrations` takes the migration lock, runs
 `migration_repair::repair_invalid_concurrent_indexes`, applies pending
 migrations and releases the lock, all in one lock hold. The repair walks
@@ -164,6 +164,13 @@ together on a fresh database left INVALID indexes recorded as applied (#5993).
 A replica that polls holds no snapshot between attempts. Do not run
 `sqlx migrate run` against a database while backend replicas are migrating
 it: the CLI waits in `pg_advisory_lock` and can deadlock a build the same way.
+
+`artifact-keeper db-migrate` polls for the same lock, with no limit on the
+wait. Run it as a Job (a Helm pre-upgrade hook) with `SKIP_MIGRATIONS=true` on
+the Deployment, so the server replicas never contend for the lock, and give the
+Job an `activeDeadlineSeconds` of at least 30 minutes, the migration
+`statement_timeout`. A Job that starts while another process holds the lock
+waits for it, so the deadline is what bounds a stuck upgrade.
 
 One index per migration. `CONCURRENTLY` cannot share a file with anything else,
 and a file that builds two indexes has two ways to fail half-way.
@@ -302,7 +309,7 @@ statement timer once per top-level statement, and the whole `DO` block is one
 statement: a `SET LOCAL statement_timeout` inside it, before or after a
 `COMMIT`, does not apply to the statements that follow in the block. A batched
 `DO` migration is bounded only by the migration session's
-`statement_timeout = '30min'` (main.rs) over the whole file, so keep batches
+`statement_timeout = '30min'` (`db::with_migration_session`) over the whole file, so keep batches
 small and the total work well inside that.
 
 #### Rewriting `artifacts.origin`
