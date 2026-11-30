@@ -778,12 +778,19 @@ impl FinishFillOnDrop {
     /// A caller that bounds the fetch itself drops its body at that bound. It
     /// must not hand the rest of the upstream body to the shared detached pool,
     /// which would keep downloading after the caller released its slot (#6488).
+    /// If another request is following the same leader stream, keep draining so
+    /// the follower is not cut off.
     fn wrap_with_mode(
         handle: StreamHandle,
         limits: FinishFillLimits,
         mode: StreamingFillMode,
     ) -> StreamHandle {
-        if mode == StreamingFillMode::StopOnDrop {
+        if mode == StreamingFillMode::StopOnDrop
+            && limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
             return handle;
         }
         let Some(cache_published) = handle.cache_published.clone() else {
@@ -33495,6 +33502,25 @@ mod finish_fill_on_drop_5509 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(read.load(Ordering::SeqCst), 1);
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// A warm leader with a follower still drains to EOF so the follower is
+    /// not cut off.
+    #[tokio::test]
+    async fn a_warm_body_with_followers_is_still_drained() {
+        let key = format!("proxy-stream:warm-follower-{}", Uuid::new_v4());
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let limits = FinishFillLimits {
+            lease_key: Some(key),
+            ..limits(&permits)
+        };
+        let mut wrapped =
+            FinishFillOnDrop::wrap_with_mode(handle, limits, StreamingFillMode::StopOnDrop);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        assert_eq!(read_eventually(&read, 8).await, 8);
     }
 
     #[tokio::test]
