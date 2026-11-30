@@ -181,11 +181,21 @@ func TestWatchClientLimitsReloadsOnChange(t *testing.T) {
 	defer close(stop)
 	go watchClientLimits(path, statClientLimits(path), 5*time.Millisecond, func(l *ClientLimits) { applied <- l }, stop)
 
+	// Each edit is written to a temp file, stamped, then renamed over the
+	// watched path, so the watcher (ticking every 5ms) only ever sees a
+	// complete file with its final mtime. Writing in place let a tick land
+	// between WriteFile's truncate and its write and reload an empty file:
+	// default limits, max_concurrent 0 instead of 3 (#6477). Rename is also
+	// how a mounted ConfigMap is swapped.
 	write := func(content string, mtime time.Time) {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chtimes(path, mtime, mtime); err != nil {
+		if err := os.Chtimes(tmp, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
 			t.Fatal(err)
 		}
 	}

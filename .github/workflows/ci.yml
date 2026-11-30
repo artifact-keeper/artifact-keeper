@@ -1028,7 +1028,7 @@ jobs:
       matrix:
         # Must equal `SHARDS` in scripts/ci/test-shards.py (its `check`
         # compares them, and it runs in Check Rust).
-        shard: [handlers-1, handlers-2, services-1, services-2, router]
+        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router]
     env:
       # Debuginfo off: coverage mapping comes from the instrumentation
       # (`__llvm_covmap`), not DWARF, and debuginfo is the largest peak-RSS
@@ -1077,14 +1077,15 @@ jobs:
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
-      # #5273 drives npm through a pending scan and its eventual verdict.
+      # #5273 drives npm through a pending scan and its eventual verdict
+      # (npm.rs is in handlers-3).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.shard == 'handlers-1'
+        if: matrix.shard == 'handlers-3'
         with:
           node-version: '22'
 
       - name: Install npm regression client
-        if: matrix.shard == 'handlers-1'
+        if: matrix.shard == 'handlers-3'
         run: npm install --global npm@10.9.9
 
       # Exact versions (#6178): an unversioned `tool:` installs whatever
@@ -1112,7 +1113,7 @@ jobs:
       # The instrumented dependency graph (~750 crates, 3.3 GB) is identical
       # in every leg, so all legs share one cache entry. Saved from `main`
       # only (see the note on check-rust's rust-cache step; a merge group's
-      # ref is as unrestorable as a PR's) and from one leg only, so five legs
+      # ref is as unrestorable as a PR's) and from one leg only, so the legs
       # do not race to write the same key.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1277,7 +1278,7 @@ jobs:
           # External-tool tests must not skip in the legs that install
           # their required tools.
           AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
-          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-1' && '1' || '' }}
+          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-3' && '1' || '' }}
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
           source <(cargo llvm-cov show-env --sh)
