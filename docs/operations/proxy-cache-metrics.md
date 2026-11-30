@@ -15,6 +15,8 @@ healthy from monitoring while every request was a cache miss (#4319).
 | `ak_proxy_cache_quota_exceeded_total` | counter | `repository` | an object larger than the repository quota was served without a cache write |
 | `ak_proxy_cache_recatalog_total` | counter | `outcome` | the re-catalog sweep listed keys (`scanned`), restored a lost catalog row (`recataloged`), left a sidecar alone (`skipped_negative`, `skipped_young`, `skipped_stale`, `skipped_no_content`, `skipped_size_mismatch`, `skipped_unreadable`, `skipped_deleted`), skipped a Remote whose listing failed (`remote_error`), met a row written meanwhile (`met_row`), took back a row for an entry purged meanwhile (`raced`) or failed a write (`failed`); see `docs/operations/proxy-cache-ha.md` |
 | `ak_proxy_cache_recatalog_bytes_total` | counter | | bytes the re-catalog sweep put back on Remotes' usage ledgers |
+| `ak_proxy_upstream_bytes_total` | counter | `repository` | bytes a Remote read from its upstream, counted as they come off the connection: client-attached streams, buffered metadata reads, detached fills and drains alike (#6400) |
+| `ak_proxy_upstream_refusals_total` | counter | `repository`, `reason` | an upstream fetch refused or cut off at a Remote's upstream limit: `budget`, `max_object_size` or `stream_deadline`; see `docs/operations/upstream-limits.md` |
 
 `backend` is the storage backend the proxy cache runs on (`filesystem`, `s3`,
 `gcs`; see `STORAGE_BACKEND`). `class` says which step failed:

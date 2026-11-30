@@ -211,6 +211,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     tracing::info!("Global allocator: system");
     #[cfg(feature = "profiling")]
     tracing::info!("Jemalloc profiling enabled - set _RJEM_MALLOC_CONF=prof:true to activate");
+    #[cfg(all(feature = "profiling", not(target_os = "windows")))]
+    tracing::info!("CPU profiling endpoint enabled at /api/v1/admin/cpu-profile");
 
     tracing::info!(
         version = artifact_keeper_backend::build_info::VERSION,
@@ -227,6 +229,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let metrics_handle = metrics_service::init_metrics();
     tracing::info!("Prometheus metrics recorder initialized");
     metrics_service::publish_build_info();
+    metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
 
     // Connect to database
@@ -1316,6 +1319,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         runtime_shutdown_token.clone(),
     );
 
+    // #5005: remove the shard synthesis spill directories a previous process
+    // killed mid-synthesis (SIGKILL, OOM) left in TMPDIR. Off the startup
+    // path; only directories untouched for an hour.
+    let _conda_spill_sweep =
+        artifact_keeper_backend::api::handlers::conda::sweep_conda_shard_synth_spills();
+
     // Instance quotas: add this replica's download transfer count to the
     // shared monthly counter, and keep the quota gauges current.
     let _transfer_quota_flusher = state.transfer_meter.spawn_flusher();
@@ -1809,18 +1818,18 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // #5921: hand the singleton jobs this process holds to the next replica
     // now rather than at their lease TTL. The jobs were told to stop when
-    // the drain began; wait for them until the drain's end, and leave the
-    // lease of any still running to lapse, so no other replica starts one
-    // while it may still run here.
+    // the drain began; wait for them until the bounded job-wait deadline set
+    // then (#6487), and leave the lease of any still running to lapse, so no
+    // other replica starts one while it may still run here.
     let still_running = artifact_keeper_backend::services::cluster_work::wait_for_scheduler_jobs(
-        artifact_keeper_backend::services::shutdown_drain::drain_deadline()
+        artifact_keeper_backend::services::shutdown_drain::scheduler_job_wait_deadline()
             .unwrap_or_else(tokio::time::Instant::now),
     )
     .await;
     if !still_running.is_empty() {
         tracing::warn!(
             running_scheduler_jobs = still_running.len(),
-            "shutdown: scheduler jobs still running at the end of the drain; their leases lapse at their TTL"
+            "shutdown: scheduler jobs still running at the end of the job wait; their leases lapse at their TTL"
         );
     }
     let released =

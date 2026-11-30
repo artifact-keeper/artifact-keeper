@@ -3264,6 +3264,16 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    // 0. #6581: the per-(repository, digest) manifest lock on this manifest
+    //    and, for an index, its children, before any index write, so a
+    //    lifecycle unwind of the same digests either sees this push's rows
+    //    (it waits for the commit) or finishes before they are written.
+    let mut locked = vec![manifest_digest.to_string()];
+    if matches!(class, ManifestClass::Index) {
+        locked.extend(extract_child_digests(manifest_body));
+    }
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
+
     // 1. Tag upsert (identical SQL/semantics to the previous standalone form),
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
@@ -15968,6 +15978,9 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     digest: &str,
     scope: OciIndexDeleteScope,
 ) -> Result<(), sqlx::Error> {
+    // #6581: the per-(repository, digest) manifest lock a push and the
+    // lifecycle unwind take, before any index row.
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &[digest.to_string()]).await?;
     // Remove tag rows for this delete. A content-addressed delete (the OCI
     // `DELETE .../manifests/<digest>` contract) removes every tag OF THIS IMAGE
     // NAME pointing at that digest: `<name>` in the distribution spec is
@@ -16035,24 +16048,7 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     .unwrap_or(false);
 
     if !digest_still_tagged {
-        // Drop stale index relationships for this digest. Live child edges are
-        // preserved so a still-tagged parent index keeps the child relationship
-        // live and the child's blobs protected.
-        clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
-
-        // #1409: drop the manifest's blob refs so its config + layer blobs
-        // become reclaimable once nothing else references them.
-        delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
-
-        // #3108: drop this manifest's referrers subject edge so a deleted
-        // referrer stops appearing in `GET /v2/<name>/referrers/<digest>`.
-        sqlx::query(
-            "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
-        )
-        .bind(repo_id)
-        .bind(digest)
-        .execute(&mut **tx)
-        .await?;
+        clear_untagged_manifest_edges_in_tx(tx, repo_id, digest).await?;
 
         // #1683 / #4433: a delete that names the manifest by digest deletes
         // the manifest itself, so forget its existence record (kept while a
@@ -16084,6 +16080,285 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     }
 
     Ok(())
+}
+
+/// The index edges of a manifest that no tag in the repository names any
+/// more: its `oci_manifest_refs` edges (a child edge stays while its parent is
+/// live, so a still-tagged index keeps its child and the child's blobs), its
+/// `manifest_blob_refs` (#1409, so its config and layer blobs become
+/// reclaimable once nothing else references them) and its referrers subject
+/// edge (#3108). Used by [`delete_oci_manifest_content_in_tx`]; the lifecycle
+/// sweep's unwind ([`unwind_swept_manifests`]) runs the same statements for
+/// a set of digests. The caller holds the manifest's locks.
+async fn clear_untagged_manifest_edges_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    digest: &str,
+) -> Result<(), sqlx::Error> {
+    clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
+    delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
+    sqlx::query(
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The manifest digests whose `artifacts` rows the lifecycle sweep of
+/// repository `$1` stamped `deleted_at = $2` and that the OCI index still
+/// records (a non-OCI repository, or a manifest with nothing left to unwind,
+/// yields nothing), indexes first (a manifest that is the parent of an
+/// `oci_manifest_refs` edge), so a child is unwound after the index that held
+/// it. Same manifest path shape as the reindex scan.
+const SWEPT_MANIFEST_DIGESTS_SQL: &str = concat!(
+    r#"
+    SELECT d.digest
+    FROM (
+        SELECT DISTINCT 'sha256:' || a.checksum_sha256::text AS digest
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = true
+          AND a.deleted_at = $2
+          AND "#,
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+    r#"
+    ) d
+    WHERE EXISTS (SELECT 1 FROM oci_manifests om
+                  WHERE om.repository_id = $1 AND om.digest = d.digest)
+       OR EXISTS (SELECT 1 FROM manifest_blob_refs mbr
+                  WHERE mbr.repository_id = $1 AND mbr.manifest_digest = d.digest)
+       OR EXISTS (SELECT 1 FROM oci_manifest_refs omr
+                  WHERE omr.repository_id = $1
+                    AND (omr.parent_digest = d.digest OR omr.child_digest = d.digest))
+       OR EXISTS (SELECT 1 FROM oci_manifest_subjects s
+                  WHERE s.repository_id = $1 AND s.manifest_digest = d.digest)
+    ORDER BY EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1 AND omr.parent_digest = d.digest
+    ) DESC, d.digest
+    "#
+);
+
+/// The digests of `$2` that repository `$1` no longer holds after a sweep: no
+/// tag (any image name) names it, and no live `artifacts` row stores it (by
+/// checksum, which covers a pre-#2457 migrated row at a generic CAS key, or
+/// by the canonical `oci-manifests/<digest>` key). The same two tests the
+/// sweep's `oci_tags` cascade applies (#1682, #3732), so the unwind never
+/// touches a manifest the cascade kept.
+const SWEPT_MANIFESTS_UNHELD_SQL: &str = r#"
+    SELECT t.d
+    FROM UNNEST($2::text[]) AS t(d)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM oci_tags ot
+        WHERE ot.repository_id = $1 AND ot.manifest_digest = t.d
+    ) AND NOT EXISTS (
+        SELECT 1 FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (
+              a.checksum_sha256 = SUBSTRING(t.d FROM 8)::bpchar
+              OR a.storage_key = 'oci-manifests/' || t.d
+          )
+    )
+"#;
+
+/// [`clear_repo_manifest_refs`] for every digest of `$2` at once: an edge
+/// naming one of them as the PARENT goes unless that parent is itself a live
+/// child, an edge naming one as the CHILD goes unless its parent is live.
+const UNWIND_MANIFEST_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM oci_manifest_refs omr
+    WHERE omr.repository_id = $1
+      AND (
+        (
+          omr.parent_digest = ANY($2)
+          AND NOT EXISTS (
+            SELECT 1 FROM oci_manifest_refs up
+            WHERE up.repository_id = $1
+              AND up.child_digest = omr.parent_digest
+              AND "#,
+    live_parent_sql!("up"),
+    r#"
+          )
+        )
+        OR (
+          omr.child_digest = ANY($2)
+          AND NOT "#,
+    live_parent_sql!("omr"),
+    r#"
+        )
+      )
+    "#
+);
+
+/// [`delete_manifest_blob_refs`] for every digest of `$2` at once. Runs after
+/// [`UNWIND_MANIFEST_REFS_SQL`], so a child whose index goes in the same
+/// chunk is no longer protected by that index's edge.
+const UNWIND_MANIFEST_BLOB_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM manifest_blob_refs mbr
+    WHERE mbr.repository_id = $1
+      AND mbr.manifest_digest = ANY($2)
+      AND NOT EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1
+          AND omr.child_digest = mbr.manifest_digest
+          AND "#,
+    live_parent_sql!("omr"),
+    r#"
+      )
+    "#
+);
+
+/// Digests unwound per transaction by [`unwind_swept_manifests`]. Each
+/// chunk's transaction holds one advisory lock per digest, so up to this many
+/// at once: within Postgres's default shared lock table
+/// (`max_locks_per_transaction` 64 x `max_connections` 100 slots), but a
+/// deployment that lowered either, or runs many sweeps in parallel, may need
+/// to raise `max_locks_per_transaction`.
+const UNWIND_CHUNK: usize = 500;
+
+/// Passes of [`unwind_swept_manifests`] over the records an earlier pass kept
+/// (a child whose index was in a later chunk, or a deeper index level).
+const UNWIND_MAX_PASSES: usize = 8;
+
+/// What [`unwind_swept_manifests`] did, for logs and tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweptUnwind {
+    /// Swept digests no longer held whose edges were cleared.
+    pub manifests: usize,
+    /// `oci_manifests` records removed.
+    pub records_removed: u64,
+    /// Records kept because a live index still references the manifest.
+    pub records_kept: usize,
+}
+
+/// The rest of the OCI index unwind for the manifests a lifecycle sweep of
+/// `repo_id` trashed in its transaction stamped `deleted_at` (#6581, from
+/// #6489). The sweep's cascade already removed their `oci_tags` rows and the
+/// image links. This removes what a REST or `/v2` delete
+/// ([`delete_oci_manifest_content_in_tx`]) removes once the last tag is gone:
+/// the ref, blob-ref and subject edges and the `oci_manifests` record, which
+/// stays only for a child a live index still references.
+///
+/// Without it the record kept the swept manifest out of the storage GC's
+/// orphan set (arm 2 of its predicate), and an index's record kept its
+/// children's blob refs, until the reconcile (every 6 h by default) retired
+/// it.
+///
+/// Set-based, [`UNWIND_CHUNK`] digests per transaction, a fixed number of
+/// statements each. Each transaction first takes the per-(repository,
+/// digest) manifest lock ([`crate::services::oci_manifests::lock_digests_in_tx`])
+/// that a push takes before its first index write, then the `oci_manifests`
+/// row locks (#4449), and only then reads which digests are still held
+/// ([`SWEPT_MANIFESTS_UNHELD_SQL`]). A concurrent re-push therefore either
+/// committed first, and its tag keeps the manifest, or writes all its rows
+/// after this commit. Records kept because their parent index went in a
+/// later chunk get another pass, up to [`UNWIND_MAX_PASSES`]. A chunk that
+/// fails is logged and skipped; the reconcile is the backstop for it.
+pub(crate) async fn unwind_swept_manifests(
+    db: &PgPool,
+    repo_id: Uuid,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<SweptUnwind, sqlx::Error> {
+    let mut pending: Vec<String> = sqlx::query_scalar(SWEPT_MANIFEST_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(deleted_at)
+        .fetch_all(db)
+        .await?;
+    let mut out = SweptUnwind::default();
+    for pass in 0..UNWIND_MAX_PASSES {
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for chunk in pending.chunks(UNWIND_CHUNK) {
+            match unwind_swept_chunk(db, repo_id, chunk).await {
+                Ok((unwound, n, k)) => {
+                    if pass == 0 {
+                        out.manifests += unwound;
+                    }
+                    removed += n;
+                    kept.extend(k);
+                }
+                Err(e) => tracing::warn!(
+                    repository_id = %repo_id,
+                    digests = chunk.len(),
+                    error = %e,
+                    "Lifecycle: failed to unwind swept manifests' OCI index rows; the reconcile retires them later"
+                ),
+            }
+        }
+        out.records_removed += removed;
+        out.records_kept = kept.len();
+        if kept.is_empty() || removed == 0 {
+            break;
+        }
+        pending = kept;
+    }
+    Ok(out)
+}
+
+/// One transaction of [`unwind_swept_manifests`] over `digests`: returns how
+/// many were no longer held, how many records it removed, and the digests
+/// whose record it kept.
+async fn unwind_swept_chunk(
+    db: &PgPool,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(usize, u64, Vec<String>), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    crate::services::oci_manifests::lock_digests_in_tx(&mut tx, repo_id, digests).await?;
+    sqlx::query(
+        "SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2) \
+         ORDER BY digest FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(digests)
+    .execute(&mut *tx)
+    .await?;
+    let unheld: Vec<String> = sqlx::query_scalar(SWEPT_MANIFESTS_UNHELD_SQL)
+        .bind(repo_id)
+        .bind(digests)
+        .fetch_all(&mut *tx)
+        .await?;
+    if unheld.is_empty() {
+        tx.commit().await?;
+        return Ok((0, 0, Vec::new()));
+    }
+    for sql in [
+        UNWIND_MANIFEST_REFS_SQL,
+        UNWIND_MANIFEST_BLOB_REFS_SQL,
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = ANY($2)",
+    ] {
+        sqlx::query(sql)
+            .bind(repo_id)
+            .bind(&unheld)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `oci_manifests::delete_in_tx` for the whole set: a record stays while
+    // an edge still names it as a child (a live index references it).
+    let removed = sqlx::query(
+        "DELETE FROM oci_manifests om WHERE om.repository_id = $1 AND om.digest = ANY($2) \
+         AND NOT EXISTS (SELECT 1 FROM oci_manifest_refs omr \
+                         WHERE omr.repository_id = $1 AND omr.child_digest = om.digest)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT digest FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((unheld.len(), removed, kept))
 }
 
 // ---------------------------------------------------------------------------

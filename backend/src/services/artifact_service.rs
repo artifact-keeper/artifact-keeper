@@ -1231,6 +1231,7 @@ impl ArtifactService {
             None,
             CasRewrite::Bytes(data),
             commit_metadata,
+            None,
         )
         .await
     }
@@ -1348,6 +1349,50 @@ impl ArtifactService {
         precondition: Option<&WritePrecondition>,
         commit_metadata: Option<CommitMetadata<'_>>,
     ) -> Result<Artifact> {
+        self.upload_content_replicated(
+            repository_id,
+            path,
+            name,
+            version,
+            content_type,
+            content,
+            digests,
+            size_bytes,
+            uploaded_by,
+            enqueue_sync_tasks,
+            catalog,
+            precondition,
+            commit_metadata,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::upload_content_with_commit_metadata`] for a trusted peer's
+    /// replication PUT that carried when the source row entered its index
+    /// (`replicated_indexed_at`, #6527). The time is written onto the row in
+    /// the transaction that commits it (#6561), after the row's own indexing
+    /// time is settled, as the chunked completion does. Written after the
+    /// commit, the row briefly served (and a listing could cache) this
+    /// server's time, which the replicated one then rewrote.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_content_replicated(
+        &self,
+        repository_id: Uuid,
+        path: &str,
+        name: &str,
+        version: Option<&str>,
+        content_type: &str,
+        content: UploadContent,
+        digests: ContentDigests,
+        size_bytes: i64,
+        uploaded_by: Option<Uuid>,
+        enqueue_sync_tasks: bool,
+        catalog: CatalogRegistration<'_>,
+        precondition: Option<&WritePrecondition>,
+        commit_metadata: Option<CommitMetadata<'_>>,
+        replicated_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Artifact> {
         let storage_key = Self::storage_key_from_checksum(&digests.sha256);
 
         // #6318: one read of the repository row serves the preflight and the
@@ -1423,6 +1468,7 @@ impl ArtifactService {
                 precondition,
                 rewrite,
                 commit_metadata,
+                replicated_indexed_at,
             )
             .await;
         if finalized.is_err() && wrote_object {
@@ -1649,6 +1695,7 @@ impl ArtifactService {
         precondition: Option<&WritePrecondition>,
         rewrite: CasRewrite,
         commit_metadata: Option<CommitMetadata<'_>>,
+        replicated_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Artifact> {
         // #2367: for versioning-enabled Generic/Mlmodel repos, capture the
         // pre-upsert HEAD state so the history append below can (a) stay
@@ -1675,6 +1722,24 @@ impl ArtifactService {
             .fetch_optional(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?
+        } else {
+            None
+        };
+
+        // #6525: a hosted conda package's upload hold, applied in the row's
+        // own transaction below (`index_time::settle_written_row`). Only read
+        // for a conda repository.
+        let conda_hold_until = if repo_for_upload.as_ref().is_some_and(|r| {
+            matches!(
+                r.format,
+                crate::models::repository::RepositoryFormat::Conda
+                    | crate::models::repository::RepositoryFormat::CondaNative
+            )
+        }) {
+            Some(
+                crate::services::quarantine_service::upload_hold_until(&self.db, repository_id)
+                    .await,
+            )
         } else {
             None
         };
@@ -1782,7 +1847,11 @@ impl ArtifactService {
                     storage_key = EXCLUDED.storage_key,
                     uploaded_by = EXCLUDED.uploaded_by,
                     is_deleted = false,
-                    updated_at = NOW()
+                    updated_at = NOW(),
+                    indexed_at = CASE
+                        WHEN LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
+                        THEN artifacts.indexed_at END,
+                    index_pending = false
                 WHERE (artifacts.is_deleted
                     OR $12
                     OR artifacts.version IS DISTINCT FROM EXCLUDED.version
@@ -1844,6 +1913,22 @@ impl ArtifactService {
                 }
             }
         };
+
+        // #6525: a hosted conda package's hold and indexing time, decided
+        // with the row (the same bytes revived keep their indexing time).
+        if let Some(hold_until) = conda_hold_until {
+            crate::services::index_time::settle_written_row(&mut tx, artifact.id, hold_until)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+        // #6527, #6561: a trusted peer's replication carries when the source
+        // row entered its index. Kept in the row's own transaction, so the
+        // time settled just above is never committed (or served) first.
+        if let Some(at) = replicated_indexed_at {
+            crate::services::index_time::adopt_replicated(&mut tx, artifact.id, at)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         // #6317: format metadata the package is served from commits with its
         // row. A failure here rolls the whole upload back, so the client's
@@ -3643,6 +3728,18 @@ pub async fn guard_foreign_storage_key_excluding(
     allowed_owners: &[Uuid],
     storage_key: &str,
 ) -> Result<()> {
+    guard_foreign_storage_key_unless_same_bytes(db, allowed_owners, storage_key, None).await
+}
+
+/// [`guard_foreign_storage_key_excluding`] that also lets through an owner
+/// whose row at the key records `same_sha256`: rewriting an object with the
+/// bytes it already holds overwrites nothing.
+async fn guard_foreign_storage_key_unless_same_bytes(
+    db: &PgPool,
+    allowed_owners: &[Uuid],
+    storage_key: &str,
+    same_sha256: Option<&str>,
+) -> Result<()> {
     // Runtime-checked query (no compile-time sqlx cache needed): return the
     // owning repository id of any repository outside the allow-list holding a
     // row at this exact key — live or soft-deleted (the physical object
@@ -3650,10 +3747,12 @@ pub async fn guard_foreign_storage_key_excluding(
     let foreign: Option<Uuid> = sqlx::query_scalar(
         "SELECT repository_id FROM artifacts \
          WHERE storage_key = $1 AND repository_id <> ALL($2) \
+           AND ($3::TEXT IS NULL OR LOWER(checksum_sha256) IS DISTINCT FROM LOWER($3)) \
          LIMIT 1",
     )
     .bind(storage_key)
     .bind(allowed_owners)
+    .bind(same_sha256)
     .fetch_optional(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3703,19 +3802,24 @@ pub async fn guard_foreign_storage_key_for_backend(
 /// 409'd every promotion within a shared-namespace (cloud) backend.
 ///
 /// This variant exempts both ends of the promotion and keeps the guard's real
-/// job intact: a *third* repository owning the key still blocks the write.
+/// job intact: a *third* repository owning the key with other bytes still
+/// blocks the write. A third repository holding the same bytes does not: on a
+/// chain `dev -> stage -> prod` the first hop leaves `dev` owning the key, and
+/// the `stage -> prod` copy rewrites it with what it already holds (#6546).
 pub async fn guard_foreign_storage_key_for_promotion(
     db: &PgPool,
     target_repo_id: Uuid,
     source_repo_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
+    checksum_sha256: &str,
 ) -> Result<()> {
     if crate::storage::backend_is_repo_isolated(storage_backend) {
         return Ok(());
     }
     let allowed = promotion_storage_key_owner_exemptions(target_repo_id, source_repo_id);
-    guard_foreign_storage_key_excluding(db, &allowed, storage_key).await
+    guard_foreign_storage_key_unless_same_bytes(db, &allowed, storage_key, Some(checksum_sha256))
+        .await
 }
 
 /// Best-effort recorder for a completed local-artifact download (#2365).
@@ -3963,6 +4067,9 @@ mod tests {
 
     /// Insert a minimal live artifact row at `storage_key` for `repo_id`.
     #[cfg(test)]
+    /// The checksum [`seed_artifact`] records.
+    static ZERO_SHA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "0".repeat(64));
+
     async fn seed_artifact(pool: &PgPool, repo_id: Uuid, path: &str, storage_key: &str) {
         sqlx::query(
             "INSERT INTO artifacts \
@@ -3972,7 +4079,7 @@ mod tests {
         .bind(repo_id)
         .bind(path)
         .bind(path)
-        .bind("0".repeat(64))
+        .bind(&*ZERO_SHA)
         .bind(storage_key)
         .execute(pool)
         .await
@@ -5304,9 +5411,16 @@ mod tests {
         assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
 
         // Fixed behaviour: the promotion-aware guard lets the copy through.
-        guard_foreign_storage_key_for_promotion(&pool, target_repo, source_repo, "s3", &key)
-            .await
-            .expect("promotion from the key's owner must be allowed (#3266)");
+        guard_foreign_storage_key_for_promotion(
+            &pool,
+            target_repo,
+            source_repo,
+            "s3",
+            &key,
+            &ZERO_SHA,
+        )
+        .await
+        .expect("promotion from the key's owner must be allowed (#3266)");
     }
 
     #[tokio::test]
@@ -5323,11 +5437,68 @@ mod tests {
         // owner must still veto the write (#2511 is not weakened by #3266).
         seed_artifact(&pool, source_repo, "payload.bin", &key).await;
         seed_artifact(&pool, third_party, "other/payload.bin", &key).await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE repository_id = $2")
+            .bind("1".repeat(64))
+            .bind(third_party)
+            .execute(&pool)
+            .await
+            .expect("third party holds other bytes");
 
-        let err =
-            guard_foreign_storage_key_for_promotion(&pool, target_repo, source_repo, "s3", &key)
-                .await
-                .expect_err("a third-party owner must still block the promotion");
+        let err = guard_foreign_storage_key_for_promotion(
+            &pool,
+            target_repo,
+            source_repo,
+            "s3",
+            &key,
+            &ZERO_SHA,
+        )
+        .await
+        .expect_err("a third-party owner must still block the promotion");
+        assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+    }
+
+    /// #6546: on a chain `dev -> stage -> prod` the first hop leaves `dev`
+    /// owning the key, so the second hop's guard sees a third repository. It
+    /// holds the bytes being copied, which overwrites nothing.
+    #[tokio::test]
+    async fn test_promotion_guard_allows_a_chain_hop_over_the_same_bytes_6546() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (dev, _, _) = tdh::create_repo(&pool, "staging", "docker").await;
+        let (stage, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        let (prod, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        let id = Uuid::new_v4().simple().to_string();
+        let key = format!("oci-manifests/sha256:{id}{id}");
+        seed_artifact(&pool, dev, "v2/app/manifests/1.0", &key).await;
+        seed_artifact(&pool, stage, "v2/app/manifests/1.0", &key).await;
+
+        guard_foreign_storage_key_for_promotion(&pool, prod, stage, "s3", &key, &ZERO_SHA)
+            .await
+            .expect("the second hop rewrites the bytes dev already holds");
+
+        // The same digest in another hex case is the same bytes
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE repository_id = $2")
+            .bind("ab".repeat(32))
+            .bind(dev)
+            .execute(&pool)
+            .await
+            .unwrap();
+        guard_foreign_storage_key_for_promotion(&pool, prod, stage, "s3", &key, &"AB".repeat(32))
+            .await
+            .expect("a digest is compared without regard to hex case");
+
+        let err = guard_foreign_storage_key_for_promotion(
+            &pool,
+            prod,
+            stage,
+            "s3",
+            &key,
+            &"2".repeat(64),
+        )
+        .await
+        .expect_err("other bytes over dev's object must still be refused");
         assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
     }
 

@@ -756,6 +756,7 @@ fn map_proxy_error_classified(
     // timeout (the member may hold the object) from a permanent 4xx (a miss).
     // Both can render as the same 502.
     let unavailable = is_member_unavailable_error(&e);
+    let limit_refusal = crate::services::upstream_limits::is_limit_refusal(&e);
     let token_refusal = crate::services::proxy_service::is_permanent_token_endpoint_refusal(&e);
     let mut response = match &e {
         crate::error::AppError::NotFound(_) => {
@@ -844,6 +845,20 @@ fn map_proxy_error_classified(
             response.extensions_mut().insert(UpstreamAuthFailure);
             response
         }
+        // #6400: the Remote's daily upstream budget is spent. A refusal, not
+        // an upstream failure: the 429 with `Retry-After` and the quota body
+        // goes to the client as it is, re-rendered for OCI and npm by the
+        // quota envelope like every other quota refusal.
+        crate::error::AppError::QuotaRefused(refusal) => {
+            tracing::info!(
+                repo_key = %repo_key,
+                path = %diagnostic_path,
+                code = refusal.code(),
+                "Proxy fetch refused by a quota: {}",
+                refusal.message
+            );
+            refusal.as_ref().clone().into_response()
+        }
         // #4759: a 502 that names its own cause (e.g. `UPSTREAM_SHORT_BODY`,
         // an upstream body that ended before its `Content-Length`). The
         // message was written for the client -- it names the repository and
@@ -895,6 +910,9 @@ fn map_proxy_error_classified(
     if unavailable {
         response.extensions_mut().insert(MemberUnavailable);
     }
+    if limit_refusal {
+        response.extensions_mut().insert(UpstreamLimitRefusal);
+    }
     if token_refusal {
         response.extensions_mut().insert(TokenEndpointRefusal);
     }
@@ -943,6 +961,57 @@ pub fn member_unavailable_response() -> Response {
     .into_response();
     response.extensions_mut().insert(MemberUnavailable);
     response
+}
+
+/// Response extension marking a member answer that is a refusal by the
+/// member's own upstream limits (#6400): its daily budget is spent (`429`) or
+/// the object is over its `max_object_bytes` (`502`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpstreamLimitRefusal;
+
+/// The first upstream-limit refusal (#6400) a virtual download walk met.
+/// Such a member counts as unavailable, so a lower member can still serve;
+/// when none does, the walk answers with the refusal (`429` with
+/// `Retry-After`, or `502 UPSTREAM_OBJECT_TOO_LARGE`) instead of the generic
+/// `503`, so the client learns when to retry, or that it should not.
+#[derive(Default)]
+pub(crate) struct LimitRefusalSlot(std::sync::Mutex<Option<Response>>);
+
+impl LimitRefusalSlot {
+    fn put(&self, response: Response) {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(response);
+        }
+    }
+
+    /// Keep a member's mapped error when it is a limit refusal, handing the
+    /// walk the ordinary unavailable answer in its place.
+    pub(crate) fn keep(&self, result: Result<Response, Response>) -> Result<Response, Response> {
+        match result {
+            Err(resp) if resp.extensions().get::<UpstreamLimitRefusal>().is_some() => {
+                self.put(resp);
+                Err(member_unavailable_response())
+            }
+            other => other,
+        }
+    }
+
+    /// Keep a copy of a member's fetch error when it is a limit refusal.
+    pub(crate) fn keep_error(&self, member_key: &str, path: &str, err: &crate::error::AppError) {
+        if let Some(copy) = crate::services::upstream_limits::copy_limit_refusal(err) {
+            self.put(map_proxy_error(member_key, path, copy));
+        }
+    }
+
+    /// The answer of a walk that ended unavailable.
+    pub(crate) fn unavailable(&self) -> Response {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap_or_else(member_unavailable_response)
+    }
 }
 
 /// Response extension [`map_proxy_error`] attaches to the 502 it returns for
@@ -1583,6 +1652,10 @@ pub enum CappedMetadataGet<P = OwnedSemaphorePermit> {
         content: Bytes,
         content_type: Option<String>,
         content_encoding: Option<String>,
+        /// Upstream `ETag` the proxy cache stored with these bytes (#5974).
+        /// Handlers that expose a validator to their clients must replay this
+        /// rather than compute one from the body.
+        upstream_etag: Option<String>,
         /// #4581: set when the member/upstream body was served under the
         /// `stale-if-error` grace, so the caller can mark its response (and a
         /// virtual merge can decide how to represent the member's staleness).
@@ -1652,11 +1725,13 @@ pub async fn proxy_fetch_capped_with_encoding_reserved<P>(
             content,
             content_type,
             content_encoding,
+            upstream_etag,
             stale_since,
         }) => Ok(CappedMetadataGet::Buffered {
             content,
             content_type,
             content_encoding,
+            upstream_etag,
             stale_since,
             budget_permit,
         }),
@@ -1776,6 +1851,7 @@ pub async fn proxy_fetch_capped_family_reserved_in(
             content,
             content_type,
             content_encoding,
+            upstream_etag,
             stale_since,
             mut budget_permit,
         } => {
@@ -1798,6 +1874,7 @@ pub async fn proxy_fetch_capped_family_reserved_in(
                 content,
                 content_type,
                 content_encoding,
+                upstream_etag,
                 stale_since,
                 budget_permit,
             })
@@ -2605,6 +2682,7 @@ pub async fn proxy_fetch_or_redirect(
         content_type,
         content_encoding,
         stale_since,
+        ..
     } = proxy_fetch_with_cache_key(proxy_service, repo_id, repo_key, upstream_url, path, path)
         .await?;
 
@@ -4789,6 +4867,8 @@ where
     let local_fetch = &local_fetch;
     // Each hit carries its `VirtualServeOrigin` to winner-determination (#3844);
     // see `resolve_virtual_download_streaming` for why it is not recorded here.
+    let limit_refusals = LimitRefusalSlot::default();
+    let limit_refusals = &limit_refusals;
     let outcome =
         resolve_members_two_phase::<(VirtualDownload, VirtualServeOrigin), Response, _, _, _, _>(
             &members,
@@ -4882,6 +4962,11 @@ where
                         proxy
                             .member_breaker()
                             .record_fetch(member.id, &member.key, &fetch);
+                        // #6400: a refusal by the member's own limits is what
+                        // the walk answers when no other member serves.
+                        if let Err(e) = &fetch {
+                            limit_refusals.keep_error(&member.key, path, e);
+                        }
                         // #6214: read a refusal of the member's own credentials
                         // as unavailable, for a caller that asked for it.
                         let refused = refusals_db.is_some()
@@ -4926,7 +5011,7 @@ where
             Ok((result, origin))
         }
         Some(MemberResolveOutcome::Quarantine(response)) => Err(response),
-        Some(MemberResolveOutcome::Unavailable) => Err(member_unavailable_response()),
+        Some(MemberResolveOutcome::Unavailable) => Err(limit_refusals.unavailable()),
         _ => Err(member_miss_response()),
     }
 }
@@ -5122,6 +5207,8 @@ where
     // `proxy_download_statistics` (#3844). Recording in the closures would
     // over-count members that are probed but lose to a higher-priority
     // candidate in Pass 2, so the origin is threaded to the outcome instead.
+    let limit_refusals = LimitRefusalSlot::default();
+    let limit_refusals = &limit_refusals;
     let outcome =
         resolve_members_two_phase::<(Response, VirtualServeOrigin), Response, _, _, _, _>(
             &members,
@@ -5186,15 +5273,17 @@ where
             |member| async move {
                 match proxy_service {
                     Some(proxy) => classify_streaming_upstream(
-                        proxy_fetch_streaming_member(
-                            proxy,
-                            member,
-                            path,
-                            default_content_type,
-                            content_disposition_filename,
-                            ctx.is_head,
-                        )
-                        .await,
+                        limit_refusals.keep(
+                            proxy_fetch_streaming_member(
+                                proxy,
+                                member,
+                                path,
+                                default_content_type,
+                                content_disposition_filename,
+                                ctx.is_head,
+                            )
+                            .await,
+                        ),
                     )
                     .map_hit(|resp| (resp, VirtualServeOrigin::remote(member))),
                     None => MemberResolveOutcome::Miss,
@@ -5214,7 +5303,7 @@ where
             Ok(response)
         }
         Some(MemberResolveOutcome::Quarantine(response)) => Err(response),
-        Some(MemberResolveOutcome::Unavailable) => Err(member_unavailable_response()),
+        Some(MemberResolveOutcome::Unavailable) => Err(limit_refusals.unavailable()),
         _ => Err(member_miss_response()),
     }
 }
@@ -5362,6 +5451,7 @@ where
                     content_type,
                     content_encoding,
                     stale_since,
+                    ..
                 })) => {
                     match transform(
                         content,
@@ -5445,6 +5535,7 @@ where
                     content_type,
                     content_encoding,
                     stale_since,
+                    ..
                 }) => match transform(
                     content,
                     content_type,
@@ -20019,6 +20110,52 @@ mod tests {
         }
     }
 
+    /// #6400: a member refused by its own upstream limits counts as
+    /// unavailable in the walk, and a walk that ends unavailable answers with
+    /// that refusal (429 + Retry-After, or the 502 code) instead of the 503.
+    #[test]
+    fn a_walk_that_ends_unavailable_answers_with_the_member_limit_refusal_6400() {
+        let none = LimitRefusalSlot::default();
+        assert_eq!(none.unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let budget = crate::error::AppError::QuotaRefused(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "remote-a",
+                10,
+                10,
+                chrono::Utc::now(),
+                120,
+            ),
+        ));
+        let slot = LimitRefusalSlot::default();
+        let kept = slot.keep(Err(map_proxy_error("remote-a", "x.bin", budget)));
+        assert!(matches!(
+            classify_streaming_upstream(kept),
+            MemberResolveOutcome::Unavailable
+        ));
+        let answer = slot.unavailable();
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "120");
+
+        let large = crate::error::AppError::CodedBadGateway {
+            code: crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+            message: "too large".into(),
+        };
+        let slot = LimitRefusalSlot::default();
+        slot.keep_error("remote-b", "x.bin", &large);
+        slot.keep_error(
+            "remote-b",
+            "x.bin",
+            &crate::error::AppError::BadGateway("x".into()),
+        );
+        assert_eq!(slot.unavailable().status(), StatusCode::BAD_GATEWAY);
+        // An ordinary member error passes through untouched.
+        let slot = LimitRefusalSlot::default();
+        let other = slot.keep(Err((StatusCode::NOT_FOUND, "gone").into_response()));
+        assert_eq!(other.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(slot.unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn classify_streaming_upstream_maps_hit_quarantine_miss() {
         let ok = Ok((StatusCode::OK, "body").into_response());
@@ -25409,6 +25546,29 @@ mod tests {
         "maven.rs"
     );
     budget_pin_test!(test_pypi_buffered_metadata_reserves_budget_2684, "pypi.rs");
+
+    /// #5977: the RubyGems Virtual specs merge is an anonymously reachable
+    /// buffered-metadata path too. Its member fetch MUST use the family helper,
+    /// not the shared-only helper: N merges would otherwise hold the whole
+    /// shared budget and park every other format behind them.
+    #[test]
+    fn rubygems_virtual_specs_member_fetch_uses_family_budget_5977() {
+        let src = include_str!("rubygems.rs");
+        let start = src
+            .find("async fn fetch_member_specs(")
+            .expect("rubygems.rs defines fetch_member_specs");
+        let body = item_body(src, start);
+        assert!(
+            body.contains("proxy_fetch_capped_family_budgeted_in("),
+            "fetch_member_specs MUST reserve from the RubyGems family sub-budget \
+             with a bounded wait (#5977)"
+        );
+        assert!(
+            !body.contains("proxy_fetch_capped_budgeted("),
+            "fetch_member_specs MUST NOT fall back to the shared-only budgeted \
+             helper: it has no family cap or wait bound (#5977)"
+        );
+    }
 
     /// Debian buffers its index directly through `ProxyService` (it verifies
     /// the bytes against the signed `Release`, so it cannot stream — #2684

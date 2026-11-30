@@ -398,6 +398,31 @@ pub fn record_proxy_detached_fills_limit(limit: usize) {
     gauge!("ak_proxy_detached_fills_limit").set(limit as f64);
 }
 
+/// The counter of bytes a Remote read from its upstream (#6400):
+/// `ak_proxy_upstream_bytes_total{repository}`. Counted where the bytes come
+/// off the upstream connection, so detached fills and drains count too. The
+/// handle is taken once per Remote and incremented per chunk.
+pub fn proxy_upstream_bytes_counter(repo_key: &str) -> metrics::Counter {
+    counter!(
+        "ak_proxy_upstream_bytes_total",
+        "repository" => repo_key.to_string()
+    )
+}
+
+/// An upstream fetch of Remote `repo_key` refused or cut off at one of its
+/// upstream limits (#6400), by `reason`: `budget` (the Remote spent its
+/// `upstream_bytes_per_day`), `max_object_size` (an object over
+/// `upstream_max_object_bytes`) or `stream_deadline` (a streamed body cut off
+/// at `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+pub fn record_proxy_upstream_refusal(repo_key: &str, reason: &'static str) {
+    counter!(
+        "ak_proxy_upstream_refusals_total",
+        "repository" => repo_key.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// A request that waited on another request's buffered fill, whose upstream
 /// fetch then hit `PROXY_UPSTREAM_FETCH_DEADLINE_SECS`, took that verdict
 /// (the stale copy, or the error) instead of fetching again (#5617).
@@ -614,6 +639,23 @@ pub fn record_conda_attestation(repo_key: &str, outcome: &'static str) {
 /// The bounded `outcome` label values of `ak_conda_attestation_total`.
 pub const CONDA_ATTESTATION_OUTCOMES: [&str; 4] = ["verified", "failed", "absent", "rejected"];
 
+/// A hosted conda upload whose builder `timestamp` lies past the allowed
+/// clock skew (#6529, CEP 47 timestamp validation). `action` is one of
+/// [`CONDA_FUTURE_TIMESTAMP_ACTIONS`]: `flagged` (accepted, the default) or
+/// `rejected` (refused 400 under `CONDA_FUTURE_TIMESTAMP=reject`).
+pub fn record_conda_future_timestamp(repo_key: &str, action: &'static str) {
+    debug_assert!(CONDA_FUTURE_TIMESTAMP_ACTIONS.contains(&action));
+    counter!(
+        "ak_conda_future_timestamp_total",
+        "repository" => repo_key.to_string(),
+        "action" => action,
+    )
+    .increment(1);
+}
+
+/// The bounded `action` label values of `ak_conda_future_timestamp_total`.
+pub const CONDA_FUTURE_TIMESTAMP_ACTIONS: [&str; 2] = ["flagged", "rejected"];
+
 /// Install scripts found in an uploaded conda package's payload (#4711).
 /// `kind` is the conda hook the script implements (`pre-link`, `post-link`,
 /// `pre-unlink`), as `conda_scripts::classify_script_path` classifies it.
@@ -643,6 +685,35 @@ pub fn record_conda_allowlist_dropped(virtual_repo_key: &str, member: &str, coun
         "member" => member.to_string(),
     )
     .increment(count);
+}
+
+/// A conda first-listing stamp (#6525) that failed, by the build that tried
+/// (`site`: `listing`, `render`, `shard_store`, `member_merge`,
+/// `replication`). The rows stay pending and out of that build; the next one
+/// stamps them, so a steady non-zero rate means stamps keep failing (lock
+/// waits past 500 ms, or the database refusing writes).
+pub fn record_conda_index_stamp_failure(site: &'static str) {
+    counter!("ak_conda_index_stamp_failures_total", "site" => site).increment(1);
+}
+
+/// The delayed shard re-mark that follows a failed first-listing stamp
+/// (#6525) failed as well (#6561). The rows it would have marked stay out of
+/// the stored shards and repodata until something else changes the channel,
+/// so any increase is worth an alert.
+pub fn record_conda_index_remark_failure() {
+    counter!("ak_conda_index_remark_failures_total").increment(1);
+}
+
+/// Publish `ak_conda_index_remark_failures_total` at 0 at startup (#6561), so
+/// an alert on its increase has a series to compare against before the first
+/// failure. `increment(0)` creates the series without changing it.
+pub fn register_conda_index_counters() {
+    metrics::describe_counter!(
+        "ak_conda_index_remark_failures_total",
+        "Shard re-marks after a failed conda first-listing stamp that failed too; \
+         the rows stay unlisted until the channel next changes."
+    );
+    counter!("ak_conda_index_remark_failures_total").increment(0);
 }
 
 /// Record a lookup against the npm attestation negative cache (#3764),
@@ -1254,6 +1325,24 @@ mod tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, record);
         handle.render()
+    }
+
+    #[test]
+    fn test_proxy_upstream_bytes_counter_sums_by_repository_6400() {
+        let out = render_with_production_recorder(|| {
+            let c = proxy_upstream_bytes_counter("npm-remote");
+            c.increment(1000);
+            c.increment(24);
+            proxy_upstream_bytes_counter("other").increment(5);
+        });
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"npm-remote\"} 1024"),
+            "unexpected exposition: {out}"
+        );
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"other\"} 5"),
+            "unexpected exposition: {out}"
+        );
     }
 
     #[test]
