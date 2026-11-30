@@ -1346,6 +1346,7 @@ mod tests {
                 "https://ak.example/conda/hosted/linux-64/a-1.0-0.conda",
                 None,
                 1,
+                None,
             ),
             T,
             &job_bytes(),
