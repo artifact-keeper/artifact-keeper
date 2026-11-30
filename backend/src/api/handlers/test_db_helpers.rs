@@ -887,6 +887,7 @@ fn cfg(storage_path: &str) -> Config {
         presigned_downloads_enabled: false,
         presigned_download_expiry_secs: 300,
         download_verify_checksums: true,
+        oci_presign_repair_check_interval_secs: 24 * 60 * 60,
         storage_scrub_interval_secs: 0,
         storage_scrub_max_objects: 500,
         storage_scrub_max_bytes: 2 << 30,

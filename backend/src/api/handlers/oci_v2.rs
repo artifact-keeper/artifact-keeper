@@ -7547,10 +7547,15 @@ const BLOB_REPAIR_SPOOL_PREFIX: &str = "oci-blob-repair-";
 /// A spool older than this was left by a process that died mid-repair.
 const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How often a presigned pull may start a background integrity check for one
+/// Default interval between presigned background integrity checks for one
 /// blob (#5217). A presigned redirect reads no bytes in the request, so the
 /// check is claimed at most once per interval rather than on every pull.
-const PRESIGNED_REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` overrides this at runtime.
+const DEFAULT_PRESIGNED_REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn presigned_repair_check_interval(state: &SharedState) -> Duration {
+    Duration::from_secs(state.config.oci_presign_repair_check_interval_secs.max(1))
+}
 
 /// Upper bound on concurrent presigned background blob reads (#5217). After a
 /// deploy every row is eligible, so a cold hot set must not start one full
@@ -7784,7 +7789,11 @@ impl Drop for BlobRepairClaim {
 /// Atomically take this blob's periodic background check. The timestamp is
 /// written with the claim, so concurrent presigned pulls on any replica start
 /// at most one read per interval (#5217).
-async fn claim_presigned_repair_check(db: &PgPool, blob_id: Uuid) -> crate::error::Result<bool> {
+async fn claim_presigned_repair_check(
+    db: &PgPool,
+    blob_id: Uuid,
+    interval: Duration,
+) -> crate::error::Result<bool> {
     let claimed = sqlx::query_scalar::<_, bool>(
         "UPDATE oci_blobs SET presign_repair_checked_at = NOW() \
          WHERE id = $1 AND (presign_repair_checked_at IS NULL \
@@ -7792,7 +7801,7 @@ async fn claim_presigned_repair_check(db: &PgPool, blob_id: Uuid) -> crate::erro
          RETURNING TRUE",
     )
     .bind(blob_id)
-    .bind(PRESIGNED_REPAIR_CHECK_INTERVAL.as_secs_f64())
+    .bind(interval.as_secs_f64())
     .fetch_optional(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -7824,9 +7833,10 @@ fn schedule_presigned_repair_check(
         return;
     };
     let state = state.clone();
+    let interval = presigned_repair_check_interval(&state);
     tokio::spawn(async move {
         let _claim = claim;
-        let claimed = match claim_presigned_repair_check(&state.db, blob_id).await {
+        let claimed = match claim_presigned_repair_check(&state.db, blob_id, interval).await {
             Ok(claimed) => claimed,
             Err(e) => {
                 warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check claim failed: {}", e);
