@@ -1474,10 +1474,9 @@ async fn delete_chart(
     .rows_affected();
     if deleted > 0 {
         // #6489: the peer, audit, event and search steps a per-artifact delete runs
-        let deleted_at =
-            crate::services::lifecycle_service::owe_bulk_delete_fanout(&mut tx, repo.id)
-                .await
-                .map_err(crate::api::handlers::db_err)?;
+        let deleted_at = crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo.id)
+            .await
+            .map_err(crate::api::handlers::db_err)?;
         tx.commit().await.map_err(crate::api::handlers::db_err)?;
         crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
     } else {

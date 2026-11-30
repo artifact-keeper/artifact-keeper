@@ -4032,7 +4032,7 @@ async fn soft_delete_conan_artifacts(
         return Ok(0);
     }
     let deleted_at =
-        crate::services::lifecycle_service::owe_bulk_delete_fanout(&mut tx, repository_id).await?;
+        crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repository_id).await?;
     tx.commit().await?;
     crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at).await;
     Ok(result.rows_affected())
