@@ -919,43 +919,31 @@ async fn list_sboms(
                 "Scope-restricted tokens must filter by repository_id or artifact_id".into(),
             ));
         }
-        // List all SBOMs (with optional filters)
-        let mut sql = "SELECT * FROM sbom_documents WHERE 1=1".to_string();
-        if query.repository_id.is_some() {
-            sql.push_str(" AND repository_id = $1");
-        }
-        if query.format.is_some() {
-            sql.push_str(if query.repository_id.is_some() {
-                " AND format = $2"
-            } else {
-                " AND format = $1"
-            });
-        }
-        sql.push_str(" ORDER BY created_at DESC LIMIT 100");
-
-        let docs: Vec<SbomDocument> = if let Some(repo_id) = query.repository_id {
-            if let Some(fmt) = &query.format {
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                    .bind(repo_id)
-                    .bind(fmt)
-                    .fetch_all(&state.db)
-                    .await?
-            } else {
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                    .bind(repo_id)
-                    .fetch_all(&state.db)
-                    .await?
-            }
-        } else if let Some(fmt) = &query.format {
-            sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                .bind(fmt)
-                .fetch_all(&state.db)
-                .await?
-        } else {
-            sqlx::query_as("SELECT * FROM sbom_documents ORDER BY created_at DESC LIMIT 100")
-                .fetch_all(&state.db)
-                .await?
+        // GHSA-m5cg-2v6v-hf7w: without a `repository_id` this listing used to
+        // return the newest 100 SBOMs of EVERY repository, private ones
+        // included, to any authenticated caller. Narrow it to the
+        // repositories the caller may read, with the same predicate as the
+        // per-repository SBOM routes. A `repository_id` was already checked
+        // above, so the narrowing only applies to the unfiltered form.
+        let readable = match query.repository_id {
+            Some(_) => AccessScope::Admin,
+            None => readable_repo_scope(&state.db, &auth).await?,
         };
+        let mut qb =
+            sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT * FROM sbom_documents WHERE 1=1");
+        if let Some(repo_id) = query.repository_id {
+            qb.push(" AND repository_id = ").push_bind(repo_id);
+        }
+        if let Some(fmt) = &query.format {
+            qb.push(" AND format = ").push_bind(fmt.clone());
+        }
+        if let AccessScope::Restricted(ids) = readable {
+            qb.push(" AND repository_id = ANY(")
+                .push_bind(ids)
+                .push(")");
+        }
+        qb.push(" ORDER BY created_at DESC LIMIT 100");
+        let docs: Vec<SbomDocument> = qb.build_query_as().fetch_all(&state.db).await?;
 
         docs.into_iter().map(SbomResponse::from).collect()
     };
@@ -1366,7 +1354,7 @@ async fn get_cve_history(
         }
         CveHistoryPath::Cve(cve_id) => {
             let entries = service
-                .get_cve_history_by_cve_id(&cve_id, auth.access_scope())
+                .get_cve_history_by_cve_id(&cve_id, readable_repo_scope(&state.db, &auth).await?)
                 .await?;
             Ok(Json(entries))
         }
@@ -1447,7 +1435,7 @@ async fn get_cve_history_by_cve(
     }
     let service = SbomService::new(state.db.clone());
     let entries = service
-        .get_cve_history_by_cve_id(&cve_id, auth.access_scope())
+        .get_cve_history_by_cve_id(&cve_id, readable_repo_scope(&state.db, &auth).await?)
         .await?;
     Ok(Json(entries))
 }
@@ -1611,14 +1599,24 @@ async fn update_cve_status_by_artifact_cve(
     params(GetCveTrendsQuery),
     responses(
         (status = 200, description = "CVE trends", body = CveTrends),
+        (status = 403, description = "Instance-wide trends require an unscoped admin", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 async fn get_cve_trends(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Query(query): Query<GetCveTrendsQuery>,
 ) -> Result<Json<CveTrends>> {
+    // GHSA-m5cg-2v6v-hf7w: a repository's trends need read access to that
+    // repository (existence-hiding 404); the instance-wide form aggregates
+    // every repository, so it is admin-only like the security dashboard
+    // (#1034) and refuses a repository-scoped token (#4273).
+    match query.repository_id {
+        Some(repo_id) => ensure_repo_visibility(&state.db, &auth, repo_id).await?,
+        None => auth.require_unscoped_admin("instance-wide CVE trends")?,
+    }
     let service = SbomService::new(state.db.clone());
     let trends = service.get_cve_trends(query.repository_id).await?;
     Ok(Json(trends))
@@ -2265,6 +2263,44 @@ async fn ensure_repo_visibility(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
     require_repo_visibility(db, auth, repo, "Repository not found").await
+}
+
+/// The repositories whose SBOM and CVE data this caller may read, as a scope
+/// for the routes that aggregate across repositories (GHSA-m5cg-2v6v-hf7w).
+///
+/// The set form of [`require_repo_visibility`]: a repository is in it when it
+/// is in the token's scope AND (it is not private OR the caller is an admin
+/// OR holds a grant on it). The grant half is the predicate
+/// `GET /repositories` lists with. [`AuthExtension::access_scope`] alone is
+/// the token half only, which is `Admin` (everything) for any unscoped
+/// caller, admin or not.
+async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<AccessScope> {
+    use crate::api::handlers::repositories::member_grant_visibility;
+    use crate::services::repository_service::{
+        build_visibility_clause_for, RepoVisibility, VisibilityBind,
+    };
+    let visibility = member_grant_visibility(Some(auth));
+    if matches!(visibility, RepoVisibility::All) {
+        // An admin passes the visibility half everywhere; only the token
+        // scope narrows it.
+        return Ok(auth.access_scope());
+    }
+    let (clause, bind) = build_visibility_clause_for(&visibility, "r", 1);
+    let user_id = match bind {
+        VisibilityBind::User(uid) => uid,
+        VisibilityBind::Ids(_) => unreachable!("member_grant_visibility never yields Ids"),
+    };
+    let sql = format!("SELECT r.id FROM repositories r WHERE {clause}");
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+        .bind(user_id)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(AccessScope::Restricted(
+        ids.into_iter()
+            .filter(|id| auth.can_access_repo(*id))
+            .collect(),
+    ))
 }
 
 /// [`ensure_artifact_repo_access`] for a read, plus the MCP serve decision
@@ -5598,6 +5634,224 @@ package:
         assert!(
             listed.iter().any(|s| s.id == sbom_id),
             "a public repository's SBOMs must remain listable by any authed caller"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // GHSA-m5cg-2v6v-hf7w: the routes that aggregate across repositories
+    // (`GET /sbom` with no filter, CVE history by CVE id on both the typed
+    // and the legacy route, `GET /sbom/cve/trends`) must not hand a private
+    // repository's data to an authenticated caller without a grant on it.
+    // -----------------------------------------------------------------------
+
+    fn admin_auth(user_id: Uuid, username: &str) -> AuthExtension {
+        let mut auth = crate::api::handlers::test_db_helpers::make_auth(user_id, username);
+        auth.is_admin = true;
+        auth
+    }
+
+    async fn list_all_sboms(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+        auth: AuthExtension,
+    ) -> Result<Json<Vec<SbomResponse>>> {
+        super::list_sboms(
+            axum::extract::State(fx.state.clone()),
+            axum::Extension(auth),
+            axum::extract::Query(ListSbomsQuery {
+                artifact_id: None,
+                repository_id: None,
+                format: None,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ghsa_m5cg_unfiltered_sbom_list_hides_private_repo_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        let (outsider, outname) = tdh::create_user(&fx.pool).await;
+
+        let outsider_res = list_all_sboms(&fx, tdh::make_auth(outsider, &outname)).await;
+        let member_res = list_all_sboms(&fx, tdh::make_auth(fx.user_id, &fx.username)).await;
+        let admin_res = list_all_sboms(&fx, admin_auth(outsider, &outname)).await;
+
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, outsider).await;
+        fx.teardown().await;
+
+        let outsider_list = outsider_res.expect("unfiltered listing stays 200").0;
+        assert!(
+            !outsider_list.iter().any(|s| s.id == sbom_id),
+            "a caller without a grant must not see a private repository's SBOM"
+        );
+        assert!(
+            outsider_list.iter().all(|s| s.repository_id != fx.repo_id),
+            "no row of the private repository may leak"
+        );
+        assert!(
+            member_res
+                .expect("member listing")
+                .0
+                .iter()
+                .any(|s| s.id == sbom_id),
+            "a member still sees the repository's SBOM"
+        );
+        assert!(
+            admin_res
+                .expect("admin listing")
+                .0
+                .iter()
+                .any(|s| s.id == sbom_id),
+            "an admin still sees every SBOM"
+        );
+    }
+
+    #[tokio::test]
+    async fn ghsa_m5cg_cve_history_by_cve_hides_private_repo_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let cve = format!(
+            "CVE-2099-{}",
+            10000 + (Uuid::new_v4().as_u128() % 89999) as u32
+        );
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        seed_finding_for_handler(&fx.pool, artifact_id, fx.repo_id, &cve, "high").await;
+        let (outsider, outname) = tdh::create_user(&fx.pool).await;
+
+        let typed = |auth: AuthExtension| {
+            super::get_cve_history_by_cve(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(auth),
+                axum::extract::Path(cve.clone()),
+            )
+        };
+        let legacy = |auth: AuthExtension| {
+            super::get_cve_history(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(auth),
+                axum::extract::Path(cve.clone()),
+            )
+        };
+        let outsider_typed = typed(tdh::make_auth(outsider, &outname)).await;
+        let outsider_legacy = legacy(tdh::make_auth(outsider, &outname)).await;
+        let member_typed = typed(tdh::make_auth(fx.user_id, &fx.username)).await;
+        let admin_legacy = legacy(admin_auth(outsider, &outname)).await;
+
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        tdh::cleanup_user(&fx.pool, outsider).await;
+        fx.teardown().await;
+
+        let hits = |r: Result<Json<Vec<crate::models::sbom::CveHistoryEntry>>>| {
+            r.expect("by-cve stays 200")
+                .0
+                .iter()
+                .filter(|e| e.artifact_id == artifact_id)
+                .count()
+        };
+        assert_eq!(
+            hits(outsider_typed),
+            0,
+            "typed by-cve leaked a private artifact"
+        );
+        assert_eq!(
+            hits(outsider_legacy),
+            0,
+            "legacy by-cve leaked a private artifact"
+        );
+        assert!(
+            hits(member_typed) > 0,
+            "a member still sees the affected artifact"
+        );
+        assert!(
+            hits(admin_legacy) > 0,
+            "an admin still sees the affected artifact"
+        );
+    }
+
+    #[tokio::test]
+    async fn ghsa_m5cg_cve_trends_requires_access_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (outsider, outname) = tdh::create_user(&fx.pool).await;
+        let trends = |auth: AuthExtension, repository_id: Option<Uuid>| {
+            super::get_cve_trends(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(auth),
+                axum::extract::Query(GetCveTrendsQuery {
+                    repository_id,
+                    days: None,
+                }),
+            )
+        };
+        let outsider_repo = trends(tdh::make_auth(outsider, &outname), Some(fx.repo_id)).await;
+        let outsider_all = trends(tdh::make_auth(outsider, &outname), None).await;
+        let member_repo = trends(tdh::make_auth(fx.user_id, &fx.username), Some(fx.repo_id)).await;
+        let member_all = trends(tdh::make_auth(fx.user_id, &fx.username), None).await;
+        let admin_all = trends(admin_auth(outsider, &outname), None).await;
+        let mut scoped_admin = admin_auth(outsider, &outname);
+        scoped_admin.is_api_token = true;
+        scoped_admin.allowed_repo_ids = AccessScope::Restricted(vec![fx.repo_id]);
+        let scoped_admin_all = trends(scoped_admin, None).await;
+
+        tdh::cleanup_user(&fx.pool, outsider).await;
+        fx.teardown().await;
+
+        assert!(
+            matches!(outsider_repo, Err(AppError::NotFound(_))),
+            "a private repository's trends must be an existence-hiding 404, got {:?}",
+            outsider_repo.err()
+        );
+        assert!(
+            matches!(outsider_all, Err(AppError::Authorization(_))),
+            "instance-wide trends are admin-only, got {:?}",
+            outsider_all.err()
+        );
+        assert!(
+            member_repo.is_ok(),
+            "a member reads its repository's trends"
+        );
+        assert!(
+            matches!(member_all, Err(AppError::Authorization(_))),
+            "a member's grant on one repository does not open instance-wide trends"
+        );
+        assert!(admin_all.is_ok(), "an admin reads instance-wide trends");
+        assert!(
+            matches!(scoped_admin_all, Err(AppError::Authorization(_))),
+            "a repository-scoped admin token cannot read instance-wide trends"
+        );
+    }
+
+    #[tokio::test]
+    async fn ghsa_m5cg_readable_scope_honours_token_scope_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let mut member = tdh::make_auth(fx.user_id, &fx.username);
+        let open = super::readable_repo_scope(&fx.pool, &member).await;
+        member.is_api_token = true;
+        member.allowed_repo_ids = AccessScope::Restricted(vec![Uuid::new_v4()]);
+        let narrowed = super::readable_repo_scope(&fx.pool, &member).await;
+        fx.teardown().await;
+        assert!(
+            open.expect("scope").grants(fx.repo_id),
+            "member grant is readable"
+        );
+        assert!(
+            !narrowed.expect("scope").grants(fx.repo_id),
+            "a token scoped elsewhere does not read the granted repository"
         );
     }
 }
