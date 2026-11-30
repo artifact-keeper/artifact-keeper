@@ -76,6 +76,22 @@ mod assignments;
 mod derived_state;
 pub use derived_state::SweepDerivedState;
 
+/// Run the steps a format handler's bulk soft delete owed with
+/// [`owe_fanout_in_tx`] in its transaction (#6489), once it commits
+pub(crate) async fn finish_bulk_delete(
+    state: &crate::api::AppState,
+    repository_id: Uuid,
+    deleted_at: DateTime<Utc>,
+) {
+    derived_state::finish_swept_deletes(
+        &state.db,
+        &SweepDerivedState::from_state(state),
+        repository_id,
+        deleted_at,
+    )
+    .await;
+}
+
 /// SQL fragment implementing a policy's exclusion ("keep") list.
 ///
 /// Appended to the WHERE clause of *every* candidate-selection query and to
