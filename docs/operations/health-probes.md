@@ -152,7 +152,18 @@ budget of an S3 upload, download or copy. The S3 client counts a retry budget
 from the start of the request, so the payload budget stays long enough for a
 long transfer to keep its retries; against a gone store a payload request is
 bounded by its fixed 5 retries instead. The pause between retries is capped
-at 2 s. Compare a database outage,
+at 2 s.
+
+`S3_READ_TIMEOUT_SECS` (default 10, `0` disables it) bounds how long an S3
+object read (get, range, stream) may receive nothing. It restarts on every
+byte. A read that times out before its first byte is retried on a new
+connection. One that stalls mid-body is resumed by the S3 client with a range
+request from the last byte received, as any body error is, as long as the
+object has an ETag and the payload retry budget above is not spent. Because
+that budget counts from the start of the request, a download that has already
+run longer than `STORAGE_BULK_RETRY_TIMEOUT_SECS` and then stalls ends with an
+error instead of hanging: raise that budget for stores that serve very long
+downloads. Compare a database outage,
 which answers `503 DATABASE_UNAVAILABLE` and does make `/readyz` fail.
 
 ## Making search part of readiness
