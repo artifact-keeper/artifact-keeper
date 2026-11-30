@@ -4352,6 +4352,7 @@ pub async fn resolve_virtual_blob(
         .await
         .ok()
         .flatten()
+        .map(|(resolution, _)| resolution)
 }
 
 /// [`resolve_virtual_blob`] that reports a database error instead of reading
@@ -4366,7 +4367,7 @@ async fn try_resolve_virtual_blob(
     image_name: &str,
     digest: &str,
     is_head: bool,
-) -> Result<Option<VirtualBlobResolution>, Response> {
+) -> Result<Option<(VirtualBlobResolution, Option<Uuid>)>, Response> {
     let cache_key = VirtualResolveKey::new(repo_id, VirtualResolveKind::Blob, image_name, digest);
 
     let Some((members, cacheable)) =
@@ -4423,8 +4424,28 @@ async fn try_resolve_virtual_blob(
             None => None,
         };
 
+        let local_blob_id = if local.is_some() {
+            match sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(member.id)
+            .bind(canonical_blob_lookup_digest(digest))
+            .fetch_optional(&state.db)
+            .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!(member = %member.key, digest = %digest, "virtual blob id lookup failed: {}", e);
+                    lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         if let Some(resolution) = local_blob_resolution(local, member) {
-            return Ok(Some(resolution));
+            return Ok(Some((resolution, local_blob_id)));
         }
 
         if should_attempt_remote_member(
@@ -7362,7 +7383,7 @@ async fn handle_head_blob(
         let resolved =
             try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, true)
                 .await;
-        if let Some(resolution) = match resolved {
+        if let Some((resolution, _local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
         } {
@@ -7741,34 +7762,6 @@ async fn claim_presigned_repair_check(db: &PgPool, blob_id: Uuid) -> crate::erro
     Ok(claimed == Some(true))
 }
 
-/// Resolve the row behind a redirect that was just issued, using a raw query so
-/// the existing checked-query cache stays unchanged. The storage key is part
-/// of the match: a row replaced between the lookup and the redirect must not
-/// have this check attributed to it (#5217).
-async fn stored_blob_id(
-    db: &PgPool,
-    repository_id: Uuid,
-    digest: &str,
-    storage_key: &str,
-) -> Option<Uuid> {
-    match sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM oci_blobs \
-         WHERE repository_id = $1 AND digest = $2 AND storage_key = $3",
-    )
-    .bind(repository_id)
-    .bind(digest)
-    .bind(storage_key)
-    .fetch_optional(db)
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            warn!(repository_id = %repository_id, digest = %digest, "Presigned repair check could not resolve the blob row: {}", e);
-            None
-        }
-    }
-}
-
 /// Start the bounded background check a presigned pull cannot do inline
 /// (#5217). The redirect is returned without waiting for this: a Remote blob
 /// is hashed once per interval, and only a mismatch starts the ordinary
@@ -7967,16 +7960,20 @@ async fn handle_get_blob(
         return resp;
     }
 
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        repo.id,
-        lookup_digest
+    let blob = sqlx::query(
+        "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
     )
+    .bind(repo.id)
+    .bind(&lookup_digest)
     .fetch_optional(&state.db)
     .await;
 
     match blob {
         Ok(Some(b)) => {
+            use sqlx::Row;
+            let blob_id: Uuid = b.get("id");
+            let size_bytes: i64 = b.get("size_bytes");
+            let storage_key: String = b.get("storage_key");
             let storage = match state.storage_for_repo(&repo.location) {
                 Ok(s) => s,
                 Err(e) => {
@@ -7993,36 +7990,32 @@ async fn handle_get_blob(
             if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
                 state,
                 storage.as_ref(),
-                &b.storage_key,
+                &storage_key,
                 digest,
                 repo.repo_type == RepositoryType::Remote,
-                b.size_bytes,
+                size_bytes,
             )
             .await
             {
                 if repo.repo_type == RepositoryType::Remote {
-                    if let Some(blob_id) =
-                        stored_blob_id(&state.db, repo.id, &lookup_digest, &b.storage_key).await
-                    {
-                        schedule_presigned_repair_check(
-                            state,
-                            &repo,
-                            storage.clone(),
-                            blob_id,
-                            &b.storage_key,
-                            digest,
-                            b.size_bytes,
-                        );
-                    }
+                    schedule_presigned_repair_check(
+                        state,
+                        &repo,
+                        storage.clone(),
+                        blob_id,
+                        &storage_key,
+                        digest,
+                        size_bytes,
+                    );
                 }
                 return redirect;
             }
             // Stream the blob straight from the backend instead of buffering the
             // whole (potentially multi-GiB) layer in heap. Content-Length comes
             // from the authoritative oci_blobs.size_bytes column. (#1528)
-            match storage.get_stream(&b.storage_key).await {
+            match storage.get_stream(&storage_key).await {
                 Ok(stream) => {
-                    tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: streaming from migrated oci_blobs (CAS hit)");
+                    tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: streaming from migrated oci_blobs (CAS hit)");
                     // #3586: range-aware streaming so an interrupted pull can
                     // resume (OCI Distribution Spec "resumable pull"). The
                     // window is sliced at chunk boundaries, never buffered.
@@ -8030,8 +8023,8 @@ async fn handle_get_blob(
                         state,
                         &repo,
                         storage.as_ref(),
-                        &b.storage_key,
-                        b.size_bytes,
+                        &storage_key,
+                        size_bytes,
                         range_header,
                         stream,
                         digest,
@@ -8043,10 +8036,10 @@ async fn handle_get_blob(
                     // that cannot be reached must answer the retryable 503,
                     // not the 404 BLOB_UNKNOWN the fall-through ends in.
                     if let Some(resp) = oci_storage_unavailable(&e) {
-                        warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: storage unavailable: {}", e);
+                        warn!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: storage unavailable: {}", e);
                         return resp;
                     }
-                    warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: oci_blobs row found but storage.get_stream failed - will proxy from upstream: {}", e);
+                    warn!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: oci_blobs row found but storage.get_stream failed - will proxy from upstream: {}", e);
                 }
             }
         }
@@ -8068,7 +8061,7 @@ async fn handle_get_blob(
         let resolved =
             try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, false)
                 .await;
-        if let Some(resolution) = match resolved {
+        if let Some((resolution, local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
         } {
@@ -8099,9 +8092,7 @@ async fn handle_get_blob(
                     )
                     .await
                     {
-                        if let Some(blob_id) =
-                            stored_blob_id(&state.db, member.id, digest, &storage_key).await
-                        {
+                        if let Some(blob_id) = local_blob_id {
                             schedule_presigned_repair_check(
                                 state,
                                 &oci_repo_info_from_member(&member, &repo.image),
