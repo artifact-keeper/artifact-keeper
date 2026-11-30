@@ -626,7 +626,9 @@ async fn clear_package_caches(
     rows: &[SweptRow],
 ) -> (usize, usize) {
     match repo.format.as_str() {
-        "maven" => {
+        // A Gradle repository is served by the Maven handler and stores the
+        // same `maven-metadata.xml` documents (#6333).
+        "maven" | "gradle" => {
             let mut gas: BTreeSet<(String, String)> = BTreeSet::new();
             let mut snapshot_dirs: BTreeMap<String, String> = BTreeMap::new();
             for row in rows {
@@ -1013,6 +1015,51 @@ mod tests {
             "a run that removes nothing adds nothing"
         );
         assert_eq!(audit_after_rerun, 2);
+    }
+
+    /// #6333: a Gradle repository is served by the Maven handler, so a sweep
+    /// drops its stored `maven-metadata.xml` too; before, only `maven` did,
+    /// and the stored document kept listing the swept version.
+    #[tokio::test]
+    async fn test_sweep_drops_stored_metadata_of_a_gradle_repository_6333() {
+        let Some(fx) = tdh::Fixture::setup("local", "gradle").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let repo = fx.repo_id;
+        insert_artifact(
+            &pool,
+            repo,
+            "com/example/demo/1.0.0/demo-1.0.0.jar",
+            "demo",
+            "1.0.0",
+            30,
+        )
+        .await;
+        let storage = fx
+            .state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".into(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage");
+        let ga_doc = "maven/com/example/demo/maven-metadata.xml";
+        storage
+            .put(ga_doc, bytes::Bytes::from_static(b"<metadata/>"))
+            .await
+            .expect("seed stored metadata");
+        let service = LifecycleService::new(pool.clone())
+            .with_derived_state(SweepDerivedState::from_state(&fx.state));
+        let policy = max_age_policy(&service, repo).await;
+        let run = service.execute_policy(policy, false).await.expect("run");
+        let ga_left = storage.exists(ga_doc).await.unwrap();
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&pool)
+            .await;
+        fx.teardown().await;
+        assert_eq!(run.artifacts_removed, 1);
+        assert!(!ga_left, "the stored GA maven-metadata.xml is dropped");
     }
 
     /// #6469: a Cargo sweep drops the swept crate's cached sparse-index file

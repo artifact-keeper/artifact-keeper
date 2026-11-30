@@ -14898,7 +14898,12 @@ pub async fn delete_artifact(
     // in preference to dynamic generation, so leaving it in place keeps
     // advertising the just-removed version (#2845). Clearing it lets the next GET
     // regenerate the version list from the live (non-deleted) artifact rows.
-    if repo.format == RepositoryFormat::Maven {
+    // A Gradle repository is served by the same handler and stores the same
+    // documents (#6333).
+    if matches!(
+        repo.format,
+        RepositoryFormat::Maven | RepositoryFormat::Gradle
+    ) {
         if let Ok(coords) = MavenHandler::parse_coordinates(&path) {
             crate::api::handlers::maven::clear_stored_maven_metadata(
                 &state,
