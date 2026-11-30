@@ -2530,6 +2530,58 @@ impl CiOidcService {
         }
     }
 
+    fn compiled_claim_filters(
+        mapping: &CiOidcIdentityMapping,
+    ) -> Result<Vec<(String, CompiledClaimFilter)>> {
+        static CACHE: OnceLock<
+            std::sync::RwLock<
+                HashMap<
+                    Uuid,
+                    (
+                        chrono::DateTime<chrono::Utc>,
+                        serde_json::Value,
+                        Vec<(String, CompiledClaimFilter)>,
+                    ),
+                >,
+            >,
+        > = OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+
+        if let Ok(read) = cache.read() {
+            if let Some((updated_at, filters, compiled)) = read.get(&mapping.id) {
+                if *updated_at == mapping.updated_at && *filters == mapping.claim_filters {
+                    return Ok(compiled.clone());
+                }
+            }
+        }
+
+        let map = mapping
+            .claim_filters
+            .as_object()
+            .ok_or_else(|| AppError::Internal("claim_filters must be a JSON object".into()))?;
+        let mut compiled = Vec::with_capacity(map.len());
+        for (key, expected) in map {
+            let filter = CompiledClaimFilter::compile(expected).map_err(|e| {
+                AppError::Internal(format!(
+                    "Stored claim_filters value for '{key}' is not a valid glob: {e}"
+                ))
+            })?;
+            compiled.push((key.clone(), filter));
+        }
+
+        if let Ok(mut write) = cache.write() {
+            write.insert(
+                mapping.id,
+                (
+                    mapping.updated_at,
+                    mapping.claim_filters.clone(),
+                    compiled.clone(),
+                ),
+            );
+        }
+        Ok(compiled)
+    }
+
     /// Enforce that every key/value pair in `policy` appears in `claims`.
     ///
     /// Array values use any-of semantics:
@@ -2668,6 +2720,13 @@ mod tests {
     }
 
     fn sample_mapping(name: &str) -> CiOidcIdentityMapping {
+        sample_mapping_with_filters(name, json!({"sub": "ci:example"}))
+    }
+
+    fn sample_mapping_with_filters(
+        name: &str,
+        claim_filters: serde_json::Value,
+    ) -> CiOidcIdentityMapping {
         let now = Utc::now();
         CiOidcIdentityMapping {
             id: Uuid::parse_str("11111111-2222-3333-4444-555555555555")
@@ -2675,7 +2734,7 @@ mod tests {
             provider_id: Uuid::new_v4(),
             name: name.to_string(),
             priority: 10,
-            claim_filters: json!({"sub": "ci:example"}),
+            claim_filters,
             allowed_repo_ids: None,
             is_enabled: true,
             created_at: now,
@@ -2738,8 +2797,8 @@ mod tests {
         ));
         assert!(matches(
             json!({"job_workflow_ref": [
-                "octo-org/other/*@refs/tags/*",
-                "octo-org/shared-workflows/*@refs/tags/v?.2.3"
+                "octo-org/other/.github/workflows/*@refs/tags/*",
+                "octo-org/shared-workflows/.github/workflows/*@refs/tags/v?.2.3"
             ]}),
             &workflow
         ));
