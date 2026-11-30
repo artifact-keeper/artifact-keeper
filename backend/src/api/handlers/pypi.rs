@@ -1172,6 +1172,9 @@ async fn simple_project(
             // union answers 503 + Retry-After instead of a 404 pip reports as
             // "no matching distribution".
             let mut remote_unavailable = false;
+            // #6589: a member refused by its own upstream limits is what an
+            // empty union answers, in place of the 503.
+            let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
             for member in &members {
                 if member.repo_type != RepositoryType::Remote {
                     continue;
@@ -1290,7 +1293,7 @@ async fn simple_project(
                             member_key = %member.key,
                             "simple index proxy fetch missed for virtual member"
                         );
-                        remote_unavailable |= proxy_helpers::is_member_unavailable_response(&e);
+                        remote_unavailable |= limit_refusals.note(&e);
                     }
                 }
             }
@@ -1308,7 +1311,7 @@ async fn simple_project(
             // Render the union.
             match (local_artifacts.is_empty(), remote_response) {
                 (true, None) if remote_unavailable => {
-                    return Err(proxy_helpers::member_unavailable_response());
+                    return Err(limit_refusals.unavailable());
                 }
                 (true, None) => {
                     return Err(AppError::NotFound(
@@ -3743,6 +3746,9 @@ async fn serve_file(
                 // served then answers 503 + Retry-After instead of the 404
                 // pip reports as "no matching distribution" (#5504).
                 let mut unavailable = false;
+                // #6589: the first member refusal by its own upstream limits,
+                // the walk's answer in place of the 503.
+                let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
                 for member in &members {
                     // #3404: apply the ownership guard BEFORE this member is
@@ -3889,7 +3895,10 @@ async fn serve_file(
                             return Err(e);
                         }
                         Err(e) => {
-                            unavailable |= proxy_helpers::is_transient_local_failure(&e);
+                            if proxy_helpers::is_transient_local_failure(&e) {
+                                unavailable = true;
+                                limit_refusals.mark_outage();
+                            }
                             debug!(
                                 member_key = %member.key,
                                 error = %e.status(),
@@ -3946,12 +3955,11 @@ async fn serve_file(
                                             return Err(resp);
                                         }
                                         if strict_unavailable(&resp) {
-                                            return Err(
-                                                proxy_helpers::member_unavailable_response(),
-                                            );
+                                            return Err(proxy_helpers::member_unavailable_answer(
+                                                &resp,
+                                            ));
                                         }
-                                        unavailable |=
-                                            proxy_helpers::is_member_unavailable_response(&resp);
+                                        unavailable |= limit_refusals.note(&resp);
                                         debug!(
                                             member_key = %member.key,
                                             status = %status,
@@ -4015,11 +4023,10 @@ async fn serve_file(
                                     return Ok(build_streaming_file_response(filename, result));
                                 }
                                 Err(e) if strict_unavailable(&e) => {
-                                    return Err(proxy_helpers::member_unavailable_response());
+                                    return Err(proxy_helpers::member_unavailable_answer(&e));
                                 }
                                 Err(e) => {
-                                    unavailable |=
-                                        proxy_helpers::is_member_unavailable_response(&e);
+                                    unavailable |= limit_refusals.note(&e);
                                     debug!(
                                         member_key = %member.key,
                                         error = %e.status(),
@@ -4031,7 +4038,7 @@ async fn serve_file(
                     }
                 }
 
-                return Err(file_walk_miss(unavailable));
+                return Err(file_walk_miss(unavailable, &limit_refusals));
             }
             return Err(AppError::NotFound("File not found".to_string()).into_response());
         }
@@ -4215,11 +4222,11 @@ async fn serve_file(
 }
 
 /// The answer of a virtual distribution walk no member served (#6417): the
-/// retryable 503 + `Retry-After` when a member could not answer, the 404
-/// otherwise.
-fn file_walk_miss(unavailable: bool) -> Response {
+/// retryable 503 + `Retry-After` when a member could not answer, or the
+/// member's own upstream-limit refusal (#6589); the 404 otherwise.
+fn file_walk_miss(unavailable: bool, limit_refusals: &proxy_helpers::LimitRefusalSlot) -> Response {
     if unavailable {
-        proxy_helpers::member_unavailable_response()
+        limit_refusals.unavailable()
     } else {
         AppError::NotFound("Artifact not found in any member repository".to_string())
             .into_response()
@@ -6535,6 +6542,8 @@ async fn serve_legacy_json(
     // the project. When no member describes it, "not found" is unknowable and
     // the view answers the retryable 503, as `/simple/` does.
     let mut remote_unavailable = false;
+    // #6589: a member refused by its own upstream limits.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for (rank, member) in members.iter().enumerate() {
         let member_info = proxy_helpers::repo_info_from_member(member);
         if enforce_pypi_curation(state, &member_info, normalized.as_str(), version)
@@ -6590,7 +6599,7 @@ async fn serve_legacy_json(
                             member_key = %member.key,
                             "legacy JSON API miss for virtual member"
                         );
-                        remote_unavailable |= proxy_helpers::is_member_unavailable_response(&e);
+                        remote_unavailable |= limit_refusals.note(&e);
                     }
                 }
             }
@@ -6616,15 +6625,19 @@ async fn serve_legacy_json(
         version,
     ) {
         Some(doc) => Ok(respond(doc)),
-        None => Err(legacy_json_walk_miss(remote_unavailable)),
+        None => Err(legacy_json_walk_miss(remote_unavailable, &limit_refusals)),
     }
 }
 
 /// The answer of a virtual legacy JSON API view no member described (#5620):
-/// the retryable 503 when a Remote member could not answer, the 404 otherwise.
-fn legacy_json_walk_miss(unavailable: bool) -> Response {
+/// the retryable 503 when a Remote member could not answer, or the member's
+/// own upstream-limit refusal (#6589); the 404 otherwise.
+fn legacy_json_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
     if unavailable {
-        proxy_helpers::member_unavailable_response()
+        limit_refusals.unavailable()
     } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
     }
@@ -19065,10 +19078,44 @@ mod tests {
     /// retryable 503 when a member could not answer, and the 404 otherwise.
     #[test]
     fn test_file_walk_miss_6417() {
-        let down = file_walk_miss(true);
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = file_walk_miss(true, &none);
         assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
-        assert_eq!(file_walk_miss(false).status(), StatusCode::NOT_FOUND);
+        assert_eq!(file_walk_miss(false, &none).status(), StatusCode::NOT_FOUND);
+    }
+
+    /// #6589: a virtual walk whose unavailable member was refused by its own
+    /// `max_object_bytes` answers that 502 code, not the generic 503; the
+    /// legacy JSON view does the same with a spent budget's 429.
+    #[tokio::test]
+    async fn walk_miss_answers_a_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let large =
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("too large".into()).into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(slot.note(&large));
+        let answer = file_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+
+        let budget = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "pypi-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                60,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(slot.note(&budget));
+        let answer = legacy_json_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "60");
     }
 
     /// #3356 item 3. The #3333 regression test above covers the HANDLER half of
