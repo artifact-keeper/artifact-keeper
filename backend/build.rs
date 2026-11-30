@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 const TEST_SHARDS: &[&str] = &[
     "handlers-1",
     "handlers-2",
+    "handlers-3",
     "services-1",
     "services-2",
     "router",

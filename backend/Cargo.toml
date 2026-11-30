@@ -38,6 +38,7 @@ profiling = ["jemalloc", "dep:pprof", "dep:tikv-jemalloc-ctl", "dep:tikv-jemallo
 # `check` fails when they drift.
 test-shard-handlers-1 = []
 test-shard-handlers-2 = []
+test-shard-handlers-3 = []
 test-shard-services-1 = []
 test-shard-services-2 = []
 test-shard-router = []

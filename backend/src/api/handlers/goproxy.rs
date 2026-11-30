@@ -5393,6 +5393,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -5912,6 +5913,7 @@ mod sumdb_cache_5344_tests {
 // same retryable 502/503 as `.mod`, not with the 404 `go` reads as "missing".
 // ---------------------------------------------------------------------------
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod upstream_failure_6214_unit_tests {
     use super::{upstream_failure, virtual_list_is_outage};

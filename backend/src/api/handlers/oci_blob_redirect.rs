@@ -156,7 +156,7 @@ pub(crate) async fn try_proxy_cached_blob_redirect(
     Some(into_oci_blob_redirect(resp, digest))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6517,7 +6517,7 @@ async fn publish_plugin_prefix_metadata(
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16434,7 +16434,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_skip_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16508,7 +16508,7 @@ mod remote_skip_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod maven_prefix_reserved_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16762,7 +16762,7 @@ mod maven_prefix_reserved_tests {
 /// reporter's shape: a virtual over a main remote and a fringe remote that
 /// hosts a handful of groups; with the fringe one down, every
 /// `maven-metadata.xml` merge waited on it until the upstream timeout.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod upstream_filter_virtual_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16955,7 +16955,7 @@ mod upstream_filter_virtual_tests {
 /// package archives, Remote and Virtual.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     use super::*;
@@ -18082,7 +18082,7 @@ mod scan_on_proxy_tests {
 
 /// #4963 (#4573 gaps): `X-Checksum-SHA1` on a Virtual's unscanned serve from a
 /// Remote member, and on a HEAD for a remote Maven path.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_sha1_header_4963_tests {
     use super::*;
@@ -18461,7 +18461,7 @@ mod remote_sha1_header_4963_tests {
 /// #4365 item 1: Maven/sbt `(cache_key, scannable)` decisions, per layout. For
 /// every well-formed path the key is exactly the path the cache already used,
 /// so no warm entry is orphaned.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -18583,7 +18583,7 @@ mod serve_key_4365_tests {
 /// #4365 item 5 at the route: an unreadable scan-on-proxy config is a 503 on
 /// the direct Remote route and on the Virtual walk, before any upstream
 /// request (it used to stream the Remote pull unscanned).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unreadable_config_route_4365_tests {
     use super::*;
@@ -18685,7 +18685,7 @@ mod unreadable_config_route_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_4702_tests {
@@ -19631,6 +19631,7 @@ mod age_gate_4702_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -19697,7 +19698,7 @@ mod duplicate_entry_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -19739,7 +19740,7 @@ mod hosted_serve_verification_4989_tests {
 
 /// #6345: age-gate decisions drop the Virtual GA merge cache, locally and on
 /// every replica.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_merge_gate_invalidation_6345_tests {
     use super::*;
