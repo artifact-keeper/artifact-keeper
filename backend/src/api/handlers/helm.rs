@@ -3242,7 +3242,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
             .body(Body::empty())
             .unwrap();
         let (status, _) = tdh::send(app, req).await;
-        let score = tdh::score_findings(&f.pool, f.repo_id).await;
+        let score = tdh::score_findings_settled(&f.pool, f.repo_id, (0, 0)).await;
         f.teardown().await;
 
         assert_eq!(status, StatusCode::OK);

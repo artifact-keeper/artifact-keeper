@@ -1872,11 +1872,6 @@ impl LifecycleService {
                 deleted_at,
             )
             .await;
-            // #5244: the bulk soft delete publishes no `artifact.deleted`, so
-            // the score refresher never sees it and the repository kept the
-            // deleted artifacts' findings in its grade until its next scan
-            crate::services::scan_result_service::refresh_existing_score(&self.db, repository_id)
-                .await;
         }
 
         Ok(result)

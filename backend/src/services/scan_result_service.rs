@@ -952,8 +952,9 @@ pub fn spawn_score_refresher(
 }
 
 /// Recalculate `repository_id`'s score if it has one; log and move on if not
-/// or on error. Also run after a lifecycle sweep, whose bulk soft deletes
-/// publish no `artifact.deleted` events (#5244)
+/// or on error. Also run when a sweep's fan-out completes, since the event bus
+/// can drop `artifact.deleted` on a big sweep, and after a Helm, Conan or Incus
+/// delete (#5244)
 pub(crate) async fn refresh_existing_score(db: &PgPool, repository_id: Uuid) {
     let exists: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM repo_security_scores WHERE repository_id = $1)",
@@ -2673,7 +2674,8 @@ impl ScanResultService {
     }
 
     /// List scan rows, newest first, with the caller's optional filters.
-    /// Scans of a soft-deleted artifact are left out (#5244).
+    /// Scans of a soft-deleted artifact are left out (#5244), except when
+    /// listing one artifact's scans, so an admin still sees them in the trash.
     ///
     /// `scan_type` (#3410) narrows the listing to one engine. It is validated
     /// against the CHECK-constraint vocabulary in the handler before it gets
@@ -2723,8 +2725,8 @@ impl ScanResultService {
               AND ($3::text IS NULL OR status = $3) \
               AND ($4::text IS NULL OR scan_type = $4) \
               AND (repository_id <> ALL($5) OR artifact_id = ANY($6)) \
-              AND NOT EXISTS (SELECT 1 FROM artifacts a \
-                              WHERE a.id = scan_results.artifact_id AND a.is_deleted)";
+              AND ($2::uuid IS NOT NULL OR NOT EXISTS (SELECT 1 FROM artifacts a \
+                              WHERE a.id = scan_results.artifact_id AND a.is_deleted))";
         let page_sql = format!(
             "SELECT id, artifact_id, repository_id, scan_type, status, \
                     findings_count, critical_count, high_count, medium_count, low_count, \
@@ -6605,7 +6607,8 @@ mod tests {
         }
 
         /// #5244: the scan listings leave out the scans of a soft-deleted
-        /// artifact (a lifecycle sweep, a delete), page and total alike
+        /// artifact (a lifecycle sweep, a delete), page and total alike. One
+        /// artifact's own listing still shows them, for a restore from the trash
         #[tokio::test]
         async fn list_scans_leaves_out_deleted_artifacts_5244() {
             let Some(pool) = db_helpers::try_pool().await else {
@@ -6656,7 +6659,7 @@ mod tests {
             cleanup_repo(&pool, repo_id).await;
 
             assert_eq!((listed, total), (vec![live], 1));
-            assert_eq!(gone_total, 0);
+            assert_eq!(gone_total, 1, "the artifact's own listing keeps its scans");
             assert_eq!(served.len() as i64, served_total);
             assert_eq!(served_total, 1);
         }

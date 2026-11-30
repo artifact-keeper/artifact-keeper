@@ -1311,8 +1311,13 @@ async fn delete_image(
     if result.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "Image file not found").into_response());
     }
-    // #5244: no `artifact.deleted` from here, so refresh the score directly
-    crate::services::scan_result_service::refresh_existing_score(&state.db, repo.id).await;
+    // #5244: no `artifact.deleted` from here, so refresh the score, off the
+    // request path because a large repository takes a while
+    let db = state.db.clone();
+    let repository_id = repo.id;
+    tokio::spawn(async move {
+        crate::services::scan_result_service::refresh_existing_score(&db, repository_id).await;
+    });
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -4641,7 +4646,7 @@ mod cross_repo_session_regression_tests {
             .body(Body::empty())
             .expect("build DELETE request");
         let (status, _) = tdh::send(app, req).await;
-        let score = tdh::score_findings(&f.pool, f.repo_id).await;
+        let score = tdh::score_findings_settled(&f.pool, f.repo_id, (0, 0)).await;
         f.teardown().await;
 
         assert_eq!(status, StatusCode::NO_CONTENT);

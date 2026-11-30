@@ -3096,6 +3096,23 @@ pub(crate) async fn score_findings(pool: &PgPool, repository_id: Uuid) -> (i32, 
     .expect("score row")
 }
 
+/// [`score_findings`] once it reaches `want`, or after 5 s, for a refresh a
+/// handler spawned off the request path
+pub(crate) async fn score_findings_settled(
+    pool: &PgPool,
+    repository_id: Uuid,
+    want: (i32, i32),
+) -> (i32, i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let got = score_findings(pool, repository_id).await;
+        if got == want || tokio::time::Instant::now() >= deadline {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 /// Bundles all the per-test scaffolding so each handler test body is a
 /// single helper call followed by assertions. Returned `None` indicates
 /// the test should skip (no `DATABASE_URL`).
