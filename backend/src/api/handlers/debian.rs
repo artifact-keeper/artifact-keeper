@@ -815,15 +815,19 @@ async fn fetch_package_entries(
     // first member's copy, the one the virtual download walk serves
     let artifacts: Vec<DebianArtifactRow> = sqlx::query_as(
         r#"
-        SELECT DISTINCT ON (a.name, a.version, a.path)
-               a.path, a.size_bytes, a.checksum_sha256,
-               a.checksum_sha1, a.checksum_md5, am.metadata
-        FROM artifacts a
-        JOIN unnest($1::uuid[]) WITH ORDINALITY AS src(id, ord) ON src.id = a.repository_id
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.is_deleted = false
-          AND a.path LIKE 'pool/' || $2 || '/%' ESCAPE '\'
-        ORDER BY a.name, a.version, a.path, src.ord
+        SELECT path, size_bytes, checksum_sha256, checksum_sha1, checksum_md5, metadata
+        FROM (
+            SELECT DISTINCT ON (a.path)
+                   a.name, a.version, a.path, a.size_bytes, a.checksum_sha256,
+                   a.checksum_sha1, a.checksum_md5, am.metadata
+            FROM artifacts a
+            JOIN unnest($1::uuid[]) WITH ORDINALITY AS src(id, ord) ON src.id = a.repository_id
+            LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
+            WHERE a.is_deleted = false
+              AND a.path LIKE 'pool/' || $2 || '/%' ESCAPE '\'
+            ORDER BY a.path, src.ord
+        ) first_copy
+        ORDER BY name, version, path
         "#,
     )
     .bind(repo_ids)
@@ -8161,6 +8165,12 @@ mod virtual_dists_cap_tests {
             insert_virtual_debian(&pool, root, &[(a, 1), (b, 2), (hidden, 3)]).await;
         sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
             .bind(hidden)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // B's copy of the shared path records no version: still one stanza
+        sqlx::query("UPDATE artifacts SET version = NULL WHERE repository_id = $1 AND path LIKE '%shared6548%'")
+            .bind(b)
             .execute(&pool)
             .await
             .unwrap();
