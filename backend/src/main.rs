@@ -832,6 +832,17 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         });
     }
 
+    // #6387: claim filters containing '*' or '?' used to compare literally;
+    // they are now globs. Name existing mappings once per boot so operators
+    // can confirm the wider match was intended.
+    {
+        let db_pool = db_pool.clone();
+        tokio::spawn(async move {
+            artifact_keeper_backend::services::ci_oidc_service::warn_glob_claim_filters(&db_pool)
+                .await;
+        });
+    }
+
     // #1331: name every signing key that is bound to Debian/RPM metadata
     // signing but cannot produce OpenPGP signatures (legacy PEM / X.509 keys),
     // once per boot; with SIGNING_AUTO_MIGRATE_LEGACY_KEYS=true, replace each

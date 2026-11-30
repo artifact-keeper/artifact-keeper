@@ -632,6 +632,65 @@ pub async fn warn_kubernetes_api_server_audiences(db: &PgPool) {
     }
 }
 
+fn collect_claim_filter_globs(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) if is_claim_glob(s) => out.push(format!("{path}={s}")),
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                collect_claim_filter_globs(item, &format!("{path}[{idx}]"), out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                collect_claim_filter_globs(v, &child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Log, once per boot, identity mappings whose claim filters contain `*` or
+/// `?`. Before #6387 these characters compared literally; they are now glob
+/// metacharacters. Warning operators makes the widening visible on upgrade.
+pub async fn warn_glob_claim_filters(db: &PgPool) {
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, String, serde_json::Value)>(
+        "SELECT id, provider_id, name, claim_filters FROM ci_oidc_identity_mappings",
+    )
+    .fetch_all(db)
+    .await;
+
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("CI OIDC glob-claim startup check failed: {e}");
+            return;
+        }
+    };
+
+    for (id, provider_id, name, claim_filters) in rows {
+        let mut globs = Vec::new();
+        collect_claim_filter_globs(&claim_filters, "", &mut globs);
+        if globs.is_empty() {
+            continue;
+        }
+        tracing::warn!(
+            target: "security",
+            mapping_id = %id,
+            provider_id = %provider_id,
+            mapping_name = %name,
+            glob_filters = %globs.join(", "),
+            "CI OIDC identity mapping contains claim filters with '*' or '?': these are now \
+             interpreted as case-sensitive globs (#6387). Review the mapping and update it if \
+             literal matching was intended."
+        );
+    }
+}
+
 /// Provider types a create or update accepts. Only `kubernetes` changes the
 /// credentials minted (read-only, no refresh token), so an unrecognised value
 /// is refused instead of silently behaving as `generic`.
