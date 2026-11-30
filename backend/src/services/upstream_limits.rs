@@ -15,7 +15,11 @@
 //! cache ceiling was only left uncached, and fetched again on every request).
 //! The limit is stored as one `repository_config` row, like
 //! `on_upstream_not_found`, and set through
-//! `PUT /api/v1/repositories/{key}/upstream-limits`.
+//! `PUT /api/v1/repositories/{key}/upstream-limits`. It applies to every
+//! upstream body, metadata documents included. A refused object is remembered
+//! for [`TOO_LARGE_MARK_TTL`] per upstream URL, so the requests waiting on
+//! the refused fill and the ones right after it get the same answer without
+//! a second upstream request.
 //!
 //! The same endpoint sets `upstream_bytes_per_day`, a daily budget of bytes
 //! read from upstream (UTC days). Once a Remote has read its budget, a fetch
@@ -25,9 +29,10 @@
 //! grace is served in place of the refusal. A fetch already under way when
 //! the budget runs out finishes, so a budget can be overshot by the objects
 //! in flight (bound them with `upstream_max_object_bytes`). Bytes are counted
-//! in memory and added to `remote_upstream_usage` (one row per Remote) every
-//! [`FLUSH_BYTES`] and at the end of each read, so every replica sees the
-//! others' reads within [`USAGE_REFRESH`].
+//! in memory and added to `remote_upstream_usage` (one row per Remote) by one
+//! flush task per Remote at a time, at most every [`FLUSH_INTERVAL`], started
+//! once [`FLUSH_BYTES`] are pending or a read ends; every replica sees the
+//! others' reads within [`USAGE_REFRESH`] (one re-read per Remote at a time).
 //!
 //! A streamed body can also carry an overall deadline
 //! (`PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, off by default): the read timeout
@@ -54,8 +59,20 @@ pub const MAX_OBJECT_BYTES_KEY: &str = "upstream_max_object_bytes";
 /// The `repository_config.key` of a Remote's daily upstream byte budget.
 pub const BYTES_PER_DAY_KEY: &str = "upstream_bytes_per_day";
 
-/// Unflushed bytes after which a read adds them to the usage row.
+/// Unflushed bytes after which a read starts a flush of the usage row.
 pub const FLUSH_BYTES: u64 = 1024 * 1024;
+
+/// Least time between two writes of one Remote's usage row: one flush runs
+/// per Remote at a time, and it writes what accumulated meanwhile at most
+/// this often.
+pub const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Wait after a failed write of the usage row before the next try.
+const FLUSH_RETRY: Duration = Duration::from_secs(5);
+
+/// How long an upstream object found over a Remote's `max_object_bytes` is
+/// refused without contacting the upstream again.
+pub const TOO_LARGE_MARK_TTL: Duration = Duration::from_secs(60);
 
 /// How old this replica's copy of the usage row may be when a fetch is
 /// admitted against the budget.
@@ -63,6 +80,37 @@ pub const USAGE_REFRESH: Duration = Duration::from_secs(5);
 
 /// The `code` of the `502` for an upstream object over the limit.
 pub const OBJECT_TOO_LARGE_CODE: &str = "UPSTREAM_OBJECT_TOO_LARGE";
+
+/// Whether `err` is a refusal by a Remote's own upstream limits (#6400): the
+/// spent daily budget or an object over `max_object_bytes`. Such a refusal is
+/// a decision of this server, not an upstream failure: it does not count
+/// against a virtual member's breaker, and a virtual answers with it when no
+/// other member serves.
+pub fn is_limit_refusal(err: &AppError) -> bool {
+    match err {
+        AppError::QuotaRefused(refusal) => {
+            refusal.kind == crate::services::quota::RefusalKind::UpstreamBudget
+        }
+        AppError::CodedBadGateway { code, .. } => *code == OBJECT_TOO_LARGE_CODE,
+        _ => false,
+    }
+}
+
+/// A copy of a limit refusal ([`is_limit_refusal`]), to answer with later.
+pub fn copy_limit_refusal(err: &AppError) -> Option<AppError> {
+    match err {
+        AppError::QuotaRefused(refusal) if is_limit_refusal(err) => {
+            Some(AppError::QuotaRefused(refusal.clone()))
+        }
+        AppError::CodedBadGateway { code, message } if is_limit_refusal(err) => {
+            Some(AppError::CodedBadGateway {
+                code,
+                message: message.clone(),
+            })
+        }
+        _ => None,
+    }
+}
 
 /// The upstream transfer limits of one Remote. `None` is no limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -213,6 +261,7 @@ const MAX_ENTRIES: usize = 4096;
 
 /// What the ledger knows about one Remote.
 struct RepoEntry {
+    repo_id: Uuid,
     key: String,
     limits: RemoteUpstreamLimits,
     loaded_at: Instant,
@@ -221,6 +270,8 @@ struct RepoEntry {
     bytes: metrics::Counter,
     /// The Remote's budget usage, when it has a budget.
     usage: Option<Arc<UsageCell>>,
+    /// The ledger's too-large marks.
+    marks: Arc<TooLargeMarks>,
 }
 
 /// This replica's view of one Remote's usage row.
@@ -236,6 +287,10 @@ struct Usage {
     pending: u64,
     /// When `committed` was last read from the row.
     refreshed_at: Option<Instant>,
+    /// A flush task is running for this Remote.
+    flushing: bool,
+    /// A re-read of the row is in flight.
+    refreshing: bool,
 }
 
 impl Usage {
@@ -302,6 +357,9 @@ struct UsageCell {
     repo_id: Uuid,
     db: PgPool,
     state: std::sync::Mutex<Usage>,
+    /// Flush tasks started, for the tests.
+    #[cfg(test)]
+    flushers_started: std::sync::atomic::AtomicUsize,
 }
 
 impl UsageCell {
@@ -309,67 +367,140 @@ impl UsageCell {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Count `n` bytes; flush once enough are pending.
+    /// Count `n` bytes; start a flush once enough are pending.
     fn add(self: &Arc<Self>, n: u64) {
         let flush = {
             let mut usage = self.lock();
             usage.roll(today());
             usage.pending = usage.pending.saturating_add(n);
-            usage.pending >= FLUSH_BYTES
+            usage.pending >= FLUSH_BYTES && !usage.flushing
         };
         if flush {
             self.flush();
         }
     }
 
-    /// Add the pending bytes to the usage row, on a task of its own.
+    /// Make sure the pending bytes reach the usage row: start this Remote's
+    /// flush task unless one is running (it writes whatever is pending when
+    /// it next wakes).
     fn flush(self: &Arc<Self>) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Some((day, bytes)) = self.lock().take_pending(today()) else {
-            return;
-        };
+        {
+            let mut usage = self.lock();
+            if usage.flushing || usage.pending == 0 {
+                return;
+            }
+            usage.flushing = true;
+        }
+        #[cfg(test)]
+        self.flushers_started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let cell = Arc::clone(self);
-        runtime.spawn(async move {
-            let row = match add_usage(&cell.db, cell.repo_id, day, bytes).await {
+        runtime.spawn(async move { cell.run_flusher().await });
+    }
+
+    /// The flush task: write what is pending, wait [`FLUSH_INTERVAL`], and go
+    /// on until nothing is pending. One per Remote at a time.
+    async fn run_flusher(self: Arc<Self>) {
+        loop {
+            let taken = {
+                let mut usage = self.lock();
+                let taken = usage.take_pending(today());
+                if taken.is_none() {
+                    usage.flushing = false;
+                }
+                taken
+            };
+            let Some((day, bytes)) = taken else {
+                return;
+            };
+            let row = match add_usage(&self.db, self.repo_id, day, bytes).await {
                 Ok(row) => Some(row),
                 Err(err) => {
                     tracing::debug!(
-                        repository_id = %cell.repo_id,
+                        repository_id = %self.repo_id,
                         error = %err,
-                        "could not record upstream bytes against the Remote's budget; retrying \
-                         with the next flush"
+                        "could not record upstream bytes against the Remote's budget; retrying"
                     );
                     None
                 }
             };
-            cell.lock().flushed(day, bytes, row);
-        });
+            let failed = row.is_none();
+            self.lock().flushed(day, bytes, row);
+            tokio::time::sleep(if failed { FLUSH_RETRY } else { FLUSH_INTERVAL }).await;
+        }
     }
 
     /// The bytes read today, with the row read again when this replica's copy
-    /// is older than [`USAGE_REFRESH`].
+    /// is older than [`USAGE_REFRESH`]. One re-read per Remote at a time:
+    /// requests arriving meanwhile admit on the count already held.
     async fn spent_today(&self) -> u64 {
         let now = today();
-        let stale = {
+        let refresh = {
             let mut usage = self.lock();
             usage.roll(now);
-            usage
+            let stale = usage
                 .refreshed_at
-                .is_none_or(|at| at.elapsed() >= USAGE_REFRESH)
+                .is_none_or(|at| at.elapsed() >= USAGE_REFRESH);
+            let refresh = stale && !usage.refreshing;
+            if refresh {
+                usage.refreshing = true;
+            }
+            refresh
         };
-        if stale {
+        if refresh {
+            // Cleared on every exit, a cancelled request included.
+            struct Refreshing<'a>(&'a UsageCell);
+            impl Drop for Refreshing<'_> {
+                fn drop(&mut self) {
+                    self.0.lock().refreshing = false;
+                }
+            }
+            let _guard = Refreshing(self);
             match read_usage(&self.db, self.repo_id).await {
                 Ok(row) => self.lock().refreshed(now, row),
-                Err(err) => tracing::debug!(
-                    repository_id = %self.repo_id,
-                    error = %err,
-                    "could not read the Remote's upstream usage; admitting on this replica's count"
-                ),
+                Err(err) => {
+                    tracing::debug!(
+                        repository_id = %self.repo_id,
+                        error = %err,
+                        "could not read the Remote's upstream usage; admitting on this replica's count"
+                    );
+                    self.lock().refreshed_at = Some(Instant::now());
+                }
             }
         }
         self.lock().spent()
+    }
+}
+
+/// Upstream URLs found over their Remote's `max_object_bytes`, by Remote and
+/// URL: the size that was over, and when.
+#[derive(Default)]
+struct TooLargeMarks {
+    marks: std::sync::Mutex<HashMap<(Uuid, String), (u64, Instant)>>,
+}
+
+impl TooLargeMarks {
+    fn note(&self, repo_id: Uuid, url: &str, over: u64) {
+        let mut marks = self.marks.lock().unwrap_or_else(|p| p.into_inner());
+        if marks.len() >= MAX_ENTRIES {
+            marks.retain(|_, (_, at)| at.elapsed() < TOO_LARGE_MARK_TTL);
+            if marks.len() >= MAX_ENTRIES {
+                marks.clear();
+            }
+        }
+        marks.insert((repo_id, url.to_owned()), (over, Instant::now()));
+    }
+
+    /// The size `url` was found over the limit at, while the mark is fresh.
+    fn get(&self, repo_id: Uuid, url: &str) -> Option<u64> {
+        let marks = self.marks.lock().unwrap_or_else(|p| p.into_inner());
+        marks
+            .get(&(repo_id, url.to_owned()))
+            .filter(|(_, at)| at.elapsed() < TOO_LARGE_MARK_TTL)
+            .map(|(over, _)| *over)
     }
 }
 
@@ -381,6 +512,7 @@ pub(crate) struct UpstreamLedger {
     /// Budget usage per Remote. Kept apart from `entries` so a reload of the
     /// limits keeps the count.
     usage: std::sync::Mutex<HashMap<Uuid, Arc<UsageCell>>>,
+    marks: Arc<TooLargeMarks>,
 }
 
 impl UpstreamLedger {
@@ -389,6 +521,7 @@ impl UpstreamLedger {
             db,
             entries: RwLock::new(HashMap::new()),
             usage: std::sync::Mutex::new(HashMap::new()),
+            marks: Arc::new(TooLargeMarks::default()),
         }
     }
 
@@ -404,6 +537,8 @@ impl UpstreamLedger {
                 repo_id,
                 db: self.db.clone(),
                 state: std::sync::Mutex::new(Usage::default()),
+                #[cfg(test)]
+                flushers_started: std::sync::atomic::AtomicUsize::new(0),
             })
         }))
     }
@@ -468,6 +603,8 @@ impl UpstreamLedger {
         };
         let usage = limits.bytes_per_day.map(|_| self.usage_cell(repo_id));
         let entry = Arc::new(RepoEntry {
+            repo_id,
+            marks: Arc::clone(&self.marks),
             key: key.clone(),
             limits,
             loaded_at: Instant::now(),
@@ -505,6 +642,8 @@ pub(crate) struct UpstreamMeter {
     read: u64,
     /// When a streamed body is cut off, and the deadline it stands for.
     deadline: Option<(tokio::time::Instant, Duration)>,
+    /// The upstream URL read, for the too-large marks.
+    url: Option<String>,
 }
 
 impl UpstreamMeter {
@@ -513,6 +652,36 @@ impl UpstreamMeter {
             entry: Some(entry),
             read: 0,
             deadline: None,
+            url: None,
+        }
+    }
+
+    /// The upstream URL this meter reads: a refusal for its size is
+    /// remembered under it ([`TOO_LARGE_MARK_TTL`]).
+    pub(crate) fn for_url(mut self, url: &str) -> Self {
+        if self.max_object_bytes().is_some() {
+            self.url = Some(url.to_owned());
+        }
+        self
+    }
+
+    /// Refuse, without contacting the upstream, a URL that was found over the
+    /// Remote's `max_object_bytes` within [`TOO_LARGE_MARK_TTL`] and is still
+    /// over it: the requests that waited on that fill and the ones right
+    /// after it take the same verdict.
+    pub(crate) fn check_marked(&self) -> Result<()> {
+        let (Some(entry), Some(url), Some(limit)) =
+            (&self.entry, &self.url, self.max_object_bytes())
+        else {
+            return Ok(());
+        };
+        match entry.marks.get(entry.repo_id, url) {
+            Some(over) if over > limit => Err(self.too_large(
+                format!("it was found to be over {} bytes moments ago", over - 1),
+                limit,
+                None,
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -537,7 +706,12 @@ impl UpstreamMeter {
         self.entry.as_ref().and_then(|e| e.limits.max_object_bytes)
     }
 
-    fn too_large(&self, what: String, limit: u64) -> AppError {
+    /// The refusal of an object over `limit`; `over` (a size known to be over
+    /// it) is remembered for the URL.
+    fn too_large(&self, what: String, limit: u64, over: Option<u64>) -> AppError {
+        if let (Some(entry), Some(url), Some(over)) = (&self.entry, &self.url, over) {
+            entry.marks.note(entry.repo_id, url, over);
+        }
         let key = self.key();
         crate::services::metrics_service::record_proxy_upstream_refusal(key, "max_object_size");
         tracing::warn!(
@@ -590,7 +764,7 @@ impl UpstreamMeter {
     pub(crate) fn check_length(&self, content_length: Option<u64>) -> Result<()> {
         match (self.max_object_bytes(), content_length) {
             (Some(limit), Some(len)) if len > limit => {
-                Err(self.too_large(format!("it advertises {len} bytes"), limit))
+                Err(self.too_large(format!("it advertises {len} bytes"), limit, Some(len)))
             }
             _ => Ok(()),
         }
@@ -611,9 +785,11 @@ impl UpstreamMeter {
         }
         self.read = self.read.saturating_add(n as u64);
         match entry.limits.max_object_bytes {
-            Some(limit) if self.read > limit => {
-                Err(self.too_large(format!("its body passed {} bytes", self.read), limit))
-            }
+            Some(limit) if self.read > limit => Err(self.too_large(
+                format!("its body passed {} bytes", self.read),
+                limit,
+                Some(self.read),
+            )),
             _ => Ok(()),
         }
     }
@@ -721,7 +897,17 @@ mod tests {
     }
 
     fn limited_entry(key: &str, limits: RemoteUpstreamLimits) -> Arc<RepoEntry> {
+        marked_entry(key, limits, Arc::new(TooLargeMarks::default()))
+    }
+
+    fn marked_entry(
+        key: &str,
+        limits: RemoteUpstreamLimits,
+        marks: Arc<TooLargeMarks>,
+    ) -> Arc<RepoEntry> {
         Arc::new(RepoEntry {
+            repo_id: Uuid::nil(),
+            marks,
             usage: None,
             key: key.to_owned(),
             limits,
@@ -863,12 +1049,39 @@ mod tests {
             }
         }
 
+        // Many reads in a burst share one flush task, which writes them all.
+        let cell = ledger.usage_cell(repo_id);
+        let started = cell
+            .flushers_started
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..40 {
+            let mut m = ledger.meter(repo_id).await;
+            m.record(FLUSH_BYTES as usize).expect("no object limit");
+        }
+        let mut total = 0;
+        for _ in 0..200 {
+            total = usage_today(&pool, repo_id).await.expect("usage");
+            if total >= 150 + 40 * FLUSH_BYTES {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(total, 150 + 40 * FLUSH_BYTES, "every byte reaches the row");
+        let flushers = cell
+            .flushers_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+            - started;
+        assert!(
+            flushers <= 2,
+            "40 reads of a MiB each started {flushers} flush tasks, expected one or two"
+        );
+
         // Raising the budget applies at once after an invalidation.
         save_limits(
             &pool,
             repo_id,
             RemoteUpstreamLimits {
-                bytes_per_day: Some(1000),
+                bytes_per_day: Some(1 << 40),
                 ..limits
             },
         )
@@ -933,6 +1146,71 @@ mod tests {
             .collect()
             .await;
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_url_found_too_large_is_refused_again_without_a_fetch_while_still_over() {
+        let marks = Arc::new(TooLargeMarks::default());
+        let at = |limit| marked_entry("marks-unit-6400", max(limit), Arc::clone(&marks));
+        let first = UpstreamMeter::of(at(1000)).for_url("http://up/big");
+        assert!(first.check_marked().is_ok(), "nothing marked yet");
+        assert!(first.check_length(Some(4096)).is_err());
+        // The next request for the URL is refused before it is sent.
+        match UpstreamMeter::of(at(1000))
+            .for_url("http://up/big")
+            .check_marked()
+        {
+            Err(AppError::CodedBadGateway { code, .. }) => assert_eq!(code, OBJECT_TOO_LARGE_CODE),
+            other => panic!("expected the remembered refusal, got {other:?}"),
+        }
+        assert!(
+            UpstreamMeter::of(at(1000))
+                .for_url("http://up/small")
+                .check_marked()
+                .is_ok(),
+            "another URL is not affected"
+        );
+        assert!(
+            UpstreamMeter::of(at(8192))
+                .for_url("http://up/big")
+                .check_marked()
+                .is_ok(),
+            "a raised limit lets it through"
+        );
+        // A chunked body cut off marks the bytes it passed.
+        let mut chunked = UpstreamMeter::of(at(1000)).for_url("http://up/chunked");
+        assert!(chunked.record(1500).is_err());
+        assert!(UpstreamMeter::of(at(1000))
+            .for_url("http://up/chunked")
+            .check_marked()
+            .is_err());
+        assert!(UpstreamMeter::of(at(1500))
+            .for_url("http://up/chunked")
+            .check_marked()
+            .is_ok());
+    }
+
+    #[test]
+    fn limit_refusals_are_told_apart_from_upstream_failures() {
+        let budget = AppError::QuotaRefused(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget("r", 1, 2, Utc::now(), 1),
+        ));
+        let large = AppError::CodedBadGateway {
+            code: OBJECT_TOO_LARGE_CODE,
+            message: "m".into(),
+        };
+        let short = AppError::CodedBadGateway {
+            code: "UPSTREAM_SHORT_BODY",
+            message: "m".into(),
+        };
+        assert!(is_limit_refusal(&budget) && is_limit_refusal(&large));
+        assert!(!is_limit_refusal(&short));
+        assert!(!is_limit_refusal(&AppError::BadGateway("x".into())));
+        assert!(matches!(
+            copy_limit_refusal(&budget),
+            Some(AppError::QuotaRefused(_))
+        ));
+        assert!(copy_limit_refusal(&short).is_none());
     }
 
     #[test]

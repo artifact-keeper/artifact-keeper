@@ -635,16 +635,21 @@ pub struct ProxyUpstreamSettings {
     /// the object is cached (#6400). `true` (the default) keeps the #5220
     /// detached buffered fills and the #5509 streaming drains. `false`
     /// cancels them: a buffered fill stays in its request and ends with it,
-    /// and a streamed fill whose client stops reading stops reading upstream.
-    /// Env: `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`; only `false` or `0`
-    /// turns it off.
+    /// and a streamed fill whose client stops reading stops reading upstream,
+    /// unless another request on this replica is following the same stream
+    /// (it is then finished, so the follower is served). Off also undoes the #5509 fix for ranged reads: a cold `GET` with a
+    /// `Range` that ends before the object does no longer fills the cache, so
+    /// every such request fetches from upstream again. Env:
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`; only `false` or `0` turns
+    /// it off.
     pub finish_fill_on_disconnect: bool,
     /// Overall deadline of one streamed upstream body, in seconds, counted
     /// from the request to the upstream (#6400). The read timeout restarts on
     /// every chunk, so without it an upstream that trickles bytes holds a
     /// client-attached stream for as long as its socket stays open. A body
     /// still streaming at the deadline is aborted, and the abort is logged
-    /// and counted. Env: `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, clamped to
+    /// and counted. The body is read as fast as its client takes it, so a slow
+    /// client counts against the deadline too. Env: `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, clamped to
     /// 0..=604800. Default 0, no deadline (the behaviour before #6400).
     pub stream_deadline_secs: u64,
 }

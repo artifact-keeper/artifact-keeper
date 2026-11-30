@@ -700,18 +700,19 @@ const DETACHED_KIND_STREAM_DRAIN: &str = "stream_drain";
 struct FinishFillLimits {
     permits: Arc<Semaphore>,
     deadline: Duration,
-    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` (#6400). Off, the body is
-    /// not wrapped: a client that stops reading stops the upstream read.
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` (#6400). Off, a body its
+    /// client stops reading is dropped, which stops the upstream read, unless
+    /// another request is following this leader's stream (`lease_key`): then
+    /// it is finished as with the setting on, so the follower is served.
     finish: bool,
+    /// The streaming single-flight key of the leader, when it has one.
+    lease_key: Option<String>,
 }
 
 impl FinishFillOnDrop {
     /// Wrap a leader handle that feeds a cache write; other handles (follower
     /// replays, the over-quota bypass) are returned unchanged.
     fn wrap(handle: StreamHandle, limits: FinishFillLimits) -> StreamHandle {
-        if !limits.finish {
-            return handle;
-        }
         let Some(cache_published) = handle.cache_published.clone() else {
             return handle;
         };
@@ -774,6 +775,18 @@ impl futures::Stream for FinishFillOnDrop {
 impl Drop for FinishFillOnDrop {
     fn drop(&mut self) {
         if !self.unfinished() {
+            return;
+        }
+        // #6400: with PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false the fill
+        // is cancelled with its client, unless a request in this process is
+        // following the stream and would otherwise be cut off.
+        if !self.limits.finish
+            && self
+                .limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
             return;
         }
         let Some(body) = self.body.take() else {
@@ -5389,8 +5402,10 @@ impl UpstreamClient {
         }
 
         // #6400: one meter per response; a Remote that has read its daily
-        // upstream budget is refused before anything is sent.
-        let meter = self.ledger.meter(repo_id).await;
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
         meter.admit().await?;
 
         let response = self
@@ -5485,8 +5500,10 @@ impl UpstreamClient {
         request = apply_custom_ua(request, custom_ua.as_deref());
 
         // #6400: one meter per response; a Remote that has read its daily
-        // upstream budget is refused before anything is sent.
-        let meter = self.ledger.meter(repo_id).await;
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
         meter.admit().await?;
 
         let response = self
@@ -5673,7 +5690,9 @@ impl UpstreamClient {
             .ledger
             .meter(repo_id)
             .await
+            .for_url(url)
             .with_deadline(self.timeouts.stream_deadline());
+        meter.check_marked()?;
         meter.admit().await?;
 
         let response = self
@@ -8839,6 +8858,7 @@ impl ProxyService {
             permits: Arc::clone(&self.detached_fill_permits),
             deadline: self.upstream_timeouts.fetch_deadline() + DETACHED_FILL_COMMIT_ALLOWANCE,
             finish: self.upstream_timeouts.finish_fill_on_disconnect,
+            lease_key: None,
         }
     }
 
@@ -8897,7 +8917,10 @@ impl ProxyService {
         match handle {
             Some(handle) => Ok(Some(StreamingFetchResult::from(FinishFillOnDrop::wrap(
                 handle,
-                self.finish_fill_limits(),
+                FinishFillLimits {
+                    lease_key: Some(stream_lease_key),
+                    ..self.finish_fill_limits()
+                },
             )))),
             None => {
                 forget_cached_sidecar_miss(&metadata_key).await;
@@ -10549,6 +10572,18 @@ impl ProxyService {
             request = crate::services::upstream_auth::apply_upstream_auth(request, auth);
         }
 
+        // #6400: a revalidation that may return a body is an upstream fetch:
+        // refused once the budget is spent, so the caller serves its stale
+        // copy, or answers the 429 when it has none.
+        let meter = self
+            .upstream_client
+            .ledger()
+            .meter(repo_id)
+            .await
+            .for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .upstream_client
             .send(request, Some(repo_id), UpstreamCaller::Revalidate)
@@ -10582,7 +10617,6 @@ impl ProxyService {
                         return Ok(None);
                     }
                     validate_upstream_status(retry_response.status(), url)?;
-                    let meter = self.upstream_client.ledger().meter(repo_id).await;
                     let resp = UpstreamClient::read_upstream_response_capped(
                         retry_response,
                         url,
@@ -10601,7 +10635,6 @@ impl ProxyService {
             }
             _ => {
                 validate_upstream_status(status, url)?;
-                let meter = self.upstream_client.ledger().meter(repo_id).await;
                 let resp = UpstreamClient::read_upstream_response_capped(
                     response,
                     url,
@@ -27811,7 +27844,11 @@ mod tests {
             return;
         };
         let server = MockServer::start().await;
-        for (p, len) in [("/big.bin", 4096usize), ("/small.bin", 10)] {
+        for (p, len) in [
+            ("/big.bin", 4096usize),
+            ("/big2.bin", 4096),
+            ("/small.bin", 10),
+        ] {
             Mock::given(method("GET"))
                 .and(path(p))
                 .respond_with(
@@ -27859,6 +27896,38 @@ mod tests {
         assert!(too_large(&streamed), "streaming: {streamed:?}");
         let buffered = proxy.fetch_artifact(&repo, "big.bin").await.map(|_| ());
         assert!(too_large(&buffered), "buffered: {buffered:?}");
+        let hits = |p: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r.url.path() == p)
+                    .count()
+            }
+        };
+        assert_eq!(
+            hits("/big.bin").await,
+            1,
+            "the repeat request takes the remembered verdict without a fetch"
+        );
+        // Concurrent requests: the followers of the refused leader take its
+        // verdict instead of each fetching again.
+        let concurrent = futures::future::join_all(
+            (0..4).map(|_| proxy.fetch_artifact_streaming(&repo, "big2.bin")),
+        )
+        .await;
+        for r in concurrent {
+            let r = r.map(|_| ());
+            assert!(too_large(&r), "concurrent: {r:?}");
+        }
+        assert_eq!(
+            hits("/big2.bin").await,
+            1,
+            "one upstream request for four clients"
+        );
         let small = proxy
             .fetch_artifact_streaming(&repo, "small.bin")
             .await
@@ -32998,6 +33067,7 @@ mod finish_fill_on_drop_5509 {
             permits: Arc::clone(permits),
             deadline: Duration::from_secs(30),
             finish: true,
+            lease_key: None,
         }
     }
 
@@ -33056,6 +33126,29 @@ mod finish_fill_on_drop_5509 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(read.load(Ordering::SeqCst), 1);
         assert_eq!(permits.available_permits(), 1, "no drain took a permit");
+    }
+
+    /// #6400: with the setting off, a leader body that another request is
+    /// following is still finished, so the follower is served.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_followed_body_is_still_finished_6400() {
+        let key = format!("proxy-stream:finish-off-{}", Uuid::new_v4());
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            lease_key: Some(key.clone()),
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        assert_eq!(
+            read_eventually(&read, 8).await,
+            8,
+            "drained for the follower"
+        );
     }
 
     #[tokio::test]
@@ -33137,6 +33230,7 @@ mod finish_fill_on_drop_5509 {
                 permits: Arc::clone(&permits),
                 deadline: Duration::from_millis(50),
                 finish: true,
+                lease_key: None,
             },
         );
         assert!(wrapped.body.next().await.unwrap().is_ok());

@@ -7,9 +7,11 @@
 -- across replicas. One row per Remote: the day is stored with the count, and
 -- the first write of a new day starts the count over, so nothing accumulates.
 --
--- Only Remotes with a budget write here. New table only: no lock on an
--- existing table, and a replica on the previous release never reads or
--- writes it.
+-- Only Remotes with a budget write here. New table only; the foreign key
+-- briefly takes a SHARE ROW EXCLUSIVE lock on `repositories` while the table
+-- is created (writes to `repositories` wait for it, reads do not), bounded by
+-- the lock_timeout below. A replica on the previous release never reads or
+-- writes the table.
 SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS remote_upstream_usage (

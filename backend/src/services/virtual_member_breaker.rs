@@ -46,9 +46,14 @@ pub const BREAKER_OPEN_GAUGE: &str = "ak_virtual_member_breaker_open";
 /// member could not answer because of its upstream (a `5xx`, a connect or
 /// transport failure, a timeout). A permanent answer (`404`, `401`, `403`,
 /// `451`, ...) and a request to slow down (`408`, `425`, `429`) do not: the
-/// upstream answered. Nor does a fault on this server's side (database).
+/// upstream answered. Nor does a fault on this server's side (database), nor
+/// a refusal by the member's own upstream limits (#6400: a spent daily budget,
+/// an object over `max_object_bytes`), which is this server's decision.
 pub fn fetch_error_trips_breaker(err: &AppError) -> bool {
     if classify_member_fetch_failure(err) != MemberFetchFailure::Unavailable {
+        return false;
+    }
+    if crate::services::upstream_limits::is_limit_refusal(err) {
         return false;
     }
     if matches!(err, AppError::Database(_) | AppError::Sqlx(_)) {
@@ -408,5 +413,20 @@ mod tests {
         assert!(!fetch_error_trips_breaker(&AppError::Authorization(
             "x".into()
         )));
+        // #6400: the member's own upstream limits are not a failure.
+        let budget = AppError::QuotaRefused(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "m",
+                1,
+                2,
+                chrono::Utc::now(),
+                60,
+            ),
+        ));
+        assert!(!fetch_error_trips_breaker(&budget));
+        assert!(!fetch_error_trips_breaker(&AppError::CodedBadGateway {
+            code: crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+            message: "x".into(),
+        }));
     }
 }

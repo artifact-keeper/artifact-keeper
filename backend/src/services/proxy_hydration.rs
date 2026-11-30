@@ -715,6 +715,31 @@ fn stream_registry() -> &'static StreamRegistry {
     REGISTRY.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
+/// How many requests in this process are subscribed to the streaming leader
+/// of `key` (followers, and late arrivals waiting to re-enter), `0` when no
+/// leader holds the key (#6400).
+pub fn stream_follower_count(key: &str) -> usize {
+    stream_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .map(|slot| slot.sender.receiver_count())
+        .unwrap_or(0)
+}
+
+/// Test-only: register a streaming slot for `key` with one subscriber and
+/// return the receiver that holds it, standing in for a follower.
+#[cfg(test)]
+pub(crate) fn test_hold_stream_follower(key: &str) -> Box<dyn std::any::Any + Send> {
+    match acquire_stream_slot(key) {
+        StreamRole::Leader(lease) => {
+            let rx = lease.slot.sender.subscribe();
+            Box::new((lease, rx))
+        }
+        StreamRole::Follower(rx, _) | StreamRole::FallBack(rx) => Box::new(rx),
+    }
+}
+
 /// Outcome of trying to claim the streaming slot for `key`.
 enum StreamRole {
     /// Caller won the election; the guard owns the slot and the broadcast

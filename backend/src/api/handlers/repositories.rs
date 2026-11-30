@@ -3244,13 +3244,19 @@ pub async fn get_on_upstream_not_found(
     }))
 }
 
+/// The upstream limits of a remote (proxy) repository (#6400). A `PUT`
+/// replaces both limits: a field that is omitted, `null` or `0` clears that
+/// limit, so send both to change one.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetUpstreamLimitsRequest {
     /// Largest object this remote (proxy) repository reads from its
-    /// upstream, in bytes. An upstream response that advertises a larger
-    /// `Content-Length` is refused before its body is read, and a body
-    /// without one is cut off once it passes the limit; either way the client
-    /// gets `502 UPSTREAM_OBJECT_TOO_LARGE`. Cached content is not affected.
+    /// upstream, in bytes, metadata documents included. An upstream response
+    /// that advertises a larger `Content-Length` is refused before its body
+    /// is read with `502 UPSTREAM_OBJECT_TOO_LARGE`. A body without one is
+    /// cut off once it passes the limit: a buffered read or a stream that has
+    /// not started answers the same `502`, a stream already sending ends
+    /// early (the client sees a truncated body). The URL is then refused
+    /// without a fetch for a minute. Cached content is not affected.
     /// `null`, `0` or an omitted field is no limit (the default).
     #[serde(default)]
     pub max_object_bytes: Option<u64>,
@@ -3340,13 +3346,22 @@ pub async fn set_upstream_limits(
         max_object_bytes: payload.max_object_bytes.filter(|v| *v > 0),
         bytes_per_day: payload.bytes_per_day.filter(|v| *v > 0),
     };
+    let previous = upstream_limits::load_limits(&state.db, repo.id).await?;
     upstream_limits::save_limits(&state.db, repo.id, limits).await?;
     // The proxy caches the limits per process for a minute; this process
     // applies the new ones at once, other replicas within that minute.
     if let Some(proxy_service) = state.proxy_service.as_ref() {
         proxy_service.invalidate_upstream_limits(repo.id);
     }
-    audit_remote_setting_change(&state, &auth, &repo, |_| {}).await;
+    audit_remote_setting_change(&state, &auth, &repo, |details| {
+        details.upstream_limits_change = Some(audit_details::UpstreamLimitsChangeAudit {
+            previous_max_object_bytes: previous.max_object_bytes,
+            max_object_bytes: limits.max_object_bytes,
+            previous_bytes_per_day: previous.bytes_per_day,
+            bytes_per_day: limits.bytes_per_day,
+        });
+    })
+    .await;
     let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
 
     Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
@@ -5615,6 +5630,7 @@ pub async fn create_repository(
                 upstream_auth_change: None,
                 age_gate_change: None,
                 upstream_mode_change: born_remote.upstream_mode_audit(),
+                upstream_limits_change: None,
             }),
     )
     .await;
@@ -7187,6 +7203,7 @@ pub async fn update_repository(
                 upstream_auth_change: None,
                 age_gate_change: None,
                 upstream_mode_change: None,
+                upstream_limits_change: None,
             }),
     )
     .await;
@@ -7951,6 +7968,7 @@ pub async fn delete_repository(
                     upstream_auth_change: None,
                     age_gate_change: None,
                     upstream_mode_change: None,
+                    upstream_limits_change: None,
                 }),
         )
         .await;
@@ -15579,6 +15597,7 @@ async fn audit_remote_setting_change(
         upstream_auth_change: None,
         age_gate_change: None,
         upstream_mode_change: None,
+        upstream_limits_change: None,
     };
     fill(&mut details);
     audit_fire_and_forget(
@@ -28230,6 +28249,102 @@ mod tests {
         );
 
         fx.teardown().await;
+    }
+
+    /// #6400, through the HTTP surface: a Remote has no upstream limits by
+    /// default; `PUT` stores both and audits the before and after; a `PUT`
+    /// that sends one field clears the other (full replace); a non-Remote
+    /// repository is 400.
+    #[tokio::test]
+    async fn upstream_limits_round_trip_through_the_api_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let Some(local) = tdh::Fixture::setup("local", "generic").await else {
+            fx.teardown().await;
+            return;
+        };
+        let admin_app = |fx: &tdh::Fixture| {
+            tdh::router_with_auth_ext(
+                super::router(),
+                fx.state.clone(),
+                tdh::admin_auth(fx.user_id, &fx.username),
+            )
+        };
+        let put = |fx: &tdh::Fixture, body: &'static [u8]| {
+            let req = tdh::put_json(
+                format!("/{}/upstream-limits", fx.repo_key),
+                axum::body::Bytes::from_static(body),
+            );
+            tdh::send(admin_app(fx), req)
+        };
+        let get = |fx: &tdh::Fixture| {
+            tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::get(format!("/{}/upstream-limits", fx.repo_key)),
+            )
+        };
+        let json =
+            |body: &[u8]| -> serde_json::Value { serde_json::from_slice(body).expect("JSON body") };
+
+        let (default_status, default_body) = get(&fx).await;
+        let (put_status, _) = put(&fx, br#"{"max_object_bytes":1000,"bytes_per_day":5000}"#).await;
+        let (_, both_body) = get(&fx).await;
+        let (_, _) = put(&fx, br#"{"bytes_per_day":7000}"#).await;
+        let (_, one_body) = get(&fx).await;
+        let (local_status, _) = put(&local, br#"{"max_object_bytes":1}"#).await;
+        let mut audited = 0i64;
+        for _ in 0..50 {
+            audited = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1 \
+                 AND action = 'REPOSITORY_UPDATED' \
+                 AND details->'upstream_limits_change'->>'previous_max_object_bytes' = '1000' \
+                 AND details->'upstream_limits_change'->>'bytes_per_day' = '7000' \
+                 AND details->'upstream_limits_change'->'max_object_bytes' = 'null'::jsonb",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap_or(0);
+            if audited > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        local.teardown().await;
+        fx.teardown().await;
+
+        assert_eq!(default_status, StatusCode::OK);
+        let d = json(&default_body);
+        assert!(
+            d["max_object_bytes"].is_null() && d["bytes_per_day"].is_null(),
+            "{d}"
+        );
+        assert_eq!(d["bytes_today"], 0);
+        assert_eq!(put_status, StatusCode::OK);
+        let b = json(&both_body);
+        assert_eq!(
+            (b["max_object_bytes"].clone(), b["bytes_per_day"].clone()),
+            (1000.into(), 5000.into())
+        );
+        let o = json(&one_body);
+        assert!(
+            o["max_object_bytes"].is_null(),
+            "a PUT replaces both limits: {o}"
+        );
+        assert_eq!(o["bytes_per_day"], 7000);
+        assert_eq!(local_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            audited, 1,
+            "the second PUT is audited with the before and after"
+        );
     }
 
     /// #5282, through the HTTP surface: a Remote defaults to `online`, `PUT`
