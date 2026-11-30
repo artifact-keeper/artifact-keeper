@@ -1586,24 +1586,72 @@ fn validate_archived_location(
     Ok(())
 }
 
+const RESTORE_LAYOUT_LOCK_TIMEOUT: &str = "5s";
+
 async fn validate_restore_layouts(
     conn: &mut sqlx::PgConnection,
     layouts: &std::collections::BTreeMap<Uuid, u32>,
     lock: bool,
 ) -> Result<()> {
+    validate_restore_layouts_with_timeout(conn, layouts, lock, RESTORE_LAYOUT_LOCK_TIMEOUT).await
+}
+
+async fn validate_restore_layouts_with_timeout(
+    conn: &mut sqlx::PgConnection,
+    layouts: &std::collections::BTreeMap<Uuid, u32>,
+    lock: bool,
+    lock_timeout: &str,
+) -> Result<()> {
+    let ids: Vec<Uuid> = layouts.keys().copied().collect();
     if lock {
         // Take the layout locks before this transaction owns any rows, so a
         // short-lived artifact writer can finish instead of failing the restore.
-        for id in layouts.keys() {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('rpm-depth:' || $1::text, 0))",
-            )
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+        // Bound the wait: a writer holding a long-lived or idle-in-transaction
+        // shared lock would otherwise pin a pool connection and block every new
+        // artifact write to the repository for the duration of the wait.
+        // Lock in sorted id order so concurrent restores cannot deadlock.
+        let previous_lock_timeout: String =
+            sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+                .fetch_one(&mut *conn)
+                .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{lock_timeout}'"
+        )))
+        .execute(&mut *conn)
+        .await?;
+        let lock_result: Result<()> = async {
+            for id in &ids {
+                let locked = sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('rpm-depth:' || $1::text, 0))",
+                )
+                .bind(id)
+                .execute(&mut *conn)
+                .await;
+                match locked {
+                    Ok(_) => {}
+                    Err(e)
+                        if e.as_database_error()
+                            .and_then(|d| d.code())
+                            .is_some_and(|c| c == "55P03") =>
+                    {
+                        return Err(AppError::Conflict(
+                            "Repository layout is being changed; retry the operation".into(),
+                        ));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
         }
+        .await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{}'",
+            previous_lock_timeout.replace('\'', "''")
+        )))
+        .execute(&mut *conn)
+        .await?;
+        lock_result?;
     }
-    let ids: Vec<Uuid> = layouts.keys().copied().collect();
     let existing: Vec<(Uuid, i32)> =
         sqlx::query_as("SELECT id, ak_rpm_repodata_depth(id) FROM repositories WHERE id=ANY($1)")
             .bind(ids)
