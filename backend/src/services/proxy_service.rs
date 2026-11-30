@@ -5747,7 +5747,7 @@ impl UpstreamClient {
         // reject the moment the total would exceed `max`. No un-bounded
         // full-body read (`response.bytes()`) is ever issued.
         let mut stream = response.bytes_stream();
-        let meter = UpstreamByteMeter::current();
+        let warm_meter = UpstreamByteMeter::current();
         let mut buf = bytes::BytesMut::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
@@ -5759,8 +5759,8 @@ impl UpstreamClient {
             // #6400: every byte read off the connection counts, also the
             // chunk that is about to be refused for the ceiling.
             meter.record(chunk.len())?;
-            if let Some(meter) = &meter {
-                meter.add(chunk.len());
+            if let Some(warm_meter) = &warm_meter {
+                warm_meter.add(chunk.len());
             }
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
@@ -6051,11 +6051,11 @@ impl UpstreamClient {
         // by the meter at the limit.
         meter.check_length(headers.content_length)?;
 
-        let meter = UpstreamByteMeter::current();
+        let warm_meter = UpstreamByteMeter::current();
         let body = response.bytes_stream().map(move |r| {
             r.inspect(|bytes| {
-                if let Some(meter) = &meter {
-                    meter.add(bytes.len());
+                if let Some(warm_meter) = &warm_meter {
+                    warm_meter.add(bytes.len());
                 }
             })
             .map_err(|e| {
