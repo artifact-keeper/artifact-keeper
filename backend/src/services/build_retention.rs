@@ -5,9 +5,11 @@
 //! - `build_retention_days`: a build whose `finished_at` (or `created_at`
 //!   while it never finished) is older than this many days is deleted. A
 //!   `running` or `pending` build that old is stale and goes too
-//! - `build_retention_keep_last`: per build name, only the newest this many
-//!   builds (by build number) are kept. Builds still `running` or `pending`
-//!   are never deleted by this rule
+//! - `build_retention_keep_last`: per build name and owner (`created_by`),
+//!   only the newest this many finished builds (by the server-set creation
+//!   time) are kept. Builds still `running` or `pending` are never deleted by
+//!   this rule and take no slot, and another principal's builds under the same
+//!   name never push a team's out
 //!
 //! A build matching either rule is deleted. Only the records go, with their
 //! `build_artifacts` rows (`ON DELETE CASCADE`), the artifacts in
@@ -94,15 +96,20 @@ const DELETE_BY_AGE: &str = "DELETE FROM builds WHERE id IN ( \
      ORDER BY created_at \
      LIMIT $2)";
 
+/// The (name, owner) groups holding more finished builds than `$1`, read
+/// once per pass
+const OVER_LIMIT_GROUPS: &str = "SELECT name, created_by FROM builds \
+     WHERE status IN ('success', 'failed', 'cancelled') \
+     GROUP BY name, created_by HAVING count(*) > $1";
+
+/// One batch of a group's finished builds past the newest `$3`, walked on
+/// `idx_builds_name_owner_created`
 const DELETE_BY_COUNT: &str = "DELETE FROM builds WHERE id IN ( \
-     SELECT id FROM ( \
-         SELECT id, status, created_at, \
-                row_number() OVER (PARTITION BY name \
-                                   ORDER BY build_number DESC, created_at DESC, id DESC) AS rank \
-         FROM builds) ranked \
-     WHERE rank > $1 AND status IN ('success', 'failed', 'cancelled') \
-     ORDER BY created_at \
-     LIMIT $2)";
+     SELECT id FROM builds \
+     WHERE name = $1 AND created_by IS NOT DISTINCT FROM $2 \
+       AND status IN ('success', 'failed', 'cancelled') \
+     ORDER BY created_at DESC, id DESC \
+     OFFSET $3 LIMIT $4)";
 
 /// Apply `policy`: delete the matching builds in batches of `batch_size`,
 /// oldest first, until none are left or `lost` is cancelled
@@ -117,32 +124,53 @@ pub async fn apply_retention(
         ..Default::default()
     };
     let batch_size = batch_size.max(1);
-    let rules = [
-        (policy.days, DELETE_BY_AGE),
-        (policy.keep_last, DELETE_BY_COUNT),
-    ];
-    for (index, (limit, sql)) in rules.into_iter().enumerate() {
-        let Some(limit) = limit else { continue };
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    if let Some(days) = policy.days {
         loop {
             if lost.is_some_and(CancellationToken::is_cancelled) {
                 report.interrupted = true;
                 return Ok(report);
             }
-            let deleted = sqlx::query(sql)
-                .bind(limit)
+            let deleted = sqlx::query(DELETE_BY_AGE)
+                .bind(days)
                 .bind(batch_size)
                 .execute(&mut *db)
                 .await
-                .map_err(|e| AppError::Database(e.to_string()))?
+                .map_err(db_err)?
                 .rows_affected();
-            if index == 0 {
-                report.deleted_by_age += deleted;
-            } else {
-                report.deleted_by_count += deleted;
-            }
+            report.deleted_by_age += deleted;
             report.batches += 1;
             if deleted < batch_size as u64 {
                 break;
+            }
+        }
+    }
+    if let Some(keep) = policy.keep_last {
+        let groups: Vec<(String, Option<uuid::Uuid>)> = sqlx::query_as(OVER_LIMIT_GROUPS)
+            .bind(keep)
+            .fetch_all(&mut *db)
+            .await
+            .map_err(db_err)?;
+        for (name, owner) in groups {
+            loop {
+                if lost.is_some_and(CancellationToken::is_cancelled) {
+                    report.interrupted = true;
+                    return Ok(report);
+                }
+                let deleted = sqlx::query(DELETE_BY_COUNT)
+                    .bind(&name)
+                    .bind(owner)
+                    .bind(i64::from(keep))
+                    .bind(batch_size)
+                    .execute(&mut *db)
+                    .await
+                    .map_err(db_err)?
+                    .rows_affected();
+                report.deleted_by_count += deleted;
+                report.batches += 1;
+                if deleted < batch_size as u64 {
+                    break;
+                }
             }
         }
     }
@@ -362,8 +390,8 @@ mod tests {
                 .expect("count");
         assert_eq!(artifacts, 0);
 
-        // keep 2 per name: a keeps 6 and 5 by number, 5 is running anyway,
-        // 4 and 3 go. b keeps both
+        // keep 2 finished per name and owner: a keeps 6 and 4 (running 5
+        // takes no slot and stays), 3 goes. b keeps both
         let report = apply_retention(
             pool,
             BuildRetentionPolicy {
@@ -375,10 +403,11 @@ mod tests {
         )
         .await
         .expect("count pass");
-        assert!(report.deleted_by_count >= 2, "{report:?}");
+        assert_eq!(report.deleted_by_count, 1, "{report:?}");
         assert_eq!(
             surviving(pool, &p).await,
             [
+                (a.clone(), 4),
                 (a.clone(), 5),
                 (a.clone(), 6),
                 (b.clone(), 1),
@@ -386,7 +415,7 @@ mod tests {
             ]
         );
 
-        // keep 1: a's running 5 is newest but one, it stays
+        // keep 1: a keeps 6 and its running 5
         apply_retention(
             pool,
             BuildRetentionPolicy {
@@ -403,6 +432,108 @@ mod tests {
             [(a.clone(), 5), (a.clone(), 6), (b.clone(), 2)]
         );
 
+        tx.rollback().await.expect("rollback");
+    }
+
+    async fn seed_owned(
+        pool: &mut PgConnection,
+        name: &str,
+        number: i32,
+        status: &str,
+        age_hours: i32,
+        owner: Uuid,
+    ) {
+        sqlx::query(
+            "INSERT INTO builds (name, build_number, status, created_at, finished_at, created_by) \
+             VALUES ($1, $2, $3, NOW() - make_interval(hours => $4), \
+                     CASE WHEN $3 IN ('running', 'pending') THEN NULL \
+                          ELSE NOW() - make_interval(hours => $4) END, $5)",
+        )
+        .bind(name)
+        .bind(number)
+        .bind(status)
+        .bind(age_hours)
+        .bind(owner)
+        .execute(&mut *pool)
+        .await
+        .expect("seed owned build");
+    }
+
+    async fn keep_last(pool: &mut PgConnection, keep: i32) {
+        apply_retention(
+            pool,
+            BuildRetentionPolicy {
+                days: None,
+                keep_last: Some(keep),
+            },
+            BUILD_RETENTION_BATCH_SIZE,
+            None,
+        )
+        .await
+        .expect("count pass");
+    }
+
+    /// Another principal creating builds under a team's build name, with
+    /// huge build numbers and newer timestamps, never pushes the team's
+    /// builds out: each owner keeps its own newest N
+    #[tokio::test]
+    async fn another_owner_cannot_push_a_teams_builds_out() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let pool = &mut *tx;
+        let name = format!("ph-6132-own-{}", Uuid::new_v4());
+        let (team, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for (n, age) in [(1, 30), (2, 20), (3, 10)] {
+            seed_owned(pool, &name, n, "success", age, team).await;
+        }
+        for (n, age) in [(99_998, 2), (99_999, 1)] {
+            seed_owned(pool, &name, n, "success", age, other).await;
+        }
+
+        keep_last(pool, 2).await;
+
+        assert_eq!(
+            surviving(pool, &name).await,
+            [
+                (name.clone(), 2),
+                (name.clone(), 3),
+                (name.clone(), 99_998),
+                (name.clone(), 99_999)
+            ]
+        );
+        tx.rollback().await.expect("rollback");
+    }
+
+    /// A running build takes no slot: with keep_last = 1 the newest finished
+    /// build stays next to it, and only once it finishes does it take that slot
+    #[tokio::test]
+    async fn a_running_build_takes_no_keep_last_slot() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let pool = &mut *tx;
+        let name = format!("ph-6132-run-{}", Uuid::new_v4());
+        let owner = Uuid::new_v4();
+        for (n, age) in [(1, 30), (2, 20), (3, 10)] {
+            seed_owned(pool, &name, n, "success", age, owner).await;
+        }
+        seed_owned(pool, &name, 4, "running", 1, owner).await;
+
+        keep_last(pool, 1).await;
+        assert_eq!(
+            surviving(pool, &name).await,
+            [(name.clone(), 3), (name.clone(), 4)]
+        );
+        sqlx::query("UPDATE builds SET status = 'failed', finished_at = NOW() WHERE name = $1 AND build_number = 4")
+            .bind(&name)
+            .execute(&mut *pool)
+            .await
+            .expect("fail build 4");
+        keep_last(pool, 1).await;
+        assert_eq!(surviving(pool, &name).await, [(name.clone(), 4)]);
         tx.rollback().await.expect("rollback");
     }
 
