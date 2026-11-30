@@ -198,12 +198,15 @@ impl MemberBreaker {
     /// when [`fetch_error_trips_breaker`], otherwise a success. A request the
     /// member's upstream circuit refused (#5013) is neither: the upstream was
     /// not asked, and the circuit admits its own probe, so recording it would
-    /// only keep this breaker open after the upstream has recovered.
+    /// only keep this breaker open after the upstream has recovered. Nor is
+    /// a refusal by the member's own upstream limits (#6400): the upstream
+    /// was not asked, so it must neither close an open breaker nor reset the
+    /// failure count.
     pub fn record_fetch<T>(&self, member: Uuid, member_key: &str, fetched: &Result<T, AppError>) {
-        if fetched
-            .as_ref()
-            .is_err_and(crate::services::upstream_circuit::is_upstream_circuit_open)
-        {
+        if fetched.as_ref().is_err_and(|e| {
+            crate::services::upstream_circuit::is_upstream_circuit_open(e)
+                || crate::services::upstream_limits::is_limit_refusal(e)
+        }) {
             return;
         }
         self.record(
@@ -386,6 +389,48 @@ mod tests {
         let failed: Result<(), AppError> = Err(AppError::BadGateway("connection refused".into()));
         b.record_fetch(id, "m", &failed);
         assert!(b.admit(id).is_none(), "a real failure still trips it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_refusal_is_not_recorded_6400() {
+        let refusals: [Result<(), AppError>; 2] = [
+            Err(AppError::QuotaRefused(Box::new(
+                crate::services::quota::QuotaRefusal::upstream_budget(
+                    "m",
+                    1,
+                    2,
+                    chrono::Utc::now(),
+                    60,
+                ),
+            ))),
+            Err(AppError::CodedBadGateway {
+                code: crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                message: "x".into(),
+            }),
+        ];
+        let failed: Result<(), AppError> = Err(AppError::BadGateway("connection refused".into()));
+        for refused in &refusals {
+            // It does not reset the failure count...
+            let b = MemberBreaker::new(2, OPEN);
+            let id = Uuid::new_v4();
+            b.record_fetch(id, "m", &failed);
+            b.record_fetch(id, "m", refused);
+            b.record_fetch(id, "m", &failed);
+            assert!(
+                b.admit(id).is_none(),
+                "two failures around a refusal open it"
+            );
+            // ...nor close a half-open breaker.
+            tokio::time::advance(OPEN).await;
+            let probe = b.admit(id).expect("probe");
+            b.record_fetch(id, "m", refused);
+            drop(probe);
+            let probe = b.admit(id).expect("the probe slot is free again");
+            assert!(
+                probe.is_probe(),
+                "the breaker is still half-open, not closed"
+            );
+        }
     }
 
     #[test]

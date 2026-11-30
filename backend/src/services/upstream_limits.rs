@@ -289,8 +289,6 @@ struct Usage {
     refreshed_at: Option<Instant>,
     /// A flush task is running for this Remote.
     flushing: bool,
-    /// A re-read of the row is in flight.
-    refreshing: bool,
 }
 
 impl Usage {
@@ -357,6 +355,8 @@ struct UsageCell {
     repo_id: Uuid,
     db: PgPool,
     state: std::sync::Mutex<Usage>,
+    /// Held while the usage row is re-read: one re-read per Remote at a time.
+    refresh_lock: tokio::sync::Mutex<()>,
     /// Flush tasks started, for the tests.
     #[cfg(test)]
     flushers_started: std::sync::atomic::AtomicUsize,
@@ -434,40 +434,52 @@ impl UsageCell {
     }
 
     /// The bytes read today, with the row read again when this replica's copy
-    /// is older than [`USAGE_REFRESH`]. One re-read per Remote at a time:
-    /// requests arriving meanwhile admit on the count already held.
+    /// is older than [`USAGE_REFRESH`]. One re-read per Remote at a time.
+    /// While this replica has not read the row yet today (a cold start, a new
+    /// day) every caller waits for that first read, so a burst after a
+    /// restart cannot be admitted against a budget another replica already
+    /// spent; a later re-read lets the others admit on the count already
+    /// held.
     async fn spent_today(&self) -> u64 {
         let now = today();
-        let refresh = {
+        let (stale, never) = {
             let mut usage = self.lock();
             usage.roll(now);
-            let stale = usage
-                .refreshed_at
-                .is_none_or(|at| at.elapsed() >= USAGE_REFRESH);
-            let refresh = stale && !usage.refreshing;
-            if refresh {
-                usage.refreshing = true;
-            }
-            refresh
+            (
+                usage
+                    .refreshed_at
+                    .is_none_or(|at| at.elapsed() >= USAGE_REFRESH),
+                usage.refreshed_at.is_none(),
+            )
         };
-        if refresh {
-            // Cleared on every exit, a cancelled request included.
-            struct Refreshing<'a>(&'a UsageCell);
-            impl Drop for Refreshing<'_> {
-                fn drop(&mut self) {
-                    self.0.lock().refreshing = false;
-                }
-            }
-            let _guard = Refreshing(self);
-            match read_usage(&self.db, self.repo_id).await {
-                Ok(row) => self.lock().refreshed(now, row),
-                Err(err) => {
-                    tracing::debug!(
-                        repository_id = %self.repo_id,
-                        error = %err,
-                        "could not read the Remote's upstream usage; admitting on this replica's count"
-                    );
-                    self.lock().refreshed_at = Some(Instant::now());
+        if stale {
+            let refresh = if never {
+                Some(self.refresh_lock.lock().await)
+            } else {
+                self.refresh_lock.try_lock().ok()
+            };
+            if let Some(_refresh) = refresh {
+                // Another caller may have read the row while this one waited.
+                let still_stale = {
+                    let mut usage = self.lock();
+                    usage.roll(now);
+                    usage
+                        .refreshed_at
+                        .is_none_or(|at| at.elapsed() >= USAGE_REFRESH)
+                };
+                if still_stale {
+                    match read_usage(&self.db, self.repo_id).await {
+                        Ok(row) => self.lock().refreshed(now, row),
+                        Err(err) => {
+                            tracing::debug!(
+                                repository_id = %self.repo_id,
+                                error = %err,
+                                "could not read the Remote's upstream usage; admitting on this \
+                                 replica's count"
+                            );
+                            self.lock().refreshed_at = Some(Instant::now());
+                        }
+                    }
                 }
             }
         }
@@ -537,6 +549,7 @@ impl UpstreamLedger {
                 repo_id,
                 db: self.db.clone(),
                 state: std::sync::Mutex::new(Usage::default()),
+                refresh_lock: tokio::sync::Mutex::new(()),
                 #[cfg(test)]
                 flushers_started: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -1048,6 +1061,20 @@ mod tests {
                 other => panic!("{who}: expected the budget refusal, got {other:?}"),
             }
         }
+
+        // A burst on a replica that has not read the row yet (a restart) waits
+        // for the first read instead of admitting on a count of zero.
+        let cold = UpstreamLedger::new(pool.clone());
+        let burst = futures::future::join_all((0..16).map(|_| {
+            let cold = &cold;
+            async move { cold.meter(repo_id).await.admit().await }
+        }))
+        .await;
+        let admitted = burst.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(
+            admitted, 0,
+            "{admitted} of 16 cold-replica requests overshot the spent budget"
+        );
 
         // Many reads in a burst share one flush task, which writes them all.
         let cell = ledger.usage_cell(repo_id);
