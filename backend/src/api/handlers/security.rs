@@ -1711,10 +1711,12 @@ async fn trigger_scan(
 
     if state.config.scan_queue_enabled {
         crate::services::scan_queue::ScanQueue::new(state.db.clone())
+            // A bulk rescan ages in behind new uploads, which under
+            // `block_on_fail` stay quarantined until scanned
             .enqueue_hosted_rescans(
                 &artifact_ids,
                 bypass_dedup,
-                crate::services::scan_queue::PRIORITY_HOSTED,
+                crate::services::scan_queue::PRIORITY_BACKFILL,
             )
             .await?;
         return Ok(Json(TriggerScanResponse {
@@ -10577,8 +10579,8 @@ mod tests {
         .expect("repository rescan");
         assert_eq!(response.0.artifacts_queued, 2);
 
-        let jobs: Vec<(Uuid, String, bool)> = sqlx::query_as(
-            "SELECT artifact_id, kind, bypass_dedup FROM scan_queue \
+        let jobs: Vec<(Uuid, String, bool, i16)> = sqlx::query_as(
+            "SELECT artifact_id, kind, bypass_dedup, priority FROM scan_queue \
              WHERE artifact_id = ANY($1) ORDER BY artifact_id",
         )
         .bind(&ids)
@@ -10589,9 +10591,16 @@ mod tests {
         assert_eq!(
             jobs,
             ids.iter()
-                .map(|id| (*id, "hosted_artifact".to_string(), true))
+                .map(|id| {
+                    (
+                        *id,
+                        "hosted_artifact".to_string(),
+                        true,
+                        crate::services::scan_queue::PRIORITY_BACKFILL,
+                    )
+                })
                 .collect::<Vec<_>>(),
-            "one forced hosted_artifact job per artifact"
+            "one forced hosted_artifact job per artifact, behind new uploads"
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let scanned: i64 =

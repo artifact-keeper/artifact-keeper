@@ -2761,10 +2761,11 @@ pub async fn rescan_for_inventory(
 
     if state.config.scan_queue_enabled {
         crate::services::scan_queue::ScanQueue::new(state.db.clone())
+            // Behind new uploads, like a repository rescan
             .enqueue_hosted_rescans(
                 &artifact_ids,
                 true,
-                crate::services::scan_queue::PRIORITY_HOSTED,
+                crate::services::scan_queue::PRIORITY_BACKFILL,
             )
             .await?;
         return Ok(Json(RescanForInventoryResponse {
