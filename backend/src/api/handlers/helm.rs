@@ -1461,17 +1461,28 @@ async fn delete_chart(
         .begin()
         .await
         .map_err(crate::api::handlers::db_err)?;
-    sqlx::query("UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)")
-        .bind(&artifact_ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::api::handlers::db_err)?;
-    // #6489: the peer, audit, event and search steps a per-artifact delete runs
-    let deleted_at = crate::services::lifecycle_service::owe_bulk_delete_fanout(&mut tx, repo.id)
-        .await
-        .map_err(crate::api::handlers::db_err)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
-    crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
+    // `is_deleted = false`: the ids were read outside this transaction, and a
+    // concurrent delete of the same chart must not fan out a second time
+    let deleted = sqlx::query(
+        "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+         WHERE id = ANY($1) AND is_deleted = false",
+    )
+    .bind(&artifact_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::api::handlers::db_err)?
+    .rows_affected();
+    if deleted > 0 {
+        // #6489: the peer, audit, event and search steps a per-artifact delete runs
+        let deleted_at =
+            crate::services::lifecycle_service::owe_bulk_delete_fanout(&mut tx, repo.id)
+                .await
+                .map_err(crate::api::handlers::db_err)?;
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
+    } else {
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+    }
 
     // Update repository timestamp
     let _ = sqlx::query!(

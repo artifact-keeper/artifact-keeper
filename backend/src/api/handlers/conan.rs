@@ -4027,13 +4027,14 @@ async fn soft_delete_conan_artifacts(
     .bind(target.pkg_revision)
     .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(0);
+    }
     let deleted_at =
         crate::services::lifecycle_service::owe_bulk_delete_fanout(&mut tx, repository_id).await?;
     tx.commit().await?;
-    if result.rows_affected() > 0 {
-        crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at)
-            .await;
-    }
+    crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at).await;
     Ok(result.rows_affected())
 }
 
@@ -11904,9 +11905,15 @@ mod remove_4333 {
         .await
         .unwrap();
 
-        let app = router_with_auth(state, auth);
+        let app = router_with_auth(state.clone(), auth.clone());
         let (status, body) = send(
             app,
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        // A second remove matches nothing and must owe no fan-out
+        let (again, _) = send(
+            router_with_auth(state, auth),
             delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
         )
         .await;
@@ -11931,6 +11938,7 @@ mod remove_4333 {
 
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(live, 0, "the recipe revision and its binaries are removed");
+        assert_eq!(again, StatusCode::NOT_FOUND);
         assert!(!ids.is_empty());
         assert_eq!(
             audited,
