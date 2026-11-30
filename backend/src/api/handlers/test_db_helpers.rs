@@ -107,6 +107,58 @@ impl Drop for SilentUpstream {
     }
 }
 
+pub struct NoProxyGuard {
+    previous_upper: Option<String>,
+    previous_lower: Option<String>,
+}
+
+impl Drop for NoProxyGuard {
+    fn drop(&mut self) {
+        match &self.previous_upper {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        match &self.previous_lower {
+            Some(v) => std::env::set_var("no_proxy", v),
+            None => std::env::remove_var("no_proxy"),
+        }
+    }
+}
+
+/// Keep HTTP(S)_PROXY from swallowing the wiremock listener. Restored on
+/// drop (including panic) so it shares the same restore discipline as
+/// [`non_loopback_mock_server`].
+pub fn pin_no_proxy(server: &wiremock::MockServer) -> NoProxyGuard {
+    let host = server
+        .uri()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let previous_upper = std::env::var("NO_PROXY").ok();
+    let previous_lower = std::env::var("no_proxy").ok();
+    if !host.is_empty() {
+        let mut no_proxy = previous_upper.clone().unwrap_or_default();
+        if !no_proxy
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
+        {
+            if !no_proxy.is_empty() && !no_proxy.ends_with(',') {
+                no_proxy.push(',');
+            }
+            no_proxy.push_str(&host);
+            std::env::set_var("NO_PROXY", &no_proxy);
+            std::env::set_var("no_proxy", &no_proxy);
+        }
+    }
+    NoProxyGuard {
+        previous_upper,
+        previous_lower,
+    }
+}
+
 /// Start wiremock on a non-loopback interface accepted by the upstream SSRF
 /// policy, returning a guard that restores the process environment on drop.
 pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTestAllowlistGuard) {

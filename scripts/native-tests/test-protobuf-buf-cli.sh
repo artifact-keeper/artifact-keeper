@@ -254,5 +254,86 @@ echo "==> Test 4: buf build against the fetched dependencies..."
 (cd "$WORK/consumer" && buf build 2>&1 | sed 's/^/    /')
 echo "  Consumer builds against the downloaded modules"
 
+# --------------------------------------------------------------------------
+# A dependency held by another registry (#6010). The CLI pushes over v1beta1
+# and names the dependency by {commit id, registry}; the server resolves its
+# b5 through the remote repository whose upstream is that registry, and a
+# consumer then gets the foreign commit from GetGraph and downloads it from
+# buf.build itself. Needs network access to buf.build; set
+# SKIP_BUF_FEDERATION=1 to leave it out.
+# --------------------------------------------------------------------------
+if [ "${SKIP_BUF_FEDERATION:-0}" = "1" ]; then
+  echo "==> Test 5: skipped (SKIP_BUF_FEDERATION=1)"
+else
+  echo "==> Test 5: push a module that depends on buf.build/bufbuild/protovalidate..."
+  curl -sf -X POST "$REGISTRY_URL/api/v1/repositories" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"key\":\"$REPO_KEY-bufbuild\",\"name\":\"buf.build\",\"format\":\"protobuf\",\"repo_type\":\"remote\",\"upstream_url\":\"https://buf.build\",\"is_public\":true}" \
+    >/dev/null 2>&1 || true
+
+  mkdir -p "$WORK/validated/acme/validated/v1"
+  cat > "$WORK/validated/buf.yaml" <<EOF
+version: v2
+modules:
+  - path: .
+    name: $REGISTRY/acme/validated
+deps:
+  - buf.build/bufbuild/protovalidate
+EOF
+  cat > "$WORK/validated/acme/validated/v1/validated.proto" <<'EOF'
+syntax = "proto3";
+
+package acme.validated.v1;
+
+import "buf/validate/validate.proto";
+
+message Signup {
+  string email = 1 [(buf.validate.field).string.email = true];
+}
+EOF
+  # The token is this registry's; buf.build is read anonymously.
+  (cd "$WORK/validated" && BUF_TOKEN="$TOKEN@$REGISTRY" buf dep update 2>&1 | sed 's/^/    /')
+  PV_COMMIT=$(awk '/name: buf.build\/bufbuild\/protovalidate/{f=1} f&&/commit:/{print $2; exit}' "$WORK/validated/buf.lock")
+  VALIDATED_COMMIT=$(BUF_TOKEN="$TOKEN@$REGISTRY" push_module "$WORK/validated" acme/validated)
+  echo "  Pushed acme/validated: $VALIDATED_COMMIT (depends on protovalidate $PV_COMMIT)"
+
+  echo "==> Test 6: a consumer resolves the cross-registry chain..."
+  mkdir -p "$WORK/signup/acme/signup/v1"
+  cat > "$WORK/signup/buf.yaml" <<EOF
+version: v2
+modules:
+  - path: .
+deps:
+  - $REGISTRY/acme/validated
+EOF
+  cat > "$WORK/signup/acme/signup/v1/signup.proto" <<'EOF'
+syntax = "proto3";
+
+package acme.signup.v1;
+
+import "acme/validated/v1/validated.proto";
+
+message SignupRequest {
+  acme.validated.v1.Signup signup = 1;
+}
+EOF
+  (cd "$WORK/signup" && BUF_TOKEN="$TOKEN@$REGISTRY" buf dep update 2>&1 | sed 's/^/    /')
+  for expected in "$VALIDATED_COMMIT" "$PV_COMMIT"; do
+    if ! grep -q "commit: $expected" "$WORK/signup/buf.lock"; then
+      echo "ERROR: the consumer's buf.lock is missing commit $expected"
+      cat "$WORK/signup/buf.lock"
+      exit 1
+    fi
+  done
+  if ! grep -q "name: buf.build/bufbuild/protovalidate" "$WORK/signup/buf.lock"; then
+    echo "ERROR: protovalidate must be pinned under buf.build, the registry that holds it"
+    cat "$WORK/signup/buf.lock"
+    exit 1
+  fi
+  (cd "$WORK/signup" && BUF_TOKEN="$TOKEN@$REGISTRY" buf build 2>&1 | sed 's/^/    /')
+  echo "  buf.lock pins acme/validated here and protovalidate on buf.build, and it builds"
+fi
+
 echo ""
 echo "==> All buf CLI tests passed"
