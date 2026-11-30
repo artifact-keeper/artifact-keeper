@@ -7552,6 +7552,31 @@ const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// check is claimed at most once per interval rather than on every pull.
 const PRESIGNED_REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Process-local "checked recently" gate in front of the DB claim (#5217).
+/// A hot blob's pulls skip the claim query entirely until the short TTL elapses.
+static PRESIGNED_REPAIR_RECENTLY_CHECKED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn presigned_repair_recently_checked(blob_id: Uuid) -> bool {
+    let mut map = PRESIGNED_REPAIR_RECENTLY_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if map.len() > 8192 {
+        map.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(300));
+    }
+    map.get(&blob_id)
+        .is_some_and(|seen| now.duration_since(*seen) < Duration::from_secs(300))
+}
+
+fn mark_presigned_repair_recently_checked(blob_id: Uuid) {
+    PRESIGNED_REPAIR_RECENTLY_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(blob_id, std::time::Instant::now());
+}
+
 /// The corrupt stored blob of a Remote repository, and where to refetch it
 /// (#5169). Owned so a repair can outlive the pull that found the corruption.
 #[derive(Clone)]
@@ -7780,6 +7805,9 @@ fn schedule_presigned_repair_check(
     else {
         return;
     };
+    if presigned_repair_recently_checked(blob_id) {
+        return;
+    }
     let Some(claim) = BlobRepairClaim::take(repair.repo_id, &repair.digest) else {
         return;
     };
@@ -7794,6 +7822,7 @@ fn schedule_presigned_repair_check(
             }
         };
         if !claimed {
+            mark_presigned_repair_recently_checked(blob_id);
             return;
         }
         let stream = match storage.get_stream(&repair.storage_key).await {
@@ -7818,11 +7847,14 @@ fn schedule_presigned_repair_check(
             actual_len,
         ) == crate::storage::verify::IntegrityVerdict::Intact
         {
+            mark_presigned_repair_recently_checked(blob_id);
             return;
         }
         warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned blob failed the background integrity check; repairing from upstream");
         crate::services::metrics_service::record_stored_object_integrity_failure("presigned");
-        repair.run_logged(&state).await;
+        if repair.run_logged(&state).await {
+            mark_presigned_repair_recently_checked(blob_id);
+        }
     });
 }
 
