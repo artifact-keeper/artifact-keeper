@@ -7786,26 +7786,38 @@ impl Drop for BlobRepairClaim {
     }
 }
 
-/// Atomically take this blob's periodic background check. The timestamp is
-/// written with the claim, so concurrent presigned pulls on any replica start
-/// at most one read per interval (#5217).
-async fn claim_presigned_repair_check(
+/// Record that this blob passed its background integrity check (#5217).
+/// The timestamp is written after the hash so a transient read or crash does
+/// not skip the blob for a full interval; the in-process claim and recent
+/// cache still prevent a stampede while the check runs.
+async fn mark_presigned_repair_checked(db: &PgPool, blob_id: Uuid) -> crate::error::Result<()> {
+    sqlx::query("UPDATE oci_blobs SET presign_repair_checked_at = NOW() WHERE id = $1")
+        .bind(blob_id)
+        .execute(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Whether this blob is due for a periodic presigned background check (#5217).
+/// The decision is read-only; the timestamp is written only after a successful
+/// hash so transient read failures do not suppress the next check.
+async fn presigned_repair_check_due(
     db: &PgPool,
     blob_id: Uuid,
     interval: Duration,
 ) -> crate::error::Result<bool> {
-    let claimed = sqlx::query_scalar::<_, bool>(
-        "UPDATE oci_blobs SET presign_repair_checked_at = NOW() \
-         WHERE id = $1 AND (presign_repair_checked_at IS NULL \
-             OR presign_repair_checked_at < NOW() - make_interval(secs => $2)) \
-         RETURNING TRUE",
+    let due = sqlx::query_scalar::<_, bool>(
+        "SELECT presign_repair_checked_at IS NULL \
+             OR presign_repair_checked_at < NOW() - make_interval(secs => $1) \
+         FROM oci_blobs WHERE id = $2",
     )
-    .bind(blob_id)
     .bind(interval.as_secs_f64())
+    .bind(blob_id)
     .fetch_optional(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(claimed == Some(true))
+    Ok(due == Some(true))
 }
 
 /// Start the bounded background check a presigned pull cannot do inline
@@ -7836,14 +7848,14 @@ fn schedule_presigned_repair_check(
     let interval = presigned_repair_check_interval(&state);
     tokio::spawn(async move {
         let _claim = claim;
-        let claimed = match claim_presigned_repair_check(&state.db, blob_id, interval).await {
-            Ok(claimed) => claimed,
+        let due = match presigned_repair_check_due(&state.db, blob_id, interval).await {
+            Ok(due) => due,
             Err(e) => {
-                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check claim failed: {}", e);
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check due query failed: {}", e);
                 return;
             }
         };
-        if !claimed {
+        if !due {
             mark_presigned_repair_recently_checked(blob_id);
             return;
         }
@@ -7865,20 +7877,28 @@ fn schedule_presigned_repair_check(
             }
         };
         let actual = hex::decode(&actual_hex).unwrap_or_default();
-        if crate::storage::verify::verdict(
+        let verdict = crate::storage::verify::verdict(
             &repair.expected_sha256,
             Some(repair.size_bytes),
             &actual,
             actual_len,
-        ) == crate::storage::verify::IntegrityVerdict::Intact
-        {
-            mark_presigned_repair_recently_checked(blob_id);
+        );
+        if verdict == crate::storage::verify::IntegrityVerdict::Intact {
+            if let Err(e) = mark_presigned_repair_checked(&state.db, blob_id).await {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check timestamp write failed: {}", e);
+            } else {
+                mark_presigned_repair_recently_checked(blob_id);
+            }
             return;
         }
         warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned blob failed the background integrity check; repairing from upstream");
         crate::services::metrics_service::record_stored_object_integrity_failure("presigned");
         if repair.run_logged(&state).await {
-            mark_presigned_repair_recently_checked(blob_id);
+            if let Err(e) = mark_presigned_repair_checked(&state.db, blob_id).await {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check timestamp write failed after repair: {}", e);
+            } else {
+                mark_presigned_repair_recently_checked(blob_id);
+            }
         }
     });
 }
