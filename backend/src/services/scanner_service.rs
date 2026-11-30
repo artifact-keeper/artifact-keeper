@@ -3361,6 +3361,33 @@ fn is_iso_excluded_package_file(filename: &str) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
+impl ScannerService {
+    /// Whether the upload `source` was graded for expected a catalog too
+    /// (#4324). The bytes are the same, so its repository format and file name
+    /// decide. A failed lookup counts as not expected,
+    /// and the upload scans
+    async fn source_expected_a_catalog(
+        &self,
+        source: &crate::models::security::ScanResult,
+        content: &[u8],
+        pinned: bool,
+    ) -> bool {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT r.format::text, a.path, a.name FROM artifacts a \
+             JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+        )
+        .bind(source.artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        row.is_some_and(|(format, path, name)| {
+            let filename = path.rsplit('/').next().unwrap_or(name.as_str());
+            upload_expects_catalog(&format, filename, content, pinned)
+        })
+    }
+}
+
 /// Whether reusing `source` would hand an upload that expects a catalog
 /// another artifact's zero-findings verdict, which may have been graded
 /// without one (#4324). A verdict with findings had a catalog to find them
@@ -10507,7 +10534,9 @@ impl ScannerService {
             // upload of these bytes whose format expects no catalog, where an
             // empty catalog still counts as complete. An upload that expects a
             // catalog does not take it over: it keeps its own verdict if it has
-            // one (so it never gains a second completed row) and scans otherwise
+            // one (so it never gains a second completed row) and scans
+            // otherwise. A source that expected a catalog too was graded with
+            // one, so its clean stays reusable
             let reusable = match reusable {
                 Some(r)
                     if takes_over_a_verdict_without_catalog(
@@ -10515,7 +10544,9 @@ impl ScannerService {
                         scanner.is_cve_authoritative(),
                         &r,
                         artifact_id,
-                    ) =>
+                    ) && !self
+                        .source_expected_a_catalog(&r, &content, upload_pin.is_some())
+                        .await =>
                 {
                     self.scan_result_service
                         .find_own_reusable_scan(
@@ -10529,6 +10560,11 @@ impl ScannerService {
                         .await
                         .ok()
                         .flatten()
+                        // #5947: a rescan's own row predates the new database
+                        .filter(|own| {
+                            fresh_since
+                                .is_none_or(|since| own.completed_at.is_some_and(|c| c >= since))
+                        })
                 }
                 other => other,
             };
@@ -33175,10 +33211,6 @@ tonic-build = "0.12"
         fx.teardown().await;
     }
 
-    /// 64-hex checksum (unique per call so two parallel tests don't share a
-    /// key in the `find_reusable_scan` cross-artifact index). Built from two
-    /// UUIDs because `format!("{:0<64}", uuid.simple())` doesn't actually
-    /// pad: the `uuid::fmt::Simple` Display impl ignores fill/width.
     /// #4324: the same bytes scanned first as a plain file (no catalog
     /// expected, an empty catalog is a complete clean) and then as an archive
     /// in a generic repository (a catalog expected). The archive must get its
@@ -33272,6 +33304,88 @@ tonic-build = "0.12"
         );
     }
 
+    /// #4324: a clean graded with a catalog (an archive that cataloged a
+    /// component and found nothing) stays reusable by another archive with
+    /// the same bytes, the reuse that keeps 1.13.0 from rescanning everything
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_reuses_a_clean_graded_with_a_catalog_4324() {
+        struct CatalogedCleanCve;
+        #[async_trait::async_trait]
+        impl Scanner for CatalogedCleanCve {
+            fn name(&self) -> &str {
+                "cataloged-clean-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(vec![CatalogedComponent {
+                        name: "left-pad".to_string(),
+                        version: "1.3.0".to_string(),
+                    }]),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(CatalogedCleanCve));
+        let bytes = npm_tarball_bytes("cataloged4324", "1.0.0");
+        let checksum = fresh_checksum();
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let id = insert_artifact_named(
+                &fx,
+                "cataloged4324",
+                Some("1.0.0"),
+                name,
+                &format!("{name}-cataloged4324.tar.gz"),
+                &checksum,
+                bytes.clone(),
+            )
+            .await;
+            service
+                .scan_artifact_with_options(id, true, false)
+                .await
+                .expect("scan orchestration must succeed");
+            ids.push(id);
+        }
+
+        let (_, _, first_reused, _, first_complete) = read_reuse_row(&fx.pool, ids[0]).await;
+        let (_, _, second_reused, _, _) = read_reuse_row(&fx.pool, ids[1]).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (first_reused, first_complete.as_deref()),
+            (false, Some("complete"))
+        );
+        assert!(
+            second_reused,
+            "the second archive reuses the cataloged clean"
+        );
+    }
+
+    /// 64-hex checksum (unique per call so two parallel tests don't share a
+    /// key in the `find_reusable_scan` cross-artifact index). Built from two
+    /// UUIDs because `format!("{:0<64}", uuid.simple())` doesn't actually
+    /// pad: the `uuid::fmt::Simple` Display impl ignores fill/width.
     fn fresh_checksum() -> String {
         let mut s = String::with_capacity(64);
         s.push_str(&Uuid::new_v4().simple().to_string());
