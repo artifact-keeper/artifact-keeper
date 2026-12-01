@@ -3351,6 +3351,9 @@ pub async fn repo_visibility_middleware(
     // the same decoded value the handler's `Path<String>` extraction will
     // resolve (GHSA-fv45-mwhh-q23r).
     let path = request.uri().path().to_string();
+    // Captured before the no-repo branch below: that branch also resolves
+    // credentials, and the LDAP passthrough needs the method for its audit row.
+    let method = request.method().as_str().to_string();
     let repo_key = extract_repo_key(&path);
 
     if repo_key.is_empty() {
@@ -3543,13 +3546,24 @@ pub async fn repo_visibility_middleware(
     // - no credential at all -> the same 401 + `WWW-Authenticate` challenge
     //   an existing *private* repo produces (#1808, the anonymous
     //   repo-existence oracle);
-    // - a VALID credential -> the existence-hiding 404 below
-    //   (GHSA-fv45-mwhh-q23r).
+    // - a VALID credential (including an LDAP/AD Basic credential resolved by
+    //   the passthrough below) -> the existence-hiding 404 below
+    //   (GHSA-fv45-mwhh-q23r, #6160).
     let Some(repo) = repo else {
         let extracted = extract_visibility_token(&request);
         // Format/registry endpoint: preserve pip-netrc / Artifactory-style
         // `username:<api_token>` Basic auth (`allow_basic_api_token=true`, #2786).
-        let outcome = try_resolve_auth_outcome(&vis_state.auth_service, extracted, true).await;
+        // The LDAP passthrough belongs here too (#6160): a valid directory
+        // credential gets the valid-credential 404 for a nonexistent repo, the
+        // same as a local or token credential.
+        let outcome = try_resolve_auth_outcome_with_passthrough(
+            &vis_state.auth_service,
+            extracted,
+            true,
+            &path,
+            &method,
+        )
+        .await;
         // Transient bcrypt-capacity shed -> retryable 503 (see
         // `AuthOutcome::Overloaded`), never a 401.
         if matches!(outcome, AuthOutcome::Overloaded) {
@@ -3619,7 +3633,6 @@ pub async fn repo_visibility_middleware(
     let extracted = extract_visibility_token(&request);
     // Format/registry endpoint: preserve pip-netrc / Artifactory-style
     // `username:<api_token>` Basic auth (`allow_basic_api_token=true`, #2786).
-    let method = request.method().as_str().to_string();
     let outcome = try_resolve_auth_outcome_with_passthrough(
         &vis_state.auth_service,
         extracted,
@@ -8199,6 +8212,47 @@ mod tests {
             download_get(download_probe_router(&pool), &key, &[]).await;
 
         cleanup_download_fixture(&pool, repo_id, None).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            challenges.is_empty(),
+            "no challenge on a public read: {challenges:?}"
+        );
+        assert_eq!(body, "anonymous");
+    }
+
+    /// #6487: the drain E2E tier holds a request with a lock on `users`
+    /// while it probes anonymous downloads. Pin that dependency here so an
+    /// auth change that makes the download path read `users` fails in the
+    /// backend suite before it breaks the tier for unrelated reasons.
+    #[tokio::test]
+    async fn anonymous_download_does_not_read_users() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query(
+            "UPDATE repositories SET visibility = 'public', is_public = true WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("publish repo");
+
+        let mut lock = pool.begin().await.expect("begin users lock");
+        sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock users");
+        let request = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            download_get(download_probe_router(&pool), &key, &[]),
+        )
+        .await;
+        let _ = lock.rollback().await;
+        cleanup_download_fixture(&pool, repo_id, None).await;
+
+        let (status, challenges, body) = request.expect("anonymous download waited for users");
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert!(
             challenges.is_empty(),

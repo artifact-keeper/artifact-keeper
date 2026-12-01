@@ -15,9 +15,13 @@
 //!    already holds keeps its offset and checksum and a `Range` request from
 //!    the client's saved position returns only the new lines;
 //! 3. stores the new document as a revision, keeps the newest
-//!    [`JLAP_REVISIONS_ENV`] of them, and keeps one patch line fewer in the
-//!    JLAP (the IV absorbs a trimmed line, so the chain values of the lines
-//!    that stay do not change).
+//!    [`JLAP_REVISIONS_ENV`] of them, and keeps at least one patch line fewer
+//!    in the JLAP (the IV absorbs a trimmed line, so the chain values of the
+//!    lines that stay do not change). The JLAP is trimmed in batches
+//!    ([`Jlap::trim_batched`], #5005): a trim moves every line's offset, so a
+//!    client's next range request no longer verifies and it downloads the
+//!    whole JLAP. Trimming one line per change made every refresh pay that
+//!    once the window was full; batching makes it one refresh in N.
 //!
 //! The JLAP a revision's documents carry is therefore the stored JLAP whose
 //! footer is that revision's `repodata.json` hash, written before that
@@ -53,7 +57,8 @@ use uuid::Uuid;
 use super::{blake2_256, blake2_256_keyed, escape_json_pointer, sorted_compact_json};
 
 /// Number of `repodata.json` revisions kept per subdir, and so one more than
-/// the patch lines the JLAP keeps (#4175).
+/// the patch lines the JLAP keeps at least (#4175); it holds up to twice that
+/// many between two trims (#5005).
 pub(crate) const JLAP_REVISIONS_ENV: &str = "AK_CONDA_JLAP_REVISIONS";
 /// Default of [`JLAP_REVISIONS_ENV`]: a client that refreshes at least once
 /// every seven channel changes never downloads the whole index again.
@@ -159,6 +164,17 @@ impl Jlap {
         let drop = self.lines.len() - keep;
         for line in self.lines.drain(..drop) {
             self.iv = blake2_256_keyed(line.as_bytes(), &self.iv);
+        }
+    }
+
+    /// Keep at least `keep` patch lines, trimming to `keep` only once the
+    /// file holds more than twice that many (#5005). Between two trims the
+    /// file only grows at its end, so a client's saved position stays valid
+    /// and its range request verifies; a trim moves every offset once.
+    /// `keep == 0` (no patches wanted) trims every line at once.
+    pub fn trim_batched(&mut self, keep: usize) {
+        if self.lines.len() > keep.saturating_mul(2) {
+            self.trim(keep);
         }
     }
 
@@ -335,7 +351,7 @@ fn advance(
         }
     }
     jlap.latest = to;
-    jlap.trim(keep_lines);
+    jlap.trim_batched(keep_lines);
     jlap
 }
 
@@ -642,6 +658,37 @@ mod tests {
         );
     }
 
+    /// #5005: the window is trimmed only once it holds more than twice the
+    /// lines kept, and then back to that many; a trim keeps the chain.
+    #[test]
+    fn trim_batched_trims_only_past_twice_the_window_5005() {
+        let h = |b: &[u8]| blake2_256(b);
+        let mut jlap = Jlap::fresh(h(b"r0"));
+        for i in 0..4u8 {
+            jlap.append(
+                &h(&[i]),
+                vec![serde_json::json!({"op": "remove"})],
+                h(&[i + 1]),
+            );
+            jlap.trim_batched(2);
+            assert_eq!(
+                jlap.lines.len(),
+                usize::from(i) + 1,
+                "no trim up to 4 lines"
+            );
+        }
+        let before = jlap.clone();
+        jlap.append(&h(&[4]), vec![serde_json::json!({"op": "remove"})], h(&[5]));
+        jlap.trim_batched(2);
+        assert_eq!(jlap.lines.len(), 2, "the fifth line trims back to 2");
+        assert_eq!(jlap.lines[0], before.lines[3]);
+        super::super::verify_jlap_chain(&jlap.render()).unwrap();
+        // keep 0: every line goes at once.
+        let mut none = before;
+        none.trim_batched(0);
+        assert!(none.lines.is_empty());
+    }
+
     #[test]
     fn advance_writes_a_patch_only_from_the_document_the_footer_names_4175() {
         let r1 = doc(
@@ -716,37 +763,46 @@ mod tests {
     }
 
     /// #4175: the stored JLAP grows by one line per changed revision, keeps
-    /// N revisions and N - 1 lines, and its stored bytes always verify; an
-    /// unchanged document and a render behind a newer revision write nothing.
+    /// N revisions and at least N - 1 lines, and its stored bytes always
+    /// verify; an unchanged document and a render behind a newer revision
+    /// write nothing. #5005: the lines are trimmed in batches, once the file
+    /// holds more than 2 (N - 1), so between trims the stored bytes only grow
+    /// at the end and a client's saved position stays valid.
     #[tokio::test]
     async fn the_stored_jlap_keeps_n_revisions_and_never_moves_back_4175() {
         let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
             return;
         };
-        let docs: Vec<bytes::Bytes> = (1..=5)
-            .map(|i| listing(&["a", "b", "c", "d", "e"][..i]))
-            .collect();
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let docs: Vec<bytes::Bytes> = (1..=names.len()).map(|i| listing(&names[..i])).collect();
         let first = record_doc(&fx, 1, &docs[0], 3).await;
         assert!(first.lines.is_empty());
         assert_eq!(first.latest, blake2_256(&docs[0]));
 
+        // Lines after each patch: grows to 2 (N - 1) * 2 = 4, the fifth patch
+        // trims back to N - 1 = 2, then it grows again.
+        let expected_lines = [1, 2, 3, 4, 2, 3, 4];
         let mut prev_bytes = first.render();
         for (i, json) in docs.iter().enumerate().skip(1) {
             let jlap = record_doc(&fx, i as i64 + 1, json, 3).await;
             assert_eq!(jlap.latest, blake2_256(json));
-            assert_eq!(jlap.lines.len(), i.min(2), "at most N - 1 lines");
+            assert_eq!(jlap.lines.len(), expected_lines[i - 1], "patch {i}");
             let bytes = jlap.render();
-            if i < 3 {
-                // Untrimmed: the old bytes up to the old footer are a prefix.
-                let footer = prev_bytes[..prev_bytes.len() - 65]
-                    .iter()
-                    .rposition(|b| *b == b'\n')
-                    .unwrap();
-                assert_eq!(prev_bytes[..=footer], bytes[..=footer]);
-            }
+            let trimmed = i == 5;
+            // The old bytes up to the old footer are a prefix of the new ones,
+            // except at the one patch that trims.
+            let footer = prev_bytes[..prev_bytes.len() - 65]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .unwrap();
+            assert_eq!(
+                bytes.get(..=footer) == Some(&prev_bytes[..=footer]),
+                !trimmed,
+                "patch {i}: the stored bytes move only when trimmed"
+            );
             prev_bytes = bytes;
         }
-        assert_eq!(kept_revisions(&fx).await, vec![3, 4, 5]);
+        assert_eq!(kept_revisions(&fx).await, vec![6, 7, 8]);
         let stored: Vec<u8> = sqlx::query_scalar(
             "SELECT jlap FROM conda_repodata_jlap WHERE repository_id = $1 AND subdir = 'noarch'",
         )
@@ -758,14 +814,14 @@ mod tests {
         assert_eq!(stored, prev_bytes);
 
         // The same document at a later revision: nothing appended.
-        let same = record_doc(&fx, 6, &docs[4], 3).await;
+        let same = record_doc(&fx, 9, &docs[7], 3).await;
         assert_eq!(same.render(), prev_bytes);
-        assert_eq!(kept_revisions(&fx).await, vec![3, 4, 5]);
+        assert_eq!(kept_revisions(&fx).await, vec![6, 7, 8]);
         // A render of an older revision with other bytes: the stored JLAP is
         // carried unchanged.
         let behind = record_doc(&fx, 2, &docs[0], 3).await;
         assert_eq!(behind.render(), prev_bytes);
-        assert_eq!(kept_revisions(&fx).await, vec![3, 4, 5]);
+        assert_eq!(kept_revisions(&fx).await, vec![6, 7, 8]);
     }
 
     /// #5167: two renders of one revision that decided visibility at different

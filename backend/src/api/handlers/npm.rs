@@ -977,6 +977,19 @@ pub(crate) fn npm_package_name_from_artifact_path(path: &str) -> Option<&str> {
     segments.next().filter(|s| !s.is_empty())
 }
 
+/// The repository formats this handler serves: `yarn`, `pnpm` and `bower`
+/// repositories speak the npm wire format, publish through the same routes and
+/// serve their packuments through the same cache. A post-write step that must
+/// reach the packument (cache invalidation, dist-tag cleanup) has to match all
+/// four, not only `npm` (#5779).
+pub(crate) const NPM_FAMILY_FORMATS: &[&str] = &["npm", "yarn", "pnpm", "bower"];
+
+/// Whether a repository's `format` key is one this handler serves
+/// ([`NPM_FAMILY_FORMATS`]).
+pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
+    NPM_FAMILY_FORMATS.contains(&format)
+}
+
 /// Invalidate the computed-packument cache for a package after a local write
 /// (publish, dist-tag change, artifact delete), in the hosting repo and in
 /// every virtual repo that includes it — the packument a virtual repo serves
@@ -1683,8 +1696,7 @@ async fn resolve_npm_tarball_upstream(
 // ---------------------------------------------------------------------------
 
 async fn resolve_npm_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
-    proxy_helpers::resolve_repo_by_key(db, repo_key, &["npm", "yarn", "pnpm", "bower"], "an npm")
-        .await
+    proxy_helpers::resolve_repo_by_key(db, repo_key, NPM_FAMILY_FORMATS, "an npm").await
 }
 
 /// Resolve the repository an npm WRITE (publish / dist-tag change) addressed
@@ -2357,7 +2369,7 @@ async fn remote_npm_audit(
             "the proxy service is not configured".to_string(),
         ));
     };
-    let sent = tokio::time::timeout(
+    let sent = crate::services::upstream_circuit::within_own_deadline(
         NPM_AUDIT_UPSTREAM_TIMEOUT,
         proxy.post_json_uncached_capped(remote, path, body, MAX_AUDIT_RESPONSE_BYTES),
     )
@@ -2790,7 +2802,12 @@ async fn attestation_cached_meta_fetch(
 ///
 /// Implements the npm registry `/-/<endpoint>` meta namespace:
 ///
-/// - **Remote / Virtual repos** — forwards the request transparently to the
+/// - **Every repository type** — `/-/ping` → `200 {}` and `/-/whoami` →
+///   `200 {"username":"<name>"}` when authenticated, `401
+///   {"error":"unauthenticated"}` otherwise. Both describe this registry and
+///   the caller, so they are never forwarded upstream (#5634).
+///
+/// - **Remote / Virtual repos** — forwards any other request transparently to the
 ///   configured upstream (or the first reachable Remote member, for Virtual).
 ///   This is the correct behaviour for proxy/group repos: the upstream already
 ///   handles these endpoints correctly, so AK acts as a pass-through.
@@ -2801,17 +2818,12 @@ async fn attestation_cached_meta_fetch(
 ///     a cached attestation answer exists, which is served instead;
 ///   - upstream unreachable → `503 upstream unreachable`.
 ///
-///   `/-/ping` and `/-/whoami` on an unreachable upstream (and on a Virtual
-///   whose members cannot answer) are still answered locally, as before.
-///
 /// - **Local / Staging repos** — the registry is self-contained; no upstream
-///   to forward to. Minimal built-in responses:
-///   - `/-/ping` → `200 {}` (standard liveness probe)
-///   - `/-/whoami` → `200 {"username":"<name>"}` when authenticated,
-///     `401 {"error":"unauthenticated"}` otherwise
+///   to forward to:
 ///   - `/-/npm/v1/attestations/{pkg}@{ver}` → `404` (hosted versions carry no
 ///     attestations; also on a Virtual with no Remote member)
-///   - All other `/-/` paths → `501 Not Implemented`
+///   - All other `/-/` paths → `501 Not Implemented`, an expected answer
+///     that is not logged as an error
 ///
 /// Without this route, the `/:package/:version` catch-all previously matched
 /// `/-/ping` with `package="-"` and `version="ping"`, producing a confusing
@@ -2826,13 +2838,19 @@ async fn npm_meta_get(
     let query = raw_query.0;
     let endpoint = rest.trim_start_matches('/');
 
+    // `/-/ping` and `/-/whoami` ask about this registry and the caller's
+    // identity here, on every repository type (#5634). Forwarded to a Remote's
+    // upstream they were sent anonymously: whoami answered the upstream's 401
+    // (or a username the client never logged in as) and each ping paid an
+    // upstream round trip.
+    if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
+        return resp;
+    }
+
     // Remote: proxy the whole request to upstream, filtered by this repo's own
     // scope policy (#2424) so search cannot list out-of-scope packages.
     if repo.repo_type == RepositoryType::Remote {
         let Some(ref upstream_url) = repo.upstream_url else {
-            if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-                return resp;
-            }
             return Err(npm_meta_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
@@ -2860,9 +2878,6 @@ async fn npm_meta_get(
                 return Err(npm_meta_error(StatusCode::NOT_FOUND, reason));
             }
             MetaUpstreamOutcome::Unreachable => {
-                if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-                    return resp;
-                }
                 return Err(npm_meta_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
@@ -2917,9 +2932,6 @@ async fn npm_meta_get(
                 MetaUpstreamOutcome::Unreachable => any_unreachable = true,
             }
         }
-        if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-            return resp;
-        }
         if tried_remote {
             return Err(virtual_meta_failure(
                 &repo_key,
@@ -2941,11 +2953,7 @@ async fn npm_meta_get(
         ));
     }
 
-    // Local / Staging: serve minimal built-in responses for the standard meta
-    // endpoints.
-    if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-        return resp;
-    }
+    // Local / Staging: `/-/ping` and `/-/whoami` were answered above.
     if let Some(resp) = npm_meta_no_attestations(endpoint, &repo_key) {
         return Err(resp);
     }
@@ -2958,8 +2966,20 @@ async fn npm_meta_get(
 }
 
 /// The `{"error": ...}` body every `/-/` meta failure answers with.
+///
+/// A `501` is the documented answer for a `/-/` endpoint this repository
+/// cannot serve (search on a Local, say), not a server fault, so it is marked
+/// [`crate::error::ExpectedOutcome`] and the HTTP trace layer does not log it
+/// as an ERROR `response failed` line (#5634).
 fn npm_meta_error(status: StatusCode, message: String) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
+    let mut response =
+        (status, axum::Json(serde_json::json!({ "error": message }))).into_response();
+    if status == StatusCode::NOT_IMPLEMENTED {
+        response
+            .extensions_mut()
+            .insert(crate::error::ExpectedOutcome);
+    }
+    response
 }
 
 /// `/-/npm/v1/attestations/{pkg}@{ver}` on a repository with no upstream to
@@ -4582,6 +4602,14 @@ async fn merge_virtual_member_packuments(
         .map_err(IntoResponse::into_response)?;
 
     let mut merged: Option<serde_json::Value> = None;
+    // #5620: a member that could not answer (upstream 5xx, transport failure,
+    // an open breaker) is passed over like a miss, but when no member
+    // contributes the packument is unknowable: 503 + Retry-After, as the
+    // tarball walk answers (#5504), not a 404 npm reports as E404.
+    let mut unavailable = false;
+    // #6589: a member refused by its own upstream limits is the answer when
+    // no member contributes: npm reads the 429's `Retry-After`.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
             virtual_member_packument_contribution(
@@ -4596,18 +4624,35 @@ async fn merge_virtual_member_packuments(
         }))
         .await;
         for contribution in contributions {
-            if let Some(value) = contribution? {
-                match merged.as_mut() {
+            match contribution {
+                Ok(Some(value)) => match merged.as_mut() {
                     Some(acc) => merge_packument_into(acc, value),
                     None => merged = Some(value),
+                },
+                Ok(None) => {}
+                Err(resp) if limit_refusals.note(&resp) => {
+                    unavailable = true;
                 }
+                Err(resp) => return Err(resp),
             }
         }
     }
 
-    merged.ok_or_else(|| {
+    merged.ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
+}
+
+/// The answer of a virtual packument walk no member contributed to (#5620):
+/// the retryable 503 when a member could not answer, or the member's own
+/// upstream-limit refusal (#6589); the 404 otherwise.
+fn packument_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
+    if unavailable {
+        limit_refusals.unavailable()
+    } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
-    })
+    }
 }
 
 /// How many virtual members one npm packument request fetches at once (#4240).
@@ -4740,6 +4785,11 @@ async fn virtual_member_packument_contribution(
                 member_key = %member.key,
                 "npm metadata proxy fetch missed for virtual member"
             );
+            // #5620: an unavailable member is reported, so the merge can tell
+            // "nobody has it" from "a member could not say".
+            if proxy_helpers::is_member_unavailable_response(&e) {
+                return Err(e);
+            }
             Ok(None)
         }
     }
@@ -5855,13 +5905,17 @@ async fn serve_tarball(
         let member_fetch_urls =
             npm_virtual_member_fetch_urls(proxy_for_virtual, &members, package_name, filename)
                 .await;
-        let result = proxy_helpers::resolve_virtual_download_from_members_with_fetch_urls(
+        // #5129: these members serve without the inline scan, so a Remote
+        // member's fresh cached tarball may be answered with a presigned
+        // redirect once every fast-path gate passes.
+        let download = proxy_helpers::resolve_virtual_download_or_redirect(
+            state,
             members,
             fallback,
             proxy_for_virtual,
             &upstream_path,
             &member_fetch_urls,
-            Some(ctx),
+            ctx,
             |member_id, location| {
                 let db = db.clone();
                 let state = state.clone();
@@ -5881,6 +5935,10 @@ async fn serve_tarball(
             }
             _ => resp,
         })?;
+        let result = match download {
+            proxy_helpers::VirtualDownload::Redirect(redirect) => return Ok(redirect),
+            proxy_helpers::VirtualDownload::Stream(result) => result,
+        };
 
         // Always serve npm virtual-repo tarballs as `application/gzip`,
         // overriding whatever content type the proxy-cache sidecar recorded
@@ -6241,7 +6299,10 @@ async fn npm_lookup_within<T>(
     limit: std::time::Duration,
     lookup: impl std::future::Future<Output = Option<T>>,
 ) -> Option<T> {
-    tokio::time::timeout(limit, lookup).await.ok().flatten()
+    crate::services::upstream_circuit::within_own_deadline(limit, lookup)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Cache-only sibling of [`resolve_npm_tarball_upstream`]'s source lookup:
@@ -7967,7 +8028,7 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9469,6 +9530,100 @@ mod tests {
         assert!(
             tarball.contains(&format!("/npm/{}/", fx.repo_key)),
             "proxied tarball must be rewritten to the virtual repo: {tarball}"
+        );
+    }
+
+    /// #5129 security: a virtual that scans on proxy over a Remote member
+    /// that does not still sends that member through the inline scan gate
+    /// (#3023, stricter of the two policies), so the member's fresh cached
+    /// tarball is never handed out as a presigned redirect. Control: with no
+    /// scan policy on either, the same request redirects. DB-backed.
+    #[tokio::test]
+    async fn test_virtual_tarball_never_redirects_when_the_virtual_scans_5129_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = format!("redir5129-{}", uuid::Uuid::new_v4().simple());
+        let file = format!("{package}-1.0.0.tgz");
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package, "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0",
+                    "dist": {"tarball": format!("{}/{package}/-/{file}", upstream.uri())}}}
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}/-/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cached-body".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let (remote_id, remote_key, _remote_dir) =
+            tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure remote member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(fx.repo_id)
+        .bind(remote_id)
+        .execute(&fx.pool)
+        .await
+        .expect("attach member");
+        tdh::publish_repo(&fx.pool, remote_id).await;
+
+        // The member's fresh cache entry, on a backend that can presign.
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(fx.pool.clone(), scope.clone());
+        let cache_path = format!("{package}/-/{file}");
+        backend.seed_fresh_entry(
+            &crate::services::proxy_service::ProxyService::cache_storage_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+            &crate::services::proxy_service::ProxyService::cache_metadata_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+        );
+        let state = tdh::build_state_with_proxy_presigned(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        let app = tdh::router_anon(super::router(), state);
+        let uri = format!("/{}/{package}/-/{file}", fx.repo_key);
+
+        let (status, body) = tdh::send(app.clone(), tdh::get(uri.clone())).await;
+        assert!(
+            status.is_redirection(),
+            "control: an unscanned member's fresh cached tarball redirects, got {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // The virtual scans; the member does not.
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+        let (status, _) = tdh::send(app, tdh::get(uri)).await;
+        assert!(
+            !status.is_redirection(),
+            "a member the virtual scans must go through the scan gate, never a redirect \
+             (got {status})"
         );
     }
 
@@ -17606,10 +17761,80 @@ mod tests {
         );
     }
 
-    /// Remote repo: `/-/ping` is forwarded to the upstream registry and the
-    /// upstream response (200 `{}`) is returned verbatim to the client.
+    /// #5634: on a Remote, `/-/ping` and `/-/whoami` are answered here and
+    /// never sent upstream; whoami names the AK caller (or is 401 without
+    /// one), not whatever the upstream says about an anonymous request.
     #[tokio::test]
-    async fn test_remote_repo_meta_ping_proxied_to_upstream() {
+    async fn test_remote_repo_meta_ping_and_whoami_answered_locally_5634() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"upstream"}"#))
+            .mount(&mock_server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock_server.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("update upstream_url");
+
+        let anon = tdh::router_anon(super::router(), fx.state.clone());
+        let authed = fx.router_with_auth(super::router());
+        let (ping, ping_body) =
+            tdh::send(anon.clone(), tdh::get(format!("/{}/-/ping", fx.repo_key))).await;
+        let (anon_who, _) = tdh::send(anon, tdh::get(format!("/{}/-/whoami", fx.repo_key))).await;
+        let (who, who_body) =
+            tdh::send(authed, tdh::get(format!("/{}/-/whoami", fx.repo_key))).await;
+        let upstream_calls = mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        let username = fx.username.clone();
+        fx.teardown().await;
+
+        assert_eq!(ping, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ping_body).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(anon_who, StatusCode::UNAUTHORIZED);
+        assert_eq!(who, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&who_body).unwrap(),
+            serde_json::json!({ "username": username })
+        );
+        assert_eq!(upstream_calls, 0, "ping/whoami must not reach the upstream");
+    }
+
+    /// #5634: the documented `501` for a `/-/` endpoint a Local cannot serve
+    /// is an expected answer, so the trace layer does not log it as an ERROR.
+    #[test]
+    fn test_meta_501_is_an_expected_outcome_5634() {
+        let r = npm_meta_error(StatusCode::NOT_IMPLEMENTED, "x".into());
+        assert!(r
+            .extensions()
+            .get::<crate::error::ExpectedOutcome>()
+            .is_some());
+        let r = npm_meta_error(StatusCode::SERVICE_UNAVAILABLE, "x".into());
+        assert!(r
+            .extensions()
+            .get::<crate::error::ExpectedOutcome>()
+            .is_none());
+    }
+
+    /// Remote repo: a `/-/` meta request other than ping/whoami is forwarded
+    /// to the upstream registry and the upstream response (200 `{}`) is
+    /// returned verbatim to the client.
+    #[tokio::test]
+    async fn test_remote_repo_meta_search_proxied_to_upstream() {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -17623,7 +17848,7 @@ mod tests {
         // The `/-/` meta passthrough goes through `send_upstream` (#4455).
         let _otel = crate::testing::otel::trace_upstream_sends();
         Mock::given(method("GET"))
-            .and(path("/-/ping"))
+            .and(path("/-/v1/search"))
             .and(wiremock::matchers::header_exists("traceparent"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -17641,7 +17866,7 @@ mod tests {
             .expect("update upstream_url");
 
         let app = tdh::router_anon(super::router(), fx.state.clone());
-        let uri = format!("/{}/-/ping", fx.repo_key);
+        let uri = format!("/{}/-/v1/search?text=x", fx.repo_key);
         let req = tdh::get(uri);
         let (status, bytes) = tdh::send(app, req).await;
 
@@ -17650,13 +17875,13 @@ mod tests {
         assert_eq!(
             status,
             StatusCode::OK,
-            "Remote /-/ping must be proxied; got {status}"
+            "Remote /-/v1/search must be proxied; got {status}"
         );
         let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("upstream ping body must be JSON");
+            serde_json::from_slice(&bytes).expect("upstream search body must be JSON");
         assert!(
             parsed.is_object() && parsed.as_object().unwrap().is_empty(),
-            "proxied /-/ping must return the upstream payload, got {parsed:?}"
+            "proxied /-/v1/search must return the upstream payload, got {parsed:?}"
         );
     }
 
@@ -17733,7 +17958,7 @@ mod tests {
             .await
             .unwrap_or_default()
             .len();
-        let (ping_status, _) = tdh::send(app, tdh::get(format!("/{}/-/ping", fx.repo_key))).await;
+        let (ping_status, _) = tdh::send(app, tdh::get(format!("/{}/-/all", fx.repo_key))).await;
         let after_ping = mock_server
             .received_requests()
             .await
@@ -18379,6 +18604,48 @@ mod tests {
         );
     }
 
+    /// #5620: a virtual packument no member contributed to is the walk's
+    /// retryable 503 when a member could not answer (so the cached packument
+    /// is not evicted either), and the 404 otherwise.
+    #[test]
+    fn test_packument_walk_miss_5620() {
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = packument_walk_miss(true, &none);
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(!is_definitive_missing_status(down.status()));
+        assert_eq!(
+            packument_walk_miss(false, &none).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// #6589: a packument walk whose only unavailable member was refused by
+    /// its own upstream budget answers that 429 with `Retry-After`, not the
+    /// generic 503.
+    #[test]
+    fn packument_walk_miss_answers_a_member_limit_refusal_6589() {
+        let member = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "npm-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                90,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(
+            slot.note(&member),
+            "a limit refusal is an unavailable member"
+        );
+        let answer = packument_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "90");
+        assert!(!is_definitive_missing_status(answer.status()));
+    }
+
     #[test]
     fn test_is_definitive_missing_status() {
         assert!(is_definitive_missing_status(StatusCode::NOT_FOUND));
@@ -18823,7 +19090,7 @@ mod tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod db_cov_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -19438,7 +19705,15 @@ mod db_cov_tests {
     /// Attach a freshly created local npm repo as a member of the fixture's
     /// virtual repo. Returns the member's `(id, key, storage_dir)`.
     async fn attach_local_member(fx: &tdh::Fixture) -> (uuid::Uuid, String, std::path::PathBuf) {
-        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", "npm").await;
+        attach_local_member_of(fx, "npm").await
+    }
+
+    /// [`attach_local_member`] for a Local of another npm-family `format`.
+    async fn attach_local_member_of(
+        fx: &tdh::Fixture,
+        format: &str,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
+        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", format).await;
         sqlx::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
@@ -19748,7 +20023,16 @@ mod db_cov_tests {
         fx: &tdh::Fixture,
         package: &str,
     ) -> (uuid::Uuid, String, std::path::PathBuf) {
-        let (member_id, member_key, member_dir) = attach_local_member(fx).await;
+        virtual_with_two_versions_of(fx, package, "npm").await
+    }
+
+    /// [`virtual_with_two_versions`] with a Local member of `format`.
+    async fn virtual_with_two_versions_of(
+        fx: &tdh::Fixture,
+        package: &str,
+        format: &str,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
+        let (member_id, member_key, member_dir) = attach_local_member_of(fx, format).await;
         for version in ["1.0.0", "2.0.0"] {
             let published = super::publish_package(
                 &fx.state,
@@ -19811,36 +20095,35 @@ mod db_cov_tests {
 
     /// #5779. FAILS BEFORE THE FIX: a retention sweep left the swept version
     /// in the Virtual's cached packument until the entry expired
-    #[tokio::test]
-    async fn retention_sweep_invalidates_the_virtual_packument_5779() {
+    /// Age `version` of `package` in `repo_id` past a 7-day retention window
+    /// and run a `max_age_days` policy scoped to that repository through the
+    /// handler, as the lifecycle UI does. Returns the policy id.
+    async fn run_retention_on(
+        fx: &tdh::Fixture,
+        repo_id: uuid::Uuid,
+        package: &str,
+        version: &str,
+    ) -> uuid::Uuid {
         use axum::extract::{Path, State};
         use axum::Extension;
-
-        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
-            return;
-        };
-        let package = "retention-sweep-5779";
-        let (member_id, _, member_dir) = virtual_with_two_versions(&fx, package).await;
         sqlx::query(
             "UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days', \
              updated_at = NOW() - INTERVAL '30 days' \
-             WHERE repository_id = $1 AND name = $2 AND version = '1.0.0'",
+             WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
-        .bind(member_id)
+        .bind(repo_id)
         .bind(package)
+        .bind(version)
         .execute(&fx.pool)
         .await
-        .expect("age 1.0.0");
-        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
-        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
-
+        .expect("age the version");
         let policy = crate::services::lifecycle_service::LifecycleService::new(fx.pool.clone())
             .create_policy(
                 crate::services::lifecycle_service::CreateLifecyclePolicyRequest {
                     applies_to_all: false,
                     repository_ids: None,
-                    repository_id: Some(member_id),
-                    name: format!("expire-7d-{}", member_id.simple()),
+                    repository_id: Some(repo_id),
+                    name: format!("expire-7d-{}", repo_id.simple()),
                     description: None,
                     policy_type: "max_age_days".to_string(),
                     config: serde_json::json!({"days": 7}),
@@ -19853,12 +20136,106 @@ mod db_cov_tests {
             .expect("create lifecycle policy");
         let run = crate::api::handlers::lifecycle::execute_policy(
             State(fx.state.clone()),
-            Extension(admin_auth(&fx)),
+            Extension(admin_auth(fx)),
             Path(policy.id),
         )
         .await
         .expect("execute policy");
         assert_eq!(run.0.artifacts_removed, 1, "{:?}", run.0);
+        policy.id
+    }
+
+    #[test]
+    fn npm_family_formats_are_every_format_the_handler_serves_5779() {
+        for format in ["npm", "yarn", "pnpm", "bower"] {
+            assert!(super::is_npm_family_format_key(format), "{format}");
+        }
+        for format in ["maven", "pypi", "generic", "NPM", ""] {
+            assert!(!super::is_npm_family_format_key(format), "{format}");
+        }
+    }
+
+    /// A retention sweep of a `pnpm` Local (served by this handler and its
+    /// packument cache) must invalidate the Virtual's packument too; the
+    /// sweep used to match `format = 'npm'` only (#5779).
+    #[tokio::test]
+    async fn retention_sweep_of_a_pnpm_member_invalidates_the_virtual_packument_5779() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "pnpm").await else {
+            return;
+        };
+        let package = "pnpm-retention-5779";
+        let (member_id, _, member_dir) = virtual_with_two_versions_of(&fx, package, "pnpm").await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let policy = run_retention_on(&fx, member_id, package, "1.0.0").await;
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&fx.pool)
+            .await;
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
+        assert!(
+            after["versions"]["1.0.0"].is_null(),
+            "a retention sweep of a pnpm member must invalidate the Virtual packument; \
+             got {after:?}"
+        );
+        assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
+    }
+
+    /// The REST artifact delete in a `yarn` Local must invalidate the Virtual
+    /// packument, as it does for an `npm` Local (#2162, #5779).
+    #[tokio::test]
+    async fn rest_delete_in_a_yarn_member_invalidates_the_virtual_packument_5779() {
+        use axum::extract::{Path, State};
+        use axum::http::HeaderMap;
+        use axum::Extension;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "yarn").await else {
+            return;
+        };
+        let package = "yarn-rest-delete-5779";
+        let (member_id, member_key, member_dir) =
+            virtual_with_two_versions_of(&fx, package, "yarn").await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let deleted = crate::api::handlers::repositories::delete_artifact(
+            State(fx.state.clone()),
+            Extension(Some(admin_auth(&fx))),
+            Path((member_key, format!("{package}/1.0.0/{package}-1.0.0.tgz"))),
+            axum::extract::Query(
+                crate::api::handlers::repositories::DeleteArtifactQuery::default(),
+            ),
+            HeaderMap::new(),
+        )
+        .await;
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
+        assert!(deleted.is_ok(), "REST delete must succeed: {deleted:?}");
+        assert!(
+            after["versions"]["1.0.0"].is_null(),
+            "a REST delete in a yarn member must invalidate the Virtual packument; \
+             got {after:?}"
+        );
+        assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
+    }
+
+    #[tokio::test]
+    async fn retention_sweep_invalidates_the_virtual_packument_5779() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = "retention-sweep-5779";
+        let (member_id, _, member_dir) = virtual_with_two_versions(&fx, package).await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let policy = run_retention_on(&fx, member_id, package, "1.0.0").await;
         let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
         assert!(
             after["versions"]["1.0.0"].is_null(),
@@ -19867,7 +20244,7 @@ mod db_cov_tests {
         assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
 
         let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
-            .bind(policy.id)
+            .bind(policy)
             .execute(&fx.pool)
             .await;
         cleanup_member(&fx, member_id, &member_dir).await;
@@ -20273,7 +20650,7 @@ mod db_cov_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -21992,7 +22369,7 @@ mod proxy_scan_block_tests {
 /// `StreamingFetchResult` and had no `content_encoding` parameter at all, so
 /// every proxied arm served coded bytes advertised as a plain gzip tarball --
 /// npm then writes what it cannot inflate and fails the integrity check.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -22312,11 +22689,98 @@ mod content_encoding_forwarding_tests {
 /// the end-to-end pin of the same property through the cache.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_packument_member_authz_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+
+    /// #6589: a packument merge over Remote members `(upstream status,
+    /// limit)` in priority order, returning the walk's error status and
+    /// `code` (the merge never contributes: every member fails).
+    async fn merge_over(members: &[(u16, tdh::RemoteLimit)]) -> Option<(StatusCode, String)> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let fx = tdh::Fixture::setup("virtual", "npm").await?;
+        let package = "limit-refusal-pkg";
+        let mut repos = Vec::new();
+        let mut servers = Vec::new();
+        for (priority, (status, limit)) in members.iter().enumerate() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(*status).set_body_json(serde_json::json!({
+                        "name": package, "dist-tags": {}, "versions": {},
+                        "padding": "x".repeat(512),
+                    })),
+                )
+                .mount(&server)
+                .await;
+            let (id, _, dir) = tdh::limited_remote(&fx.pool, "npm", &server.uri(), *limit).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority as i32 + 1).await;
+            repos.push((id, dir));
+            servers.push(server);
+        }
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let repo = fx.repo_info("virtual", None);
+        let merged = super::collect_virtual_packument(
+            &state,
+            None,
+            &repo,
+            &fx.repo_key,
+            package,
+            "http://localhost",
+            false,
+        )
+        .await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+        let resp = merged.expect_err("no member contributes");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        Some((
+            status,
+            json["code"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
+    /// #6589 review: a refused member does not mask another member's outage
+    /// (503 either way round); with every member refused, the
+    /// highest-priority refusal answers, whichever finished first.
+    #[tokio::test]
+    async fn packument_merge_answers_a_refusal_only_without_an_outage_6589() {
+        use tdh::RemoteLimit::{BudgetSpent, None as NoLimit, TooLarge};
+        for (members, want) in [
+            (
+                [(200, BudgetSpent), (503, NoLimit)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(503, NoLimit), (200, TooLarge)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(200, TooLarge), (200, BudgetSpent)],
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                [(200, BudgetSpent), (200, TooLarge)],
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let Some((status, code)) = merge_over(&members).await else {
+                return;
+            };
+            assert_eq!(status, want, "{members:?}: code={code}");
+        }
+    }
 
     #[test]
     fn a_packument_request_holds_at_most_half_the_metadata_budget() {
@@ -22714,7 +23178,7 @@ mod virtual_packument_member_authz_tests {
 
 /// #4365 item 1: npm decides by route (every tarball is a package); the
 /// cache key is the tarball path the fetch already used.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -22747,7 +23211,7 @@ mod serve_key_4365_tests {
 /// `DELETE /{pkg}/-rev/{rev}` (the whole package). None of them was routed, so
 /// the client read the 404 as "already gone" and exited 0 having removed
 /// nothing.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unpublish_4025_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -23339,6 +23803,7 @@ mod unpublish_4025_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -23401,7 +23866,7 @@ mod duplicate_entry_tests {
 
 /// #5150: only a gated member that hosts the requested version may veto it
 /// through an npm virtual, and every other unknown stays fail-closed.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_member_miss_5150_tests {
@@ -23948,7 +24413,7 @@ mod age_gate_member_miss_5150_tests {
 /// repository is cache-only) answers with a status and message naming that
 /// cause. Before, every such request fell through to the Local stub and
 /// answered `501 "... is not implemented for local repositories"`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod meta_upstream_failure_5345_tests {
     use super::*;
@@ -24149,7 +24614,7 @@ mod meta_upstream_failure_5345_tests {
 /// `npm unpublish` — must stop advertising it: no dist-tag may keep naming it
 /// (a stale `latest` comes back into force when the version is republished),
 /// and the package catalog's Latest and version list must move off it.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod delete_cleanup_5604_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -24532,7 +24997,7 @@ mod delete_cleanup_5604_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod publish_race_5399_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -24612,7 +25077,7 @@ mod publish_race_5399_tests {
             .execute(&pool)
             .await
             .expect("create sequence");
-        let drop_sql = tdh::install_artifact_row_fault(
+        let fault = tdh::install_artifact_row_fault(
             &pool,
             &suffix,
             &sha_hex(&tarballs[0]),
@@ -24650,12 +25115,7 @@ mod publish_race_5399_tests {
             statuses.push(h.await.expect("join").expect("publish").status());
         }
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifacts", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -24786,7 +25246,7 @@ mod publish_race_5399_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;

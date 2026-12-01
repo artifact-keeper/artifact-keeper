@@ -152,11 +152,13 @@ pub async fn run_health_check(
         ));
     }
     let monitor = HealthMonitorService::new(state.db.clone(), MonitorConfig::default());
-    let results = monitor.check_all_services(&state.config).await?;
+    let results = monitor
+        .check_all_services(&state.config, Some(&state.storage))
+        .await?;
     Ok(Json(results))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

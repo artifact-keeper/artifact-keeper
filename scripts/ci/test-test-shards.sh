@@ -121,14 +121,19 @@ run_filter() { # <repo> <shard> -> stdout
 }
 
 r="$tmp/r1"; mkrepo "$r"
+# zulu.rs's module builds the router with no gate, so every leg would compile
+# the whole router: that one is an error (#6336); the rest are warnings.
 if run_check "$r"; then
-  grep -q '^::warning file=backend/src/api/handlers/alpha.rs,line=3,title=Test module has no shard gate::api/handlers/alpha.rs:3 (mod tests): 2 tests but no #\[cfg(ak_test_shard = "handlers-1")\].*test-shards.py apply' "$tmp/out" \
-    && ok "ungated module (nested tests counted) passes with an annotated warning and the fix" \
-    || { bad "ungated module warning"; cat "$tmp/out"; }
-  grep -q "5 warning(s)" "$tmp/out" && ok "every ungated test module is warned about" \
-    || { bad "ungated warning count"; cat "$tmp/out"; }
+  bad "an ungated module that builds the router must fail check"; cat "$tmp/out"
 else
-  bad "ungated tree must pass check (with warnings)"; cat "$tmp/out"
+  grep -q 'api/handlers/zulu.rs:[0-9]* (mod tests): 1 tests that build the whole router (create_router) but no shard gate' "$tmp/out" \
+    && ok "ungated module that builds the router fails check (every leg would compile it)" \
+    || { bad "ungated router module error"; cat "$tmp/out"; }
+  grep -q '^::warning file=backend/src/api/handlers/alpha.rs,line=3,title=Test module has no shard gate::api/handlers/alpha.rs:3 (mod tests): 2 tests but no #\[cfg(ak_test_shard = "handlers-1")\].*test-shards.py apply' "$tmp/out" \
+    && ok "ungated module (nested tests counted) is an annotated warning with the fix" \
+    || { bad "ungated module warning"; cat "$tmp/out"; }
+  [ "$(grep -c '^::warning' "$tmp/out")" = 4 ] && ok "every other ungated test module is warned about" \
+    || { bad "ungated warning count"; cat "$tmp/out"; }
 fi
 
 # Each ungated module must run in EXACTLY one leg -- the one apply will gate
@@ -187,6 +192,37 @@ grep -q '^#\[cfg(ak_test_shard = "services-1")\]$' "$r/backend/src/services/beta
   && ok "out-of-line test module is gated at its declaration" || bad "out-of-line gate"
 [ "$(grep -c 'ak_test_shard' "$r/backend/src/api/handlers/alpha.rs")" = 1 ] \
   && ok "nested test module inherits, no second gate" || bad "nested module gated twice"
+
+# A test module that builds the router only through a shared helper (a
+# `#[cfg(test)]` module without tests) goes to `router` as well (#6336).
+rh="$tmp/r-helper"; mkrepo "$rh"
+cat >"$rh/backend/src/api/handlers/kilo.rs" <<'EOF'
+#[cfg(test)]
+pub(crate) mod kilo_helpers {
+    pub(crate) async fn assert_through_the_router() {
+        let _app = crate::api::routes::create_router(todo!());
+    }
+
+    pub(crate) async fn wraps_the_helper() {
+        assert_through_the_router().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn k() {
+        super::kilo_helpers::wraps_the_helper().await;
+    }
+}
+EOF
+python3 "$SHARDS_PY" apply --src "$rh/backend/src" >/dev/null
+if grep -B1 '^#\[cfg(test)\]$' "$rh/backend/src/api/handlers/kilo.rs" | grep -q '^#\[cfg(ak_test_shard = "router")\]$' \
+    && [ "$(grep -c 'ak_test_shard' "$rh/backend/src/api/handlers/kilo.rs")" = 1 ]; then
+  ok "module that builds the router through a helper (and a helper's helper) -> router"
+else
+  bad "router through a helper"; cat "$rh/backend/src/api/handlers/kilo.rs"
+fi
 
 before="$(cat "$r"/backend/src/api/handlers/*.rs | md5sum)"
 python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
