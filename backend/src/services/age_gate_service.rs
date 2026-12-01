@@ -322,7 +322,7 @@ pub(crate) struct ReviewPolicyView {
     /// basis, threshold, and upstream on every decision.
     pub is_automatic: bool,
     pub identity: ReviewIdentityMatch,
-    /// `expires_at` is set and already in the past (migration 432). Resolved
+    /// `expires_at` is set and already in the past (migration 452). Resolved
     /// by the caller against one `now` so this stays a pure view and the whole
     /// decision remains testable without a clock.
     ///
@@ -332,7 +332,7 @@ pub(crate) struct ReviewPolicyView {
     pub expired: bool,
 }
 
-/// The queue's gate values (migration 432). `age` is the default so a row
+/// The queue's gate values (migration 452). `age` is the default so a row
 /// written before the column existed, or read through a `SELECT` that omits
 /// it, still behaves as the age gate it was.
 pub const GATE_AGE: &str = "age";
@@ -436,7 +436,7 @@ pub(crate) enum AgeGateCheckAction {
 /// * below the threshold, only a *manual* approval whose identity matches the
 ///   current policy (or a pre-identity legacy manual approval) still allows;
 /// * a manual approval under a different identity, an EXPIRED manual approval
-///   (migration 432), or any automatic approval that no longer holds (raised
+///   (migration 452), or any automatic approval that no longer holds (raised
 ///   threshold, switched mode, repointed upstream, legacy row), is voided back
 ///   to pending and blocks;
 /// * anything else blocks and records/bumps the pending review.
@@ -696,7 +696,7 @@ pub struct AgeGateReview {
     #[sqlx(default)]
     pub instance_locked: bool,
     /// Which withhold gate filed this row: `age` | `scan` | `curation`
-    /// (migration 432).
+    /// (migration 452).
     #[sqlx(default)]
     pub gate: Option<String>,
     /// A human's stated reason for wanting this package. `None` means nobody
@@ -719,6 +719,21 @@ pub struct AgeGateReview {
     /// Scan gate only: the content digest the acceptance was granted against.
     #[sqlx(default)]
     pub basis_digest: Option<String>,
+    /// Scan gate only: what the gate refused those bytes for, `blocked` or
+    /// `unscannable`. A grant matches only the refusal it was made for.
+    #[sqlx(default)]
+    pub basis_refusal: Option<String>,
+}
+
+/// Extra conditions an approval is written under, see [`AgeGateService::approve_as`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApproveGuard<'a> {
+    /// The scan digest the reviewer was shown. The approval lands only while
+    /// the row still decides those bytes.
+    pub expected_digest: Option<&'a str>,
+    /// Separation of duties: the approval lands only if this principal never
+    /// filed a request on the row.
+    pub excluded_requester: Option<Uuid>,
 }
 
 /// Which tier of administrator is acting on the age gate (#4238).
@@ -1533,7 +1548,7 @@ impl AgeGateService {
     ///
     /// `gates` filters which withhold gates to include; `None` means ALL of
     /// them, which is what the unified reviewer queue wants. The age-gate admin
-    /// endpoint passes `["age"]` so its contract is unchanged by migration 432
+    /// endpoint passes `["age"]` so its contract is unchanged by migration 452
     /// making the table multi-gate.
     ///
     /// `justified_only` selects the reviewer's DEFAULT view: rows a human
@@ -1590,7 +1605,7 @@ impl AgeGateService {
                 r.request_count, r.last_requested_at,
                 r.basis_mode, r.basis_upstream_fingerprint,
                 r.gate, r.justification, r.requested_by,
-                r.expires_at, r.basis_digest,
+                r.expires_at, r.basis_digest, r.basis_refusal,
                 repo.key as repository_key,
                 reviewer.username as reviewed_by_username,
                 reviewer.is_service_account as reviewed_by_is_service_account,
@@ -1635,7 +1650,7 @@ impl AgeGateService {
                 r.request_count, r.last_requested_at,
                 r.basis_mode, r.basis_upstream_fingerprint,
                 r.gate, r.justification, r.requested_by,
-                r.expires_at, r.basis_digest,
+                r.expires_at, r.basis_digest, r.basis_refusal,
                 repo.key as repository_key,
                 reviewer.username as reviewed_by_username,
                 reviewer.is_service_account as reviewed_by_is_service_account,
@@ -1667,8 +1682,15 @@ impl AgeGateService {
         reason: Option<&str>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<AgeGateReview> {
-        self.approve_as(id, reviewer_id, ActorTier::Instance, reason, expires_at)
-            .await
+        self.approve_as(
+            id,
+            reviewer_id,
+            ActorTier::Instance,
+            reason,
+            expires_at,
+            ApproveGuard::default(),
+        )
+        .await
     }
 
     /// Approve as `tier` (#4238). A repository-tier approval of an
@@ -1676,6 +1698,12 @@ impl AgeGateService {
     /// compare-and-set below, so an instance admin's decision that lands
     /// between the read and the write turns this into a retryable conflict
     /// instead of being overwritten.
+    ///
+    /// `guard` adds two more predicates to the same compare-and-set: the scan
+    /// digest the reviewer read, and a reviewer who must not be among the
+    /// row's requesters. Both are checked by the write itself, so a refusal
+    /// that binds new bytes or a request filed between the read and the
+    /// approval cannot slip through.
     pub async fn approve_as(
         &self,
         id: Uuid,
@@ -1683,6 +1711,7 @@ impl AgeGateService {
         tier: ActorTier,
         reason: Option<&str>,
         expires_at: Option<DateTime<Utc>>,
+        guard: ApproveGuard<'_>,
     ) -> Result<AgeGateReview> {
         let review = self.get_review_by_id(id).await?;
         require_may_relax_review(tier, review.instance_locked)?;
@@ -1717,7 +1746,10 @@ impl AgeGateService {
                  basis_upstream_fingerprint = COALESCE($5, basis_upstream_fingerprint),
                  instance_locked = instance_locked OR $7,
                  expires_at = $8
-             WHERE id = $1 AND status = $6 AND ($7 OR NOT instance_locked)",
+             WHERE id = $1 AND status = $6 AND ($7 OR NOT instance_locked)
+               AND (gate IS DISTINCT FROM 'scan' OR basis_digest IS NOT NULL)
+               AND ($9::text IS NULL OR basis_digest IS NOT DISTINCT FROM $9)
+               AND ($10::uuid IS NULL OR NOT ($10 = ANY(requesters)))",
         )
         .bind(id)
         .bind(reviewer_id)
@@ -1727,14 +1759,14 @@ impl AgeGateService {
         .bind(&expected_status)
         .bind(tier.is_instance())
         .bind(expires_at)
+        .bind(guard.expected_digest)
+        .bind(guard.excluded_requester)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if res.rows_affected() != 1 {
-            return Err(AppError::Conflict(
-                "Age gate review changed concurrently; retry".to_string(),
-            ));
+            return Err(self.approve_refusal(id, guard).await);
         }
         // Before the next await (#6345): see `invalidate_decision_memos`.
         let invalidation = invalidate_decision_memos(&self.db, review.repository_id);
@@ -1747,6 +1779,43 @@ impl AgeGateService {
         invalidation.settle().await;
 
         self.get_review_by_id(id).await
+    }
+
+    /// Why a guarded approval wrote nothing. Only picks the message: the
+    /// decision itself was already made by the UPDATE's predicates.
+    async fn approve_refusal(&self, id: Uuid, guard: ApproveGuard<'_>) -> AppError {
+        let row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT gate, basis_digest, COALESCE($2 = ANY(requesters), false)
+             FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(id)
+        .bind(guard.excluded_requester)
+        .fetch_optional(&self.db)
+        .await
+        .unwrap_or(None);
+        let Some((gate, digest, requested)) = row else {
+            return AppError::NotFound("Age gate review not found".to_string());
+        };
+        if requested {
+            return AppError::Authorization(
+                "Separation of duties: you requested this exception. \
+                 A different reviewer must decide it."
+                    .to_string(),
+            );
+        }
+        if gate.as_deref() == Some(GATE_SCAN) && digest.is_none() {
+            return AppError::Conflict(
+                "No refused download of this package has been recorded yet, so there are no \
+                 bytes to grant this scan exception for"
+                    .to_string(),
+            );
+        }
+        if guard.expected_digest.is_some() && digest.as_deref() != guard.expected_digest {
+            return AppError::Conflict(
+                "The refused bytes changed since this exception was read, re-review it".to_string(),
+            );
+        }
+        AppError::Conflict("Age gate review changed concurrently; retry".to_string())
     }
 
     /// Reject as an instance administrator — the only tier that could decide
@@ -2035,7 +2104,7 @@ impl AgeGateService {
         package_name: &str,
         exclude_version: &str,
     ) -> Result<Option<LastKnownGood>> {
-        // The join is scoped to `gate = 'age'` (migration 432): the table now
+        // The join is scoped to `gate = 'age'` (migration 452): the table now
         // holds a row per (gate, coordinate), so an unscoped join would let a
         // `scan` or `curation` row decide age eligibility, a pending scan
         // exception would hide an age-approved version from LKG, and an
@@ -2090,7 +2159,7 @@ impl AgeGateService {
                 request_count, last_requested_at,
                 basis_mode, basis_upstream_fingerprint,
                 gate, justification, requested_by,
-                expires_at, basis_digest,
+                expires_at, basis_digest, basis_refusal,
                 NULL::text as repository_key
             FROM age_gate_reviews
             WHERE gate = 'age'
@@ -2132,7 +2201,7 @@ impl AgeGateService {
                 upstream_published_at, status, basis_mode, basis_upstream_fingerprint
             )
             VALUES ('age', $1, $2, $3, $4, 'pending', $5, $6)
-            ON CONFLICT (gate, repository_id, package_name, package_version)
+            ON CONFLICT (gate, repository_id, package_name, package_version, (COALESCE(basis_digest, '')))
             DO UPDATE SET
                 request_count = age_gate_reviews.request_count + 1,
                 last_requested_at = NOW(),
@@ -2336,7 +2405,7 @@ impl AgeGateService {
             )
             SELECT 'age', $1, $2, v, p, 'pending', $6, $7
             FROM UNNEST($3::text[], $4::timestamptz[]) AS t(v, p)
-            ON CONFLICT (gate, repository_id, package_name, package_version)
+            ON CONFLICT (gate, repository_id, package_name, package_version, (COALESCE(basis_digest, '')))
             DO UPDATE SET
                 request_count = age_gate_reviews.request_count + 1,
                 last_requested_at = NOW(),
@@ -4224,7 +4293,7 @@ mod tests {
             "a manual approval under a different identity is voided"
         );
         // An EXPIRED manual approval is voided the same way a stale one is
-        // (migration 432): the exception lapsed, so the package goes back on
+        // (migration 452): the exception lapsed, so the package goes back on
         // the queue rather than continuing to be served.
         assert_eq!(
             decide_age_gate_check(Some(&expired_view("approved", false, Matches)), false),
