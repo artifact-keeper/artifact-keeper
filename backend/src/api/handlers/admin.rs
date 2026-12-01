@@ -790,7 +790,7 @@ pub struct SystemSettings {
     /// than this many days ago are deleted hourly, `0` = off. `0..=36500`.
     #[serde(default)]
     pub build_retention_days: i32,
-    /// Only the newest this many finished builds per build name are kept,
+    /// Only the newest this many finished builds per build name and owner are kept,
     /// applied hourly, `0` = off. `0..=100000`.
     #[serde(default)]
     pub build_retention_keep_last: i32,

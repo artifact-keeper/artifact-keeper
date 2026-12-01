@@ -25,7 +25,7 @@ use crate::services::audit_retention::retention_days_from_setting;
 
 /// The `system_settings` key holding the age limit in days
 pub const BUILD_RETENTION_DAYS_SETTING: &str = "build_retention_days";
-/// The `system_settings` key holding how many builds to keep per name
+/// The `system_settings` key holding how many builds to keep per name and owner
 pub const BUILD_RETENTION_KEEP_LAST_SETTING: &str = "build_retention_keep_last";
 /// Scheduler lease name, one replica runs a pass at a time
 pub const BUILD_RETENTION_LEASE_NAME: &str = "build_retention";
@@ -103,10 +103,19 @@ const OVER_LIMIT_GROUPS: &str = "SELECT name, created_by FROM builds \
      GROUP BY name, created_by HAVING count(*) > $1";
 
 /// One batch of a group's finished builds past the newest `$3`, walked on
-/// `idx_builds_name_owner_created`
+/// `idx_builds_name_owner_created`. `IS NOT DISTINCT FROM` is no index
+/// condition, so an owned group and the ownerless one get their own statement
 const DELETE_BY_COUNT: &str = "DELETE FROM builds WHERE id IN ( \
      SELECT id FROM builds \
-     WHERE name = $1 AND created_by IS NOT DISTINCT FROM $2 \
+     WHERE name = $1 AND created_by = $2 \
+       AND status IN ('success', 'failed', 'cancelled') \
+     ORDER BY created_at DESC, id DESC \
+     OFFSET $3 LIMIT $4)";
+
+/// [`DELETE_BY_COUNT`] for builds with no recorded owner, `$2` is always NULL
+const DELETE_BY_COUNT_UNOWNED: &str = "DELETE FROM builds WHERE id IN ( \
+     SELECT id FROM builds \
+     WHERE name = $1 AND $2::uuid IS NULL AND created_by IS NULL \
        AND status IN ('success', 'failed', 'cancelled') \
      ORDER BY created_at DESC, id DESC \
      OFFSET $3 LIMIT $4)";
@@ -157,7 +166,11 @@ pub async fn apply_retention(
                     report.interrupted = true;
                     return Ok(report);
                 }
-                let deleted = sqlx::query(DELETE_BY_COUNT)
+                let sql = match owner {
+                    Some(_) => DELETE_BY_COUNT,
+                    None => DELETE_BY_COUNT_UNOWNED,
+                };
+                let deleted = sqlx::query(sql)
                     .bind(&name)
                     .bind(owner)
                     .bind(i64::from(keep))
@@ -235,7 +248,7 @@ pub fn startup_message(policy: BuildRetentionPolicy) -> String {
         rules.push(format!("older than {days} days"));
     }
     if let Some(keep) = policy.keep_last {
-        rules.push(format!("beyond the newest {keep} per build name"));
+        rules.push(format!("beyond the newest {keep} per build name and owner"));
     }
     format!(
         "Build retention: build records {} are deleted every hour",
@@ -258,7 +271,7 @@ mod tests {
             keep_last: Some(5),
         });
         assert!(both.contains("older than 30 days"), "{both}");
-        assert!(both.contains("newest 5 per build name"), "{both}");
+        assert!(both.contains("newest 5 per build name and owner"), "{both}");
         let days = startup_message(BuildRetentionPolicy {
             days: Some(7),
             keep_last: None,
