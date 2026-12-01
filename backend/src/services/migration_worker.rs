@@ -1858,10 +1858,11 @@ impl MigrationWorker {
                    AND LEAST($3, NOW()) < a.created_at \
                  RETURNING a.id \
              ), moved AS ( \
-                 UPDATE download_statistics ds SET downloaded_at = LEAST($4, NOW()) \
+                 UPDATE download_statistics ds SET downloaded_at = $4 \
                  FROM target t \
                  WHERE ds.artifact_id = t.id AND ds.user_agent = $5 \
-                   AND $4::TIMESTAMPTZ IS NOT NULL AND LEAST($4, NOW()) > ds.downloaded_at \
+                   AND $4::TIMESTAMPTZ IS NOT NULL AND $4 <= NOW() \
+                   AND $4 > ds.downloaded_at \
                  RETURNING ds.artifact_id \
              ), marked AS ( \
                  INSERT INTO download_statistics (artifact_id, user_agent, downloaded_at) \
@@ -13297,6 +13298,34 @@ mod tests {
         assert!(near_now(created), "{created}");
         assert_eq!(markers.len(), 1);
         assert!(near_now(markers[0]), "{markers:?}");
+        // A source date still in the future does not move the clamped marker
+        // on the next run, so a re-run over it writes nothing
+        let marker_version = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT ds.xmin::text FROM download_statistics ds \
+                 JOIN artifacts a ON a.id = ds.artifact_id WHERE a.repository_id = $1",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("marker version")
+        };
+        let before_rerun = marker_version().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        worker
+            .import_source_timestamps(
+                &repo_key,
+                "maven",
+                &path,
+                None,
+                &listed("2999-01-01T00:00:00Z", "2999-01-01T00:00:00Z"),
+            )
+            .await;
+        assert_eq!(
+            marker_version().await,
+            before_rerun,
+            "a future date is clamped once"
+        );
 
         let native_path = "com/example/dated/1.0.0/native-1.0.0.jar";
         let native: (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
