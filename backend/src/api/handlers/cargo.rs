@@ -240,6 +240,103 @@ fn cksum_for_version(index_ndjson: &[u8], version: &str) -> Option<String> {
     None
 }
 
+/// Byte ceiling for one buffered upstream sparse-index file (#6621). Most
+/// files are far below the 8 MiB default metadata ceiling, but a crate with a
+/// long release history is not (`swc_core` is over 16 MB), so files are read
+/// at the large-metadata ceiling the npm packument and PyPI simple index use.
+const CARGO_INDEX_MAX_BYTES: usize = proxy_helpers::LARGE_METADATA_MAX_BYTES;
+
+/// A buffered upstream sparse-index file. `budget_permit` is the reservation
+/// on the shared buffered-metadata budget that a file over the default
+/// ceiling holds while it is resident.
+struct CargoIndexFile {
+    body: proxy_helpers::CachedBody,
+    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Fetch the sparse-index file at `index_path` through the proxy cache, for
+/// every arm that buffers one: the Remote and Virtual index, the age gate and
+/// the download checksum lookup (#6621).
+///
+/// A file is read at [`proxy_helpers::DEFAULT_METADATA_MAX_BYTES`] first,
+/// outside the shared budget as before, so the many small files a resolve
+/// fetches in parallel never queue on it. Only a file past that ceiling (or
+/// one already cached that large) is read at [`CARGO_INDEX_MAX_BYTES`] under
+/// a reservation of that size on [`proxy_helpers::proxy_metadata_budget`],
+/// which bounds how many large files are resident at once.
+async fn fetch_cargo_index_file(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    base_url: &str,
+    index_path: &str,
+) -> Result<CargoIndexFile, Response> {
+    let default_max = proxy_helpers::DEFAULT_METADATA_MAX_BYTES;
+    let cached_large = proxy
+        .fresh_cached_size(repo_key, index_path)
+        .await
+        .is_some_and(|size| size > default_max as u64);
+    if !cached_large {
+        if let proxy_helpers::CappedMetadataGet::Buffered {
+            content,
+            content_type,
+            content_encoding,
+            upstream_etag,
+            stale_since,
+            ..
+        } = proxy_helpers::proxy_fetch_capped_with_encoding_reserved(
+            proxy,
+            repo_id,
+            repo_key,
+            base_url,
+            index_path,
+            default_max,
+            (),
+        )
+        .await?
+        {
+            // A revalidated cache entry is served whole, whatever its size.
+            let budget_permit = if content.len() > default_max {
+                Some(
+                    proxy_helpers::proxy_metadata_budget()
+                        .reserve(content.len())
+                        .await,
+                )
+            } else {
+                None
+            };
+            return Ok(CargoIndexFile {
+                body: proxy_helpers::CachedBody {
+                    content,
+                    content_type,
+                    content_encoding,
+                    upstream_etag,
+                    stale_since,
+                },
+                budget_permit,
+            });
+        }
+    }
+    let permit = proxy_helpers::proxy_metadata_budget()
+        .reserve(CARGO_INDEX_MAX_BYTES)
+        .await;
+    let body = proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_encoded(
+        proxy,
+        repo_id,
+        repo_key,
+        base_url,
+        index_path,
+        index_path,
+        None,
+        CARGO_INDEX_MAX_BYTES,
+    )
+    .await?;
+    Ok(CargoIndexFile {
+        body,
+        budget_permit: Some(permit),
+    })
+}
+
 /// Resolve the sparse-index `cksum` for `{name}/{version}` from the upstream
 /// registry so the streamed `.crate` download can be digest-gated (#2929).
 ///
@@ -284,17 +381,10 @@ async fn index_cksum_at(
     }
     let proxy = state.proxy_service.as_ref()?;
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let (content, _content_type) = proxy_helpers::proxy_fetch_capped(
-        proxy,
-        repo_id,
-        repo_key,
-        base_url,
-        &index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await
-    .ok()?;
-    cksum_for_version(&content, version)
+    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path)
+        .await
+        .ok()?;
+    cksum_for_version(&file.body.content, version)
 }
 
 /// Build the full download URL for a crate, using the upstream `dl` template
@@ -793,10 +883,16 @@ async fn gated_remote_index_response(
     content: &Bytes,
     content_encoding: Option<&str>,
     content_type: Option<String>,
+    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response, Response> {
     let decoded = decode_cargo_index_body(content, content_encoding)?;
     let filtered = filter_cargo_index_for_age_gate(state, params, name_lower, &decoded).await?;
-    Ok(index_response(filtered, content_type))
+    Ok(index_response_budgeted(
+        filtered,
+        content_type,
+        None,
+        budget_permit,
+    ))
 }
 
 /// The facts one sparse-index entry contributes to the direct-download gate.
@@ -918,30 +1014,26 @@ async fn resolve_gated_index_entry(
         return Err(unavailable());
     };
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let proxy_helpers::CachedBody {
-        content,
-        content_type: _,
-        content_encoding,
-        ..
-    } = proxy_helpers::proxy_fetch_capped_encoded(
-        proxy,
-        repo_id,
-        repo_key,
-        base_url,
-        &index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await
-    .map_err(|e| {
-        // An upstream 404 is a definitive negative and is forwarded as such.
-        // Anything else (5xx, timeout, over-cap body) means the gate could not
-        // be evaluated, which must not surface as an ungated serve.
-        if e.status() == StatusCode::NOT_FOUND {
-            e
-        } else {
-            unavailable()
-        }
-    })?;
+    let CargoIndexFile {
+        body:
+            proxy_helpers::CachedBody {
+                content,
+                content_encoding,
+                ..
+            },
+        budget_permit: _budget_permit,
+    } = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path)
+        .await
+        .map_err(|e| {
+            // An upstream 404 is a definitive negative and is forwarded as such.
+            // Anything else (5xx, timeout, over-cap body) means the gate could not
+            // be evaluated, which must not surface as an ungated serve.
+            if e.status() == StatusCode::NOT_FOUND {
+                e
+            } else {
+                unavailable()
+            }
+        })?;
     let decoded = decode_cargo_index_body(&content, content_encoding.as_deref())?;
     index_entry_facts_for_version(&decoded, version).ok_or_else(|| {
         AppError::NotFound(format!(
@@ -1136,26 +1228,20 @@ async fn gated_member_index_contribution(
     index_path: &str,
     name_lower: &str,
     unavailable: &mut bool,
-) -> Result<Option<Bytes>, Response> {
+) -> Result<Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)>, Response> {
     let Some(proxy) = state.proxy_service.as_ref() else {
         return Ok(None);
     };
-    let proxy_helpers::CachedBody {
-        content,
-        content_type: _,
-        content_encoding,
-        ..
-    } = match proxy_helpers::proxy_fetch_capped_encoded(
-        proxy,
-        member.id,
-        &member.key,
-        base_url,
-        index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await
-    {
-        Ok(body) => body,
+    let CargoIndexFile {
+        body:
+            proxy_helpers::CachedBody {
+                content,
+                content_encoding,
+                ..
+            },
+        budget_permit,
+    } = match fetch_cargo_index_file(proxy, member.id, &member.key, base_url, index_path).await {
+        Ok(file) => file,
         Err(e) => {
             *unavailable |= proxy_helpers::is_member_unavailable_response(&e);
             return Ok(None);
@@ -1172,7 +1258,7 @@ async fn gated_member_index_contribution(
     };
     filter_cargo_index_for_age_gate(state, params, name_lower, &decoded)
         .await
-        .map(Some)
+        .map(|filtered| Some((filtered, budget_permit)))
 }
 
 /// Whether a gated Remote member may serve `{name_lower}/{version}` on the
@@ -2188,8 +2274,8 @@ async fn download(
                     // canonical `api/v1/crates/{name}/{version}/download` cache
                     // key is preserved and already-warm entries are not orphaned.
                     // The *metadata* fetches on this handler (config.json, sparse
-                    // index) stay capped and buffered — an 8 MiB ceiling is
-                    // correct for those.
+                    // index) stay capped and buffered, the sparse index at
+                    // `CARGO_INDEX_MAX_BYTES` (#6621).
                     // #2929: gate the proxy-cache commit on the sparse index's
                     // recorded `cksum` for this exact `{name}/{version}`. The
                     // index entry this same handler serves already carries the
@@ -3127,6 +3213,28 @@ fn index_response_coded(
     builder.body(content.into()).unwrap()
 }
 
+/// [`index_response_coded`] for a body that may hold a buffered-metadata
+/// budget reservation (#6621): the reservation rides on the body until it has
+/// been written, so the bound covers the bytes queued for the socket too.
+fn index_response_budgeted(
+    content: Bytes,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
+    let Some(permit) = budget_permit else {
+        return index_response_coded(content, content_type, content_encoding);
+    };
+    let len = content.len();
+    let mut response = index_response_coded(
+        proxy_helpers::budgeted_body(content, permit),
+        content_type,
+        content_encoding,
+    );
+    response.headers_mut().insert(CONTENT_LENGTH, len.into());
+    response
+}
+
 /// Try to resolve a crate index from a remote upstream proxy.
 ///
 /// `age_gate` is `Some` only for a repository whose gate is enabled and
@@ -3153,27 +3261,19 @@ async fn try_remote_index(
 
     let base_url = repo.index_upstream_url.as_deref().unwrap_or(upstream_url);
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    // #3149: the encoding-preserving 3-tuple variant. `proxy_fetch_capped`
+    // #3149: the encoding-preserving variant. `proxy_fetch_capped`
     // structurally discards the upstream `Content-Encoding`, so the coded
     // bytes were re-served (and cached) advertised as plain JSON.
-    let result = proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_encoded(
-        proxy,
-        repo.id,
-        repo_key,
-        base_url,
-        &index_path,
-        &index_path,
-        None,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await;
-
-    let proxy_helpers::CachedBody {
-        content,
-        content_type,
-        content_encoding,
-        ..
-    } = match result {
+    let CargoIndexFile {
+        body:
+            proxy_helpers::CachedBody {
+                content,
+                content_type,
+                content_encoding,
+                ..
+            },
+        budget_permit,
+    } = match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path).await {
         Ok(fetched) => fetched,
         Err(e) => return Some(Err(e)),
     };
@@ -3187,6 +3287,7 @@ async fn try_remote_index(
                 &content,
                 content_encoding.as_deref(),
                 content_type,
+                budget_permit,
             )
             .await,
         );
@@ -3197,14 +3298,17 @@ async fn try_remote_index(
     // `application/json`, so pinning a coded body here would hand every later
     // hit an undeclared coded index. Coded responses simply skip this cache;
     // the ProxyService's own cache (whose sidecar does carry the coding) still
-    // serves them warm through this same arm, which re-declares it.
-    if content_encoding.is_none() {
+    // serves them warm through this same arm, which re-declares it. A file
+    // that needed a budget reservation is not memoized either, since the
+    // in-process cache sits outside the budget (#6621).
+    if content_encoding.is_none() && budget_permit.is_none() {
         index_cache_set(index_cache, cache_key.to_string(), content.clone()).await;
     }
-    Some(Ok(index_response_coded(
+    Some(Ok(index_response_budgeted(
         content,
         content_type,
         content_encoding,
+        budget_permit,
     )))
 }
 
@@ -3309,6 +3413,9 @@ async fn try_virtual_index(
     let mut aggregated: Vec<String> = Vec::new();
     let mut seen_versions: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut member_unavailable = false;
+    // Reservations of member files over the default ceiling (#6621), held
+    // until the merged body has been written.
+    let mut merged_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
     // Visit non-Remote (Local/Staging) members before Remote members so a
     // locally-published crate version cannot be shadowed by an upstream
@@ -3352,7 +3459,8 @@ async fn try_virtual_index(
                     )
                     .await
                     {
-                        Ok(Some(filtered)) => {
+                        Ok(Some((filtered, permit))) => {
+                            hold_index_permit(&mut merged_permit, permit);
                             merge_index_lines(&filtered, &mut aggregated, &mut seen_versions);
                         }
                         // Member-scoped fail-closed: the member withheld its
@@ -3382,28 +3490,26 @@ async fn try_virtual_index(
                 // (matching `gated_member_index_contribution` and npm's
                 // `remote_member_packument_value`) rather than failing the
                 // whole aggregate.
-                let fetched = proxy_helpers::proxy_fetch_capped_encoded(
-                    proxy,
-                    member.id,
-                    &member.key,
-                    &base_url,
-                    &index_path,
-                    proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-                )
-                .await;
+                let fetched =
+                    fetch_cargo_index_file(proxy, member.id, &member.key, &base_url, &index_path)
+                        .await;
                 // #5620: a member that could not answer (as opposed to one
                 // that does not have the crate) is remembered, so an empty
                 // aggregate answers 503 + Retry-After instead of a 404.
                 if let Err(ref e) = fetched {
                     member_unavailable |= proxy_helpers::is_member_unavailable_response(e);
                 }
-                if let Ok(proxy_helpers::CachedBody {
-                    content,
-                    content_type: _,
-                    content_encoding,
-                    ..
+                if let Ok(CargoIndexFile {
+                    body:
+                        proxy_helpers::CachedBody {
+                            content,
+                            content_encoding,
+                            ..
+                        },
+                    budget_permit,
                 }) = fetched
                 {
+                    hold_index_permit(&mut merged_permit, budget_permit);
                     match decode_cargo_index_body(&content, content_encoding.as_deref()) {
                         Ok(decoded) => {
                             merge_index_lines(&decoded, &mut aggregated, &mut seen_versions);
@@ -3471,16 +3577,35 @@ async fn try_virtual_index(
             // including an anonymous one — and storing an aggregation any
             // member's gate filtered would outlive the policy that produced
             // it. `serve_index` computes both halves; see the flag there.
-            if index_cache_usable {
+            // A merge that included a member file over the default ceiling
+            // stays out of the in-process cache, which sits outside the
+            // budget (#6621).
+            if index_cache_usable && merged_permit.is_none() {
                 index_cache_set(index_cache, cache_key.to_string(), body.clone()).await;
             }
-            Some(Ok(index_response(
+            Some(Ok(index_response_budgeted(
                 body,
                 Some("application/json".to_string()),
+                None,
+                merged_permit,
             )))
         }
         Some(Err(resp)) => Some(Err(resp)),
         None => None,
+    }
+}
+
+/// Add a member file's reservation to the one the Virtual merge holds.
+fn hold_index_permit(
+    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let Some(permit) = permit else {
+        return;
+    };
+    match held {
+        Some(held) => held.merge(permit),
+        None => *held = Some(permit),
     }
 }
 
@@ -4311,6 +4436,7 @@ mod tests {
         body: Vec<u8>,
         index_cksum: &str,
         expected_download_hits: u64,
+        pad_past_default_cap: bool,
     ) -> Option<(Vec<u8>, Vec<u8>, tempfile::TempDir)> {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method as wm_method, path as wm_path};
@@ -4322,9 +4448,22 @@ mod tests {
 
         // The sparse index this same handler proxies. `cksum` is the digest the
         // download is gated on.
-        let index_doc = format!(
+        let entry = format!(
             "{{\"name\":\"{name}\",\"vers\":\"{version}\",\"cksum\":\"{index_cksum}\",\"deps\":[],\"features\":{{}},\"yanked\":false}}\n"
         );
+        // Older releases ahead of the entry, past the default metadata cap (#6621).
+        let mut index_doc = String::new();
+        let mut minor = 0;
+        while pad_past_default_cap
+            && index_doc.len() <= crate::api::handlers::proxy_helpers::DEFAULT_METADATA_MAX_BYTES
+        {
+            index_doc.push_str(&format!(
+                "{{\"name\":\"{name}\",\"vers\":\"0.{minor}.0\",\"cksum\":\"{}\",\"deps\":[],\"features\":{{}},\"yanked\":false}}\n",
+                "0".repeat(64)
+            ));
+            minor += 1;
+        }
+        index_doc.push_str(&entry);
         Mock::given(wm_method("GET"))
             .and(wm_path(format!(
                 "/{}",
@@ -4399,7 +4538,7 @@ mod tests {
 
         // One upstream download: the second request is served from the cache.
         let Some((cold, warm, dir)) =
-            run_cargo_download_with_index_cksum(name, version, body.clone(), &good, 1).await
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &good, 1, false).await
         else {
             return;
         };
@@ -4447,7 +4586,8 @@ mod tests {
         // Two upstream downloads: nothing was cached, so the second request is
         // another cold miss.
         let Some((cold, warm, dir)) =
-            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2).await
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2, false)
+                .await
         else {
             return;
         };
@@ -4465,6 +4605,29 @@ mod tests {
             ),
             "a body failing the index cksum must NOT be committed to the proxy cache (#2929)"
         );
+    }
+
+    /// #6621: the `cksum` lookup reads an index file past the default 8 MiB
+    /// metadata cap too. On main that read failed and the download went out
+    /// unverified, so a body disagreeing with the recorded `cksum` was cached.
+    #[tokio::test]
+    async fn test_remote_crate_download_checks_cksum_from_an_index_over_the_default_cap_6621() {
+        let name = "long-history-crate";
+        let version = "9.0.0";
+        let body = b"bytes that do not match the recorded cksum".repeat(32);
+        let wrong = "9".repeat(64);
+
+        // Two upstream downloads: the mismatching body is never cached. The
+        // cached index file itself is over 8 MiB, so the download mock's hit
+        // count is the assertion, not the size of what the cache holds.
+        let Some((cold, warm, _dir)) =
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2, true).await
+        else {
+            return;
+        };
+
+        assert_eq!(&cold[..], &body[..]);
+        assert_eq!(&warm[..], &body[..]);
     }
 
     /// #3446: a PROXIED crate download must increment the Downloads counter.
@@ -9251,6 +9414,185 @@ mod age_gate_tests {
             status,
             StatusCode::NOT_FOUND,
             "a gated member's 404 is a miss"
+        );
+
+        rig.teardown().await;
+    }
+
+    /// A sparse-index file past the default 8 MiB metadata cap (#6621):
+    /// releases `{major}.{n}.0` published 400 days ago, until it is
+    /// 64 KiB over the cap.
+    fn index_over_default_cap(name: &str, major: u32, cksum: &str) -> String {
+        let pubtime = pubtime_days_ago(400);
+        let mut doc = String::new();
+        let mut minor = 0;
+        while doc.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            doc.push_str(&index_line(
+                name,
+                &format!("{major}.{minor}.0"),
+                cksum,
+                Some(&pubtime),
+            ));
+            doc.push('\n');
+            minor += 1;
+        }
+        doc
+    }
+
+    /// #6621: a Remote sparse-index file over the default 8 MiB metadata cap
+    /// (`swc_core` is over 16 MB) is served whole, on the cold fetch and from
+    /// the proxy cache. Main answered 502.
+    #[tokio::test]
+    async fn test_remote_index_over_the_default_metadata_cap_is_served_6621() {
+        let name = "long-history-crate";
+        let doc = index_over_default_cap(name, 0, &"7".repeat(64));
+        let Some(remote) = setup(
+            name,
+            ResponseTemplate::new(200).set_body_string(doc.clone()),
+            false,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+
+        for request in ["cold", "cached"] {
+            let (status, served, headers) = remote.get(remote.index_uri(name)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{request} request: got {}",
+                String::from_utf8_lossy(&served[..served.len().min(200)])
+            );
+            assert_eq!(served.len(), doc.len(), "{request} request: whole file");
+            assert!(
+                served == doc.as_bytes(),
+                "{request} request: bytes unchanged"
+            );
+            assert_eq!(
+                tdh::header_str(&headers, CONTENT_LENGTH),
+                Some(doc.len().to_string()),
+                "{request} request"
+            );
+        }
+
+        remote.teardown().await;
+    }
+
+    /// #6621: the age gate reads an index file over the default cap too, for
+    /// the filtered index and for the download decision. Main failed both
+    /// closed (502 and 503).
+    #[tokio::test]
+    async fn test_gated_remote_index_over_the_default_metadata_cap_is_filtered_6621() {
+        let name = "long-history-gated";
+        let body = b"a long-history crate payload".repeat(4);
+        let mut doc = index_over_default_cap(name, 0, &cksum_of(&body));
+        doc.push_str(&index_line(
+            name,
+            "9.9.9",
+            &cksum_of(&body),
+            Some(&pubtime_days_ago(0)),
+        ));
+        doc.push('\n');
+        let Some(gated) = setup(
+            name,
+            ResponseTemplate::new(200).set_body_string(doc),
+            true,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+        gated.mount_download(name, "0.1.0", &body, 1).await;
+
+        let (status, served, _) = gated.get(gated.index_uri(name)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        let text = String::from_utf8_lossy(&served);
+        assert!(text.contains("\"vers\":\"0.1.0\""), "old releases are kept");
+        assert!(
+            !text.contains("\"vers\":\"9.9.9\""),
+            "the young release is withheld"
+        );
+
+        let (status, downloaded, _) = gated.get(gated.download_uri(name, "0.1.0")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&downloaded)
+        );
+        assert_eq!(&downloaded[..], &body[..]);
+
+        gated.teardown().await;
+    }
+
+    /// #6621: a Virtual merges member index files over the default cap, from
+    /// an ungated member and from a gated one. Main dropped both members'
+    /// contributions and answered 503.
+    #[tokio::test]
+    async fn test_virtual_index_merges_member_files_over_the_default_metadata_cap_6621() {
+        let name = "long-history-virtual";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        let ungated = rig.add_remote(1, false, true).await;
+        let gated = rig.add_remote(2, true, true).await;
+        rig.mount_index(
+            ungated,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_over_default_cap(name, 0, &cksum)),
+        )
+        .await;
+        // Mostly young releases the gate withholds, so the merged body stays
+        // within the test client's read limit.
+        let mut gated_doc = format!(
+            "{}\n",
+            index_line(name, "1.1.0", &cksum, Some(&pubtime_days_ago(400)))
+        );
+        let young = pubtime_days_ago(0);
+        let mut patch = 0;
+        while gated_doc.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            gated_doc.push_str(&index_line(
+                name,
+                &format!("9.9.{patch}"),
+                &cksum,
+                Some(&young),
+            ));
+            gated_doc.push('\n');
+            patch += 1;
+        }
+        rig.mount_index(
+            gated,
+            name,
+            ResponseTemplate::new(200).set_body_string(gated_doc),
+        )
+        .await;
+
+        let (status, served, headers) = rig.get(rig.index_uri(name)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        let text = String::from_utf8_lossy(&served);
+        assert!(text.contains("\"vers\":\"0.1.0\""), "ungated member merged");
+        assert!(text.contains("\"vers\":\"1.1.0\""), "gated member merged");
+        assert!(
+            !text.contains("\"vers\":\"9.9.0\""),
+            "the gated member's young releases are withheld"
+        );
+        assert_eq!(
+            tdh::header_str(&headers, CONTENT_LENGTH),
+            Some(served.len().to_string())
         );
 
         rig.teardown().await;
