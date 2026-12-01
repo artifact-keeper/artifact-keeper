@@ -332,6 +332,10 @@ jobs:
             fi
           }
           check "$BACKEND_IMAGE"  "$VERSION" "${{ steps.cert.outputs.backend_digest }}"
+          # Empty when the commit publishes no -scanner variant (#5971).
+          if [[ -n "${{ steps.cert.outputs.backend_scanner_digest }}" ]]; then
+            check "$BACKEND_IMAGE" "${VERSION}-scanner" "${{ steps.cert.outputs.backend_scanner_digest }}"
+          fi
           check "$OPENSCAP_IMAGE" "$VERSION" "${{ steps.cert.outputs.openscap_digest }}"
           # The scanner adapter is versioned on its own (docker/scanner-adapter/VERSION)
           # and follows the exact-version decision the candidate made (#3773): when
@@ -405,6 +409,7 @@ jobs:
           CANDIDATE_RUN: ${{ steps.cert.outputs.candidate_run_id }}
           GATE_RUN: ${{ steps.cert.outputs.gate_run_id }}
           BACKEND_DIGEST: ${{ steps.cert.outputs.backend_digest }}
+          BACKEND_SCANNER_DIGEST: ${{ steps.cert.outputs.backend_scanner_digest }}
           OPENSCAP_DIGEST: ${{ steps.cert.outputs.openscap_digest }}
           ADAPTER_VERSION: ${{ steps.resolve.outputs.adapter_version }}
           ADAPTER_DIGEST: ${{ steps.cert.outputs.scanner_adapter_digest }}
@@ -423,6 +428,7 @@ jobs:
           MESSAGE="$(printf 'Release %s\n\nCertified-Candidate: %s/%s/actions/runs/%s\nCertified-Gate-Run: %s\nCertified-Backend-Digest: %s\nCertified-Openscap-Digest: %s\nCertified-Scanner-Adapter-Digest: %s\nScanner-Adapter-Version: %s\nCreated-By: release-promote.yml run %s\n' \
             "$VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CANDIDATE_RUN" "$GATE_RUN" \
             "$BACKEND_DIGEST" "$OPENSCAP_DIGEST" "$ADAPTER_DIGEST" "$ADAPTER_LINE" "$GITHUB_RUN_ID")"
+          [[ -z "$BACKEND_SCANNER_DIGEST" ]] || MESSAGE="${MESSAGE}"$'\n'"Certified-Backend-Scanner-Digest: ${BACKEND_SCANNER_DIGEST}"
           err="$(mktemp)"
           if ! tag_obj="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/tags" \
                 -f "tag=${TAG}" -f "message=${MESSAGE}" -f "object=${SHA}" -f type=commit \
@@ -525,6 +531,7 @@ jobs:
             echo "| commit | \`${SHA}\` |"
             echo "| tag | \`${TAG}\` (annotated, created last) |"
             echo "| backend | \`${{ steps.cert.outputs.backend_digest }}\` |"
+            [[ -z "${{ steps.cert.outputs.backend_scanner_digest }}" ]] || echo "| backend -scanner | \`${{ steps.cert.outputs.backend_scanner_digest }}\` |"
             echo "| openscap | \`${{ steps.cert.outputs.openscap_digest }}\` |"
             echo "| scanner-adapter | \`${ADAPTER_DIGEST}\` (${ADAPTER_DECISION:-decision not recorded}${ADAPTER_OWNER_REV:+, published from \`${ADAPTER_OWNER_REV}\`}) |"
             echo "| release run | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id} |"

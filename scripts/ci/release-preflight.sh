@@ -455,9 +455,12 @@ else
     gh run view "$1" --repo "$REPO" --json jobs \
       --jq '[.jobs[]|select(.name=="Security Scan")|(.conclusion//"?")]|first//"?"' 2>/dev/null || echo '?'
   }
+  # The backend manifest and, where the run has one, the -scanner variant's
+  # (#5971): the first that is not success, else success.
   man_of() { # <run id> -> the backend manifest conclusion, "?" when unreadable
     gh run view "$1" --repo "$REPO" --json jobs \
-      --jq '[.jobs[]|select(.name|test("Backend Multi-Arch Manifest"))|(.conclusion//"skipped")]|first//"?"' 2>/dev/null || echo '?'
+      --jq '[.jobs[]|select(.name|test("^Backend (Scanner Variant )?Multi-Arch Manifest"))|(.conclusion//"skipped")] as $c
+            | if ($c|length) == 0 then "?" else ([$c[]|select(. != "success")]|first // "success") end' 2>/dev/null || echo '?'
   }
   green() { [[ "$(sec_of "$1")" == success && "$(man_of "$1")" == success ]]; }
   # built | nothing | ?. A run BUILT when an image build job ran: "Backend (",

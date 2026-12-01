@@ -835,6 +835,8 @@ jobs:
       actions: read
     outputs:
       backend_digest: ${{ steps.digests.outputs.backend_digest }}
+      # Empty when the commit publishes no -scanner variant (#5971).
+      backend_scanner_digest: ${{ steps.digests.outputs.backend_scanner_digest }}
       openscap_digest: ${{ steps.digests.outputs.openscap_digest }}
       # The adapter digest the release SHIPS (#4076): this commit's sha-<sha>
       # rebuild when the exact version is new, the published `:VERSION`
@@ -886,24 +888,29 @@ jobs:
           SHORT: ${{ needs.resolve.outputs.short }}
         run: |
           set -euo pipefail
-          resolve() { # <key> <ghcr repository>
-            local key="$1" name="$2" digest rev
-            digest="$(.github/scripts/registry-tag-digest.sh ghcr.io "$name" "sha-${SHORT}" 2>/dev/null || true)"
+          resolve() { # <key> <ghcr repository> [tag]
+            local key="$1" name="$2" tag="${3:-sha-${SHORT}}" digest rev
+            digest="$(.github/scripts/registry-tag-digest.sh ghcr.io "$name" "$tag" 2>/dev/null || true)"
             if [[ ! "$digest" =~ ^sha256: ]]; then
-              echo "::error title=Candidate image missing::ghcr.io/${name}:sha-${SHORT} is '${digest:-unreadable}'. Docker Publish reported success for this commit but the sha tag is not resolvable."
+              echo "::error title=Candidate image missing::ghcr.io/${name}:${tag} is '${digest:-unreadable}'. Docker Publish reported success for this commit but the sha tag is not resolvable."
               exit 1
             fi
-            rev="$(.github/scripts/registry-tag-revision.sh ghcr.io "$name" "sha-${SHORT}" 2>/dev/null || true)"
+            rev="$(.github/scripts/registry-tag-revision.sh ghcr.io "$name" "$tag" 2>/dev/null || true)"
             if [[ "$rev" != "$SHA" ]]; then
-              echo "::error title=Candidate image provenance mismatch::ghcr.io/${name}:sha-${SHORT} records source revision '${rev}', not ${SHA}. Refusing to certify bytes that were not built from this commit."
+              echo "::error title=Candidate image provenance mismatch::ghcr.io/${name}:${tag} records source revision '${rev}', not ${SHA}. Refusing to certify bytes that were not built from this commit."
               exit 1
             fi
-            echo "  ${key}: ghcr.io/${name}:sha-${SHORT} -> ${digest} (built from ${SHA})"
+            echo "  ${key}: ghcr.io/${name}:${tag} -> ${digest} (built from ${SHA})"
             echo "${key}_digest=${digest}" >> "$GITHUB_OUTPUT"
           }
           resolve backend  "${BACKEND_IMAGE#ghcr.io/}"
           resolve openscap "${OPENSCAP_IMAGE#ghcr.io/}"
           resolve adapter  "${ADAPTER_IMAGE#ghcr.io/}"
+          # The -scanner variant (#5971), when the commit's own Dockerfile has
+          # the stage: a maintenance commit from before the split has none.
+          if git show "${SHA}:docker/Dockerfile.backend" | grep -qx 'FROM runtime AS scanner'; then
+            resolve backend_scanner "${BACKEND_IMAGE#ghcr.io/}" "sha-${SHORT}-scanner"
+          fi
           # From the CERTIFIED COMMIT's object, not the worktree (which is
           # main's): the adapter version belongs to the commit being certified.
           echo "adapter_version=$(git show "${SHA}:docker/scanner-adapter/VERSION" | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
@@ -926,6 +933,11 @@ jobs:
           .github/scripts/assert-version-digest-consistent.sh "${VERSION}" \
             "${{ steps.digests.outputs.openscap_digest }}" \
             "ghcr.io|${OPENSCAP_IMAGE#ghcr.io/}" "docker.io|artifactkeeper/openscap"
+          if [[ -n "${{ steps.digests.outputs.backend_scanner_digest }}" ]]; then
+            .github/scripts/assert-version-digest-consistent.sh "${VERSION}-scanner" \
+              "${{ steps.digests.outputs.backend_scanner_digest }}" \
+              "ghcr.io|${BACKEND_IMAGE#ghcr.io/}" "docker.io|artifactkeeper/backend"
+          fi
 
       # ── parity: the scanner-adapter exact-version decision (#3773) ──────────
       # The check RELEASING.md step 6 admitted a candidate never exercised.
@@ -998,6 +1010,7 @@ jobs:
       WORKFLOW_BLOB: ${{ needs.resolve.outputs.workflow_blob }}
       CANDIDATE_WORKFLOW_BLOB: ${{ needs.resolve.outputs.candidate_workflow_blob }}
       BACKEND_DIGEST: ${{ needs.images.outputs.backend_digest }}
+      BACKEND_SCANNER_DIGEST: ${{ needs.images.outputs.backend_scanner_digest }}
       OPENSCAP_DIGEST: ${{ needs.images.outputs.openscap_digest }}
       ADAPTER_DIGEST: ${{ needs.images.outputs.adapter_digest }}
       ADAPTER_DECISION: ${{ needs.images.outputs.adapter_decision }}
@@ -1040,6 +1053,9 @@ jobs:
           # recorded before this field existed has none, and is refused.
           same candidate_workflow    "$(o .candidate_workflow_blob)"        "$CANDIDATE_WORKFLOW_BLOB"
           same backend_digest        "$(o .digests.backend)"                "$BACKEND_DIGEST"
+          if [[ -n "${BACKEND_SCANNER_DIGEST}$(o .digests.backend_scanner)" ]]; then
+            same backend_scanner_digest "$(o .digests.backend_scanner)"       "$BACKEND_SCANNER_DIGEST"
+          fi
           same openscap_digest       "$(o .digests.openscap)"               "$OPENSCAP_DIGEST"
           same scanner_adapter_digest "$(o .digests.scanner_adapter)"       "$ADAPTER_DIGEST"
           same adapter_decision      "$(o .scanner_adapter_decision.decision)" "$ADAPTER_DECISION"
@@ -1106,6 +1122,7 @@ jobs:
             --arg cblob "$CANDIDATE_WORKFLOW_BLOB" \
             --arg run "$GITHUB_RUN_ID" --arg publish_run "$PUBLISH_RUN_ID" \
             --arg backend "$BACKEND_DIGEST" --arg openscap "$OPENSCAP_DIGEST" --arg adapter "$ADAPTER_DIGEST" \
+            --arg backend_scanner "$BACKEND_SCANNER_DIGEST" \
             --arg adapter_decision "$ADAPTER_DECISION" --arg adapter_owner "$ADAPTER_OWNER_REV" --arg adapter_tag "$ADAPTER_TAG" \
             --arg gate "$GATE_SHA" --arg tsha "$TESTS_SHA" --arg tbr "$TESTS_BRANCH" \
             --arg scope "$scope" --argjson rerun "$rerun" --argjson runs "$runs" \
@@ -1114,7 +1131,8 @@ jobs:
               commit_sha: $sha, version: $version, certified_ref: $certified_ref, certified_workflow_blob: $blob,
               candidate_workflow_blob: $cblob,
               candidate_run_id: $run, docker_publish_run_id: $publish_run,
-              digests: { backend: $backend, openscap: $openscap, scanner_adapter: $adapter },
+              digests: ({ backend: $backend, openscap: $openscap, scanner_adapter: $adapter }
+                        + if $backend_scanner == "" then {} else { backend_scanner: $backend_scanner } end),
               scanner_adapter_decision: { decision: $adapter_decision, owner_rev: $adapter_owner, tag: $adapter_tag },
               gate_workflow_sha: $gate,
               tests: { sha: $tsha, branch: $tbr },
@@ -1177,6 +1195,9 @@ jobs:
       # same ref before the gate is dispatched (#4722): keep the two in step.
       iac_ref: main
       backend_digest: ${{ needs.images.outputs.backend_digest }}
+      # Empty for a commit without the -scanner variant: the gate then runs
+      # backend_tag, as before the split (#5971).
+      backend_scanner_digest: ${{ needs.images.outputs.backend_scanner_digest }}
       # The adapter this release ships (pin-adapter-digest.sh): this commit's
       # sha-<short> rebuild when its VERSION is new, the published :VERSION
       # when it stays, pinned to the digest the certification names. The
@@ -1237,6 +1258,7 @@ jobs:
       CERTIFIED_REF: ${{ needs.resolve.outputs.certified_ref }}
       WORKFLOW_BLOB: ${{ needs.resolve.outputs.workflow_blob }}
       BACKEND_DIGEST: ${{ needs.images.outputs.backend_digest }}
+      BACKEND_SCANNER_DIGEST: ${{ needs.images.outputs.backend_scanner_digest }}
       OPENSCAP_DIGEST: ${{ needs.images.outputs.openscap_digest }}
       ADAPTER_DIGEST: ${{ needs.images.outputs.adapter_digest }}
       ADAPTER_DECISION: ${{ needs.images.outputs.adapter_decision }}
@@ -1304,6 +1326,7 @@ jobs:
             --arg adapter_version "$ADAPTER_VERSION" \
             --arg adapter_decision "$ADAPTER_DECISION" --arg adapter_owner "$ADAPTER_OWNER_REV" --arg adapter_tag "$ADAPTER_TAG" \
             --arg backend "$BACKEND_DIGEST" --arg openscap "$OPENSCAP_DIGEST" --arg adapter "$ADAPTER_DIGEST" \
+            --arg backend_scanner "$BACKEND_SCANNER_DIGEST" \
             --arg backend_image "$BACKEND_IMAGE" --arg openscap_image "$OPENSCAP_IMAGE" --arg adapter_image "$ADAPTER_IMAGE" \
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg gate_workflow "$GATE_WORKFLOW" --arg gate_sha "$GATE_WORKFLOW_SHA" --arg tests_sha "$TESTS_SHA" --arg tests_branch "$TESTS_BRANCH" \
@@ -1352,7 +1375,10 @@ jobs:
               # instead of sha_tag. On "new" owner_rev is empty and tag is
               # sha_tag.
               scanner_adapter_decision: { decision: $adapter_decision, owner_rev: $adapter_owner, tag: $adapter_tag },
-              digests: { backend: $backend, openscap: $openscap, scanner_adapter: $adapter },
+              # backend_scanner: the -scanner variant (#5971), in the backend
+              # image at sha_tag + "-scanner". Absent when the commit has none.
+              digests: ({ backend: $backend, openscap: $openscap, scanner_adapter: $adapter }
+                        + if $backend_scanner == "" then {} else { backend_scanner: $backend_scanner } end),
               images: { backend: $backend_image, openscap: $openscap_image, scanner_adapter: $adapter_image },
               certified_at: $at
             }' > certification/predicate.json
@@ -1366,6 +1392,15 @@ jobs:
         with:
           subject-name: ${{ env.BACKEND_IMAGE }}
           subject-digest: ${{ env.BACKEND_DIGEST }}
+          predicate-type: ${{ env.CERT_PREDICATE_TYPE }}
+          predicate-path: certification/predicate.json
+
+      - name: Attest the backend scanner variant digest
+        if: env.BACKEND_SCANNER_DIGEST != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.BACKEND_IMAGE }}
+          subject-digest: ${{ env.BACKEND_SCANNER_DIGEST }}
           predicate-type: ${{ env.CERT_PREDICATE_TYPE }}
           predicate-path: certification/predicate.json
 
@@ -1413,6 +1448,7 @@ jobs:
             echo "version=${VERSION}"
             echo "candidate_run_id=${GITHUB_RUN_ID}"
             echo "backend_digest=${BACKEND_DIGEST}"
+            [[ -z "$BACKEND_SCANNER_DIGEST" ]] || echo "backend_scanner_digest=${BACKEND_SCANNER_DIGEST}"
             echo "openscap_digest=${OPENSCAP_DIGEST}"
             echo "scanner_adapter_digest=${ADAPTER_DIGEST}"
             echo "scanner_adapter_decision=${ADAPTER_DECISION}"
@@ -1460,6 +1496,7 @@ jobs:
             echo "| image | digest |"
             echo "|---|---|"
             echo "| backend | \`${BACKEND_DIGEST}\` |"
+            [[ -z "$BACKEND_SCANNER_DIGEST" ]] || echo "| backend -scanner | \`${BACKEND_SCANNER_DIGEST}\` |"
             echo "| openscap | \`${OPENSCAP_DIGEST}\` |"
             echo "| scanner-adapter | \`${ADAPTER_DIGEST}\` (${ADAPTER_DECISION}${ADAPTER_OWNER_REV:+, published from \`${ADAPTER_OWNER_REV:0:7}\`}) |"
             echo
