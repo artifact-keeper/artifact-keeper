@@ -29,6 +29,18 @@
 //!   transaction under a per-subdir advisory lock, so a reader sees the old set
 //!   or the new one. Every stored shard is checked against its address when
 //!   it is served (#4829), as a hosted one is.
+//! * **Parse, then lock** (#5005). The document is parsed and every shard
+//!   encoded to spill files before the transaction opens, so the transaction
+//!   (and its pooled connection) only holds the writes: it used to stay open
+//!   and idle through the whole parse, about 35 s for conda-forge `linux-64`
+//!   in a debug build. The source is checked before the parse and again under
+//!   the lock, so a rebuild another request finished meanwhile is not redone.
+//! * **Single flight** (#5005). Concurrent requests for one subdir whose
+//!   shards need a rebuild wait for the first one ([`flight`]) instead of each
+//!   fetching and holding the compressed upstream document, then find the
+//!   shards it stored.
+//! * **Leftover spill directories** of a process killed mid-synthesis
+//!   (SIGKILL, OOM) are removed at startup ([`sweep_leftover_spills`]).
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -319,7 +331,7 @@ impl Spill {
     /// in production).
     pub(crate) fn new_in(parent: &std::path::Path) -> std::io::Result<Self> {
         let dir = tempfile::Builder::new()
-            .prefix("ak-conda-shard-synth-")
+            .prefix(SPILL_PREFIX)
             .tempdir_in(parent)?;
         let writers = (0..PARTITIONS)
             .map(|i| {
@@ -375,6 +387,123 @@ impl Spill {
 pub(crate) struct SpilledPartitions {
     _dir: tempfile::TempDir,
     pub paths: Vec<PathBuf>,
+}
+
+/// Every shard of a document, encoded and spilled before the store
+/// transaction opens (#5005): one file per partition, in partition and name
+/// order, removed with the spill directory on drop.
+pub(crate) struct BuiltShards {
+    _dir: tempfile::TempDir,
+    pub paths: Vec<PathBuf>,
+    /// Every package name, in the order the files hold them.
+    pub names: Vec<String>,
+}
+
+/// Encode the shards of every spilled partition into `built-NN` files next
+/// to it, dropping each partition file once it is encoded. Blocking. What is
+/// held at once is one partition's records and shards, as before.
+pub(crate) fn build_shards(partitions: SpilledPartitions) -> Result<BuiltShards, SynthError> {
+    let io = |e: std::io::Error| SynthError::Local(format!("spilling built shards: {e}"));
+    let SpilledPartitions { _dir: dir, paths } = partitions;
+    let mut built = Vec::with_capacity(paths.len());
+    let mut names = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let shards = shards_of_partition(path)?;
+        let out = dir.path().join(format!("built-{i:02}"));
+        let mut w = BufWriter::with_capacity(64 * 1024, std::fs::File::create(&out).map_err(io)?);
+        for (name, bytes, address) in shards {
+            put_bytes(&mut w, name.as_bytes()).map_err(io)?;
+            w.write_all(&address).map_err(io)?;
+            put_bytes(&mut w, &bytes).map_err(io)?;
+            names.push(name);
+        }
+        w.flush().map_err(io)?;
+        let _ = std::fs::remove_file(path);
+        built.push(out);
+    }
+    Ok(BuiltShards {
+        _dir: dir,
+        paths: built,
+        names,
+    })
+}
+
+/// Read back one file [`build_shards`] wrote. Blocking.
+pub(crate) fn read_built(path: &std::path::Path) -> Result<Vec<BuiltShard>, SynthError> {
+    let io = |e: std::io::Error| SynthError::Local(format!("reading built shards: {e}"));
+    let truncated = || SynthError::Local("built shards: truncated spill".to_string());
+    let mut r = BufReader::with_capacity(64 * 1024, std::fs::File::open(path).map_err(io)?);
+    let mut out = Vec::new();
+    while let Some(name) = get_bytes(&mut r).map_err(io)? {
+        let mut address = [0u8; 32];
+        r.read_exact(&mut address).map_err(io)?;
+        let bytes = get_bytes(&mut r).map_err(io)?.ok_or_else(truncated)?;
+        let name =
+            String::from_utf8(name).map_err(|e| SynthError::Local(format!("built shards: {e}")))?;
+        out.push((name, bytes, address));
+    }
+    Ok(out)
+}
+
+/// Prefix of a synthesis spill directory under `TMPDIR`.
+const SPILL_PREFIX: &str = "ak-conda-shard-synth-";
+
+/// A leftover spill directory is removed once nothing in it changed for this
+/// long: a live synthesis writes its files continuously, and another process
+/// sharing `TMPDIR` may be running one.
+const SPILL_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the spill directories under `parent` that a process killed in the
+/// middle of a synthesis left behind (#5005), and return how many. A
+/// directory is removed only when neither it nor any file in it changed for
+/// [`SPILL_SWEEP_MIN_AGE`], so a synthesis still running (here or in another
+/// process sharing the directory) is never touched. Blocking; best-effort.
+pub(crate) fn sweep_leftover_spills_in(
+    parent: &std::path::Path,
+    min_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let old = |m: std::io::Result<std::fs::Metadata>| {
+        m.and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= min_age)
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_spill = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(SPILL_PREFIX))
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        if !is_spill || !old(std::fs::metadata(&path)) {
+            continue;
+        }
+        let quiet =
+            std::fs::read_dir(&path).is_ok_and(|files| files.flatten().all(|f| old(f.metadata())));
+        if quiet && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// [`sweep_leftover_spills_in`] the process's temporary directory, off the
+/// startup path.
+pub fn sweep_leftover_spills() -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(|| {
+        let removed = sweep_leftover_spills_in(&std::env::temp_dir(), SPILL_SWEEP_MIN_AGE);
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                "removed leftover conda shard synthesis spill directories (#5005)"
+            );
+        }
+    })
 }
 
 /// One synthesised shard: package name, `.msgpack.zst` bytes, address.
@@ -564,9 +693,207 @@ async fn subdir_row(
     }))
 }
 
+/// Whether the stored shards of `(repo_id, subdir)` are current and were
+/// built from `from`, read on `conn`.
+async fn built_from(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    subdir: &str,
+    from: &Source,
+) -> sqlx::Result<bool> {
+    let current: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT source_path, source_sha256, built_at IS NOT NULL AND stale_since IS NULL \
+           FROM conda_synthesized_subdirs WHERE repository_id = $1 AND subdir = $2",
+    )
+    .bind(repo_id)
+    .bind(subdir)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(matches!(
+        current,
+        Some((Some(path), Some(sha), true)) if path == from.path && sha == from.sha256
+    ))
+}
+
+/// Advisory-lock class of the cross-replica build lock (#5005): a session
+/// lock held through the parse, so one replica parses an upstream change and
+/// the others wait for it instead of each parsing it and throwing the result
+/// away. Kept apart from [`SYNTH_LOCK_CLASS`], which guards only the writes.
+const SYNTH_BUILD_LOCK_CLASS: i32 = 0x4179;
+
+/// How often a replica that lost the build lock checks whether the winner
+/// stored the shards, or gave the lock up.
+const BUILD_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a replica waits for another one's build before it answers `503`.
+/// A build that holds the lock this long is wedged; its session ends (and the
+/// lock with it) when its process does.
+const BUILD_LOCK_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The cross-replica build lock of a subdir ([`SYNTH_BUILD_LOCK_CLASS`]),
+/// held on one pooled connection that is not in a transaction while the
+/// document is parsed. [`Self::release`] unlocks it; dropped without that
+/// (a panic), the connection is closed instead of returned to the pool, so
+/// the lock cannot outlive the build.
+struct BuildLock {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    repo_id: Uuid,
+    subdir: String,
+}
+
+/// What [`BuildLock::claim`] found.
+enum Claim {
+    /// The shards are already built from the document (by this replica's
+    /// last flight or by another replica).
+    Built,
+    /// This replica holds the build lock and should parse.
+    Mine(BuildLock),
+    /// Another replica holds the build lock.
+    Busy,
+}
+
+impl BuildLock {
+    /// Try once to take the build lock of `(repo_id, subdir)`. The guard owns
+    /// the connection before the lock call is sent, so a task cancelled while
+    /// it waits for the answer closes the connection (ending a lock the server
+    /// may have granted) instead of returning it to the pool still locked.
+    async fn try_take(db: &PgPool, repo_id: Uuid, subdir: &str) -> Result<Option<Self>, Response> {
+        let conn = db.acquire().await.map_err(internal)?;
+        let mut guard = Self {
+            conn: Some(conn),
+            repo_id,
+            subdir: subdir.to_string(),
+        };
+        let locked: bool = {
+            let Some(conn) = guard.conn.as_mut() else {
+                return Ok(None);
+            };
+            sqlx::query_scalar("SELECT pg_try_advisory_lock($1, hashtext($2 || '/' || $3))")
+                .bind(SYNTH_BUILD_LOCK_CLASS)
+                .bind(repo_id.to_string())
+                .bind(subdir)
+                .fetch_one(&mut **conn)
+                .await
+                // An error drops the guard, which closes the connection.
+                .map_err(internal)?
+        };
+        if locked {
+            Ok(Some(guard))
+        } else {
+            // Not locked: the connection goes back to the pool as it is.
+            drop(guard.conn.take());
+            Ok(None)
+        }
+    }
+
+    /// Whether the shards are built from `from`, else take the build lock if
+    /// it is free, without waiting.
+    async fn claim(
+        db: &PgPool,
+        repo_id: Uuid,
+        subdir: &str,
+        from: &Source,
+    ) -> Result<Claim, Response> {
+        {
+            let mut conn = db.acquire().await.map_err(internal)?;
+            if built_from(&mut conn, repo_id, subdir, from)
+                .await
+                .map_err(internal)?
+            {
+                return Ok(Claim::Built);
+            }
+        }
+        let Some(mut lock) = Self::try_take(db, repo_id, subdir).await? else {
+            return Ok(Claim::Busy);
+        };
+        // The holder may have finished between the check and the lock.
+        let done = match lock.conn.as_mut() {
+            Some(conn) => built_from(conn, repo_id, subdir, from).await,
+            None => Ok(false),
+        };
+        match done {
+            Ok(false) => Ok(Claim::Mine(lock)),
+            Ok(true) => {
+                lock.release().await;
+                Ok(Claim::Built)
+            }
+            Err(e) => {
+                lock.release().await;
+                Err(internal(e))
+            }
+        }
+    }
+
+    /// Wait until no replica holds the build lock of `(repo_id, subdir)`,
+    /// polling every [`BUILD_LOCK_POLL`] with no connection held between
+    /// polls, or `503` past `deadline`. Called with nothing else held: no
+    /// regeneration slot, no metadata budget, no upstream document.
+    async fn wait_released(
+        db: &PgPool,
+        repo_id: Uuid,
+        subdir: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Response> {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    repo = %repo_id, subdir,
+                    "conda shard synthesis: another replica's build held the lock past the wait"
+                );
+                return Err(repodata_cache::regen_busy());
+            }
+            tokio::time::sleep(BUILD_LOCK_POLL).await;
+            if let Some(lock) = Self::try_take(db, repo_id, subdir).await? {
+                lock.release().await;
+                return Ok(());
+            }
+        }
+    }
+
+    /// Unlock and return the connection to the pool; on an unlock failure
+    /// the connection is closed, which ends the lock too.
+    async fn release(mut self) {
+        let Some(mut conn) = self.conn.take() else {
+            return;
+        };
+        let unlocked = sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2 || '/' || $3))")
+            .bind(SYNTH_BUILD_LOCK_CLASS)
+            .bind(self.repo_id.to_string())
+            .bind(&self.subdir)
+            .execute(&mut *conn)
+            .await;
+        if unlocked.is_err() {
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
+/// How long the store transaction may sit idle between two statements
+/// (#5005). It is never idle for long now that the parse runs before it; a
+/// stuck task holding it is cut off instead of pinning a pooled connection
+/// and the subdir's lock.
+const STORE_IDLE_TIMEOUT: &str = "60s";
+
 /// Rebuild the synthesised shards of `(repo_id, subdir)` from the upstream
 /// document `compressed` (`source` encoding, `transfer_encoding` as cached)
 /// identified by `from`. A no-op when another rebuild already stored them.
+/// The request path goes through [`run_flight`] instead, which does not hold
+/// the document (or a regeneration slot) while another replica builds; this
+/// entry point exists for the tests that drive one replica's rebuild.
+///
+/// Parse, then lock (#5005): the document is parsed and every shard encoded
+/// to spill files first, with no connection held; only then does the store
+/// transaction open, take the per-subdir lock, check the source again and
+/// write.
+#[cfg(test)]
 pub(crate) async fn rebuild(
     db: &PgPool,
     repo_id: Uuid,
@@ -576,7 +903,59 @@ pub(crate) async fn rebuild(
     source: RepodataEncoding,
     from: &Source,
 ) -> Result<(), Response> {
+    let deadline = tokio::time::Instant::now() + BUILD_LOCK_MAX_WAIT;
+    let build = loop {
+        match BuildLock::claim(db, repo_id, subdir, from).await? {
+            Claim::Mine(build) => break build,
+            // Another replica built the shards from this document meanwhile.
+            Claim::Built => return Ok(()),
+            Claim::Busy => BuildLock::wait_released(db, repo_id, subdir, deadline).await?,
+        }
+    };
+
+    let stored = store_rebuild(
+        db,
+        repo_id,
+        subdir,
+        compressed,
+        transfer_encoding,
+        source,
+        from,
+    )
+    .await;
+    build.release().await;
+    stored
+}
+
+/// The parse and the store of [`rebuild`], run while this replica holds the
+/// subdir's [`BuildLock`].
+async fn store_rebuild(
+    db: &PgPool,
+    repo_id: Uuid,
+    subdir: &str,
+    compressed: Bytes,
+    transfer_encoding: Option<String>,
+    source: RepodataEncoding,
+    from: &Source,
+) -> Result<(), Response> {
+    let started = std::time::Instant::now();
+    let (built, records) = tokio::task::spawn_blocking(move || {
+        let (partitions, records) =
+            spill_document(compressed, transfer_encoding.as_deref(), source)?;
+        Ok::<_, SynthError>((build_shards(partitions)?, records))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| synth_failure(repo_id, subdir, e))?;
+    let parsed_ms = started.elapsed().as_millis() as u64;
+
     let mut tx = db.begin().await.map_err(internal)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL idle_in_transaction_session_timeout = '{STORE_IDLE_TIMEOUT}'"
+    )))
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || '/' || $3))")
         .bind(SYNTH_LOCK_CLASS)
         .bind(repo_id.to_string())
@@ -584,35 +963,17 @@ pub(crate) async fn rebuild(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let current: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
-        "SELECT source_path, source_sha256, built_at IS NOT NULL AND stale_since IS NULL \
-           FROM conda_synthesized_subdirs WHERE repository_id = $1 AND subdir = $2",
-    )
-    .bind(repo_id)
-    .bind(subdir)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if let Some((Some(path), Some(sha), true)) = &current {
-        if *path == from.path && *sha == from.sha256 {
-            tx.commit().await.map_err(internal)?;
-            return Ok(());
-        }
+    if built_from(&mut tx, repo_id, subdir, from)
+        .await
+        .map_err(internal)?
+    {
+        tx.commit().await.map_err(internal)?;
+        return Ok(());
     }
 
-    let started = std::time::Instant::now();
-    let (partitions, records) = tokio::task::spawn_blocking(move || {
-        spill_document(compressed, transfer_encoding.as_deref(), source)
-    })
-    .await
-    .map_err(internal)?
-    .map_err(|e| synth_failure(repo_id, subdir, e))?;
-
-    let mut names: Vec<String> = Vec::new();
     let mut written = 0u64;
-    let paths = partitions.paths.clone();
-    for path in paths {
-        let shards = tokio::task::spawn_blocking(move || shards_of_partition(&path))
+    for path in built.paths.clone() {
+        let shards = tokio::task::spawn_blocking(move || read_built(&path))
             .await
             .map_err(internal)?
             .map_err(|e| synth_failure(repo_id, subdir, e))?;
@@ -640,9 +1001,8 @@ pub(crate) async fn rebuild(
             .map_err(internal)?
             .rows_affected();
         }
-        names.extend(shards.into_iter().map(|(n, _, _)| n));
     }
-    drop(partitions);
+    let BuiltShards { names, .. } = built;
     let removed = sqlx::query(
         "DELETE FROM conda_shard_index \
           WHERE repository_id = $1 AND subdir = $2 AND origin = 'synthesized' \
@@ -690,6 +1050,7 @@ pub(crate) async fn rebuild(
         names = names.len(),
         rewritten = written,
         removed,
+        parsed_ms,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "synthesised CEP-16 shards from the cached upstream repodata (#4178)"
     );
@@ -767,10 +1128,117 @@ async fn fetch_source(
     Ok(None)
 }
 
+type FlightKey = (Uuid, String);
+
+/// A failed flight's response, kept so every request that waited on the
+/// flight gets the same answer (#5005): the upstream's `502`, a local `500`,
+/// a `404` the upstream sent, rather than each retrying the whole fetch and
+/// parse in turn.
+#[derive(Clone, Debug)]
+struct SharedFailure {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+}
+
+impl SharedFailure {
+    /// Bytes of a failure body kept; the bodies built here are one line.
+    const BODY_LIMIT: usize = 64 * 1024;
+
+    async fn capture(response: Response) -> Self {
+        let (parts, body) = response.into_parts();
+        // STREAMING-EXEMPT: an error response this module built, one line,
+        // bounded to 64 KiB; not an artifact body (#1608)
+        #[allow(clippy::disallowed_methods)]
+        let body = axum::body::to_bytes(body, Self::BODY_LIMIT)
+            .await
+            .unwrap_or_default();
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
+    }
+
+    fn response(&self) -> Response {
+        let mut response = (self.status, self.body.clone()).into_response();
+        for (name, value) in &self.headers {
+            if name != axum::http::header::CONTENT_LENGTH {
+                response.headers_mut().insert(name.clone(), value.clone());
+            }
+        }
+        response
+    }
+}
+
+/// What a flight ended with: the source the stored shards were built from,
+/// `None` when the upstream publishes no `repodata.json`, or the failure.
+type FlightOutcome = Result<Option<Source>, SharedFailure>;
+type FlightRx = tokio::sync::watch::Receiver<Option<FlightOutcome>>;
+
+fn flights() -> &'static std::sync::Mutex<std::collections::HashMap<FlightKey, FlightRx>> {
+    use std::sync::OnceLock;
+    static FLIGHTS: OnceLock<std::sync::Mutex<std::collections::HashMap<FlightKey, FlightRx>>> =
+        OnceLock::new();
+    FLIGHTS.get_or_init(Default::default)
+}
+
+/// Upstream documents fetched by flights, per repository (tests only: the
+/// count only the single flight changes; the proxy shares the upstream GET
+/// with or without it).
+#[cfg(test)]
+pub(crate) fn source_fetches(repo_id: Uuid) -> usize {
+    source_fetch_counts()
+        .lock()
+        .unwrap()
+        .get(&repo_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn source_fetch_counts() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, usize>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Uuid, usize>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+
+/// The stored source of `(repo_id, subdir)` when its shards are built, not
+/// stale, and still match the proxy cache's fresh entry.
+async fn current_source(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_key: &str,
+    row: &Option<SubdirRow>,
+) -> Option<Source> {
+    if let Some(SubdirRow {
+        source: Some(source),
+        built: true,
+        stale: false,
+    }) = row
+    {
+        if proxy
+            .fresh_cache_validator(repo_key, &source.path)
+            .await
+            .as_deref()
+            == Some(source.sha256.as_str())
+        {
+            return Some(source.clone());
+        }
+    }
+    None
+}
+
 /// Make the synthesised shards of a remote's `(repo_id, subdir)` match the
 /// upstream document its proxy cache holds now, and return what they were
 /// built from. `Ok(None)`: the upstream publishes no `repodata.json` for the
 /// subdir at all. See the module documentation.
+///
+/// Single flight (#5005): a request that finds the shards out of date joins
+/// the subdir's flight in this process, or starts one. The flight runs as
+/// its own task (fetch, then rebuild), so it outlives a request that stops
+/// waiting, and publishes one outcome to every request that joined it,
+/// success or failure. A request waits at most `AK_CONDA_REGEN_WAIT_SECS`,
+/// then answers `503` with `Retry-After` while the flight goes on.
 pub(crate) async fn ensure(
     db: &PgPool,
     proxy: &crate::services::proxy_service::ProxyService,
@@ -780,48 +1248,132 @@ pub(crate) async fn ensure(
     subdir: &str,
 ) -> Result<Option<Source>, Response> {
     let row = subdir_row(db, repo_id, subdir).await?;
-    if let Some(SubdirRow {
-        source: Some(source),
-        built: true,
-        stale: false,
-    }) = &row
-    {
-        if proxy
-            .fresh_cache_validator(repo_key, &source.path)
-            .await
-            .as_deref()
-            == Some(source.sha256.as_str())
-        {
-            return Ok(Some(source.clone()));
-        }
+    if let Some(source) = current_source(proxy, repo_key, &row).await {
+        return Ok(Some(source));
     }
 
-    let Some(fetched) = fetch_source(proxy, repo_id, repo_key, upstream_url, subdir).await? else {
-        return Ok(None);
-    };
-    if let Some(SubdirRow {
-        source: Some(source),
-        built: true,
-        stale: false,
-    }) = &row
-    {
-        if *source == fetched.from {
-            // A refresh that found the same upstream document: a no-op.
-            sqlx::query(
-                "UPDATE conda_synthesized_subdirs SET checked_at = NOW() \
-                  WHERE repository_id = $1 AND subdir = $2",
-            )
-            .bind(repo_id)
-            .bind(subdir)
-            .execute(db)
+    let mut rx = join_flight(db, proxy, repo_id, repo_key, upstream_url, subdir);
+    let waited = async {
+        rx.wait_for(Option::is_some)
             .await
-            .map_err(internal)?;
-            return Ok(Some(source.clone()));
+            .map(|outcome| outcome.clone())
+    };
+    let outcome = match repodata_cache::regen_wait() {
+        Some(wait) => tokio::time::timeout(wait, waited)
+            .await
+            .map_err(|_| repodata_cache::regen_busy())?,
+        None => waited.await,
+    };
+    match outcome {
+        Ok(Some(Ok(source))) => Ok(source),
+        Ok(Some(Err(failure))) => Err(failure.response()),
+        // The flight's task ended without an outcome (it panicked).
+        Ok(None) | Err(_) => Err(internal(
+            "the conda shard synthesis task ended without a result",
+        )),
+    }
+}
+
+/// Join the running flight of `(repo_id, subdir)`, or start one.
+fn join_flight(
+    db: &PgPool,
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    subdir: &str,
+) -> FlightRx {
+    let key: FlightKey = (repo_id, subdir.to_string());
+    let mut map = flights().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = map.get(&key) {
+        // A flight whose task is gone (it published, or panicked) is not
+        // joined: its sender is dropped.
+        if rx.has_changed().is_ok() && rx.borrow().is_none() {
+            metrics::counter!("ak_conda_shard_synth_coalesced_total").increment(1);
+            return rx.clone();
         }
     }
-    // The upstream index changed (or was never built): the stored shards are
-    // stale until the rebuild below stores the new set.
-    sqlx::query(
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    map.insert(key.clone(), rx.clone());
+    drop(map);
+    let (db, proxy) = (db.clone(), proxy.clone());
+    let (repo_key, upstream_url) = (repo_key.to_string(), upstream_url.to_string());
+    tokio::spawn(async move {
+        let outcome = match run_flight(&db, &proxy, repo_id, &repo_key, &upstream_url, &key.1).await
+        {
+            Ok(source) => Ok(source),
+            Err(response) => Err(SharedFailure::capture(response).await),
+        };
+        // Leave the map before publishing, so a request arriving after the
+        // outcome starts a new flight (which finds the stored shards).
+        {
+            let mut map = flights().lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&key)
+                .is_some_and(|r| r.same_channel(&tx.subscribe()))
+            {
+                map.remove(&key);
+            }
+        }
+        let _ = tx.send(Some(outcome));
+    });
+    rx
+}
+
+/// One flight: read the stored source again, fetch the upstream document,
+/// and rebuild when it changed.
+async fn run_flight(
+    db: &PgPool,
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    subdir: &str,
+) -> Result<Option<Source>, Response> {
+    let deadline = tokio::time::Instant::now() + BUILD_LOCK_MAX_WAIT;
+    loop {
+        // A flight that ended just before this one started (or the replica this
+        // one waited for) usually stored them.
+        let row = subdir_row(db, repo_id, subdir).await?;
+        if let Some(source) = current_source(proxy, repo_key, &row).await {
+            return Ok(Some(source));
+        }
+
+        #[cfg(test)]
+        {
+            *source_fetch_counts()
+                .lock()
+                .unwrap()
+                .entry(repo_id)
+                .or_default() += 1;
+        }
+        let Some(fetched) = fetch_source(proxy, repo_id, repo_key, upstream_url, subdir).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(SubdirRow {
+            source: Some(source),
+            built: true,
+            stale: false,
+        }) = &row
+        {
+            if *source == fetched.from {
+                // A refresh that found the same upstream document: a no-op.
+                sqlx::query(
+                    "UPDATE conda_synthesized_subdirs SET checked_at = NOW() \
+                  WHERE repository_id = $1 AND subdir = $2",
+                )
+                .bind(repo_id)
+                .bind(subdir)
+                .execute(db)
+                .await
+                .map_err(internal)?;
+                return Ok(Some(source.clone()));
+            }
+        }
+        // The upstream index changed (or was never built): the stored shards are
+        // stale until the rebuild below stores the new set.
+        sqlx::query(
         "INSERT INTO conda_synthesized_subdirs (repository_id, subdir, stale_since, checked_at) \
          VALUES ($1, $2, NOW(), NOW()) \
          ON CONFLICT (repository_id, subdir) DO UPDATE \
@@ -834,11 +1386,21 @@ pub(crate) async fn ensure(
     .await
     .map_err(internal)?;
 
-    let db = db.clone();
-    let subdir_owned = subdir.to_string();
-    let from = fetched.from.clone();
-    repodata_cache::bounded_by(repodata_cache::regen_wait(), async move {
-        repodata_cache::regen_gate()
+        let from = fetched.from.clone();
+        let build = match BuildLock::claim(db, repo_id, subdir, &from).await? {
+            Claim::Mine(build) => build,
+            Claim::Built => return Ok(Some(from)),
+            Claim::Busy => {
+                // Another replica is parsing: give back the document and its
+                // metadata budget, and wait with no regeneration slot held, so
+                // this replica's hosted renders are not starved meanwhile. Then
+                // start over: its shards are usually the ones wanted.
+                drop(fetched);
+                BuildLock::wait_released(db, repo_id, subdir, deadline).await?;
+                continue;
+            }
+        };
+        let stored = repodata_cache::regen_gate()
             .run(async {
                 let Fetched {
                     content,
@@ -847,10 +1409,10 @@ pub(crate) async fn ensure(
                     from,
                     _budget_permit,
                 } = fetched;
-                rebuild(
-                    &db,
+                store_rebuild(
+                    db,
                     repo_id,
-                    &subdir_owned,
+                    subdir,
                     content,
                     content_encoding,
                     source,
@@ -858,10 +1420,11 @@ pub(crate) async fn ensure(
                 )
                 .await
             })
-            .await
-    })
-    .await?;
-    Ok(Some(from))
+            .await;
+        build.release().await;
+        stored?;
+        return Ok(Some(from));
+    }
 }
 
 /// The synthesised shard index of a remote's `subdir`, serialised from the

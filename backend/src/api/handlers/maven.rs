@@ -142,22 +142,44 @@ pub async fn clear_stored_maven_metadata(
     group_id: &str,
     artifact_id: &str,
 ) {
+    let storage = match state.storage_for_repo(storage_location) {
+        Ok(storage) => Some(storage),
+        Err(e) => {
+            warn!(error = %e, "clear_stored_maven_metadata: storage unavailable");
+            None
+        }
+    };
+    clear_stored_maven_metadata_in(
+        storage.as_deref(),
+        repo_id,
+        storage_backend,
+        group_id,
+        artifact_id,
+    )
+    .await;
+}
+
+/// [`clear_stored_maven_metadata`] against an already-resolved storage
+/// backend, for callers without a [`SharedState`] such as the lifecycle
+/// sweep (#6469). `None` (storage unavailable) still drops the caches.
+pub async fn clear_stored_maven_metadata_in(
+    storage: Option<&dyn crate::storage::StorageBackend>,
+    repo_id: Uuid,
+    storage_backend: &str,
+    group_id: &str,
+    artifact_id: &str,
+) {
     // Always drop the generation cache, even if there is no stored object.
     invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
     // A deploy/delete can add or remove a groupId, so the repo's prefixes
     // file may now be stale too (#3382 review finding 6/9).
     invalidate_maven_prefixes_cache(repo_id).await;
 
-    let storage = match state.storage_for_repo(storage_location) {
-        Ok(storage) => storage,
-        Err(e) => {
-            warn!(error = %e, "clear_stored_maven_metadata: storage unavailable");
-            return;
-        }
+    let Some(storage) = storage else {
+        return;
     };
-
     let meta_path = maven_metadata_object_path(group_id, artifact_id);
-    delete_stored_metadata_document(storage.as_ref(), repo_id, storage_backend, &meta_path).await;
+    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
 }
 
 /// Remove one stored `maven-metadata.xml` (relative to the `maven/` prefix)
@@ -231,9 +253,9 @@ pub async fn clear_stored_snapshot_version_metadata(
     storage_location: &crate::storage::StorageLocation,
     artifact_path: &str,
 ) {
-    let Some(meta_path) = snapshot_version_metadata_path(artifact_path) else {
+    if snapshot_version_metadata_path(artifact_path).is_none() {
         return;
-    };
+    }
     let storage = match state.storage_for_repo(storage_location) {
         Ok(storage) => storage,
         Err(e) => {
@@ -241,7 +263,35 @@ pub async fn clear_stored_snapshot_version_metadata(
             return;
         }
     };
-    delete_stored_metadata_document(storage.as_ref(), repo_id, storage_backend, &meta_path).await;
+    clear_stored_snapshot_version_metadata_in(
+        storage.as_ref(),
+        repo_id,
+        storage_backend,
+        artifact_path,
+    )
+    .await;
+}
+
+/// [`clear_stored_snapshot_version_metadata`] against an already-resolved
+/// storage backend (#6469), for the lifecycle sweep.
+pub async fn clear_stored_snapshot_version_metadata_in(
+    storage: &dyn crate::storage::StorageBackend,
+    repo_id: Uuid,
+    storage_backend: &str,
+    artifact_path: &str,
+) {
+    let Some(meta_path) = snapshot_version_metadata_path(artifact_path) else {
+        return;
+    };
+    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
+}
+
+/// The version-level `maven-metadata.xml` a deleted file's SNAPSHOT
+/// directory holds, as [`clear_stored_snapshot_version_metadata_in`] would
+/// clear it, so a sweep that removes many builds of one SNAPSHOT clears its
+/// document once (#6469).
+pub fn snapshot_version_metadata_dir_key(artifact_path: &str) -> Option<String> {
+    snapshot_version_metadata_path(artifact_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +312,11 @@ pub async fn clear_stored_snapshot_version_metadata(
 // coordinates are immutable and clients already tolerate metadata propagation
 // delay), so the bounded staleness is the intended trade-off rather than active
 // cross-member invalidation.
+//
+// Age-gate review decisions and policy writes are the exception (#6345): they
+// change which versions a gated Remote member lists, so they drop the merges of
+// every Virtual that reaches that member, on every replica
+// (`forget_virtual_metadata_merges`).
 const VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY: u64 = 4_000;
 const VIRTUAL_MAVEN_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -272,8 +327,69 @@ static VIRTUAL_MAVEN_METADATA_CACHE: Lazy<MokaCache<VirtualMetadataCacheKey, Opt
         MokaCache::builder()
             .max_capacity(VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY)
             .time_to_live(VIRTUAL_MAVEN_METADATA_CACHE_TTL)
+            .support_invalidation_closures()
             .build()
     });
+
+/// Bumped by every [`forget_virtual_metadata_merges`] (#6345). A merge reads
+/// the members' gate state while it fans out, so one that started before a
+/// review decision can finish after the decision dropped the cache. It notes
+/// the epoch before the fan-out and drops its own entry again if the epoch
+/// moved, so it cannot put the pre-decision document back for the TTL.
+static VIRTUAL_MAVEN_METADATA_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn virtual_metadata_epoch() -> u64 {
+    VIRTUAL_MAVEN_METADATA_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Keep a finished Virtual GA merge, unless a gate decision landed since
+/// `epoch` was read before its fan-out (#6345). Re-checked after the insert:
+/// a decision before the re-check is caught here, one after it bumped the
+/// epoch only after the insert, so its invalidation already covers the entry.
+async fn keep_virtual_metadata_merge(
+    key: VirtualMetadataCacheKey,
+    merged: Option<Bytes>,
+    epoch: u64,
+) {
+    VIRTUAL_MAVEN_METADATA_CACHE
+        .insert(key.clone(), merged)
+        .await;
+    if virtual_metadata_epoch() != epoch {
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
+    }
+}
+
+/// Move the merge epoch, so no merge whose fan-out is in flight is kept
+/// (#6345). Synchronous: a review decision calls it before its next await,
+/// ahead of the targeted drop in [`forget_virtual_metadata_merges`].
+pub fn begin_virtual_metadata_invalidation() {
+    VIRTUAL_MAVEN_METADATA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Drop the cached Virtual GA merges of `virtual_ids`, or every cached merge
+/// when `None` (the reaching Virtuals could not be listed). Called on each
+/// age-gate policy write and review decision for a member, locally and on
+/// every other replica through the cache-invalidation channel (#6345).
+pub fn forget_virtual_metadata_merges(virtual_ids: Option<&[Uuid]>) {
+    // Bump first: a merge that inserts after this point sees the new epoch
+    // and drops its entry; one that inserted before it is matched below.
+    begin_virtual_metadata_invalidation();
+    match virtual_ids {
+        None => {
+            metrics::counter!("ak_maven_virtual_metadata_merge_flushes_total").increment(1);
+            tracing::debug!("dropping every Virtual Maven metadata merge");
+            VIRTUAL_MAVEN_METADATA_CACHE.invalidate_all();
+        }
+        Some([]) => {}
+        Some(ids) => {
+            let ids: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
+            // Only fails when the cache was built without closure support.
+            let _ = VIRTUAL_MAVEN_METADATA_CACHE
+                .invalidate_entries_if(move |key, _| ids.contains(&key.0));
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Router
@@ -1738,12 +1854,62 @@ fn maven_virtual_age_gate_answer(
     }
 }
 
+/// The gate's retryable refusal for a GA-level document it cannot filter
+/// (#6382). Serving the upstream bytes here would let a lenient client see
+/// versions whose downloads the gate withholds; the fixed `reason` values keep
+/// the warning's label cardinality bounded.
+fn unfilterable_gated_metadata_response(
+    repo_key: &str,
+    package: &str,
+    reason: &'static str,
+) -> Response {
+    tracing::warn!(
+        repository = %repo_key,
+        package = %package,
+        reason = reason,
+        "age-gated Maven metadata could not be filtered; refusing the listing"
+    );
+    proxy_helpers::age_gate_unavailable_response(repo_key, package)
+}
+
+/// Whether a metadata document carries a version index the gate must filter.
+/// Group-level plugin-prefix metadata has neither block, so its missing GAV
+/// ids are not an unparseable version list (#6411).
+fn metadata_declares_versions(xml: &str) -> bool {
+    xml.contains("<versioning") || xml.contains("<versions")
+}
+
+/// Rewrite a gated listing, or refuse it when the rewrite cannot be produced.
+/// `None` means the document parsed for dating but the rewriter could not
+/// reproduce it (or a decision named a version it does not list): the gate
+/// cannot vouch for the unfiltered bytes, so they are never served (#6382).
+fn rewrite_gated_listing(
+    xml: &str,
+    blocked: &std::collections::HashSet<String>,
+    repo_key: &str,
+    package: &str,
+) -> Result<Bytes, Response> {
+    match crate::services::age_gate_maven::filter_metadata_versions(xml, blocked) {
+        Some(filtered) => Ok(Bytes::from(filtered)),
+        None => Err(unfilterable_gated_metadata_response(
+            repo_key,
+            package,
+            "rewrite_failed",
+        )),
+    }
+}
+
 /// Withhold versions younger than a gated Remote's minimum age from a GA-level
 /// `maven-metadata.xml` (#4702), so `LATEST`, `RELEASE` and version ranges
 /// never resolve to a version whose download would be refused. Returns the
 /// bytes unchanged when nothing is withheld (the checksum then still matches
 /// the upstream's). The `.sha1` (and the other digests) of the metadata are
-/// computed from what this returns. A pass that leaves versions undated (see
+/// computed from what this returns. A gated version index that cannot be
+/// decoded, parsed or rewritten is refused with the gate's retryable 503
+/// (#6382): a lenient client seeing those unfiltered bytes could select a
+/// version whose download the gate withholds. A document with no version
+/// index, such as group-level plugin-prefix metadata, is served unchanged
+/// (#6411). A pass that leaves versions undated (see
 /// below) is memoized for [`crate::services::age_gate_maven::LISTING_MEMO_TTL`]
 /// and reused by the next calls for the same upstream document, so the body
 /// and its checksum sidecars come from the same filtered bytes (#6284)
@@ -1780,23 +1946,34 @@ async fn maven_filter_listing(
     let Some(params) = maven_gate_policy(state, inputs).await? else {
         return Ok(FilteredListing::whole(content));
     };
+    // The identity is the request path's, never the document's own ids.
+    let package = format!("{group_id}:{artifact_id}");
     let Some(svc) = state.age_gate_service.as_deref() else {
         return Err(proxy_helpers::age_gate_unavailable_response(
             upstream.repo_key,
-            &format!("{group_id}:{artifact_id}"),
+            &package,
         ));
     };
     let Ok(xml) = std::str::from_utf8(&content) else {
-        return Ok(FilteredListing::whole(content));
+        return Err(unfilterable_gated_metadata_response(
+            upstream.repo_key,
+            &package,
+            "non_utf8",
+        ));
     };
     let Some(doc) = gate::metadata_versions(xml) else {
-        return Ok(FilteredListing::whole(content));
+        if !metadata_declares_versions(xml) {
+            return Ok(FilteredListing::whole(content));
+        }
+        return Err(unfilterable_gated_metadata_response(
+            upstream.repo_key,
+            &package,
+            "unparseable",
+        ));
     };
     if doc.gated_newest_first.is_empty() {
         return Ok(FilteredListing::whole(content));
     }
-    // The identity is the request path's, never the document's own ids.
-    let package = format!("{group_id}:{artifact_id}");
 
     // The memo key of this pass, set only where a pass can leave versions
     // undated (POM dating), and whether it did, i.e. whether the next pass
@@ -1931,10 +2108,7 @@ async fn maven_filter_listing(
             &params.key,
             crate::services::age_gate_service::format_label(&params.format),
         );
-        match gate::filter_metadata_versions(xml, &blocked) {
-            Some(filtered) => Bytes::from(filtered),
-            None => content.clone(),
-        }
+        rewrite_gated_listing(xml, &blocked, upstream.repo_key, &package)?
     };
     // First writer wins (passes over one document are serialized above, so
     // this is a backstop): every client in the window gets the same bytes and
@@ -2558,6 +2732,7 @@ async fn download_root(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = proxy
                 .fetch_artifact_with_cache_path(&remote, "", "_root_")
                 .await
@@ -2589,6 +2764,7 @@ async fn download_root(
                         content_type,
                         content_encoding,
                         stale_since,
+                        ..
                     }) = proxy
                         .fetch_artifact_with_cache_path(&remote, "", "_root_")
                         .await
@@ -3221,6 +3397,29 @@ fn virtual_metadata_not_found(member_unavailable: bool) -> Response {
     }
 }
 
+/// The answer for a Maven Virtual metadata merge that is ready to serve
+/// (#5777). An unavailable member leaves the merge incomplete: a merged
+/// `<versions>` list without it makes Maven pick the wrong `latest`/`release`
+/// and resolve a range without its versions. The default keeps #5809's
+/// marked, uncacheable partial merge; a virtual that explicitly sets
+/// `virtual_member_fallback = strict` gets the retryable 503 instead, as it
+/// does for artifact downloads (#5810).
+async fn serve_maven_virtual_merge(
+    state: &SharedState,
+    repo_id: uuid::Uuid,
+    xml: Bytes,
+    marks: MetadataMarks,
+) -> Result<(Bytes, MetadataMarks), Response> {
+    if marks.is_partial()
+        && proxy_helpers::virtual_member_fallback(&state.db, repo_id)
+            .await
+            .is_strict()
+    {
+        return Err(proxy_helpers::member_unavailable_response());
+    }
+    Ok((xml, marks))
+}
+
 /// Fetch a single Remote virtual member's Maven metadata document at `path`
 /// from upstream (via the proxy cache), as a UTF-8 string. A non-Remote
 /// member or a miss is [`MemberMetadata::Miss`]; a member whose upstream
@@ -3451,6 +3650,8 @@ async fn fetch_maven_metadata_bytes(
                 std::collections::HashSet::new();
             let cache_key: VirtualMetadataCacheKey =
                 (repo.id, group_id.clone(), artifact_id.clone());
+            // Before the members' gate state is read (#6345).
+            let merge_epoch = virtual_metadata_epoch();
 
             // Consult the GA-level merge cache before iterating members (#2302).
             // A hit — including a definitive `Some(None)` empty-merge — skips the
@@ -3562,16 +3763,14 @@ async fn fetch_maven_metadata_bytes(
                     // Nor a checksum request's merge, which dated nothing
                     // (#6284).
                     if probe && merge_cacheable && marks.cacheable() {
-                        VIRTUAL_MAVEN_METADATA_CACHE
-                            .insert(cache_key, merged.clone())
-                            .await;
+                        keep_virtual_metadata_merge(cache_key, merged.clone(), merge_epoch).await;
                     }
                     merged
                 }
             };
 
             if let Some(xml) = ga_merge {
-                return Ok((xml, marks));
+                return serve_maven_virtual_merge(state, repo.id, xml, marks).await;
             }
 
             // Group-level plugin-prefix metadata (#1595). A path like
@@ -3609,7 +3808,7 @@ async fn fetch_maven_metadata_bytes(
             }
 
             if let Some(xml) = crate::formats::maven::merge_plugin_prefix_metadata(&member_docs) {
-                return Ok((Bytes::from(xml), marks));
+                return serve_maven_virtual_merge(state, repo.id, Bytes::from(xml), marks).await;
             }
         }
 
@@ -3668,7 +3867,8 @@ async fn fetch_maven_metadata_bytes(
                 if let Some(xml) =
                     generate_snapshot_metadata_xml(&group_id, &artifact_id, &version, &all_entries)
                 {
-                    return Ok((Bytes::from(xml), marks));
+                    return serve_maven_virtual_merge(state, repo.id, Bytes::from(xml), marks)
+                        .await;
                 }
             }
         }
@@ -6317,7 +6517,7 @@ async fn publish_plugin_prefix_metadata(
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9076,7 +9276,7 @@ mod tests {
     /// runs `body` (PL/pgSQL statements) for rows whose metadata mentions
     /// `artifact_id`, so a test can fail or delay the ledger write of exactly
     /// one coordinate without touching any other test sharing the database
-    /// (#4837). Returns the SQL that removes it again.
+    /// (#4837). Returns the trigger's name, which is also its function's.
     async fn install_maven_metadata_fault_4837(
         pool: &sqlx::PgPool,
         suffix: &str,
@@ -9102,16 +9302,14 @@ mod tests {
         .execute(pool)
         .await
         .expect("create fault trigger");
-        format!(
-            "DROP TRIGGER IF EXISTS {func} ON artifact_metadata; DROP FUNCTION IF EXISTS {func}()"
-        )
+        func
     }
 
     /// Install a BEFORE INSERT OR UPDATE trigger on `artifacts` that runs
     /// `body` for the row whose SHA-256 is `checksum_sha256` (#4892). A test
     /// uses it to park one upload inside its publish transaction -- after the
     /// upsert and therefore while it holds the per-key publish lock -- without
-    /// delaying any other artifact. Returns the SQL that removes it again.
+    /// delaying any other artifact. Returns the trigger's name.
     async fn install_maven_artifact_fault_4892(
         pool: &sqlx::PgPool,
         suffix: &str,
@@ -9158,7 +9356,7 @@ mod tests {
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("orphan4837x{}", &suffix[..12]);
-        let drop_sql = install_maven_metadata_fault_4837(
+        let fault = install_maven_metadata_fault_4837(
             &pool,
             &suffix,
             &aid,
@@ -9175,12 +9373,7 @@ mod tests {
             tdh::put(format!("/{repo_key}/{path}"), jar.clone()),
         )
         .await;
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifact_metadata", &fault, &fault).await;
         let object_left = mem.objects.lock().unwrap().contains_key(&scoped_key);
         let live_rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
@@ -9361,7 +9554,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create sequence");
-        let drop_sql = install_maven_metadata_fault_4837(
+        let fault = install_maven_metadata_fault_4837(
             &pool,
             &suffix,
             &aid,
@@ -9393,12 +9586,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifact_metadata", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -9683,7 +9871,7 @@ mod tests {
         let second = bytes::Bytes::from_static(b"loser-release-bytes-4892");
         let first_sha = proxy_helpers::sha256_hex(&first);
 
-        let drop_sql = install_maven_artifact_fault_4892(
+        let fault = install_maven_artifact_fault_4892(
             &pool,
             &suffix,
             &first_sha,
@@ -9734,12 +9922,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifacts", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -14402,7 +14585,9 @@ mod tests {
     /// `404 Metadata not found` Maven and Gradle cache as "no versions"; and
     /// the empty merge must not be cached, so the next request after the
     /// members recover is served. Members that all answer a permanent 404
-    /// keep the definitive 404; one healthy member is merged as before.
+    /// keep the definitive 404; one healthy member is merged as before. A
+    /// virtual that explicitly sets `virtual_member_fallback = strict` gets
+    /// the retryable 503 for that partial merge too (#5777).
     #[tokio::test]
     async fn test_virtual_metadata_member_outage_answers_503_not_404_5621() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -14517,6 +14702,121 @@ mod tests {
             cached_after_outage,
             vec![None],
             "an empty merge with an unavailable member must not be cached (#5621)"
+        );
+    }
+
+    /// #5777: a Virtual that explicitly sets
+    /// `virtual_member_fallback = strict` answers the retryable 503 when a
+    /// metadata merge has an unavailable member, even if another member
+    /// answered. With the default `available` the #5809 partial merge is
+    /// kept: marked partial and uncacheable, with the healthy version listed.
+    #[tokio::test]
+    async fn test_virtual_metadata_strict_fallback_answers_503_5777() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream_meta = generate_metadata_xml(
+            "com.strict5777",
+            "lib",
+            &["2.0.0".to_string()],
+            "2.0.0",
+            Some("2.0.0"),
+            "20240101000000",
+        );
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/ok/.*maven-metadata\\.xml$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_meta))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5777s-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let members = [
+            format!("{}/down", upstream.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+        let down_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repos[1].0)
+            .fetch_one(&pool)
+            .await
+            .expect("down member key");
+        let path = format!("/{virtual_key}/com/strict5777/lib/maven-metadata.xml");
+
+        let (partial_status, partial_body, partial_headers) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(path.clone()),
+        )
+        .await;
+        set_member_fallback_5810(&pool, virtual_id, "strict").await;
+        let mut strict_answers = Vec::new();
+        for suffix in ["", ".sha1"] {
+            strict_answers.push((
+                suffix,
+                tdh::send_with_headers(
+                    tdh::router_anon(router(), state.clone()),
+                    tdh::get(format!("{path}{suffix}")),
+                )
+                .await,
+            ));
+        }
+        let key = (virtual_id, "com.strict5777".to_string(), "lib".to_string());
+        let cached = VIRTUAL_MAVEN_METADATA_CACHE.get(&key).await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let partial_body = String::from_utf8_lossy(&partial_body);
+        assert_eq!(
+            partial_status,
+            StatusCode::OK,
+            "the default keeps #5809's partial merge: {partial_body}"
+        );
+        assert!(
+            partial_body.contains("<version>2.0.0</version>"),
+            "the healthy member's versions are served: {partial_body}"
+        );
+        assert_eq!(
+            partial_headers
+                .get(crate::api::handlers::proxy_helpers::PARTIAL_MEMBERS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(down_key.as_str()),
+            "the default partial merge names the member it lacks"
+        );
+        assert_eq!(
+            partial_headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        for (suffix, (status, body, headers)) in &strict_answers {
+            assert_eq!(
+                *status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{suffix}: {}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(
+                headers
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(crate::error::RETRY_AFTER_SECS_ON_503),
+                "{suffix}: the strict 503 must carry Retry-After"
+            );
+        }
+        assert_eq!(
+            cached, None,
+            "a merge built without an unavailable member must not be cached (#5621, #5777)"
         );
     }
 
@@ -16134,7 +16434,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_skip_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16208,7 +16508,7 @@ mod remote_skip_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod maven_prefix_reserved_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16462,7 +16762,7 @@ mod maven_prefix_reserved_tests {
 /// reporter's shape: a virtual over a main remote and a fringe remote that
 /// hosts a handful of groups; with the fringe one down, every
 /// `maven-metadata.xml` merge waited on it until the upstream timeout.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod upstream_filter_virtual_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -16655,7 +16955,7 @@ mod upstream_filter_virtual_tests {
 /// package archives, Remote and Virtual.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     use super::*;
@@ -17782,7 +18082,7 @@ mod scan_on_proxy_tests {
 
 /// #4963 (#4573 gaps): `X-Checksum-SHA1` on a Virtual's unscanned serve from a
 /// Remote member, and on a HEAD for a remote Maven path.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_sha1_header_4963_tests {
     use super::*;
@@ -18161,7 +18461,7 @@ mod remote_sha1_header_4963_tests {
 /// #4365 item 1: Maven/sbt `(cache_key, scannable)` decisions, per layout. For
 /// every well-formed path the key is exactly the path the cache already used,
 /// so no warm entry is orphaned.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -18283,7 +18583,7 @@ mod serve_key_4365_tests {
 /// #4365 item 5 at the route: an unreadable scan-on-proxy config is a 503 on
 /// the direct Remote route and on the Virtual walk, before any upstream
 /// request (it used to stream the Remote pull unscanned).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unreadable_config_route_4365_tests {
     use super::*;
@@ -18385,7 +18685,7 @@ mod unreadable_config_route_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_4702_tests {
@@ -18667,6 +18967,141 @@ mod age_gate_4702_tests {
         );
     }
 
+    /// #6382: a gated document the strict parser rejects is refused with the
+    /// gate's retryable 503, on the listing and on its checksum sidecar, so a
+    /// lenient resolver cannot read it as an unfiltered version list.
+    #[tokio::test]
+    async fn unparseable_gated_metadata_is_refused_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata><versioning>\
+                     <versions><version>2.0.0</version></versions></versioning></metadata>\n"
+            .to_vec();
+        let mock = upstream_with_metadata(body).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let path = format!("{G}/widget/maven-metadata.xml");
+        let meta = get(&state, &key, &path).await;
+        let sha1 = get(&state, &key, &format!("{path}.sha1")).await;
+        drop_repo(&pool, id).await;
+
+        for (what, (status, body)) in [("metadata", &meta), ("sha1", &sha1)] {
+            assert_eq!(
+                *status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{what}: {}",
+                String::from_utf8_lossy(body)
+            );
+            let json: serde_json::Value = serde_json::from_slice(body).expect("503 body is JSON");
+            assert_eq!(json["error"], "age_gate_unavailable", "{what}");
+            assert_eq!(json["package"], "com.example.agegate:widget", "{what}");
+        }
+    }
+
+    /// #6411: group-level plugin-prefix metadata has no version index or GAV
+    /// ids, so it is not an unparseable listing. A gated Remote and a gated
+    /// Virtual member must keep serving it, or `mvn prefix:goal` breaks.
+    #[tokio::test]
+    async fn plugin_prefix_metadata_is_served_by_gated_remote_and_virtual_6411() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        const PLUGIN_PATH: &str = "org/apache/maven/plugins/maven-metadata.xml";
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <plugins>\n    \
+                     <plugin>\n      <name>Maven Compiler Plugin</name>\n      \
+                     <prefix>compiler</prefix>\n      \
+                     <artifactId>maven-compiler-plugin</artifactId>\n    </plugin>\n  \
+                     </plugins>\n</metadata>\n"
+            .to_vec();
+        let mock = upstream_with_metadata_at(PLUGIN_PATH, body.clone()).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+
+        let remote = get(&state, &key, PLUGIN_PATH).await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::link_virtual_member(&pool, virtual_id, id, 0).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let virtual_meta = get(&state, &virtual_key, PLUGIN_PATH).await;
+        drop_repo(&pool, virtual_id).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(
+            remote.0,
+            StatusCode::OK,
+            "Remote: {}",
+            String::from_utf8_lossy(&remote.1)
+        );
+        assert_eq!(remote.1, Bytes::from(body));
+        assert_eq!(
+            virtual_meta.0,
+            StatusCode::OK,
+            "Virtual: {}",
+            String::from_utf8_lossy(&virtual_meta.1)
+        );
+        let xml = String::from_utf8_lossy(&virtual_meta.1);
+        assert!(xml.contains("<prefix>compiler</prefix>"), "{xml}");
+        assert!(
+            xml.contains("<artifactId>maven-compiler-plugin</artifactId>"),
+            "{xml}"
+        );
+    }
+
+    /// #6382: non-UTF-8 bytes cannot be checked for withheld versions, so a
+    /// gated listing refuses them instead of serving them verbatim.
+    #[tokio::test]
+    async fn non_utf8_gated_metadata_is_refused_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"\xff\xfe<metadata><groupId>com.example.agegate</groupId>\
+                     <artifactId>widget</artifactId><versioning><versions>\
+                     <version>2.0.0</version></versions></versioning></metadata>"
+            .to_vec();
+        let mock = upstream_with_metadata(body).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let (status, body) = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("503 body is JSON");
+        assert_eq!(json["error"], "age_gate_unavailable");
+    }
+
+    /// #6382: if the rewriter cannot reproduce a document that was parsed for
+    /// dating, refuse it rather than falling back to the upstream bytes. A
+    /// blocked version the document does not list forces `None` from the
+    /// rewriter, which is the divergence the guard is for.
+    #[test]
+    fn failed_listing_rewrite_refuses_upstream_bytes_6382() {
+        let xml = "<?xml version=\"1.0\"?><metadata><groupId>com.example.agegate</groupId>\
+                   <artifactId>widget</artifactId><versioning><versions>\
+                   <version>1.0.0</version></versions></versioning></metadata>";
+        let blocked = std::collections::HashSet::from(["2.0.0".to_string()]);
+        let err = rewrite_gated_listing(xml, &blocked, "remote", "com.example.agegate:widget")
+            .expect_err("a failed rewrite must refuse the listing");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(rewrite_gated_listing(
+            xml,
+            &std::collections::HashSet::from(["1.0.0".to_string()]),
+            "remote",
+            "com.example.agegate:widget",
+        )
+        .is_ok());
+    }
+
     /// When the GA's `lastUpdated` is older than the gate, every listed
     /// version is old enough: the listing is served unchanged with no POM
     /// fetched.
@@ -18694,6 +19129,23 @@ mod age_gate_4702_tests {
             !probed,
             "no POM fetch when lastUpdated already dates every version"
         );
+    }
+
+    /// An upstream serving `body` as this GA's `maven-metadata.xml`, for the
+    /// fail-closed cases of #6382.
+    async fn upstream_with_metadata(body: Vec<u8>) -> MockServer {
+        upstream_with_metadata_at(&format!("{G}/widget/maven-metadata.xml"), body).await
+    }
+
+    /// An upstream serving `body` as `path`'s `maven-metadata.xml`.
+    async fn upstream_with_metadata_at(path: &str, body: Vec<u8>) -> MockServer {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&mock)
+            .await;
+        mock
     }
 
     /// `first_seen`: a version seen for the first time just now is young,
@@ -19147,11 +19599,39 @@ mod age_gate_4702_tests {
         assert_eq!(jar.0, StatusCode::OK);
         assert!(String::from_utf8_lossy(&meta.1).contains(&format!("<version>{YOUNG}</version>")));
     }
+
+    /// #6382 control: without the gate an unparseable upstream document is
+    /// still served verbatim; only a gated listing needs to fail closed.
+    #[tokio::test]
+    async fn ungated_remote_serves_unparseable_metadata_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"<metadata><versioning><versions><version>2.0.0</version></versions></versioning></metadata>\n".to_vec();
+        let mock = upstream_with_metadata(body.clone()).await;
+        let (id, key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock.uri())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("upstream");
+        tdh::publish_repo(&pool, id).await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let (status, served) = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, Bytes::from(body));
+    }
 }
 
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -19218,7 +19698,7 @@ mod duplicate_entry_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -19255,5 +19735,267 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// #6345: age-gate decisions drop the Virtual GA merge cache, locally and on
+/// every replica.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod virtual_merge_gate_invalidation_6345_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::cache_invalidation::{
+        age_gate_decision_changed_payload, handle_notification_payload, parse_invalidation_payload,
+        CacheInvalidationHandles, InvalidationEvent, AGE_GATE_INVALIDATION_CHANNEL,
+    };
+
+    fn ga_key(virtual_id: Uuid) -> VirtualMetadataCacheKey {
+        (
+            virtual_id,
+            "com.example.gate6345".to_string(),
+            format!("a-{}", Uuid::new_v4()),
+        )
+    }
+
+    async fn warm(key: &VirtualMetadataCacheKey) {
+        VIRTUAL_MAVEN_METADATA_CACHE
+            .insert(key.clone(), Some(Bytes::from_static(b"<metadata/>")))
+            .await;
+    }
+
+    async fn cached(key: &VirtualMetadataCacheKey) -> bool {
+        VIRTUAL_MAVEN_METADATA_CACHE.get(key).await.is_some()
+    }
+
+    async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .expect("add virtual member");
+    }
+
+    /// A decision on a gated Remote drops the merges of the Virtual over it
+    /// and of a Virtual nesting that one, keeps an unrelated Virtual's, and
+    /// publishes the same Virtuals to the other replicas.
+    #[tokio::test]
+    async fn decision_drops_merges_of_every_virtual_reaching_the_member() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        let (inner, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (outer, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (other, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (other_member, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        add_member(&pool, inner, remote).await;
+        add_member(&pool, outer, inner).await;
+        add_member(&pool, other, other_member).await;
+
+        let (k_inner, k_outer, k_other) = (ga_key(inner), ga_key(outer), ga_key(other));
+        for k in [&k_inner, &k_outer, &k_other] {
+            warm(k).await;
+        }
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(AGE_GATE_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        crate::services::age_gate_service::invalidate_decision_memos(&pool, remote)
+            .settle()
+            .await;
+
+        assert!(
+            !cached(&k_inner).await,
+            "the Virtual over the member keeps a stale merge"
+        );
+        assert!(
+            !cached(&k_outer).await,
+            "the nesting Virtual keeps a stale merge"
+        );
+        assert!(
+            cached(&k_other).await,
+            "an unrelated Virtual's merge must stay"
+        );
+
+        // The other replicas are told the same Virtuals.
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::AgeGateDecisionChanged {
+                    repo_id,
+                    virtual_ids,
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == remote {
+                        return virtual_ids;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the decision must be published on the age gate channel");
+        let mut published = published.expect("the reaching Virtuals were listed");
+        published.sort();
+        let mut expected = vec![inner, outer];
+        expected.sort();
+        assert_eq!(published, expected);
+
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&k_other).await;
+    }
+
+    /// A client that disconnects right after the decision commits drops the
+    /// handler future. The event, the repository's memos and the merge epoch
+    /// must already be done by then, and the spawned merge drop must still
+    /// finish. Polled by hand on this single-threaded runtime: the future is
+    /// dropped the moment the event is out, before the spawned task has run.
+    #[tokio::test]
+    async fn decision_survives_its_request_future_being_dropped() {
+        use crate::services::age_gate_maven::{memo_listing, remember_listing, ListingMemoKey};
+        use crate::services::age_gate_service::AgeGateService;
+        use crate::services::event_bus::EventBus;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        let (virt, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        add_member(&pool, virt, remote).await;
+        let (reviewer, _) = tdh::create_user(&pool).await;
+        let review: Uuid = sqlx::query_scalar(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
+             VALUES ($1, 'com.example.gate6345:widget', '2.0.0', 'approved') RETURNING id",
+        )
+        .bind(remote)
+        .fetch_one(&pool)
+        .await
+        .expect("review row");
+
+        let merge = ga_key(virt);
+        warm(&merge).await;
+        let listing = ListingMemoKey::new(
+            remote,
+            "http://up/",
+            "com/example/gate6345/widget/maven-metadata.xml",
+            7,
+            "upstream_publish_time",
+            b"<metadata/>",
+        );
+        remember_listing(listing.clone(), Bytes::from_static(b"listing")).await;
+
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let svc = AgeGateService::new(pool.clone(), bus);
+        let epoch_before = virtual_metadata_epoch();
+
+        let mut decision = Box::pin(svc.reject(review, reviewer, Some("dtf #6345")));
+        let emitted = loop {
+            if let std::task::Poll::Ready(r) = futures::poll!(decision.as_mut()) {
+                panic!(
+                    "the decision finished before it could be dropped (ok: {})",
+                    r.is_ok()
+                );
+            }
+            if let Ok(event) = events.try_recv() {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        };
+        drop(decision);
+
+        assert_eq!(emitted.event_type, "age_gate.rejected");
+        assert!(
+            memo_listing(&listing).await.is_none(),
+            "the listing memo survived"
+        );
+        assert!(
+            virtual_metadata_epoch() > epoch_before,
+            "the merge epoch did not move"
+        );
+
+        // The spawned drop outlives the request future.
+        let dropped = tokio::time::timeout(Duration::from_secs(10), async {
+            while cached(&merge).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            dropped.is_ok(),
+            "the Virtual's merge survived a dropped request"
+        );
+    }
+
+    fn handles() -> CacheInvalidationHandles {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        CacheInvalidationHandles {
+            repo_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            repo_miss_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            permission_service: Arc::new(
+                crate::services::permission_service::PermissionService::new(pool),
+            ),
+            npm_packument_cache: None,
+        }
+    }
+
+    /// The receiving replica drops exactly the listed Virtuals' merges, and
+    /// every merge when the list is absent.
+    #[tokio::test]
+    async fn received_decision_drops_the_listed_virtuals_merges() {
+        let (hit, keep) = (Uuid::new_v4(), Uuid::new_v4());
+        let (k_hit, k_keep) = (ga_key(hit), ga_key(keep));
+        warm(&k_hit).await;
+        warm(&k_keep).await;
+
+        let payload = age_gate_decision_changed_payload(Uuid::new_v4(), Some(vec![hit]));
+        handle_notification_payload(&handles(), &payload).await;
+        assert!(!cached(&k_hit).await, "a listed Virtual keeps its merge");
+        assert!(cached(&k_keep).await, "an unlisted Virtual loses its merge");
+
+        let payload = age_gate_decision_changed_payload(Uuid::new_v4(), None);
+        handle_notification_payload(&handles(), &payload).await;
+        assert!(
+            !cached(&k_keep).await,
+            "an unlisted set must drop every merge"
+        );
+    }
+
+    /// A merge whose fan-out overlapped a decision is not kept: it may have
+    /// read the gate state from before the decision.
+    #[tokio::test]
+    async fn merge_started_before_a_decision_is_not_kept() {
+        let key = ga_key(Uuid::new_v4());
+        let before = virtual_metadata_epoch();
+        forget_virtual_metadata_merges(Some(&[Uuid::new_v4()]));
+        keep_virtual_metadata_merge(key.clone(), Some(Bytes::from_static(b"<old/>")), before).await;
+        assert!(!cached(&key).await, "a pre-decision merge was cached");
+
+        // Without a decision in between, the merge is kept. Retried in case
+        // another test in this process bumps the epoch meanwhile.
+        let mut kept = false;
+        for _ in 0..5 {
+            let epoch = virtual_metadata_epoch();
+            keep_virtual_metadata_merge(key.clone(), Some(Bytes::from_static(b"<new/>")), epoch)
+                .await;
+            if cached(&key).await {
+                kept = true;
+                break;
+            }
+        }
+        assert!(
+            kept,
+            "a merge with no decision during its fan-out must be kept"
+        );
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
     }
 }

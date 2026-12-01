@@ -27,6 +27,7 @@ use crate::api::middleware::request_span::record_cache_outcome;
 use crate::error::{AppError, Result};
 use crate::models::repository::{Repository, RepositoryFormat, RepositoryType};
 use crate::services::cache_classifier;
+use crate::services::log_throttle::LogEvery;
 use crate::services::metrics_service::{
     record_proxy_cache_lookup, record_proxy_stale_if_error_response, ProxyCachePublishFailure,
 };
@@ -34,7 +35,8 @@ use crate::services::proxy_cache_cap::ProxyCacheCap;
 use crate::services::proxy_cache_scope::ProxyCacheScope;
 use crate::services::proxy_catalog;
 use crate::services::proxy_hydration::{
-    Coordinator, DetachedFillLimits, HydrationCoordinator, StreamHandle, StreamHeaders,
+    Coordinator, DetachedFillInFlight, DetachedFillLimits, HydrationCoordinator, StreamHandle,
+    StreamHeaders, DETACHED_FILL_LOG_INTERVAL,
 };
 use crate::services::proxy_scan_service::{
     decide_cache_scan_gate, CacheScanGate, StoredProxyVerdict,
@@ -86,13 +88,71 @@ const HYDRATION_WAIT_TIMEOUT_MESSAGE: &str = "Timed out waiting for proxy cache 
 /// Message prefix of a detached fill abandoned at its deadline.
 const DETACHED_FILL_DEADLINE_MESSAGE: &str = "Proxy cache fill abandoned";
 
-/// Whether `err` came from waiting on a detached fill (a follower timeout, or
-/// the fill abandoned at its deadline) rather than from the fill itself, which
-/// has already applied stale-if-error to its own upstream failures.
+/// Message prefix of a follower that took the verdict of the fill it waited
+/// on, whose upstream fetch hit its deadline (#5617).
+const LEADER_FETCH_DEADLINE_MESSAGE: &str =
+    "The proxy cache fill this request waited on hit its upstream fetch deadline";
+
+/// Whether `err` came from waiting on a detached fill (a follower timeout, the
+/// fill abandoned at its deadline, or a follower taking a leader's fetch
+/// deadline) rather than from the fill itself, which has already applied
+/// stale-if-error to its own upstream failures.
 fn is_detached_fill_wait_error(err: &AppError) -> bool {
     matches!(err, AppError::BadGateway(m)
         if m.starts_with(HYDRATION_WAIT_TIMEOUT_MESSAGE)
-            || m.starts_with(DETACHED_FILL_DEADLINE_MESSAGE))
+            || m.starts_with(DETACHED_FILL_DEADLINE_MESSAGE)
+            || m.starts_with(LEADER_FETCH_DEADLINE_MESSAGE))
+}
+
+/// When a buffered fill's upstream fetch last hit
+/// `PROXY_UPSTREAM_FETCH_DEADLINE_SECS`, by cache key (#5617).
+///
+/// A request that was waiting on that fill when it hit the deadline takes the
+/// same verdict (the stale copy through stale-if-error, or the error) instead
+/// of becoming the next leader and waiting out a second deadline: the
+/// upstream that just failed to answer in time is the one it would ask. A
+/// request that arrives after the deadline fetches as before, so nothing is
+/// pinned. Only the followers in this process see the entry; a follower on
+/// another replica (`PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED`) still fetches
+/// once itself.
+///
+/// An entry only matters to a request that started waiting before it was
+/// written, and no request waits longer than the hydration wait timeout, so
+/// older entries are dropped.
+fn fetch_deadline_hits() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static HITS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    HITS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Most cache keys [`fetch_deadline_hits`] holds at once.
+const FETCH_DEADLINE_HITS_MAX: usize = 4096;
+
+/// Record that the fill of `cache_key` hit its upstream fetch deadline now.
+fn note_fetch_deadline_hit(cache_key: &str) {
+    let now = std::time::Instant::now();
+    let mut hits = fetch_deadline_hits()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if hits.len() >= FETCH_DEADLINE_HITS_MAX {
+        let keep = crate::services::proxy_hydration::DEFAULT_PROXY_HYDRATION_WAIT_TIMEOUT;
+        hits.retain(|_, at| now.saturating_duration_since(*at) <= keep);
+        if hits.len() >= FETCH_DEADLINE_HITS_MAX {
+            // Forgetting only costs a follower its own fetch, as before #5617.
+            hits.clear();
+        }
+    }
+    hits.insert(cache_key.to_owned(), now);
+}
+
+/// Whether the fill of `cache_key` hit its upstream fetch deadline after
+/// `since` (when the asking request started to wait).
+fn fetch_deadline_hit_since(cache_key: &str, since: std::time::Instant) -> bool {
+    fetch_deadline_hits()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(cache_key)
+        .is_some_and(|at| *at >= since)
 }
 
 /// Apply the proxy's upstream connection settings (#5220) to `builder`: the
@@ -150,6 +210,45 @@ async fn proxy_metadata_lru() -> &'static Cache<String, Option<CacheMetadata>> {
 
 async fn invalidate_proxy_metadata_lru(metadata_key: &str) {
     proxy_metadata_lru().await.invalidate(metadata_key).await;
+}
+
+/// Evict a proxy-cache entry whose body failed verification on a hit
+/// (#4323), if its sidecar still records `failed_digest`: a sidecar naming
+/// another digest belongs to a refill that landed after the failed read, and
+/// is left alone, and not counted. Body before sidecar, as every eviction
+/// orders them; an eviction is counted in
+/// `ak_proxy_cache_integrity_evictions_total` once it is decided; delete
+/// errors are logged and otherwise ignored, as `CacheStore::invalidate`
+/// ignores them, because a sidecar over a missing body already reads as a
+/// miss (#3147).
+async fn evict_corrupt_cache_entry(
+    storage: Arc<StorageService>,
+    repo_key: String,
+    content_key: String,
+    sidecar_key: String,
+    failed_digest: String,
+) {
+    let current = match storage.get(&sidecar_key).await {
+        Ok(bytes) => serde_json::from_slice::<CacheMetadata>(&bytes).ok(),
+        Err(_) => None,
+    };
+    if current.is_some_and(|m| m.checksum_sha256 != failed_digest) {
+        return;
+    }
+    crate::services::metrics_service::record_proxy_cache_integrity_eviction(&repo_key);
+    tracing::warn!(
+        cache_key = %content_key,
+        expected_sha256 = %failed_digest,
+        "proxy cache object failed verification on serve; evicting the entry so the next \
+         read refetches it upstream (#4323)"
+    );
+    if let Err(e) = storage.delete(&content_key).await {
+        tracing::debug!(cache_key = %content_key, error = %e, "evicting corrupt cache body");
+    }
+    if let Err(e) = storage.delete(&sidecar_key).await {
+        tracing::debug!(cache_key = %sidecar_key, error = %e, "evicting corrupt cache sidecar");
+    }
+    invalidate_proxy_metadata_lru(&sidecar_key).await;
 }
 
 /// Upper bound on how long a cache read will wait for an in-flight streaming
@@ -591,12 +690,23 @@ struct FinishFillOnDrop {
     limits: FinishFillLimits,
 }
 
+/// `kind` label of `ak_proxy_detached_fills_total` for a [`FinishFillOnDrop`]
+/// drain (#5617).
+const DETACHED_KIND_STREAM_DRAIN: &str = "stream_drain";
+
 /// How many [`FinishFillOnDrop`] drains may run at once (shared with the
 /// #5220 detached buffered fills) and for how long each may run.
 #[derive(Clone)]
 struct FinishFillLimits {
     permits: Arc<Semaphore>,
     deadline: Duration,
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` (#6400). Off, a body its
+    /// client stops reading is dropped, which stops the upstream read, unless
+    /// another request is following this leader's stream (`lease_key`): then
+    /// it is finished as with the setting on, so the follower is served.
+    finish: bool,
+    /// The streaming single-flight key of the leader, when it has one.
+    lease_key: Option<String>,
 }
 
 impl FinishFillOnDrop {
@@ -667,6 +777,18 @@ impl Drop for FinishFillOnDrop {
         if !self.unfinished() {
             return;
         }
+        // #6400: with PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false the fill
+        // is cancelled with its client, unless a request in this process is
+        // following the stream and would otherwise be cut off.
+        if !self.limits.finish
+            && self
+                .limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
+            return;
+        }
         let Some(body) = self.body.take() else {
             return;
         };
@@ -674,22 +796,53 @@ impl Drop for FinishFillOnDrop {
             return;
         };
         let Ok(permit) = Arc::clone(&self.limits.permits).try_acquire_owned() else {
-            tracing::debug!(
-                "no detached-fill permit free; a streaming fill its client stopped \
-                 reading is dropped unfinished (#5509)"
+            // #5617: counted, and at WARN at most once a minute, so the cap
+            // biting is visible at the default log level.
+            crate::services::metrics_service::record_proxy_detached_fill(
+                DETACHED_KIND_STREAM_DRAIN,
+                "refused",
             );
+            static REFUSED_LOG: LogEvery = LogEvery::new(DETACHED_FILL_LOG_INTERVAL);
+            if let Some(held_back) = REFUSED_LOG.check() {
+                tracing::warn!(
+                    held_back,
+                    "no detached-fill permit free (PROXY_UPSTREAM_MAX_DETACHED_FILLS); a \
+                     streaming fill its client stopped reading is dropped unfinished and \
+                     not cached (#5509). `held_back` more since the last such line; see \
+                     ak_proxy_detached_fills_total{{kind=\"stream_drain\",outcome=\"refused\"}}"
+                );
+            } else {
+                tracing::debug!(
+                    "no detached-fill permit free; a streaming fill its client stopped \
+                     reading is dropped unfinished (#5509)"
+                );
+            }
             return;
         };
+        let in_flight = DetachedFillInFlight::start(DETACHED_KIND_STREAM_DRAIN);
         let deadline = self.limits.deadline;
         let cache_published = self.cache_published.clone();
         let drain = async move {
             let drained = tokio::time::timeout(deadline, Self::drain(body, cache_published)).await;
+            in_flight.end(drained.is_err());
             if drained.is_err() {
-                tracing::debug!(
-                    deadline_secs = deadline.as_secs(),
-                    "a streaming fill its client stopped reading did not finish within the \
-                     detached-fill deadline; abandoned unfinished (#5509)"
-                );
+                static ABANDONED_LOG: LogEvery = LogEvery::new(DETACHED_FILL_LOG_INTERVAL);
+                if let Some(held_back) = ABANDONED_LOG.check() {
+                    tracing::warn!(
+                        deadline_secs = deadline.as_secs(),
+                        held_back,
+                        "a streaming fill its client stopped reading did not finish within the \
+                         detached-fill deadline (PROXY_UPSTREAM_FETCH_DEADLINE_SECS + 60 s, \
+                         counted from the client going away); abandoned unfinished and not \
+                         cached (#5509). `held_back` more since the last such line"
+                    );
+                } else {
+                    tracing::debug!(
+                        deadline_secs = deadline.as_secs(),
+                        "a streaming fill its client stopped reading did not finish within the \
+                         detached-fill deadline; abandoned unfinished (#5509)"
+                    );
+                }
             }
         };
         let correlation = crate::api::middleware::tracing::current_correlation_id();
@@ -1885,6 +2038,13 @@ fn head_only_result(headers: UpstreamHeaders) -> StreamingFetchResult {
     }
 }
 
+/// Whether an empty upstream body is itself the answer for `artifact_path`,
+/// so it is cached like any other: a Go module with no tagged version lists
+/// no versions (`@v/list`, #6577)
+fn empty_body_is_an_answer(artifact_path: &str) -> bool {
+    artifact_path.ends_with("/@v/list")
+}
+
 /// Whether a freshly streamed proxy-cache write should be committed or
 /// rejected. A rejected object is deleted (and its metadata sidecar skipped)
 /// so the next request refetches upstream and self-heals.
@@ -2009,6 +2169,51 @@ pub struct CachedArtifactEntry {
 }
 
 /// Cache metadata for a proxied artifact
+/// A fresh proxy-cache entry as the presigned-redirect freshness probe read
+/// it ([`ProxyService::fresh_cache_redirect`]). The fast path takes every
+/// check it makes before signing from this copy of the sidecar (#6361).
+#[derive(Debug, Clone)]
+pub struct FreshCacheEntry {
+    metadata: CacheMetadata,
+}
+
+impl FreshCacheEntry {
+    /// The size the sidecar records, which the transfer meter counts when the
+    /// URL is issued (#6035).
+    pub fn size_bytes(&self) -> i64 {
+        self.metadata.size_bytes
+    }
+
+    /// Refuse a redirect to an entry inside its Package Age Policy hold
+    /// (#2075), as the fetch paths do ([`check_quarantine_until`]): `Err`
+    /// (Conflict/Authorization) while the hold this copy records is active.
+    /// The hold is never re-read, so an entry evicted or re-filled after the
+    /// probe cannot pass as "no hold known" (#6361).
+    pub fn quarantine_gate(&self) -> Result<()> {
+        check_quarantine_until(self.metadata.quarantine_until)
+    }
+
+    /// SHA-256 of the cached body the sidecar records (empty for a sidecar
+    /// written without one). A serve of the stored object verifies against it
+    /// (#6416): the cache may have been refilled since an older record of the
+    /// entry was taken.
+    pub fn checksum_sha256(&self) -> &str {
+        &self.metadata.checksum_sha256
+    }
+
+    /// The `Content-Encoding` the cached bytes were stored with (`None` for
+    /// identity). A fast path that cannot replay the coding declines to
+    /// redirect a coded entry (#3149).
+    pub fn content_encoding(&self) -> Option<&str> {
+        self.metadata.content_encoding.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_metadata(metadata: CacheMetadata) -> Self {
+        Self { metadata }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheMetadata {
     /// When the cached body was last fetched from upstream or confirmed
@@ -2309,9 +2514,16 @@ fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
 /// upstream.
 enum CacheReadOutcome {
     /// Serve this cached (or freshly revalidated) body, content type, content
-    /// coding, and — under `stale-if-error` (#4581) — the instant its freshness
-    /// lapsed (`Some`) or `None` for a fresh/revalidated serve.
-    Hit(Bytes, Option<String>, Option<String>, Option<DateTime<Utc>>),
+    /// coding, upstream validator, and — under `stale-if-error` (#4581) — the
+    /// instant its freshness lapsed (`Some`) or `None` for a
+    /// fresh/revalidated serve.
+    Hit(
+        Bytes,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<DateTime<Utc>>,
+    ),
     /// A negative-cached upstream 404 is still within its TTL: respond 404.
     NegativeHit,
     /// No usable entry; the caller must fetch from upstream.
@@ -3020,6 +3232,11 @@ pub struct CachedBody {
     /// `Content-Encoding` of the bytes in `content`, when coded — see
     /// [`UpstreamResponse::content_encoding`].
     pub content_encoding: Option<String>,
+    /// Upstream `ETag` recorded with these bytes. Callers that expose a
+    /// validator to their own clients must replay this one (#5974): a locally
+    /// computed digest would change whenever the proxy's stored bytes change
+    /// representation, breaking `If-None-Match` against a previous serve.
+    pub upstream_etag: Option<String>,
     /// #4581: when this body is served under the RFC 5861 `stale-if-error`
     /// grace, the instant its freshness lapsed (the sidecar's stamped
     /// `expires_at`). `None` on a fresh (or freshly revalidated) serve. The
@@ -3033,11 +3250,13 @@ impl CachedBody {
         content: Bytes,
         content_type: Option<String>,
         content_encoding: Option<String>,
+        upstream_etag: Option<String>,
     ) -> Self {
         Self {
             content,
             content_type,
             content_encoding,
+            upstream_etag,
             stale_since: None,
         }
     }
@@ -3370,6 +3589,7 @@ impl CacheStore {
                     content,
                     content_type: metadata.content_type,
                     content_encoding: metadata.content_encoding,
+                    upstream_etag: metadata.upstream_etag,
                     stale_since,
                 }))
             }
@@ -3437,26 +3657,26 @@ impl CacheStore {
         keys: &CacheKeys,
         mutability: Option<cache_classifier::Mutability>,
     ) -> bool {
-        self.fresh_size(keys, mutability).await.is_some()
+        self.fresh_metadata(keys, mutability).await.is_some()
     }
 
-    /// [`Self::is_fresh`], returning the size the sidecar records for a fresh
-    /// entry (`None` when not fresh). A presigned-redirect fast path tags its
-    /// 302 with this size for the transfer meter (#6035), so the sidecar is
-    /// read once per redirect rather than once for freshness and again for
-    /// the size.
-    async fn fresh_size(
+    /// [`Self::is_fresh`], returning the sidecar it read for a fresh entry
+    /// (`None` when not fresh). A presigned-redirect fast path takes the size
+    /// for the transfer meter (#6035), the Package Age Policy hold and the
+    /// digest its scan gate looks up from this one copy (#6361), so the
+    /// sidecar is read once per redirect, and a sidecar evicted after this
+    /// read cannot make a later check see "no hold".
+    async fn fresh_metadata(
         &self,
         keys: &CacheKeys,
         mutability: Option<cache_classifier::Mutability>,
-    ) -> Option<i64> {
+    ) -> Option<CacheMetadata> {
         let cache_key = &keys.content;
 
         let Ok(Some(metadata)) = self.load_metadata(&keys.metadata).await else {
             return None;
         };
-        let size_bytes = metadata.size_bytes;
-        let fresh = |ok: bool| ok.then_some(size_bytes);
+        let fresh = |ok: bool| ok.then(|| metadata.clone());
         if Utc::now() > metadata.expires_under(mutability) {
             return None;
         }
@@ -3678,7 +3898,7 @@ impl CachePersister {
         // refetches from upstream; the caller treats a cache miss as the
         // normal path. The streaming sibling [`Self::tee_stream`] applies
         // the same guard after `put_stream`.
-        if content.is_empty() {
+        if content.is_empty() && !empty_body_is_an_answer(artifact_path) {
             tracing::warn!(
                 cache_key = %cache_key,
                 "proxy upstream returned an empty body; not caching the zero-byte \
@@ -4670,6 +4890,9 @@ pub(crate) struct UpstreamClient {
     /// admitted through them. In memory, per replica; kept across a rebuild
     /// with new timeouts.
     circuits: Arc<crate::services::upstream_circuit::UpstreamCircuits>,
+    /// Per-Remote accounting of the bytes read from upstream (#6400). Kept
+    /// across a rebuild with new timeouts, like `circuits`.
+    ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
 }
 
 /// Why [`UpstreamClient::send`] produced no response (#5013).
@@ -4722,6 +4945,41 @@ const USER_AGENT_CACHE_TTL_SECS: u64 = 60;
 /// TTL for cached per-repository egress-proxy clients.
 const EGRESS_CLIENT_CACHE_TTL_SECS: u64 = 60;
 
+/// Strip the content coding off an upstream body the caller only parses. A
+/// corrupt body or one that inflates past `cap` is the upstream's fault, so it
+/// is a 502, not the 400 the decoder reports
+/// [`decode_parsed_upstream_body`] off the async runtime: inflating up to
+/// `cap` bytes is CPU work, so it runs on a blocking thread (#5983). An
+/// uncoded body is returned as is, with no thread hop.
+async fn decode_parsed_upstream_body_blocking(
+    body: Bytes,
+    coding: Option<String>,
+    cap: u64,
+) -> Result<Bytes> {
+    let Some(coding) = coding else {
+        return Ok(body);
+    };
+    tokio::task::spawn_blocking(move || decode_parsed_upstream_body(body, Some(&coding), cap))
+        .await
+        .map_err(|e| AppError::Internal(format!("decoding an upstream body failed: {e}")))?
+}
+
+fn decode_parsed_upstream_body(body: Bytes, coding: Option<&str>, cap: u64) -> Result<Bytes> {
+    use crate::util::content_coding::{strip_content_coding_to, Decoded};
+    let decoded = match strip_content_coding_to(&body, coding, cap)
+        .map_err(|e| AppError::BadGateway(format!("upstream body could not be decoded: {e}")))?
+    {
+        Decoded::Bytes(std::borrow::Cow::Owned(v)) => Some(v),
+        Decoded::Bytes(std::borrow::Cow::Borrowed(_)) => None,
+        Decoded::Unsupported => {
+            return Err(AppError::BadGateway(format!(
+                "upstream answered with an unsupported content coding {coding:?}"
+            )))
+        }
+    };
+    Ok(decoded.map(Bytes::from).unwrap_or(body))
+}
+
 /// Apply a custom User-Agent header to a request builder if one is configured.
 fn apply_custom_ua(req: reqwest::RequestBuilder, ua: Option<&str>) -> reqwest::RequestBuilder {
     match ua {
@@ -4736,6 +4994,9 @@ impl UpstreamClient {
     /// `ProxyService::new` initialization exactly).
     pub(crate) fn new(db: PgPool, http_client: Client) -> Self {
         Self {
+            ledger: Arc::new(crate::services::upstream_limits::UpstreamLedger::new(
+                db.clone(),
+            )),
             db,
             http_client,
             token_cache: RwLock::new(HashMap::new()),
@@ -4747,6 +5008,21 @@ impl UpstreamClient {
             audit_mode: UpstreamFetchAuditMode::Off,
             circuits: Arc::new(crate::services::upstream_circuit::UpstreamCircuits::from_env()),
         }
+    }
+
+    /// Share `ledger` (#6400) with this client: the ledger of the client it
+    /// replaces.
+    fn with_ledger(
+        mut self,
+        ledger: Arc<crate::services::upstream_limits::UpstreamLedger>,
+    ) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// This client's per-Remote upstream byte ledger (#6400).
+    pub(crate) fn ledger(&self) -> &Arc<crate::services::upstream_limits::UpstreamLedger> {
+        &self.ledger
     }
 
     /// Share `circuits` (#5013) with this client: the breaker state of the
@@ -5063,6 +5339,18 @@ impl UpstreamClient {
         Ok(None)
     }
 
+    async fn fetch_buffered(
+        &self,
+        url: &str,
+        repo_id: Uuid,
+        accept: Option<&str>,
+        max: usize,
+        auth_mode: crate::services::upstream_auth::UpstreamAuthMode,
+    ) -> Result<UpstreamResponse> {
+        self.fetch_buffered_coded(url, repo_id, accept, None, max, auth_mode)
+            .await
+    }
+
     /// Buffered upstream fetch. Relocated verbatim from
     /// `ProxyService::fetch_from_upstream_with_accept`.
     ///
@@ -5076,11 +5364,15 @@ impl UpstreamClient {
     /// with 404 / 406 / a legacy v1 manifest the client cannot consume.
     /// Mirroring the client's `Accept` upstream removes that source of
     /// silent content-type mismatches and the spurious 404s they trigger.
-    async fn fetch_buffered(
+    ///
+    /// `accept_encoding` overrides the client's `identity` default for a body
+    /// the caller decodes itself, `max` then bounds the coded bytes
+    async fn fetch_buffered_coded(
         &self,
         url: &str,
         repo_id: Uuid,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
         max: usize,
         auth_mode: crate::services::upstream_auth::UpstreamAuthMode,
     ) -> Result<UpstreamResponse> {
@@ -5112,6 +5404,16 @@ impl UpstreamClient {
         if let Some(accept_value) = accept {
             request = request.header(ACCEPT, accept_value);
         }
+        if let Some(coding) = accept_encoding {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, coding);
+        }
+
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
 
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
@@ -5139,6 +5441,10 @@ impl UpstreamClient {
             if let Some(retry_response) = self
                 .exchange_bearer_then(response, url, repo_id, &upstream_auth, &client, |req| {
                     let req = apply_custom_ua(req, custom_ua.as_deref());
+                    let req = match accept_encoding {
+                        Some(coding) => req.header(reqwest::header::ACCEPT_ENCODING, coding),
+                        None => req,
+                    };
                     if let Some(accept_value) = accept {
                         req.header(ACCEPT, accept_value)
                     } else {
@@ -5147,7 +5453,7 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_capped(retry_response, url, max).await;
+                return Self::read_upstream_response_capped(retry_response, url, max, meter).await;
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5157,7 +5463,7 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_capped(response, url, max).await
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Send an uncached JSON POST to a configured upstream and buffer its
@@ -5200,6 +5506,13 @@ impl UpstreamClient {
         }
         request = apply_custom_ua(request, custom_ua.as_deref());
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget, or a URL just found over its largest object, is
+        // refused before anything is sent.
+        let meter = self.ledger.meter(repo_id).await.for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5209,7 +5522,7 @@ impl UpstreamClient {
                 })
             })?;
 
-        Self::read_upstream_response_capped(response, url, max).await
+        Self::read_upstream_response_capped(response, url, max, meter).await
     }
 
     /// Extract content, content-type, etag, effective URL, and Link header from
@@ -5229,6 +5542,7 @@ impl UpstreamClient {
         response: reqwest::Response,
         url: &str,
         max: usize,
+        mut meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamResponse> {
         let status = response.status();
         let effective_url = response.url().to_string();
@@ -5239,6 +5553,9 @@ impl UpstreamClient {
         // path does. Previously this inlined a "non-2xx -> Storage" rule
         // that surfaced raw upstream 502/503/504 to clients as 502.
         validate_upstream_response_status(status, response.headers(), url)?;
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read.
+        meter.check_length(response.content_length())?;
 
         let content_type = response
             .headers()
@@ -5294,6 +5611,9 @@ impl UpstreamClient {
                     e.without_url()
                 ))
             })?;
+            // #6400: every byte read off the connection counts, also the
+            // chunk that is about to be refused for the ceiling.
+            meter.record(chunk.len())?;
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
                     "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
@@ -5369,6 +5689,19 @@ impl UpstreamClient {
         // both the initial request and the retry. This asymmetry is deliberate
         // and MUST NOT be "unified" — do not add `Accept` here (#1618 S8 review).
 
+        // #6400: one meter per response; a Remote that has read its daily
+        // upstream budget is refused before anything is sent.
+        // A streamed body is also cut off at the overall stream deadline
+        // when one is configured (`PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+        let meter = self
+            .ledger
+            .meter(repo_id)
+            .await
+            .for_url(url)
+            .with_deadline(self.timeouts.stream_deadline());
+        meter.check_marked()?;
+        meter.admit().await?;
+
         let response = self
             .send(request, Some(repo_id), UpstreamCaller::Proxy)
             .await
@@ -5395,7 +5728,7 @@ impl UpstreamClient {
                 })
                 .await?
             {
-                return Self::read_upstream_response_streaming(retry_response, url);
+                return Self::read_upstream_response_streaming(retry_response, url, meter);
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -5405,7 +5738,7 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_streaming(response, url)
+        Self::read_upstream_response_streaming(response, url, meter)
     }
 
     /// Shared OCI 401 Bearer-challenge state machine, extracted ONCE from the
@@ -5561,9 +5894,14 @@ impl UpstreamClient {
     fn read_upstream_response_streaming(
         response: reqwest::Response,
         url: &str,
+        meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamStream> {
         validate_upstream_response_status(response.status(), response.headers(), url)?;
         let headers = extract_streaming_headers(response.headers());
+        // #6400: an object over the Remote's upstream_max_object_bytes is
+        // refused before its body is read; one without a length is cut off
+        // by the meter at the limit.
+        meter.check_length(headers.content_length)?;
 
         let body = response.bytes_stream().map(|r| {
             r.map_err(|e| {
@@ -5575,7 +5913,8 @@ impl UpstreamClient {
         });
 
         Ok(UpstreamStream {
-            body: Box::pin(body),
+            // #6400: counted as it comes off the connection, whoever reads it.
+            body: meter.wrap(Box::pin(body)),
             content_type: headers.content_type,
             etag: headers.etag,
             content_encoding: headers.content_encoding,
@@ -5974,7 +6313,7 @@ impl UpstreamClient {
         accept: Option<&str>,
     ) -> Result<bool> {
         Ok(self
-            .check_etag_probe(url, cached_etag, repo_id, accept)
+            .check_etag_probe(url, cached_etag, repo_id, accept, None)
             .await?
             .is_changed())
     }
@@ -5992,12 +6331,17 @@ impl UpstreamClient {
     /// the live case — `simple/<project>/` serves HTML or PEP 691 JSON off
     /// `Accept` with per-representation ETags, so probing the JSON variant's
     /// ETag without the JSON `Accept` validates it against the HTML variant.
+    ///
+    /// `accept_encoding` is replayed the same way (#5983): a body fetched
+    /// gzip-coded (and decoded before it was cached) carries the coded
+    /// representation's ETag, which servers mint per coding.
     async fn check_etag_probe(
         &self,
         url: &str,
         cached_etag: &str,
         repo_id: Uuid,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
     ) -> Result<EtagProbe> {
         let upstream_auth = self
             .upstream_auth_for(
@@ -6013,6 +6357,9 @@ impl UpstreamClient {
         let mut request = client.head(url).header(IF_NONE_MATCH, cached_etag);
         if let Some(accept) = accept {
             request = request.header(ACCEPT, accept);
+        }
+        if let Some(coding) = accept_encoding {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, coding);
         }
         if let Some(ref auth) = upstream_auth {
             request = crate::services::upstream_auth::apply_upstream_auth(request, auth);
@@ -6199,6 +6546,8 @@ struct BufferedFill<'a> {
     cache_key: &'a str,
     metadata_key: &'a str,
     accept: Option<&'a str>,
+    /// A coding asked for, decoded before the body is cached (#5983).
+    accept_encoding: Option<&'a str>,
     max: usize,
     check: Option<&'a CachedBodyCheck>,
     deferred: Option<&'a DeferredCommitSlot>,
@@ -6215,6 +6564,7 @@ struct OwnedBufferedFill {
     cache_key: String,
     metadata_key: String,
     accept: Option<String>,
+    accept_encoding: Option<String>,
     max: usize,
     correlation_id: Option<crate::api::middleware::tracing::CorrelationId>,
 }
@@ -6228,6 +6578,7 @@ impl OwnedBufferedFill {
             cache_key: &self.cache_key,
             metadata_key: &self.metadata_key,
             accept: self.accept.as_deref(),
+            accept_encoding: self.accept_encoding.as_deref(),
             max: self.max,
             check: None,
             deferred: None,
@@ -6517,9 +6868,13 @@ impl ProxyService {
             UpstreamClient::new(self.db.clone(), build_upstream_http_client(&timeouts))
                 .with_timeouts(timeouts)
                 .with_audit_mode(self.upstream_client.audit_mode)
-                .with_circuits(Arc::clone(&self.upstream_client.circuits)),
+                .with_circuits(Arc::clone(&self.upstream_client.circuits))
+                .with_ledger(Arc::clone(&self.upstream_client.ledger)),
         );
         self.detached_fill_permits = Arc::new(Semaphore::new(timeouts.max_detached_fills));
+        crate::services::metrics_service::record_proxy_detached_fills_limit(
+            timeouts.max_detached_fills,
+        );
         self.upstream_timeouts = timeouts;
         self
     }
@@ -6947,19 +7302,34 @@ impl ProxyService {
         self.cache_store.is_fresh(&keys, mutability).await
     }
 
-    /// [`Self::is_cache_fresh`] for a presigned-redirect fast path: the size
-    /// the cache sidecar records when the entry is fresh, `None` otherwise.
-    /// The fast path tags its 302 with that size so the transfer meter counts
-    /// the object when the URL is issued (#6035), without a second sidecar
-    /// read after the freshness probe.
-    pub async fn fresh_cache_redirect_size(&self, repo_key: &str, path: &str) -> Option<i64> {
+    /// [`Self::is_cache_fresh`] for a presigned-redirect fast path: the cache
+    /// sidecar the probe read when the entry is fresh, `None` otherwise.
+    ///
+    /// Every decision the fast path makes before signing is taken from this
+    /// one copy: the size the transfer meter counts when the URL is issued
+    /// (#6035), the Package Age Policy hold
+    /// ([`FreshCacheEntry::quarantine_gate`]) and the digest whose stored
+    /// scan verdict [`Self::cache_scan_gate`] reads (#6361). A second read of
+    /// the sidecar could come back empty, because another replica or a
+    /// lifecycle rule evicted the entry or because this process memoised a
+    /// miss before another replica filled it, and the hold check then
+    /// passed a held entry. A missing or unreadable sidecar is `None` here,
+    /// so it is never redirected to.
+    pub async fn fresh_cache_redirect(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Option<FreshCacheEntry> {
         let keys = CacheKeys::derive(&self.cache_scope, repo_key, path).ok()?;
         let mutability = self.effective_mutability_by_key(repo_key, path).await;
-        self.cache_store.fresh_size(&keys, mutability).await
+        self.cache_store
+            .fresh_metadata(&keys, mutability)
+            .await
+            .map(|metadata| FreshCacheEntry { metadata })
     }
 
     /// Gate a presigned-redirect fast path on the Remote's origin policy
-    /// (#4506), the sibling of [`Self::cache_quarantine_gate`]. A redirect
+    /// (#4506), the sibling of [`FreshCacheEntry::quarantine_gate`]. A redirect
     /// hands out the cached object without the body passing through the
     /// gated fetch paths, so every fast path asks this after its freshness
     /// probe and before signing. A refusal is the fetch paths' 403.
@@ -6968,24 +7338,14 @@ impl ProxyService {
             .await
     }
 
-    /// Gate a presigned-redirect fast path on a Package Age Policy hold (#2075).
-    ///
-    /// The redirect fast path (`proxy_fetch_or_redirect` and the virtual-member
-    /// proxy redirect) short-circuits a fresh cache hit into a 302 pointing at a
-    /// presigned URL without ever pulling the body through the backend. That skips
-    /// the quarantine gate the buffered/streaming fetch paths enforce via
-    /// [`check_quarantine_until`], so on redirect-capable backends a fresh entry
-    /// still inside its hold window would be handed out. This probe closes that
-    /// gap: it loads the same cache sidecar and applies the identical hold
-    /// decision BEFORE any redirect is issued.
-    ///
-    /// Mirrors the B6-safe stance elsewhere in this service (see the follower
-    /// re-check in `fetch_artifact_with_cache_path_and_accept`): a missing
-    /// sidecar, an absent hold, an elapsed hold, or a sidecar READ error all
-    /// resolve to `Ok(())` ("no hold known"). Only a sidecar recording a
-    /// still-active `quarantine_until` returns `Err` (Conflict/Authorization),
-    /// which the handler maps to 409/403 — no redirect, no upstream refetch.
-    pub async fn cache_quarantine_gate(&self, repo_key: &str, path: &str) -> Result<()> {
+    /// The Package Age Policy hold (#2075) the sidecar at `path` records, read
+    /// on its own. The redirect fast paths do not use this: they take the
+    /// hold from the freshness probe's copy
+    /// ([`FreshCacheEntry::quarantine_gate`], #6361), because a missing
+    /// sidecar reads as "no hold known" here. Kept for tests that check a
+    /// hold was written or released.
+    #[cfg(test)]
+    pub(crate) async fn cache_quarantine_gate(&self, repo_key: &str, path: &str) -> Result<()> {
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
         if let Some(metadata) = self
             .load_cache_metadata(&metadata_key)
@@ -6998,7 +7358,7 @@ impl ProxyService {
     }
 
     /// Gate a presigned-redirect fast path on the stored scan verdict of the
-    /// cached body (#4514), the sibling of [`Self::cache_quarantine_gate`].
+    /// cached body (#4514), the sibling of [`FreshCacheEntry::quarantine_gate`].
     ///
     /// For a redirect helper that serves only files the format's route gates
     /// (a PyPI distribution): it treats `cache_path` as such a file. A
@@ -7012,8 +7372,11 @@ impl ProxyService {
     /// under the Remote's own policy (see
     /// [`decide_cache_scan_gate`](crate::services::proxy_scan_service::decide_cache_scan_gate)).
     /// A Remote that does not scan and a format that does not enforce
-    /// scan-on-proxy are [`CacheScanGate::Serve`]; under `fail_closed` a path
-    /// whose sidecar cannot be read is [`CacheScanGate::NotForFastPath`].
+    /// scan-on-proxy are [`CacheScanGate::Serve`]; under `fail_closed` an
+    /// entry whose sidecar records no digest is [`CacheScanGate::NotForFastPath`].
+    /// `entry` is the freshness probe's copy of the sidecar
+    /// ([`Self::fresh_cache_redirect`]), so the verdict looked up is the one
+    /// for the body the probe vouched for (#6361).
     ///
     /// `scanner` supplies the live CVE-scanner version, read only when it
     /// decides something (a `clean` verdict under `fail_closed`). With
@@ -7024,6 +7387,7 @@ impl ProxyService {
         &self,
         repo_key: &str,
         cache_path: &str,
+        entry: &FreshCacheEntry,
         scanner: Option<&crate::services::scanner_service::ScannerService>,
         record_block: bool,
     ) -> Result<CacheScanGate> {
@@ -7033,19 +7397,17 @@ impl ProxyService {
         let Some(policy) = self.fast_path_scan_policy(RemoteRef::Key(repo_key)).await? else {
             return Ok(CacheScanGate::Serve);
         };
-        let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, cache_path)?;
-        let metadata = self
-            .load_cache_metadata(&metadata_key)
-            .await
-            .unwrap_or(None);
-        let Some(metadata) = metadata.filter(|m| !m.checksum_sha256.is_empty()) else {
+        // #6361: the digest of the body the freshness probe vouched for, not
+        // a second read of a sidecar that may be gone by now.
+        let digest = entry.metadata.checksum_sha256.as_str();
+        if digest.is_empty() {
             return Ok(if policy.action.is_fail_closed() {
                 CacheScanGate::NotForFastPath
             } else {
                 CacheScanGate::Serve
             });
-        };
-        let digest = metadata.checksum_sha256;
+        }
+        let digest = digest.to_string();
         let stored = self.stored_verdict_for(&digest).await?;
         let current_version = match (&stored, scanner) {
             (Some(s), Some(scanner))
@@ -7360,7 +7722,49 @@ impl ProxyService {
         accept: Option<&'a str>,
         max: usize,
     ) -> impl std::future::Future<Output = Result<CachedBody>> + Send + 'a {
-        self.fetch_buffered_with_cache_path(repo, fetch_path, cache_path, accept, max, None, None)
+        self.fetch_buffered_with_cache_path(
+            repo, fetch_path, cache_path, accept, None, max, None, None,
+        )
+    }
+
+    /// [`Self::fetch_artifact_with_cache_path_and_accept_capped`] for an index
+    /// document the caller parses and never serves as fetched (#5983), such
+    /// as a PyPI simple index it rewrites. The upstream is asked for `gzip`
+    /// (about a fifth of the bytes on the wire for a large index) and a coded
+    /// body is decoded before it is cached, bounded by `max` decoded as on
+    /// the wire, so the cache holds the plain document and its revalidation
+    /// probe replays the coding. A cached entry that still records a coding
+    /// (written by an earlier release, or by an intermediary that coded it
+    /// unasked) is decoded the same way on the read. The result never
+    /// carries a coding. A body that does not decode, or would inflate past
+    /// `max`, is a 502.
+    pub async fn fetch_parsed_document_capped(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        accept: Option<&str>,
+        max: usize,
+    ) -> Result<CachedBody> {
+        let mut body = self
+            .fetch_buffered_with_cache_path(
+                repo,
+                fetch_path,
+                cache_path,
+                accept,
+                Some("gzip"),
+                max,
+                None,
+                None,
+            )
+            .await?;
+        body.content = decode_parsed_upstream_body_blocking(
+            body.content,
+            body.content_encoding.take(),
+            max as u64,
+        )
+        .await?;
+        Ok(body)
     }
 
     /// [`Self::fetch_artifact_with_cache_path_capped`] for a resource whose
@@ -7390,6 +7794,7 @@ impl ProxyService {
             repo,
             fetch_path,
             cache_path,
+            None,
             None,
             max,
             Some(check),
@@ -7422,6 +7827,7 @@ impl ProxyService {
             repo,
             fetch_path,
             cache_path,
+            None,
             None,
             max,
             None,
@@ -7500,6 +7906,7 @@ impl ProxyService {
         fetch_path: &str,
         cache_path: &str,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
         max: usize,
         check: Option<&CachedBodyCheck>,
         deferred: Option<&DeferredCommitSlot>,
@@ -7528,10 +7935,17 @@ impl ProxyService {
                 &cache_key,
                 &metadata_key,
                 accept,
+                accept_encoding,
             )
             .await?
         {
-            CacheReadOutcome::Hit(content, content_type, content_encoding, stale_since) => {
+            CacheReadOutcome::Hit(
+                content,
+                content_type,
+                content_encoding,
+                upstream_etag,
+                stale_since,
+            ) => {
                 let verified = match check {
                     Some(check) => check(content.clone(), content_encoding.clone()).await,
                     None => true,
@@ -7541,6 +7955,7 @@ impl ProxyService {
                         content,
                         content_type,
                         content_encoding,
+                        upstream_etag,
                         stale_since,
                     });
                 }
@@ -7586,6 +8001,12 @@ impl ProxyService {
         // leader's fill would queue them behind one scan after another and
         // run them into the hydration deadline.
         let waited_on_held_fill = std::sync::atomic::AtomicBool::new(false);
+        // #5617: a request waiting on a detached fill whose upstream fetch
+        // hits its deadline takes that verdict rather than fetching again.
+        // The in-request fills below (a caller check or a deferred commit)
+        // have no stale-if-error step for it, so they keep re-electing.
+        let waiting_since = std::time::Instant::now();
+        let inherit_fetch_deadline = check.is_none() && deferred.is_none();
         let check_cache = || async {
             // #4514: a fill another request holds back for the scan gate
             // (or a streaming publish in its tail) is waited for, not
@@ -7650,16 +8071,29 @@ impl ProxyService {
                     )));
                 }
             }
+            if inherit_fetch_deadline && fetch_deadline_hit_since(&cache_key, waiting_since) {
+                crate::services::metrics_service::record_proxy_fill_follower_inherited();
+                return Err(AppError::BadGateway(format!(
+                    "{LEADER_FETCH_DEADLINE_MESSAGE}: {cache_key}"
+                )));
+            }
             Ok(cached)
         };
         let on_timeout =
             || AppError::Storage(format!("{HYDRATION_WAIT_TIMEOUT_MESSAGE}: {}", cache_key));
 
-        if check.is_some() || deferred.is_some() {
+        if check.is_some()
+            || deferred.is_some()
+            || !self.upstream_timeouts.finish_fill_on_disconnect
+        {
             // A caller-supplied identity check (#4829) or a fill the scan
             // gate commits (#4514) is tied to the caller: the check is a
             // borrowed closure, and a deferred commit is published by the
             // caller once the gate decides. These fills stay in the request.
+            // So does every fill under
+            // `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` (#6400): it is
+            // cancelled with its request, so a client that disconnects stops
+            // the upstream read. A request waiting on it then fetches itself.
             return self
                 .coordinator
                 .coordinate(
@@ -7673,6 +8107,7 @@ impl ProxyService {
                             cache_key: &cache_key,
                             metadata_key: &metadata_key,
                             accept,
+                            accept_encoding,
                             max,
                             check,
                             deferred,
@@ -7719,6 +8154,7 @@ impl ProxyService {
             cache_key: cache_key.clone(),
             metadata_key: metadata_key.clone(),
             accept: accept.map(str::to_owned),
+            accept_encoding: accept_encoding.map(str::to_owned),
             max,
             correlation_id: crate::api::middleware::tracing::current_correlation_id(),
         };
@@ -7751,6 +8187,7 @@ impl ProxyService {
             cache_key,
             metadata_key,
             accept,
+            accept_encoding,
             max,
             check,
             deferred,
@@ -7764,7 +8201,7 @@ impl ProxyService {
         // #5013: our own deadline (see `within_own_deadline`).
         let upstream_result = match crate::services::upstream_circuit::within_own_deadline(
             deadline,
-            self.fetch_from_upstream_with_accept(full_url, repo.id, accept, max),
+            self.fetch_from_upstream_negotiated(full_url, repo.id, accept, accept_encoding, max),
         )
         .await
         {
@@ -7776,6 +8213,8 @@ impl ProxyService {
                     "Upstream fetch of {} exceeded its deadline",
                     redact_url_for_diagnostics(full_url)
                 );
+                // #5617: the requests waiting on this fill take its verdict.
+                note_fetch_deadline_hit(cache_key);
                 Err(AppError::BadGateway(format!(
                     "Upstream fetch exceeded the {}-second deadline",
                     deadline.as_secs()
@@ -7924,6 +8363,7 @@ impl ProxyService {
                 // write as best-effort: log at warn and still serve the bytes
                 // we fetched. The cache self-heals on the next request (the
                 // streaming path already documents this self-healing).
+                let upstream_etag = resp.etag.clone();
                 if !checksum_ok || !quota_ok {
                     // Guard tripped above: skip the cache write entirely
                     // (do not index into the package catalog either --
@@ -7952,7 +8392,7 @@ impl ProxyService {
                         metadata_key,
                         &resp.content,
                         resp.content_type.clone(),
-                        resp.etag,
+                        upstream_etag.clone(),
                         resp.last_modified,
                         upstream_encoding.clone(),
                         resp.commit_sha,
@@ -8002,6 +8442,7 @@ impl ProxyService {
                     resp.content,
                     resp.content_type,
                     upstream_encoding,
+                    upstream_etag,
                 ))
             }
             Err(upstream_err) => {
@@ -8423,6 +8864,8 @@ impl ProxyService {
         FinishFillLimits {
             permits: Arc::clone(&self.detached_fill_permits),
             deadline: self.upstream_timeouts.fetch_deadline() + DETACHED_FILL_COMMIT_ALLOWANCE,
+            finish: self.upstream_timeouts.finish_fill_on_disconnect,
+            lease_key: None,
         }
     }
 
@@ -8442,12 +8885,10 @@ impl ProxyService {
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
 
         // Cache hit fast path: load metadata sidecar, stream content
-        // straight from storage. The slow-path SHA verification done by
-        // the buffered `fetch_artifact_with_cache_path` is intentionally
-        // skipped here — we cannot recompute SHA without buffering, and
-        // the storage backend's own integrity guarantees apply just as
-        // they do for presigned redirects (#1018 R-tradeoff already
-        // accepted upstream).
+        // straight from storage. The body is hashed while it streams and
+        // checked against the sidecar's SHA-256 (#4323, see
+        // `verify_cached_body`); a mismatch aborts the transfer and evicts
+        // the entry, where the buffered read answers it as a miss.
         if let Some(result) = self
             .try_streaming_cache_hit(
                 repo,
@@ -8483,7 +8924,10 @@ impl ProxyService {
         match handle {
             Some(handle) => Ok(Some(StreamingFetchResult::from(FinishFillOnDrop::wrap(
                 handle,
-                self.finish_fill_limits(),
+                FinishFillLimits {
+                    lease_key: Some(stream_lease_key),
+                    ..self.finish_fill_limits()
+                },
             )))),
             None => {
                 forget_cached_sidecar_miss(&metadata_key).await;
@@ -8709,7 +9153,7 @@ impl ProxyService {
                 // `Accept` is threaded to it), so there is no selecting header
                 // to replay on the probe (#3290).
                 let verdict = self
-                    .revalidate_verdict(repo, fetch_path, metadata_key, &metadata, None)
+                    .revalidate_verdict(repo, fetch_path, metadata_key, &metadata, None, None)
                     .await;
                 match verdict {
                     // 304 extended the TTL; stream the cached body. #4640: a
@@ -8905,7 +9349,8 @@ impl ProxyService {
         };
         match stream {
             Ok(body) => Ok(Some(StreamingFetchResult {
-                body,
+                // #4323: hashed while it streams, against the sidecar's digest.
+                body: self.verify_cached_body(cache_key, metadata_key, metadata, body),
                 content_type: metadata.content_type.clone(),
                 content_length: Some(metadata.size_bytes as u64),
                 // Proxy-cache stream: not our artifact row (#1278), unrecorded.
@@ -8927,6 +9372,62 @@ impl ProxyService {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Verify a proxy-cache hit's body against the SHA-256 and size its
+    /// sidecar records, while it streams (#4323).
+    ///
+    /// The hit paths used to stream a cached body unchecked, while the
+    /// buffered read treated a digest mismatch as a miss. Now the body is
+    /// wrapped in [`verify::verify_sha256_stream_with_hook`]: memory stays at
+    /// one chunk, nothing is read ahead (a `HEAD`, whose body is never
+    /// polled, costs nothing), and a body that does not match is never
+    /// delivered complete, because its last chunk is withheld and the
+    /// transfer aborted. The mismatch also evicts the entry (body, sidecar,
+    /// in-process sidecar LRU), so the next read is a miss and refetches the
+    /// object upstream under every gate: a corrupt cached object heals on the
+    /// client's retry instead of failing every pull until its TTL runs out.
+    /// The eviction only removes the entry when its sidecar still records the
+    /// digest that failed, so a refill that landed meanwhile is kept.
+    ///
+    /// Unverified, exactly as before: `DOWNLOAD_VERIFY_CHECKSUMS=false`, and a
+    /// sidecar recording no SHA-256 (an empty-body entry, or one written
+    /// before digests were recorded).
+    fn verify_cached_body(
+        &self,
+        cache_key: &str,
+        metadata_key: &str,
+        metadata: &CacheMetadata,
+        body: futures::stream::BoxStream<'static, Result<Bytes>>,
+    ) -> futures::stream::BoxStream<'static, Result<Bytes>> {
+        use crate::storage::verify;
+        let Some(expected) = verify::parse_sha256_hex(&metadata.checksum_sha256)
+            .filter(|_| verify::serve_verification_enabled())
+        else {
+            return body;
+        };
+        let repo_key = Self::cache_entry_of_content_key(&self.cache_scope, cache_key)
+            .map_or("unknown", |(repo_key, _)| repo_key)
+            .to_string();
+        let storage = Arc::clone(&self.storage);
+        let failed_digest = metadata.checksum_sha256.clone();
+        let (content_key, sidecar_key) = (cache_key.to_string(), metadata_key.to_string());
+        let on_mismatch: verify::MismatchHook = Box::new(move || {
+            tokio::spawn(evict_corrupt_cache_entry(
+                storage,
+                repo_key,
+                content_key,
+                sidecar_key,
+                failed_digest,
+            ));
+        });
+        verify::verify_sha256_stream_with_hook(
+            body,
+            expected,
+            Some(metadata.size_bytes.max(0) as u64),
+            format!("proxy cache {cache_key}"),
+            Some(on_mismatch),
+        )
     }
 
     /// The streaming leader body: open upstream ONCE, tee to client + cache,
@@ -9588,6 +10089,36 @@ impl ProxyService {
         Ok((resp.content, resp.content_type, resp.effective_url))
     }
 
+    /// [`Self::fetch_upstream_direct`] for a body that is only parsed, never
+    /// served or cached (the PyPI resolver's simple index, #5983). Asks for
+    /// `gzip` and decodes it under the same LARGE cap, a body that would
+    /// inflate past it is refused
+    pub async fn fetch_upstream_direct_decoded(
+        &self,
+        repo: &Repository,
+        path: &str,
+    ) -> Result<(Bytes, Option<String>, String)> {
+        self.ensure_origin_policy_allows(repo).await?;
+        let full_url = self.gated_upstream_url(repo, path).await?;
+        let resp = self
+            .upstream_client
+            .fetch_buffered_coded(
+                &full_url,
+                repo.id,
+                None,
+                Some("gzip"),
+                LARGE_METADATA_MAX_BYTES,
+                crate::services::upstream_auth::UpstreamAuthMode::RepoConfigured,
+            )
+            .await?;
+        let content = decode_parsed_upstream_body(
+            resp.content,
+            resp.content_encoding.as_deref(),
+            LARGE_METADATA_MAX_BYTES as u64,
+        )?;
+        Ok((content, resp.content_type, resp.effective_url))
+    }
+
     /// Fetch metadata from upstream without reading or writing the proxy cache,
     /// negotiating a representation with `accept`, for a caller that needs the
     /// upstream's answer as of now (#5150). Same origin policy, URL gate and
@@ -9710,11 +10241,15 @@ impl ProxyService {
     /// identical, so it lives here as a single source of truth (#1618 S3).
     async fn invalidate_cache_keys(&self, repo_key: &str, path: &str) -> Result<()> {
         let keys = CacheKeys::derive(&self.cache_scope, repo_key, path)?;
+        // Objects first, row second (#6429), as the cache-cap and lifecycle
+        // evictions do: the re-catalog sweep restores the row of a sidecar
+        // that has none, so the sidecar has to be gone before its row is, or
+        // a sweep between the two would catalog the entry being purged.
+        let evicted = self.cache_store.invalidate(&keys).await;
         // #2218/#2270: drop the persisted catalog row for the purged object so
         // storage accounting does not drift after an eviction. Keyed on the
         // physical content storage key (the catalog's `storage_key`). Best-
-        // effort: a catalog delete failure must not abort the blob eviction,
-        // which is the primary invalidation contract.
+        // effort: a catalog delete failure must not fail the invalidation.
         if let Err(e) = proxy_catalog::delete_by_key(&self.db, &keys.content).await {
             tracing::warn!(
                 storage_key = %keys.content,
@@ -9723,7 +10258,7 @@ impl ProxyService {
                  transiently overcount until the next reconcile"
             );
         }
-        self.cache_store.invalidate(&keys).await
+        evicted
     }
 
     /// Retention eviction of one cataloged proxy-cache entry (#3734): delete
@@ -9789,6 +10324,19 @@ impl ProxyService {
             Err(_) => return Ok(None),
         };
         self.load_cache_metadata(&metadata_key).await
+    }
+
+    /// [`Self::get_cache_metadata`] for a gate that must fail closed (#6439):
+    /// read straight from storage, past the sidecar LRU (which reads a failed
+    /// load as no entry), so a storage fault or an unparseable sidecar is an
+    /// `Err` and only a missing sidecar is `Ok(None)`.
+    pub async fn get_cache_metadata_strict(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Result<Option<CacheMetadata>> {
+        let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        self.cache_store.load_metadata(&metadata_key).await
     }
 
     /// Fetch an APT dists file with lazy invalidation support.
@@ -9953,8 +10501,15 @@ impl ProxyService {
         // *siblings* (Packages, etc.), not the Release itself.
         let now = Utc::now();
 
-        // Write to cache
-        if let Err(e) = self
+        // Write to cache, unless the storage volume is at its disk block
+        // threshold (#5191): then the fetched Release is served uncached, like
+        // every other fill.
+        if crate::services::quota::disk::cache_fills_blocked() {
+            tracing::debug!(
+                cache_key = %cache_key,
+                "storage volume at its disk threshold; serving dists uncached"
+            );
+        } else if let Err(e) = self
             .cache_artifact(
                 &cache_key,
                 &metadata_key,
@@ -10002,6 +10557,9 @@ impl ProxyService {
         repo_id: Uuid,
         etag: &str,
     ) -> Result<Option<UpstreamResponse>> {
+        // #5941: a request that reached the upstream (a cache fill) is never
+        // replayed after a lost database connection.
+        crate::api::middleware::db_read_retry::note_write();
         let upstream_auth = self
             .upstream_client
             .upstream_auth_for(
@@ -10020,6 +10578,18 @@ impl ProxyService {
         if let Some(ref auth) = upstream_auth {
             request = crate::services::upstream_auth::apply_upstream_auth(request, auth);
         }
+
+        // #6400: a revalidation that may return a body is an upstream fetch:
+        // refused once the budget is spent, so the caller serves its stale
+        // copy, or answers the 429 when it has none.
+        let meter = self
+            .upstream_client
+            .ledger()
+            .meter(repo_id)
+            .await
+            .for_url(url);
+        meter.check_marked()?;
+        meter.admit().await?;
 
         let response = self
             .upstream_client
@@ -10058,6 +10628,7 @@ impl ProxyService {
                         retry_response,
                         url,
                         DEFAULT_METADATA_MAX_BYTES,
+                        meter,
                     )
                     .await?;
                     return Ok(Some(resp));
@@ -10075,6 +10646,7 @@ impl ProxyService {
                     response,
                     url,
                     DEFAULT_METADATA_MAX_BYTES,
+                    meter,
                 )
                 .await?;
                 Ok(Some(resp))
@@ -10642,6 +11214,13 @@ impl ProxyService {
         self.ttl_policy_cache.overrides.invalidate(&repo_id).await;
     }
 
+    /// Drop this process's cached upstream limits of `repo_id` (#6400), so a
+    /// change made through the API applies to the next fetch here (other
+    /// replicas read them again within a minute).
+    pub fn invalidate_upstream_limits(&self, repo_id: Uuid) {
+        self.upstream_client.ledger().invalidate(repo_id);
+    }
+
     /// Drop this process's cached `on_upstream_not_found` policy for `repo_id`
     /// (#4640), so a change made through the API applies to the very next serve
     /// here (other replicas pick it up within [`TTL_POLICY_CACHE_TTL`]).
@@ -10850,6 +11429,15 @@ impl ProxyService {
             tracing::debug!(
                 repository = %repo.key,
                 "instance storage quota reached; serving without caching"
+            );
+            return false;
+        }
+        // At the disk block threshold (#5191) likewise: the response is
+        // still streamed to the client, never written to the volume.
+        if crate::services::quota::disk::cache_fills_blocked() {
+            tracing::debug!(
+                repository = %repo.key,
+                "storage volume at its disk threshold; serving without caching"
             );
             return false;
         }
@@ -11132,6 +11720,25 @@ impl ProxyService {
         CacheKeys::derive(scope, repo_key, path).map(|k| k.content)
     }
 
+    /// The `(repo_key, cache_path)` a proxy-cache content key was derived
+    /// from, or `None` unless [`CacheKeys::derive`] under `scope` gives back
+    /// exactly `storage_key` for them (#6416).
+    ///
+    /// For an `artifacts` row whose `storage_key` is a cache key (written
+    /// before #1278): the freshness probe and the redirect are then keyed on
+    /// the same object, and its sidecar is the one next to it. A key under
+    /// another deployment's scope or the legacy unscoped root, or in an older
+    /// shape, gives `None`.
+    pub(crate) fn cache_entry_of_content_key<'k>(
+        scope: &ProxyCacheScope,
+        storage_key: &'k str,
+    ) -> Option<(&'k str, &'k str)> {
+        let (repo_key, tail) = storage_key.strip_prefix(scope.root())?.split_once('/')?;
+        let cache_path = tail.strip_suffix("/__content__")?;
+        let keys = CacheKeys::derive(scope, repo_key, cache_path).ok()?;
+        (keys.content == storage_key).then_some((repo_key, cache_path))
+    }
+
     /// Whether `storage_key` addresses proxy-cache content.
     ///
     /// Proxy-cache keys are `proxy-cache/<repo_key>/<path>/__content__` and live
@@ -11360,6 +11967,7 @@ impl ProxyService {
     ///
     /// B6 is preserved: a transient body/metadata read error surfaces as a
     /// cache `Miss` (via `get_cached_artifact`), never a propagated 502.
+    #[allow(clippy::too_many_arguments)]
     async fn read_cached_with_revalidation(
         &self,
         repo: &Repository,
@@ -11368,6 +11976,7 @@ impl ProxyService {
         cache_key: &str,
         metadata_key: &str,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
     ) -> Result<CacheReadOutcome> {
         // #3832: fold in the repository's current TTL override so a lowered
         // TTL is honoured by entries written under the old one.
@@ -11429,6 +12038,7 @@ impl ProxyService {
                         body.content,
                         body.content_type,
                         body.content_encoding,
+                        body.upstream_etag,
                         body.stale_since,
                     )),
                     None => Ok(CacheReadOutcome::Miss),
@@ -11445,6 +12055,7 @@ impl ProxyService {
                         metadata_key,
                         stale_metadata,
                         accept,
+                        accept_encoding,
                     )
                     .await?;
                 // Package Age Policy (#1770): gate a revalidated /
@@ -11517,6 +12128,7 @@ impl ProxyService {
     ///   body within [`cache_classifier::STALE_IF_ERROR_GRACE_SECS`] of expiry,
     ///   else `Miss`.
     /// * **no validators** -> `Miss` (cannot revalidate cheaply; refill).
+    #[allow(clippy::too_many_arguments)]
     async fn revalidate_stale(
         &self,
         repo: &Repository,
@@ -11525,9 +12137,17 @@ impl ProxyService {
         metadata_key: &str,
         metadata: &CacheMetadata,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
     ) -> Result<CacheReadOutcome> {
         match self
-            .revalidate_verdict(repo, fetch_path, metadata_key, metadata, accept)
+            .revalidate_verdict(
+                repo,
+                fetch_path,
+                metadata_key,
+                metadata,
+                accept,
+                accept_encoding,
+            )
             .await
         {
             RevalidationVerdict::Refill => Ok(CacheReadOutcome::Miss),
@@ -11544,6 +12164,7 @@ impl ProxyService {
                             body.content,
                             body.content_type,
                             body.content_encoding,
+                            body.upstream_etag,
                             None,
                         ))
                     }
@@ -11563,6 +12184,7 @@ impl ProxyService {
                         body.content,
                         body.content_type,
                         body.content_encoding,
+                        body.upstream_etag,
                         None,
                     ));
                 }
@@ -11587,6 +12209,7 @@ impl ProxyService {
                         body.content,
                         body.content_type,
                         body.content_encoding,
+                        body.upstream_etag,
                         body.stale_since.or(Some(metadata.expires_at)),
                     ));
                 }
@@ -11629,6 +12252,7 @@ impl ProxyService {
         metadata_key: &str,
         metadata: &CacheMetadata,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
     ) -> RevalidationVerdict {
         // #5282: a cache-only Remote never revalidates. It serves the entry it
         // holds, with or without a validator, instead of falling to a refill
@@ -11649,7 +12273,7 @@ impl ProxyService {
         };
 
         match self
-            .check_etag_probe(&full_url, &etag, repo.id, accept)
+            .check_etag_probe(&full_url, &etag, repo.id, accept, accept_encoding)
             .await
         {
             Ok(EtagProbe::Unchanged) => {
@@ -11959,6 +12583,9 @@ impl ProxyService {
         repo_id: Uuid,
         max: usize,
     ) -> Result<UpstreamResponse> {
+        // #5941: a request that reached the upstream (a cache fill) is never
+        // replayed after a lost database connection.
+        crate::api::middleware::db_read_retry::note_write();
         self.fetch_from_upstream_with_accept(url, repo_id, None, max)
             .await
     }
@@ -11977,15 +12604,51 @@ impl ProxyService {
         accept: Option<&str>,
         max: usize,
     ) -> Result<UpstreamResponse> {
-        self.upstream_client
-            .fetch_buffered(
+        // #5941: a request that reached the upstream (a cache fill) is never
+        // replayed after a lost database connection.
+        crate::api::middleware::db_read_retry::note_write();
+        self.fetch_from_upstream_negotiated(url, repo_id, accept, None, max)
+            .await
+    }
+
+    /// [`Self::fetch_from_upstream_with_accept`] that may also ask for a
+    /// content coding (#5983). A body that arrives coded under one asked for
+    /// is decoded here, before anything is cached, and bounded by `max` once
+    /// decoded as it was on the wire ([`decode_parsed_upstream_body`]): the
+    /// response then carries the decoded bytes and no coding. Only for a
+    /// document the caller parses; a body served on as fetched keeps
+    /// `identity` (#2915).
+    async fn fetch_from_upstream_negotiated(
+        &self,
+        url: &str,
+        repo_id: Uuid,
+        accept: Option<&str>,
+        accept_encoding: Option<&str>,
+        max: usize,
+    ) -> Result<UpstreamResponse> {
+        // #5941: a request that reached the upstream (a cache fill) is never
+        // replayed after a lost database connection.
+        crate::api::middleware::db_read_retry::note_write();
+        let mut resp = self
+            .upstream_client
+            .fetch_buffered_coded(
                 url,
                 repo_id,
                 accept,
+                accept_encoding,
                 max,
                 crate::services::upstream_auth::UpstreamAuthMode::RepoConfigured,
             )
-            .await
+            .await?;
+        if accept_encoding.is_some() {
+            resp.content = decode_parsed_upstream_body_blocking(
+                resp.content,
+                resp.content_encoding.take(),
+                max as u64,
+            )
+            .await?;
+        }
+        Ok(resp)
     }
 
     /// Buffered, byte-capped upstream metadata fetch that NEVER attaches the
@@ -12048,6 +12711,9 @@ impl ProxyService {
         url: &str,
         repo_id: Uuid,
     ) -> Result<UpstreamStream> {
+        // #5941: a request that reached the upstream (a cache fill) is never
+        // replayed after a lost database connection.
+        crate::api::middleware::db_read_retry::note_write();
         self.upstream_client.fetch_stream(url, repo_id).await
     }
 
@@ -12355,9 +13021,10 @@ impl ProxyService {
         cached_etag: &str,
         repo_id: Uuid,
         accept: Option<&str>,
+        accept_encoding: Option<&str>,
     ) -> Result<EtagProbe> {
         self.upstream_client
-            .check_etag_probe(url, cached_etag, repo_id, accept)
+            .check_etag_probe(url, cached_etag, repo_id, accept, accept_encoding)
             .await
     }
 }
@@ -12722,6 +13389,55 @@ mod tests {
         assert!(ProxyService::is_proxy_cache_key("proxy-cache/"));
     }
 
+    /// #6416: a cache content key gives back the `(repo_key, cache_path)` it
+    /// was derived from only when deriving them again gives the same key under
+    /// this deployment's scope.
+    #[test]
+    fn cache_entry_of_content_key_round_trips_6416() {
+        let unscoped = ProxyCacheScope::unscoped();
+        let key =
+            ProxyService::cache_storage_key(&unscoped, "pypi-remote", "simple/a/a-1.whl").unwrap();
+        assert_eq!(
+            ProxyService::cache_entry_of_content_key(&unscoped, &key),
+            Some(("pypi-remote", "simple/a/a-1.whl"))
+        );
+        let scoped = ProxyCacheScope::from_env_and_identity(Some("prod"), Uuid::nil()).unwrap();
+        let scoped_key =
+            ProxyService::cache_storage_key(&scoped, "pypi-remote", "simple/a/a-1.whl").unwrap();
+        assert_eq!(
+            ProxyService::cache_entry_of_content_key(&scoped, &scoped_key),
+            Some(("pypi-remote", "simple/a/a-1.whl"))
+        );
+        // Under the unscoped layout a scoped key reads as the legacy entry of
+        // a repository named like the scope segment (#3734): the caller
+        // accepts it only for a row of that repository.
+        assert_eq!(
+            ProxyService::cache_entry_of_content_key(&unscoped, &scoped_key),
+            Some(("prod", "pypi-remote/simple/a/a-1.whl"))
+        );
+        for (scope, key) in [
+            // A legacy unscoped key under a scoped deployment.
+            (&scoped, key.as_str()),
+            // Not a content key, or not in the shape the writer emits.
+            (
+                &unscoped,
+                "proxy-cache/pypi-remote/simple/a/a-1.whl/__cache_meta__.json",
+            ),
+            (&unscoped, "proxy-cache/pypi-remote/simple/a/a-1.whl"),
+            (&unscoped, "proxy-cache/pypi-remote/__content__"),
+            (&unscoped, "proxy-cache/pypi-remote//a/__content__"),
+            (&unscoped, "proxy-cache/pypi-remote/a/../b/__content__"),
+            (&unscoped, "artifact-keeper/cas/ab/cdef"),
+        ] {
+            assert_eq!(
+                ProxyService::cache_entry_of_content_key(scope, key),
+                None,
+                "{key} under {:?}",
+                scope.root()
+            );
+        }
+    }
+
     #[test]
     fn test_is_proxy_cache_key_rejects_hosted_and_prefixed_keys() {
         // Content-addressed hosted artifact under the global prefix — must NOT
@@ -13074,6 +13790,25 @@ mod tests {
         assert_eq!(
             ProxyService::build_upstream_url("https://example.com", "/path/to/artifact"),
             "https://example.com/path/to/artifact"
+        );
+    }
+
+    /// #6499: the route hands the decoded path (`^`), and the request-target
+    /// must carry it encoded. url 2.5.8 sent `^` raw and strict upstreams
+    /// answered 400, 2.5.9 (#6434) encodes it
+    #[test]
+    fn upstream_request_encodes_a_caret_in_the_path_6499() {
+        let url = ProxyService::build_upstream_url(
+            "http://upstream/maven2",
+            "org/example/test/^1.0/test-^1.0.pom",
+        );
+        let request = reqwest::Client::new()
+            .get(&url)
+            .build()
+            .expect("build upstream request");
+        assert_eq!(
+            request.url().path(),
+            "/maven2/org/example/test/%5E1.0/test-%5E1.0.pom"
         );
     }
 
@@ -15152,7 +15887,7 @@ mod tests {
     }
 
     /// Build a fresh sidecar carrying the supplied Package Age Policy hold
-    /// (`quarantine_until`). Used to drive `cache_quarantine_gate` (#2075)
+    /// (`quarantine_until`). Used to drive the redirect hold check (#2075)
     /// through the held / elapsed / no-hold states.
     fn metadata_bytes_with_quarantine(quarantine_until: Option<DateTime<Utc>>) -> Bytes {
         let metadata = CacheMetadata {
@@ -15172,107 +15907,61 @@ mod tests {
         Bytes::from(serde_json::to_vec(&metadata).unwrap())
     }
 
-    #[tokio::test]
-    async fn test_cache_quarantine_gate_blocks_when_hold_active() {
-        let until = Utc::now() + chrono::Duration::minutes(30);
-        let mock = Arc::new(CacheFreshMock::new(
-            Some(metadata_bytes_with_quarantine(Some(until))),
-            true,
-        ));
+    /// The redirect fast path's hold check (#2075), taken from the freshness
+    /// probe's own copy of the sidecar (#6361). Each test uses its own
+    /// coordinate so no other test's sidecar is read.
+    async fn fresh_redirect_hold(metadata: Option<Bytes>) -> Option<Result<()>> {
+        let mock = Arc::new(CacheFreshMock::new(metadata, true));
         let service = build_proxy_service_with_storage(mock.clone());
-
-        // Unique coordinate per test: `cache_quarantine_gate` reads through the
-        // process-global `PROXY_METADATA_LRU`, keyed by the derived metadata key
-        // (`proxy-cache/<repo_key>/<path>/__cache_meta__.json`). A shared literal
-        // coordinate lets one quarantine-gate test's cached sidecar poison a peer
-        // running concurrently in the same process (in-process `cargo test`
-        // parallelism); a per-test key isolates the LRU entry (#2758). Mirrors the
-        // `format!("maven-central-{}", Uuid::new_v4())` pattern used elsewhere.
         let repo_key = format!("npm-proxy-{}", Uuid::new_v4());
-        let err = service
-            .cache_quarantine_gate(&repo_key, "lodash")
+        service
+            .fresh_cache_redirect(&repo_key, "lodash")
             .await
-            .expect_err("an active hold must block the redirect fast path");
-        match err {
-            AppError::Conflict(_) => {}
-            other => panic!("expected Conflict for an active hold, got {other:?}"),
-        }
+            .map(|entry| entry.quarantine_gate())
     }
 
     #[tokio::test]
-    async fn test_cache_quarantine_gate_allows_when_hold_elapsed() {
+    async fn test_fresh_redirect_blocks_when_hold_active() {
+        let until = Utc::now() + chrono::Duration::minutes(30);
+        let gate = fresh_redirect_hold(Some(metadata_bytes_with_quarantine(Some(until))))
+            .await
+            .expect("a fresh entry");
+        assert!(
+            matches!(gate, Err(AppError::Conflict(_))),
+            "an active hold must block the redirect fast path, got {gate:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fresh_redirect_allows_when_hold_elapsed() {
         let until = Utc::now() - chrono::Duration::minutes(30);
-        let mock = Arc::new(CacheFreshMock::new(
-            Some(metadata_bytes_with_quarantine(Some(until))),
-            true,
-        ));
-        let service = build_proxy_service_with_storage(mock.clone());
-
-        // Per-test coordinate isolates the process-global metadata LRU (#2758).
-        let repo_key = format!("npm-proxy-{}", Uuid::new_v4());
+        let gate = fresh_redirect_hold(Some(metadata_bytes_with_quarantine(Some(until)))).await;
         assert!(
-            service
-                .cache_quarantine_gate(&repo_key, "lodash")
-                .await
-                .is_ok(),
-            "an elapsed hold must not block the redirect"
+            matches!(gate, Some(Ok(()))),
+            "an elapsed hold must not block the redirect, got {gate:?}"
         );
     }
 
     #[tokio::test]
-    async fn test_cache_quarantine_gate_allows_when_no_hold() {
-        let mock = Arc::new(CacheFreshMock::new(
-            Some(metadata_bytes_with_quarantine(None)),
-            true,
-        ));
-        let service = build_proxy_service_with_storage(mock.clone());
-
-        // Per-test coordinate isolates the process-global metadata LRU (#2758).
-        let repo_key = format!("npm-proxy-{}", Uuid::new_v4());
+    async fn test_fresh_redirect_allows_when_no_hold() {
+        let gate = fresh_redirect_hold(Some(metadata_bytes_with_quarantine(None))).await;
         assert!(
-            service
-                .cache_quarantine_gate(&repo_key, "lodash")
-                .await
-                .is_ok(),
-            "a sidecar with no hold must not block the redirect"
+            matches!(gate, Some(Ok(()))),
+            "a sidecar with no hold must not block the redirect, got {gate:?}"
         );
     }
 
+    /// #6361: a missing or unreadable sidecar is not "no hold known" on the
+    /// redirect fast path. The probe reports the entry as not fresh, so no URL
+    /// is signed and the gated fetch path answers.
     #[tokio::test]
-    async fn test_cache_quarantine_gate_allows_when_sidecar_missing() {
-        let mock = Arc::new(CacheFreshMock::new(/* metadata = */ None, true));
-        let service = build_proxy_service_with_storage(mock.clone());
-
-        // Per-test coordinate isolates the process-global metadata LRU (#2758).
-        let repo_key = format!("npm-proxy-{}", Uuid::new_v4());
+    async fn test_fresh_redirect_declines_missing_or_unreadable_sidecar_6361() {
+        assert!(fresh_redirect_hold(None).await.is_none(), "missing sidecar");
         assert!(
-            service
-                .cache_quarantine_gate(&repo_key, "lodash")
+            fresh_redirect_hold(Some(Bytes::from_static(b"{ not valid json")))
                 .await
-                .is_ok(),
-            "a missing sidecar means no hold known -> allow"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cache_quarantine_gate_allows_on_sidecar_read_error() {
-        // Malformed JSON makes load_metadata return Err (not NotFound); the
-        // B6-safe stance degrades that to "no hold known" -> Ok, so a transient
-        // sidecar read/parse failure never blocks a legitimate redirect.
-        let mock = Arc::new(CacheFreshMock::new(
-            Some(Bytes::from_static(b"{ not valid json")),
-            true,
-        ));
-        let service = build_proxy_service_with_storage(mock.clone());
-
-        // Per-test coordinate isolates the process-global metadata LRU (#2758).
-        let repo_key = format!("npm-proxy-{}", Uuid::new_v4());
-        assert!(
-            service
-                .cache_quarantine_gate(&repo_key, "lodash")
-                .await
-                .is_ok(),
-            "a sidecar read/parse error must be treated as no hold known"
+                .is_none(),
+            "unreadable sidecar"
         );
     }
 
@@ -17020,6 +17709,7 @@ mod tests {
         let proxy = build_proxy_service_with_storage(backend.clone());
         let mut metadata = stale_positive_sidecar(18);
         metadata.expires_at = Utc::now() + chrono::Duration::hours(1);
+        metadata.checksum_sha256 = sha256_hex_of(b"real-tarball-bytes");
 
         let opened = proxy
             .open_cached_stream(content_key, &sidecar_key_of(content_key), &metadata)
@@ -17033,6 +17723,143 @@ mod tests {
             b"real-tarball-bytes".to_vec()
         );
         assert!(backend.exists(content_key).await.unwrap());
+    }
+
+    fn sha256_hex_of(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    /// Drain `body`, returning the bytes delivered before it ended and
+    /// whether it ended in an error.
+    async fn drain_until_error(body: BoxStream<'static, Result<Bytes>>) -> (Vec<u8>, bool) {
+        let mut body = body;
+        let mut out = Vec::new();
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(chunk) => out.extend_from_slice(&chunk),
+                Err(_) => return (out, true),
+            }
+        }
+        (out, false)
+    }
+
+    /// Wait (bounded) for the spawned eviction of a corrupt entry.
+    async fn wait_until_absent(backend: &CacheObjectBackend, key: &str) -> bool {
+        for _ in 0..100 {
+            if !backend.exists(key).await.unwrap() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// #4323: a cache hit is verified against the sidecar's SHA-256 while it
+    /// streams. A body of the right size whose bytes changed in storage is
+    /// never delivered complete (the transfer ends in an error before its last
+    /// chunk), and the entry is evicted so the next read refetches upstream.
+    #[tokio::test]
+    async fn test_streaming_hit_with_corrupt_bytes_aborts_and_evicts_the_entry_4323() {
+        let backend = CacheObjectBackend::new();
+        let content_key = "proxy-cache/npm-remote/4323-corrupt/__content__";
+        let metadata_key = sidecar_key_of(content_key);
+        let good = b"real-tarball-bytes";
+        backend.put_object(content_key, b"real-tarball-BYTES").await;
+        let mut metadata = stale_positive_sidecar(good.len() as i64);
+        metadata.expires_at = Utc::now() + chrono::Duration::hours(1);
+        metadata.checksum_sha256 = sha256_hex_of(good);
+        backend.put_sidecar(&metadata_key, &metadata).await;
+        let proxy = build_proxy_service_with_storage(backend.clone());
+
+        let opened = proxy
+            .open_cached_stream(content_key, &metadata_key, &metadata)
+            .await
+            .expect("opens")
+            .expect("the size matches, so the entry opens as a hit");
+        let (delivered, errored) = drain_until_error(opened.body).await;
+
+        assert!(errored, "a corrupt cached body must end in an error");
+        assert!(
+            delivered.len() < good.len(),
+            "a corrupt cached body must never be delivered complete ({} bytes went out)",
+            delivered.len()
+        );
+        assert!(
+            wait_until_absent(&backend, content_key).await,
+            "the corrupt body is evicted"
+        );
+        assert!(
+            !backend.exists(&metadata_key).await.unwrap(),
+            "and its sidecar, so the next read is a miss that refetches upstream"
+        );
+    }
+
+    /// #4323 positive control: an intact cached body is served whole and its
+    /// entry kept; a sidecar recording no digest is served unverified as
+    /// before.
+    #[tokio::test]
+    async fn test_streaming_hit_with_intact_bytes_is_served_whole_4323() {
+        let good = b"real-tarball-bytes";
+        for (slug, digest) in [
+            ("4323-intact", sha256_hex_of(good)),
+            ("4323-no-digest", String::new()),
+        ] {
+            let backend = CacheObjectBackend::new();
+            let content_key = format!("proxy-cache/npm-remote/{slug}/__content__");
+            let metadata_key = sidecar_key_of(&content_key);
+            backend.put_object(&content_key, good).await;
+            let mut metadata = stale_positive_sidecar(good.len() as i64);
+            metadata.expires_at = Utc::now() + chrono::Duration::hours(1);
+            metadata.checksum_sha256 = digest;
+            backend.put_sidecar(&metadata_key, &metadata).await;
+            let proxy = build_proxy_service_with_storage(backend.clone());
+
+            let opened = proxy
+                .open_cached_stream(&content_key, &metadata_key, &metadata)
+                .await
+                .expect("opens")
+                .expect("hit");
+            assert_eq!(drain_body(opened.body).await, good.to_vec(), "{slug}");
+            assert!(backend.exists(&content_key).await.unwrap(), "{slug}");
+            assert!(backend.exists(&metadata_key).await.unwrap(), "{slug}");
+        }
+    }
+
+    /// #4323: the eviction removes the entry only while its sidecar still
+    /// records the digest that failed; a refill that landed meanwhile is kept.
+    #[tokio::test]
+    async fn test_corrupt_entry_eviction_keeps_a_refill_4323() {
+        let backend = CacheObjectBackend::new();
+        let content_key = "proxy-cache/npm-remote/4323-refilled/__content__";
+        let metadata_key = sidecar_key_of(content_key);
+        backend.put_object(content_key, b"fresh-refill").await;
+        let mut refilled = stale_positive_sidecar(12);
+        refilled.checksum_sha256 = sha256_hex_of(b"fresh-refill");
+        backend.put_sidecar(&metadata_key, &refilled).await;
+        let storage = Arc::new(StorageService::new(backend.clone()));
+
+        evict_corrupt_cache_entry(
+            storage.clone(),
+            "npm-remote".to_string(),
+            content_key.to_string(),
+            metadata_key.clone(),
+            sha256_hex_of(b"the bytes that failed"),
+        )
+        .await;
+        assert!(backend.exists(content_key).await.unwrap());
+        assert!(backend.exists(&metadata_key).await.unwrap());
+
+        evict_corrupt_cache_entry(
+            storage,
+            "npm-remote".to_string(),
+            content_key.to_string(),
+            metadata_key.clone(),
+            refilled.checksum_sha256.clone(),
+        )
+        .await;
+        assert!(!backend.exists(content_key).await.unwrap());
+        assert!(!backend.exists(&metadata_key).await.unwrap());
     }
 
     /// #4758 on the stale-if-error reader, which takes `Content-Length` off the
@@ -17466,9 +18293,10 @@ mod tests {
         let content_key = "proxy-cache/npm-remote/4640-stream/__content__";
         let metadata_key = sidecar_key_of(content_key);
         backend.put_object(content_key, b"KEPT-BYTES").await;
-        backend
-            .put_sidecar(&metadata_key, &stale_positive_sidecar(10))
-            .await;
+        let mut sidecar = stale_positive_sidecar(10);
+        // A hit is verified against the recorded digest (#4323).
+        sidecar.checksum_sha256 = sha256_hex_of(b"KEPT-BYTES");
+        backend.put_sidecar(&metadata_key, &sidecar).await;
         let proxy = build_proxy_service_with_storage(backend.clone());
 
         let handle = proxy
@@ -18330,6 +19158,7 @@ mod tests {
         let mut metadata = stale_positive_sidecar(18);
         metadata.expires_at = Utc::now() + chrono::Duration::hours(1);
         metadata.storage_etag = Some("\"ac0a54faa6e8c861ec913465610119f4\"".to_string());
+        metadata.checksum_sha256 = sha256_hex_of(b"real-tarball-bytes");
 
         let opened = proxy
             .open_cached_stream(content_key, &sidecar_key_of(content_key), &metadata)
@@ -19847,6 +20676,16 @@ mod tests {
             metadata.storage_etag.is_none(),
             "no backend ETag means no pin (pre-#1051 semantics)"
         );
+    }
+
+    #[test]
+    fn only_a_go_version_list_caches_an_empty_body_6577() {
+        assert!(empty_body_is_an_answer("go-proxy/golang.org/x/exp/@v/list"));
+        assert!(!empty_body_is_an_answer(
+            "go-proxy/golang.org/x/exp/@v/v1.0.0.zip"
+        ));
+        assert!(!empty_body_is_an_answer("repo/path"));
+        assert!(!empty_body_is_an_answer("npm/left-pad"));
     }
 
     /// #1618 S9 / #1365: an empty body must NOT be cached on the buffered
@@ -23815,6 +24654,8 @@ mod tests {
         // checks an unpinned entry's size against it (#4758).
         let mut sidecar: CacheMetadata = serde_json::from_slice(&fresh_metadata_bytes()).unwrap();
         sidecar.size_bytes = wheel_body.len() as i64;
+        // ...and records its digest: a hit is verified against it (#4323).
+        sidecar.checksum_sha256 = StorageService::calculate_hash(&wheel_body);
         let mut entries = std::collections::HashMap::new();
         entries.insert(
             keys.metadata.clone(),
@@ -26960,6 +27801,180 @@ mod tests {
         assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
     }
 
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` the fill
+    /// runs in the request even with detached-fill permits free: dropping the
+    /// caller cancels it, nothing is cached, and the next request fetches
+    /// from upstream again.
+    #[tokio::test]
+    async fn test_buffered_fill_stays_in_the_request_with_finish_fill_off_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.tgz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(b"slow-body".as_ref())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("no-finish-fill-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+            pool,
+            tmp.to_str().unwrap(),
+        ))
+        .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+            finish_fill_on_disconnect: false,
+            ..Default::default()
+        });
+        let repo = wiremock_remote_repo("no-finish-fill", &server.uri(), tmp.to_str().unwrap());
+
+        let first = proxy.fetch_artifact(&repo, "slow.tgz");
+        let upstream_reached = async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            served = first => panic!("the upstream answers late, so the caller is dropped first: {served:?}"),
+            () = upstream_reached => {}
+        }
+        // Well past the upstream's answer: a detached fill would have
+        // committed by now.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let (body, _) = proxy
+            .fetch_artifact(&repo, "slow.tgz")
+            .await
+            .expect("the later request is served");
+        assert_eq!(body.as_ref(), b"slow-body");
+        let hits = server.received_requests().await.expect("recording").len();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(hits, 2, "the cancelled in-request fill cached nothing");
+    }
+
+    /// #6400: an upstream object over the Remote's `upstream_max_object_bytes`
+    /// is refused with `502 UPSTREAM_OBJECT_TOO_LARGE` on the streaming and the
+    /// buffered path, before its body is read; an object under it is served.
+    #[tokio::test]
+    async fn test_upstream_object_over_max_object_bytes_is_refused_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        for (p, len) in [
+            ("/big.bin", 4096usize),
+            ("/big2.bin", 4096),
+            ("/small.bin", 10),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/octet-stream")
+                        .set_body_bytes(vec![7u8; len]),
+                )
+                .mount(&server)
+                .await;
+        }
+        let (repo_id, key, _dir) = tdh::create_repo(&pool, "remote", "generic").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(server.uri())
+            .execute(&pool)
+            .await
+            .expect("point the Remote at the mock");
+        crate::services::upstream_limits::save_limits(
+            &pool,
+            repo_id,
+            crate::services::upstream_limits::RemoteUpstreamLimits {
+                max_object_bytes: Some(1024),
+                bytes_per_day: None,
+            },
+        )
+        .await
+        .expect("save limits");
+        let tmp = std::env::temp_dir().join(format!("max-object-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let mut repo = wiremock_remote_repo(&key, &server.uri(), tmp.to_str().unwrap());
+        repo.id = repo_id;
+
+        let too_large = |r: &Result<()>| {
+            matches!(
+                r,
+                Err(AppError::CodedBadGateway { code, .. })
+                    if *code == crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE
+            )
+        };
+        let streamed = proxy
+            .fetch_artifact_streaming(&repo, "big.bin")
+            .await
+            .map(|_| ());
+        assert!(too_large(&streamed), "streaming: {streamed:?}");
+        let buffered = proxy.fetch_artifact(&repo, "big.bin").await.map(|_| ());
+        assert!(too_large(&buffered), "buffered: {buffered:?}");
+        let hits = |p: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r.url.path() == p)
+                    .count()
+            }
+        };
+        assert_eq!(
+            hits("/big.bin").await,
+            1,
+            "the repeat request takes the remembered verdict without a fetch"
+        );
+        // Concurrent requests: the followers of the refused leader take its
+        // verdict instead of each fetching again.
+        let concurrent = futures::future::join_all(
+            (0..4).map(|_| proxy.fetch_artifact_streaming(&repo, "big2.bin")),
+        )
+        .await;
+        for r in concurrent {
+            let r = r.map(|_| ());
+            assert!(too_large(&r), "concurrent: {r:?}");
+        }
+        assert_eq!(
+            hits("/big2.bin").await,
+            1,
+            "one upstream request for four clients"
+        );
+        let small = proxy
+            .fetch_artifact_streaming(&repo, "small.bin")
+            .await
+            .expect("an object under the limit is served")
+            .collect()
+            .await
+            .expect("body");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(small.len(), 10);
+    }
+
     /// #5220: a buffered upstream fetch is bounded by the fetch deadline, not
     /// only by the read timeout that restarts on every chunk.
     #[tokio::test]
@@ -27007,6 +28022,103 @@ mod tests {
             other => panic!("expected the deadline error, got {other:?}"),
         }
         assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    }
+
+    /// #5617: a request that waits on a buffered fill whose upstream fetch
+    /// then hits the fetch deadline takes that verdict. Before, it became the
+    /// next leader, asked the same upstream again and answered after a second
+    /// deadline (about twice the deadline in all). A request that arrives
+    /// after the deadline still fetches.
+    #[tokio::test]
+    async fn test_follower_takes_the_leaders_fetch_deadline_5617() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fetch_deadline = Duration::from_secs(2);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/stalled-5617"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"late".as_ref())
+                    .set_delay(fetch_deadline * 2 + Duration::from_secs(1)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("follower-deadline-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = Arc::new(
+            Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                pool,
+                tmp.to_str().unwrap(),
+            ))
+            .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+                connect_secs: 5,
+                read_secs: 60,
+                fetch_deadline_secs: fetch_deadline.as_secs(),
+                ..Default::default()
+            }),
+        );
+        let repo = wiremock_remote_repo("follower-deadline", &server.uri(), tmp.to_str().unwrap());
+
+        let leader = {
+            let (proxy, repo) = (Arc::clone(&proxy), repo.clone());
+            tokio::spawn(async move { proxy.fetch_artifact(&repo, "stalled-5617").await })
+        };
+        // #6491: wait for the leader to own the fill and reach the upstream
+        // instead of assuming a spawned task ran within a fixed sleep. A slow
+        // runner used to let the "follower" win the election and become the
+        // leader the assertions were written about.
+        let leader_request_at = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reached = server
+                    .received_requests()
+                    .await
+                    .expect("recording")
+                    .iter()
+                    .any(|request| request.url.path() == "/stalled-5617");
+                if reached {
+                    return std::time::Instant::now();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the leader reaches the upstream");
+
+        let follower = proxy.fetch_artifact(&repo, "stalled-5617").await;
+        let follower_returned_at = std::time::Instant::now();
+        let leader = leader.await.expect("leader task");
+        let hits_after_both = server.received_requests().await.unwrap_or_default().len();
+
+        // Arrives after the deadline: fetches again, as before.
+        let _late = proxy.fetch_artifact(&repo, "stalled-5617").await;
+        let hits_after_late = server.received_requests().await.unwrap_or_default().len();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(leader.is_err(), "the leader hit the deadline: {leader:?}");
+        match follower {
+            Err(AppError::BadGateway(message)) => assert!(
+                message.starts_with(LEADER_FETCH_DEADLINE_MESSAGE),
+                "the follower names the inherited deadline: {message}"
+            ),
+            other => panic!("expected the inherited deadline, got {other:?}"),
+        }
+        assert_eq!(
+            hits_after_both, 1,
+            "the follower did not ask the upstream again"
+        );
+        let follower_wait = follower_returned_at.duration_since(leader_request_at);
+        assert!(
+            follower_wait < fetch_deadline + Duration::from_millis(500),
+            "the follower answered with the leader, not after a second deadline: {follower_wait:?}"
+        );
+        assert_eq!(hits_after_late, 2, "a later request fetches again");
     }
 
     // -- get_cache_ttl_for_repo: DB lookup with default fallback -------------
@@ -30376,6 +31488,7 @@ mod tests {
                 &metadata_key,
                 &metadata,
                 Some(json_accept),
+                None,
             )
             .await;
         assert!(
@@ -30386,13 +31499,191 @@ mod tests {
         // Without it, the probe validates against the WRONG representation
         // (the pre-#3290 behaviour): the ETags disagree and the entry refills.
         let verdict = svc
-            .revalidate_verdict(&repo, "simple/proj3290/", &metadata_key, &metadata, None)
+            .revalidate_verdict(
+                &repo,
+                "simple/proj3290/",
+                &metadata_key,
+                &metadata,
+                None,
+                None,
+            )
             .await;
         assert!(
             matches!(verdict, RevalidationVerdict::Refill),
             "a probe without the selecting header is answered for a different \
              representation and must not 304-extend the JSON variant"
         );
+    }
+
+    /// #5983: an entry filled gzip-coded carries the coded representation's
+    /// ETag, so its probe replays `Accept-Encoding` as it replays `Accept`
+    /// (#3290): with it the upstream answers 304; without it, the identity
+    /// representation's validator, and the entry would be refilled.
+    #[tokio::test]
+    async fn test_revalidate_verdict_replays_accept_encoding_5983() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let gz_etag = "W/\"etag-gzip-5983\"";
+        let upstream = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/simple/proj5983/"))
+            .and(header("if-none-match", gz_etag))
+            .and(header("accept-encoding", "gzip"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/simple/proj5983/"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"etag-plain-5983\""))
+            .mount(&upstream)
+            .await;
+
+        let storage = Arc::new(MutableMapStorage {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        let svc = ProxyService::new(
+            pool,
+            Arc::new(StorageService::new(storage)),
+            ProxyCacheScope::unscoped(),
+        );
+        let mut repo = remote_repo_for(
+            &format!("pypi-5983-{}", Uuid::new_v4()),
+            &upstream.uri(),
+            "/tmp/x",
+        );
+        repo.format = RepositoryFormat::Pypi;
+        let metadata = stale_metadata_with_etag(gz_etag);
+        let metadata_key = format!(
+            "proxy-cache/{}/simple/proj5983/__cache_meta__.json",
+            repo.key
+        );
+        let probe = |coding| {
+            svc.revalidate_verdict(
+                &repo,
+                "simple/proj5983/",
+                &metadata_key,
+                &metadata,
+                None,
+                coding,
+            )
+        };
+        assert!(
+            matches!(
+                probe(Some("gzip")).await,
+                RevalidationVerdict::ServeRevalidated
+            ),
+            "the probe must replay the coding the entry was fetched under and see the 304"
+        );
+        assert!(matches!(probe(None).await, RevalidationVerdict::Refill));
+    }
+
+    fn gzip_5983(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(data).expect("gzip write");
+        enc.finish().expect("gzip finish")
+    }
+
+    /// #5983: a parsed document is asked for gzip, decoded before it is
+    /// cached (the cache holds the plain document and records no coding), and
+    /// served from the cache on a repeat. One that would inflate past `max`
+    /// is refused with a 502 and not cached.
+    #[tokio::test]
+    async fn test_fetch_parsed_document_asks_gzip_and_caches_decoded_5983() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let html = "<a href=\"https://files.example/p-1.0.whl\">p-1.0.whl</a>\n".repeat(400);
+        let bomb = vec![b'a'; 64 * 1024];
+        let server = MockServer::start().await;
+        for (p, body) in [
+            ("/simple/gz5983/", html.as_bytes()),
+            ("/simple/bomb5983/", &bomb[..]),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .and(header("accept-encoding", "gzip"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-encoding", "gzip")
+                        .insert_header("content-type", "text/html")
+                        .set_body_bytes(gzip_5983(body)),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(406))
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("ak-5983-gz-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let mut repo = remote_repo_for("pypi-gz-5983", &server.uri(), tmp.to_str().unwrap());
+        repo.format = RepositoryFormat::Pypi;
+
+        let first = proxy
+            .fetch_parsed_document_capped(&repo, "simple/gz5983/", "simple/gz5983/", None, 1 << 20)
+            .await
+            .expect("gzip index");
+        let cached = proxy
+            .get_cached_artifact_by_path(&repo.key, "simple/gz5983/")
+            .await
+            .expect("cache read")
+            .expect("cached");
+        let again = proxy
+            .fetch_parsed_document_capped(&repo, "simple/gz5983/", "simple/gz5983/", None, 1 << 20)
+            .await
+            .expect("repeat");
+        let bomb_result = proxy
+            .fetch_parsed_document_capped(
+                &repo,
+                "simple/bomb5983/",
+                "simple/bomb5983/",
+                None,
+                16 * 1024,
+            )
+            .await;
+        let bomb_cached = proxy
+            .get_cached_artifact_by_path(&repo.key, "simple/bomb5983/")
+            .await
+            .expect("cache read");
+        let gets = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/simple/gz5983/")
+            .count();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(&first.content[..], html.as_bytes());
+        assert_eq!(first.content_encoding, None);
+        assert_eq!(
+            &cached.content[..],
+            html.as_bytes(),
+            "the cache holds the plain document"
+        );
+        assert_eq!(cached.content_encoding, None, "and records no coding");
+        assert_eq!(&again.content[..], html.as_bytes());
+        assert_eq!(gets, 1, "the repeat is served from the cache");
+        assert!(
+            matches!(bomb_result, Err(AppError::BadGateway(_))),
+            "a body inflating past the cap is refused (ok: {})",
+            bomb_result.is_ok()
+        );
+        assert!(bomb_cached.is_none(), "and never cached");
     }
 
     // =====================================================================
@@ -31374,6 +32665,65 @@ mod upstream_fetch_path_tests {
     }
 }
 
+/// #5983: the resolver's gzip index read is decoded under a cap
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod parsed_body_coding_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn gzip(data: &[u8]) -> Bytes {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(data).expect("gzip write");
+        Bytes::from(enc.finish().expect("gzip finish"))
+    }
+
+    #[test]
+    fn identity_body_is_returned_as_is() {
+        let body = Bytes::from_static(b"<html></html>");
+        let out = decode_parsed_upstream_body(body.clone(), None, 64).expect("identity");
+        assert_eq!(out, body);
+        let out =
+            decode_parsed_upstream_body(body.clone(), Some("identity"), 64).expect("identity");
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn gzip_body_is_decoded() {
+        let html = b"<html><body><a href=\"/p/x-1.0.whl\">x-1.0.whl</a></body></html>";
+        let out = decode_parsed_upstream_body(gzip(html), Some("gzip"), 1024).expect("gzip");
+        assert_eq!(&out[..], &html[..]);
+    }
+
+    #[test]
+    fn gzip_body_over_the_cap_is_refused_not_inflated() {
+        let coded = gzip(&vec![b'a'; 64 * 1024]);
+        assert!(coded.len() < 1024, "fixture must be small on the wire");
+        assert!(matches!(
+            decode_parsed_upstream_body(coded, Some("gzip"), 1024),
+            Err(AppError::BadGateway(_))
+        ));
+    }
+
+    #[test]
+    fn corrupt_gzip_body_is_a_bad_gateway() {
+        let body = Bytes::from_static(b"not gzip at all");
+        assert!(matches!(
+            decode_parsed_upstream_body(body, Some("gzip"), 1024),
+            Err(AppError::BadGateway(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_coding_is_refused() {
+        let body = Bytes::from_static(b"not really brotli");
+        assert!(matches!(
+            decode_parsed_upstream_body(body, Some("br"), 1024),
+            Err(AppError::BadGateway(_))
+        ));
+    }
+}
+
 /// #4365 item 3 (strict form): what a client may put in a proxied path.
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
@@ -31636,7 +32986,15 @@ mod cache_read_overlap_tests {
         let proxy = service(Arc::clone(&backend));
 
         let outcome = proxy
-            .read_cached_with_revalidation(&repo(&repo_key), path, path, &content, &metadata, None)
+            .read_cached_with_revalidation(
+                &repo(&repo_key),
+                path,
+                path,
+                &content,
+                &metadata,
+                None,
+                None,
+            )
             .await
             .expect("read");
         let CacheReadOutcome::Hit(bytes, ..) = outcome else {
@@ -31765,6 +33123,8 @@ mod finish_fill_on_drop_5509 {
         FinishFillLimits {
             permits: Arc::clone(permits),
             deadline: Duration::from_secs(30),
+            finish: true,
+            lease_key: None,
         }
     }
 
@@ -31804,6 +33164,48 @@ mod finish_fill_on_drop_5509 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// #6400: with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false` a body
+    /// its client stops reading is dropped, and no further chunk is read,
+    /// even with a permit free.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_body_dropped_mid_object_stops_reading_6400() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(read.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.available_permits(), 1, "no drain took a permit");
+    }
+
+    /// #6400: with the setting off, a leader body that another request is
+    /// following is still finished, so the follower is served.
+    #[tokio::test]
+    async fn with_finish_fill_off_a_followed_body_is_still_finished_6400() {
+        let key = format!("proxy-stream:finish-off-{}", Uuid::new_v4());
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let off = FinishFillLimits {
+            finish: false,
+            lease_key: Some(key.clone()),
+            ..limits(&permits)
+        };
+        let mut wrapped = FinishFillOnDrop::wrap(handle, off);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        drop(wrapped);
+        assert_eq!(
+            read_eventually(&read, 8).await,
+            8,
+            "drained for the follower"
+        );
     }
 
     #[tokio::test]
@@ -31884,6 +33286,8 @@ mod finish_fill_on_drop_5509 {
             FinishFillLimits {
                 permits: Arc::clone(&permits),
                 deadline: Duration::from_millis(50),
+                finish: true,
+                lease_key: None,
             },
         );
         assert!(wrapped.body.next().await.unwrap().is_ok());

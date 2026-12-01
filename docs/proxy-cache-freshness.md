@@ -11,8 +11,8 @@ artifact is still cached and downloadable.
 
 | Class | Examples | Default lifetime | On expiry |
 | --- | --- | --- | --- |
-| **Mutable** | npm packument, PyPI simple index, `maven-metadata.xml`, OCI tag, Go `@v/list`, Cargo sparse index, conda `repodata.json`, RPM `repomd.xml`, Hugging Face `resolve/main/...` and model info at a branch, Go checksum database tree head (`sumdb/<host>/latest`) | 300 s (5 min) | revalidated against upstream, then refilled |
-| **Immutable** | npm tarball (`…/-/<pkg>-<ver>.tgz`), wheel/sdist, `.jar`, `.crate`, OCI digest blob, RPM package, Hugging Face file or model info at a 40-hex commit sha (`<model>/resolve/<sha>/...`), Go checksum database tiles and `lookup/<module>@<version>` | 315360000 s (~10 years) | never expires, never revalidated |
+| **Mutable** | npm packument, PyPI simple index, NuGet service index, `{id}/index.json` and registrations, `maven-metadata.xml`, OCI tag, Go `@v/list`, Cargo sparse index, conda `repodata.json`, RPM `repomd.xml`, Hugging Face `resolve/main/...` and model info at a branch, Go checksum database tree head (`sumdb/<host>/latest`) | 300 s (5 min) | revalidated against upstream, then refilled |
+| **Immutable** | npm tarball (`…/-/<pkg>-<ver>.tgz`), wheel/sdist, `.jar`, `.crate`, OCI digest blob, RPM package, Hugging Face file or model info at a 40-hex commit sha (`<model>/resolve/<sha>/...`), Go checksum database tiles and `lookup/<module>@<version>`, NuGet/Chocolatey/PowerShell flat-container `{id}.{version}.nupkg` and `{id}.nuspec` and the V2 `package/{id}/{version}` download | 315360000 s (~10 years) | never expires, never revalidated |
 
 Classification is by **path shape**, not by format alone — see
 `backend/src/services/cache_classifier.rs`. The bias is deliberate: a mutable
@@ -233,6 +233,9 @@ OCI tag vs digest blob, Cargo index vs `.crate`, conda repodata vs package, …)
   evicts a single entry, including a negative marker, so the next request
   re-resolves immediately. It needs the `write:repositories` scope, plus `admin`
   on the repository when the caller is not an administrator.
+  It also drops an immutable file, which nothing else expires: a NuGet package
+  version that upstream deletes, or overwrites in place under the same id and
+  version, keeps serving from the cache until it is invalidated.
 - **The TTL override applies to mutable paths only.** `PUT /api/v1/repositories/{key}/cache-ttl`
   with `cache_ttl_seconds` (1 … 315360000) changes the mutable lifetime;
   immutable artifacts are cached forever regardless. Lowering it surfaces a yank

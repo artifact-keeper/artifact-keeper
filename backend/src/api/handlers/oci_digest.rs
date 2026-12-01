@@ -74,7 +74,7 @@ pub(crate) fn verify_digest_or_fall_through(content: &[u8], reference: &str) -> 
     !upstream_content_violates_digest(reference, content)
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

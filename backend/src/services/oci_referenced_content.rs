@@ -12,7 +12,8 @@
 //! `docker pull` failed even though the job reported success.
 //!
 //! [`walk_and_register_referenced_content`] closes that gap. Given a manifest
-//! that the worker has just fetched, classified, and registered, it:
+//! that the worker has just fetched and classified (the worker registers it
+//! after the walk, #6581), it:
 //!   * for an IMAGE manifest, fetches the `config` blob and every layer blob
 //!     by digest and registers real bytes into `oci_blobs`;
 //!   * for an image INDEX, recurses each child: fetches the child manifest by
@@ -197,9 +198,15 @@ pub(crate) async fn walk_and_register_referenced_content(
         ManifestClass::Malformed => {}
     }
 
-    // Expand child manifests breadth-first. A child image manifest contributes
-    // its own config/layer blobs; a child index (index-of-index) enqueues its
-    // grandchildren one level deeper, up to the depth cap.
+    // Expand child manifests breadth-first, in two phases (#6581). Phase 1
+    // only resolves the bodies: a child index (index-of-index) enqueues its
+    // grandchildren one level deeper, up to the depth cap. Phase 2 takes the
+    // per-(repository, digest) manifest lock on the root and every child in
+    // ONE sorted call, before any of them is registered, so this walk can
+    // never hold one manifest's lock while waiting for another's (a
+    // lifecycle unwind of the same digests takes them in the same order).
+    // Phase 3 registers each child and walks its config/layer blobs.
+    let mut children: Vec<(String, ManifestClass, String, bytes::Bytes)> = Vec::new();
     while let Some((digest, depth)) = manifest_queue.pop_front() {
         if !visited.insert(digest.clone()) {
             stats.deduped += 1;
@@ -242,17 +249,28 @@ pub(crate) async fn walk_and_register_referenced_content(
         }
         let content_type =
             stored_media_type_for(&class, &resolve_manifest_content_type(None, &body));
+        if matches!(class, ManifestClass::Index) {
+            enqueue_children(&body, depth + 1, caps, &visited, &mut manifest_queue)?;
+        }
+        children.push((digest, class, content_type, body));
+    }
+
+    let mut locked: Vec<String> = children.iter().map(|(d, ..)| d.clone()).collect();
+    locked.push(crate::api::handlers::oci_digest::compute_sha256(root_body));
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
+
+    for (digest, class, content_type, body) in &children {
         // Register the child so it resolves by digest, exactly as the live
         // push path records a manifest pushed by digest (reference == digest).
         persist_tag_and_refs_in_tx(
             tx,
             repo_id,
             image,
-            &digest,
-            &digest,
-            &content_type,
-            &class,
-            &body,
+            digest,
+            digest,
+            content_type,
+            class,
+            body,
         )
         .await?;
 
@@ -269,39 +287,33 @@ pub(crate) async fn walk_and_register_referenced_content(
             &mut **tx,
             repo_id,
             image,
-            &digest,
-            &digest,
-            &content_type,
-            &manifest_storage_key(&digest),
-            manifest_total_size(&body),
+            digest,
+            digest,
+            content_type,
+            &manifest_storage_key(digest),
+            manifest_total_size(body),
             None,
             origin,
         )
         .await?;
 
-        match class {
-            ManifestClass::Image => {
-                for blob in extract_blob_refs(&body) {
-                    ensure_blob(
-                        tx,
-                        storage,
-                        client,
-                        staging_dir,
-                        repo_id,
-                        repo_key,
-                        image,
-                        &blob.digest,
-                        caps,
-                        &mut visited,
-                        &mut stats,
-                    )
-                    .await?;
-                }
+        if matches!(class, ManifestClass::Image) {
+            for blob in extract_blob_refs(body) {
+                ensure_blob(
+                    tx,
+                    storage,
+                    client,
+                    staging_dir,
+                    repo_id,
+                    repo_key,
+                    image,
+                    &blob.digest,
+                    caps,
+                    &mut visited,
+                    &mut stats,
+                )
+                .await?;
             }
-            ManifestClass::Index => {
-                enqueue_children(&body, depth + 1, caps, &visited, &mut manifest_queue)?;
-            }
-            ManifestClass::Malformed => unreachable!("rejected above"),
         }
     }
 

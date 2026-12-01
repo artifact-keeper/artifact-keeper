@@ -139,6 +139,42 @@ database or storage work:
   request runs without a slot. Slow uploads or upstream fetches holding
   slots never shed anything on their own.
 
+**Fairness between clients (#6344).** Without it, whoever arrives first gets
+every slot, so one anonymous flood (a single IP, or a misbehaving CI job)
+could hold them all and get everyone else shed. Two rules apply, only while
+the pool is busy:
+
+- **Reserved share for credentialed requests.**
+  `DATABASE_REQUEST_CREDENTIALED_RESERVE_PERCENT` (default 25) of the slots
+  can only be taken by a request that presents a credential: an
+  `Authorization` header, `X-API-Key`, `X-NuGet-ApiKey`, the `ak_access_token`
+  session cookie, or a `/t/<token>/` path. Anonymous requests share the rest,
+  so an anonymous flood is shed before it reaches the reserve. The gate can't
+  verify a credential without a database round trip, so this is a hint. A
+  request with a forged header takes a reserved slot and is answered `401` by
+  authentication. While other clients wait, one address can hold at most its
+  per-client share of the slots that way. A flood of forged headers from
+  many addresses can still fill the reserve; credentialed clients then
+  compete with it first come, first served, as everyone did without the
+  reserve. Web-UI logins and other anonymous calls draw from the anonymous
+  share.
+- **Per-client share under contention.** Requests are keyed by the
+  best-effort client IP, the rate limiter's key (`X-Forwarded-For` believed
+  only from `RATE_LIMIT_TRUSTED_PROXY_CIDRS`; an IPv6 client by its /64), in
+  a fixed table, so memory is
+  bounded however many addresses a flood uses. A client that already holds or
+  waits for `DATABASE_REQUEST_CLIENT_SHARE_PERCENT` (default 25, one slot per
+  pool connection with the default slots) of the slots is shed at once while
+  another client is waiting, so the slots it releases go to the others. A
+  client alone on a busy pool is never limited by its share. Clients behind
+  one NAT or proxy that isn't trusted count as one client.
+
+Fairness sheds are the same `503 POOL_EXHAUSTED` + `Retry-After`, counted in
+`ak_db_requests_shed_total` and, by `class` (`anonymous`, `credentialed`) and
+`reason` (`backlog`, `client_share`), in `ak_db_admission_sheds_total`. Set
+either variable to `0` to turn its rule off; with both at `0` the gate
+hands out slots first come, first served.
+
 A shed request has done no work, so it is never let through. Authentication,
 authorization and scanning run unchanged for every admitted request, and a
 credential check that can't reach the database still answers `503`, never
@@ -155,6 +191,8 @@ instead of the `503`.
 
 - No gate: `DATABASE_REQUEST_ACQUIRE_WAIT_MS=0` or
   `DATABASE_REQUEST_CONCURRENCY=0`.
+- No fairness: `DATABASE_REQUEST_CREDENTIALED_RESERVE_PERCENT=0` and
+  `DATABASE_REQUEST_CLIENT_SHARE_PERCENT=0`.
 - Probes on the request pool: `DATABASE_PROBE_CONNECTIONS=0`.
 
 ### How package clients retry a 503
@@ -242,12 +280,47 @@ own acquire timeout applies. Remote and Virtual package requests make further
 database calls after the lookup (cache catalog, member resolution, download
 records) on the normal pool.
 
-Sizing for a fleet. These figures are reasoned from the request path and
-the defaults, not measured: unlike the table under Measured behaviour, no
-fleet run has confirmed them yet. The fleet measurements are tracked in
-#4188; treat the numbers below as a starting point and check them against
-`ak_conda_package_requests_shed_total` and the pool metrics on your own
-deployment.
+Measured (#4182, #4188). The `conda-fleet-3k` tier in artifact-keeper-test
+runs 24 installers at once, each installing the same locked 3,000-package
+environment from a cold client cache through the stock Caddy, against one
+backend capped at 2 CPU / 2 GiB with the default pool (50) and Postgres
+`max_connections` 100. Backend main `d2d5f22a`, November 2026:
+
+| Run | Installs done | 5xx | Pool active peak / Postgres peak | Package GET p50 / p99 | RSS over idle |
+|---|---|---|---|---|---|
+| 8 pixi x 1k, defaults | 0 / 8 | 11,540 (37 x 500 from EMFILE, 11,503 x 503) | 2 / 33 | 211 / 2,125 ms | +53 MiB |
+| 24 pixi x 3k, defaults | 0 / 24 | 49,159 (4,922 x 500 from EMFILE, 44,237 x 503) | 2 / 51 | 237 / 1,670 ms | +52 MiB |
+| 24 micromamba x 3k (50 downloads each), open-file limit 65536, defaults | 5 / 24 | 2,182 x 503 (1,350 package gate, the rest the backstop) | 20 / 51 | 45 / 971 ms | +72 MiB |
+| the same, `GLOBAL_MAX_CONCURRENCY=0`, `CONDA_PACKAGE_DB_WAIT_MS=0` | 24 / 24 | 0 | 3 / 52 | 47 / 777 ms | +29 MiB |
+| 24 pixi x 3k, the same settings | 0 / 24 | 64,520 x 503 (46,880 database admission gate) | 18 / 39 | 2,519 / 8,089 ms | +1,751 MiB |
+
+What this shows:
+
+- **The database pool is not the budget.** Its active peak stayed between 2
+  and 20 of 50, and Postgres never passed 52 of 100 connections, in every
+  run. A hosted package lookup holds a connection for one short query.
+- **The open-file limit was.** Before #4182's fix the backend kept the
+  container's soft limit of 1024: `accept` failed with EMFILE and storage
+  reads answered 500. It now raises the soft limit to the hard limit at
+  startup (`ak_process_open_files_limit`).
+- **Shedding fails the install.** conda, mamba and pixi retry a 503 only a
+  few times on their own schedule (above), so a fleet that is shed a few
+  thousand times loses installs. The same bounded fleet (1,200 requests in
+  flight) completes when nothing sheds. The backstop's own 503s are counted
+  in `ak_http_requests_shed_total` since #4182; before, they were the one
+  503 no metric counted.
+- **pixi 0.81 does not bound its package fetches.** `install --frozen`
+  ignored `--concurrent-downloads` (279 requests in flight from one installer
+  at a setting of 5, against a plain static server) and opened a new TCP
+  connection per package, so 24 pixi installers put tens of thousands of
+  requests in flight. No server setting made that fleet succeed on 2 CPUs.
+- **Latency on 2 CPUs.** With nothing shed, the package GET p99 was 777 ms,
+  above the #4172 target of 500 ms.
+
+Until the shedding policy for package downloads is settled, a fleet of
+bounded clients on one replica is better served by
+`GLOBAL_MAX_CONCURRENCY=0` (or a value above the fleet's requests in flight)
+and `CONDA_PACKAGE_DB_WAIT_MS=0`, with the open-file limit raised.
 
 - **Pool per replica.** A hosted lookup holds a connection for about one
   round trip (well under 5 ms on a local network), so a pool of 50 serves on

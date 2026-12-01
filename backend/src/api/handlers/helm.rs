@@ -800,6 +800,11 @@ async fn download_chart_via_index(
             proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members).await?;
         // #5810: the virtual's member-fallback policy.
         let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
+        // #6417: whether a member could not answer (an upstream 5xx, a
+        // transport failure or timeout, an open circuit, a storage fault), as
+        // opposed to not having the chart. When no member serves, "not found"
+        // is unknowable and the walk answers the retryable 503 (#5504).
+        let mut unavailable = false;
         for member in &members {
             if member.repo_type != RepositoryType::Remote {
                 // Hosted / staging member: check local storage.
@@ -830,7 +835,9 @@ async fn download_chart_via_index(
                         return Err(resp);
                     }
                     // Ordinary miss (404) or infrastructure failure: next member.
-                    Err(_) => {}
+                    Err(resp) => {
+                        unavailable |= proxy_helpers::is_transient_local_failure(&resp);
+                    }
                 }
                 continue;
             }
@@ -866,7 +873,8 @@ async fn download_chart_via_index(
                 {
                     return Err(proxy_helpers::member_unavailable_response());
                 }
-                Err(_) => {
+                Err(resp) => {
+                    unavailable |= proxy_helpers::is_member_unavailable_response(&resp);
                     tracing::debug!(
                         "helm index lookup miss for member '{}' chart '{}-{}'",
                         member.key,
@@ -876,10 +884,22 @@ async fn download_chart_via_index(
                 }
             }
         }
-        return Ok(None);
+        return chart_walk_miss(unavailable);
     }
 
     Ok(None)
+}
+
+/// The answer of a virtual chart walk no member served (#6417): the
+/// retryable 503 when a member could not answer, else `Ok(None)`, which the
+/// caller answers 404 "Chart not found".
+#[allow(clippy::result_large_err)]
+fn chart_walk_miss(unavailable: bool) -> Result<Option<Response>, Response> {
+    if unavailable {
+        Err(proxy_helpers::member_unavailable_response())
+    } else {
+        Ok(None)
+    }
 }
 
 async fn download_chart(
@@ -897,7 +917,9 @@ async fn download_chart(
 
     // Find artifact by filename pattern; helper escapes wildcards in `filename`.
     let artifact =
-        match proxy_helpers::find_local_by_filename_suffix(&state.db, repo.id, &filename).await? {
+        match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, &filename)
+            .await?
+        {
             Some(a) => a,
             None => {
                 // Not in local storage. On a remote/proxy (or virtual) repo, resolve
@@ -1434,11 +1456,32 @@ async fn delete_chart(
     // Soft-delete the chart together with its provenance: leaving an orphaned
     // .prov behind would let a later re-upload serve provenance for a chart it
     // does not describe.
-    sqlx::query("UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)")
-        .bind(&artifact_ids)
-        .execute(&state.db)
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(crate::api::handlers::db_err)?;
+    // `is_deleted = false`: the ids were read outside this transaction, and a
+    // concurrent delete of the same chart must not fan out a second time
+    let deleted = sqlx::query(
+        "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+         WHERE id = ANY($1) AND is_deleted = false",
+    )
+    .bind(&artifact_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::api::handlers::db_err)?
+    .rows_affected();
+    if deleted > 0 {
+        // #6489: the peer, audit, event and search steps a per-artifact delete runs
+        let deleted_at = crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo.id)
+            .await
+            .map_err(crate::api::handlers::db_err)?;
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
+    } else {
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+    }
 
     // Update repository timestamp
     let _ = sqlx::query!(
@@ -1475,6 +1518,19 @@ async fn delete_chart(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// #6417: a virtual chart walk no member served answers the retryable
+    /// 503 when a member could not answer, and leaves the 404 to the caller
+    /// otherwise.
+    #[test]
+    fn test_chart_walk_miss_6417() {
+        let down = chart_walk_miss(true).expect_err("an outage is an error");
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(chart_walk_miss(false)
+            .expect("a miss is not an error")
+            .is_none());
+    }
 
     /// Build a gzip-compressed tar (`.tgz`) holding a single `path`/`body`
     /// entry, matching the on-disk layout the upload staging path reads.
@@ -3102,6 +3158,62 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         }
 
         f.teardown().await;
+    }
+
+    /// #6489: the native delete runs the per-artifact delete's remaining
+    /// steps, one `ARTIFACT_DELETED` audit row per removed row here, and
+    /// leaves no pending fan-out behind
+    #[tokio::test]
+    async fn test_helm_delete_chart_audits_each_removed_row_6489() {
+        let Some(f) = tdh::Fixture::setup("local", "helm").await else {
+            return;
+        };
+        let tgz = signed_chart_tgz();
+        let (status, _) = upload_parts(
+            &f,
+            &[
+                ("chart", "provchart-0.1.0.tgz", &tgz),
+                ("prov", "provchart-0.1.0.tgz.prov", REAL_PROV),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("chart rows");
+
+        let app = f.router_with_auth(super::router());
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/{}/api/charts/provchart/0.1.0", f.repo_key))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = tdh::send(app, req).await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&f.pool)
+        .await
+        .expect("audit rows");
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("pending fan-outs");
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids.len(), 2, "the chart and its provenance");
+        assert_eq!(audited, 2, "one ARTIFACT_DELETED row per removed row");
+        assert_eq!(pending, 0, "the fan-out finished");
     }
 
     #[tokio::test]

@@ -4602,6 +4602,14 @@ async fn merge_virtual_member_packuments(
         .map_err(IntoResponse::into_response)?;
 
     let mut merged: Option<serde_json::Value> = None;
+    // #5620: a member that could not answer (upstream 5xx, transport failure,
+    // an open breaker) is passed over like a miss, but when no member
+    // contributes the packument is unknowable: 503 + Retry-After, as the
+    // tarball walk answers (#5504), not a 404 npm reports as E404.
+    let mut unavailable = false;
+    // #6589: a member refused by its own upstream limits is the answer when
+    // no member contributes: npm reads the 429's `Retry-After`.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
             virtual_member_packument_contribution(
@@ -4616,18 +4624,35 @@ async fn merge_virtual_member_packuments(
         }))
         .await;
         for contribution in contributions {
-            if let Some(value) = contribution? {
-                match merged.as_mut() {
+            match contribution {
+                Ok(Some(value)) => match merged.as_mut() {
                     Some(acc) => merge_packument_into(acc, value),
                     None => merged = Some(value),
+                },
+                Ok(None) => {}
+                Err(resp) if limit_refusals.note(&resp) => {
+                    unavailable = true;
                 }
+                Err(resp) => return Err(resp),
             }
         }
     }
 
-    merged.ok_or_else(|| {
+    merged.ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
+}
+
+/// The answer of a virtual packument walk no member contributed to (#5620):
+/// the retryable 503 when a member could not answer, or the member's own
+/// upstream-limit refusal (#6589); the 404 otherwise.
+fn packument_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
+    if unavailable {
+        limit_refusals.unavailable()
+    } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
-    })
+    }
 }
 
 /// How many virtual members one npm packument request fetches at once (#4240).
@@ -4760,6 +4785,11 @@ async fn virtual_member_packument_contribution(
                 member_key = %member.key,
                 "npm metadata proxy fetch missed for virtual member"
             );
+            // #5620: an unavailable member is reported, so the merge can tell
+            // "nobody has it" from "a member could not say".
+            if proxy_helpers::is_member_unavailable_response(&e) {
+                return Err(e);
+            }
             Ok(None)
         }
     }
@@ -5875,13 +5905,17 @@ async fn serve_tarball(
         let member_fetch_urls =
             npm_virtual_member_fetch_urls(proxy_for_virtual, &members, package_name, filename)
                 .await;
-        let result = proxy_helpers::resolve_virtual_download_from_members_with_fetch_urls(
+        // #5129: these members serve without the inline scan, so a Remote
+        // member's fresh cached tarball may be answered with a presigned
+        // redirect once every fast-path gate passes.
+        let download = proxy_helpers::resolve_virtual_download_or_redirect(
+            state,
             members,
             fallback,
             proxy_for_virtual,
             &upstream_path,
             &member_fetch_urls,
-            Some(ctx),
+            ctx,
             |member_id, location| {
                 let db = db.clone();
                 let state = state.clone();
@@ -5901,6 +5935,10 @@ async fn serve_tarball(
             }
             _ => resp,
         })?;
+        let result = match download {
+            proxy_helpers::VirtualDownload::Redirect(redirect) => return Ok(redirect),
+            proxy_helpers::VirtualDownload::Stream(result) => result,
+        };
 
         // Always serve npm virtual-repo tarballs as `application/gzip`,
         // overriding whatever content type the proxy-cache sidecar recorded
@@ -7990,7 +8028,7 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9492,6 +9530,100 @@ mod tests {
         assert!(
             tarball.contains(&format!("/npm/{}/", fx.repo_key)),
             "proxied tarball must be rewritten to the virtual repo: {tarball}"
+        );
+    }
+
+    /// #5129 security: a virtual that scans on proxy over a Remote member
+    /// that does not still sends that member through the inline scan gate
+    /// (#3023, stricter of the two policies), so the member's fresh cached
+    /// tarball is never handed out as a presigned redirect. Control: with no
+    /// scan policy on either, the same request redirects. DB-backed.
+    #[tokio::test]
+    async fn test_virtual_tarball_never_redirects_when_the_virtual_scans_5129_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = format!("redir5129-{}", uuid::Uuid::new_v4().simple());
+        let file = format!("{package}-1.0.0.tgz");
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package, "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0",
+                    "dist": {"tarball": format!("{}/{package}/-/{file}", upstream.uri())}}}
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}/-/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cached-body".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let (remote_id, remote_key, _remote_dir) =
+            tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure remote member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(fx.repo_id)
+        .bind(remote_id)
+        .execute(&fx.pool)
+        .await
+        .expect("attach member");
+        tdh::publish_repo(&fx.pool, remote_id).await;
+
+        // The member's fresh cache entry, on a backend that can presign.
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(fx.pool.clone(), scope.clone());
+        let cache_path = format!("{package}/-/{file}");
+        backend.seed_fresh_entry(
+            &crate::services::proxy_service::ProxyService::cache_storage_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+            &crate::services::proxy_service::ProxyService::cache_metadata_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+        );
+        let state = tdh::build_state_with_proxy_presigned(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        let app = tdh::router_anon(super::router(), state);
+        let uri = format!("/{}/{package}/-/{file}", fx.repo_key);
+
+        let (status, body) = tdh::send(app.clone(), tdh::get(uri.clone())).await;
+        assert!(
+            status.is_redirection(),
+            "control: an unscanned member's fresh cached tarball redirects, got {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // The virtual scans; the member does not.
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+        let (status, _) = tdh::send(app, tdh::get(uri)).await;
+        assert!(
+            !status.is_redirection(),
+            "a member the virtual scans must go through the scan gate, never a redirect \
+             (got {status})"
         );
     }
 
@@ -18472,6 +18604,48 @@ mod tests {
         );
     }
 
+    /// #5620: a virtual packument no member contributed to is the walk's
+    /// retryable 503 when a member could not answer (so the cached packument
+    /// is not evicted either), and the 404 otherwise.
+    #[test]
+    fn test_packument_walk_miss_5620() {
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = packument_walk_miss(true, &none);
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(!is_definitive_missing_status(down.status()));
+        assert_eq!(
+            packument_walk_miss(false, &none).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// #6589: a packument walk whose only unavailable member was refused by
+    /// its own upstream budget answers that 429 with `Retry-After`, not the
+    /// generic 503.
+    #[test]
+    fn packument_walk_miss_answers_a_member_limit_refusal_6589() {
+        let member = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "npm-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                90,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(
+            slot.note(&member),
+            "a limit refusal is an unavailable member"
+        );
+        let answer = packument_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "90");
+        assert!(!is_definitive_missing_status(answer.status()));
+    }
+
     #[test]
     fn test_is_definitive_missing_status() {
         assert!(is_definitive_missing_status(StatusCode::NOT_FOUND));
@@ -18916,7 +19090,7 @@ mod tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod db_cov_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -20476,7 +20650,7 @@ mod db_cov_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -22195,7 +22369,7 @@ mod proxy_scan_block_tests {
 /// `StreamingFetchResult` and had no `content_encoding` parameter at all, so
 /// every proxied arm served coded bytes advertised as a plain gzip tarball --
 /// npm then writes what it cannot inflate and fails the integrity check.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -22515,11 +22689,98 @@ mod content_encoding_forwarding_tests {
 /// the end-to-end pin of the same property through the cache.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_packument_member_authz_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+
+    /// #6589: a packument merge over Remote members `(upstream status,
+    /// limit)` in priority order, returning the walk's error status and
+    /// `code` (the merge never contributes: every member fails).
+    async fn merge_over(members: &[(u16, tdh::RemoteLimit)]) -> Option<(StatusCode, String)> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let fx = tdh::Fixture::setup("virtual", "npm").await?;
+        let package = "limit-refusal-pkg";
+        let mut repos = Vec::new();
+        let mut servers = Vec::new();
+        for (priority, (status, limit)) in members.iter().enumerate() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(*status).set_body_json(serde_json::json!({
+                        "name": package, "dist-tags": {}, "versions": {},
+                        "padding": "x".repeat(512),
+                    })),
+                )
+                .mount(&server)
+                .await;
+            let (id, _, dir) = tdh::limited_remote(&fx.pool, "npm", &server.uri(), *limit).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority as i32 + 1).await;
+            repos.push((id, dir));
+            servers.push(server);
+        }
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let repo = fx.repo_info("virtual", None);
+        let merged = super::collect_virtual_packument(
+            &state,
+            None,
+            &repo,
+            &fx.repo_key,
+            package,
+            "http://localhost",
+            false,
+        )
+        .await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+        let resp = merged.expect_err("no member contributes");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        Some((
+            status,
+            json["code"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
+    /// #6589 review: a refused member does not mask another member's outage
+    /// (503 either way round); with every member refused, the
+    /// highest-priority refusal answers, whichever finished first.
+    #[tokio::test]
+    async fn packument_merge_answers_a_refusal_only_without_an_outage_6589() {
+        use tdh::RemoteLimit::{BudgetSpent, None as NoLimit, TooLarge};
+        for (members, want) in [
+            (
+                [(200, BudgetSpent), (503, NoLimit)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(503, NoLimit), (200, TooLarge)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(200, TooLarge), (200, BudgetSpent)],
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                [(200, BudgetSpent), (200, TooLarge)],
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let Some((status, code)) = merge_over(&members).await else {
+                return;
+            };
+            assert_eq!(status, want, "{members:?}: code={code}");
+        }
+    }
 
     #[test]
     fn a_packument_request_holds_at_most_half_the_metadata_budget() {
@@ -22917,7 +23178,7 @@ mod virtual_packument_member_authz_tests {
 
 /// #4365 item 1: npm decides by route (every tarball is a package); the
 /// cache key is the tarball path the fetch already used.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -22950,7 +23211,7 @@ mod serve_key_4365_tests {
 /// `DELETE /{pkg}/-rev/{rev}` (the whole package). None of them was routed, so
 /// the client read the 404 as "already gone" and exited 0 having removed
 /// nothing.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unpublish_4025_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -23542,6 +23803,7 @@ mod unpublish_4025_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -23604,7 +23866,7 @@ mod duplicate_entry_tests {
 
 /// #5150: only a gated member that hosts the requested version may veto it
 /// through an npm virtual, and every other unknown stays fail-closed.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_member_miss_5150_tests {
@@ -24151,7 +24413,7 @@ mod age_gate_member_miss_5150_tests {
 /// repository is cache-only) answers with a status and message naming that
 /// cause. Before, every such request fell through to the Local stub and
 /// answered `501 "... is not implemented for local repositories"`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod meta_upstream_failure_5345_tests {
     use super::*;
@@ -24352,7 +24614,7 @@ mod meta_upstream_failure_5345_tests {
 /// `npm unpublish` — must stop advertising it: no dist-tag may keep naming it
 /// (a stale `latest` comes back into force when the version is republished),
 /// and the package catalog's Latest and version list must move off it.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod delete_cleanup_5604_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -24735,7 +24997,7 @@ mod delete_cleanup_5604_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod publish_race_5399_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -24815,7 +25077,7 @@ mod publish_race_5399_tests {
             .execute(&pool)
             .await
             .expect("create sequence");
-        let drop_sql = tdh::install_artifact_row_fault(
+        let fault = tdh::install_artifact_row_fault(
             &pool,
             &suffix,
             &sha_hex(&tarballs[0]),
@@ -24853,12 +25115,7 @@ mod publish_race_5399_tests {
             statuses.push(h.await.expect("join").expect("publish").status());
         }
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifacts", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -24989,7 +25246,7 @@ mod publish_race_5399_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;

@@ -530,6 +530,7 @@ async fn serve_sumdb(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             }) => {
                 return Ok(proxy_helpers::forward_verbatim_metadata(
                     content,
@@ -700,6 +701,7 @@ async fn try_proxy_go_metadata(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = match fetched {
                 Ok(body) => body,
                 Err(resp) => return Err(go_fetch_failure(state, repo.id, upstream_url, resp).await),
@@ -878,6 +880,7 @@ async fn fetch_go_metadata_with_source(
             content_type: _content_type,
             content_encoding,
             stale_since,
+            ..
         } = match fetched {
             Ok(body) => body,
             Err(resp) => {
@@ -919,6 +922,7 @@ async fn fetch_go_metadata_with_source(
                     content_type: _content_type,
                     content_encoding,
                     stale_since,
+                    ..
                 }) => return Ok(Some((member.id, content, content_encoding, stale_since))),
                 // A lower-priority member may still serve; only when none
                 // does is the outage the answer.
@@ -1613,7 +1617,13 @@ async fn get_mod_file(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row nothing vouches for is no row (the proxy path
+    // below resolves it); a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -1638,6 +1648,7 @@ async fn get_mod_file(
                         content_type,
                         content_encoding,
                         stale_since,
+                        ..
                     } = proxy_helpers::proxy_fetch_capped_encoded_with_format(
                         proxy,
                         repo.id,
@@ -1763,7 +1774,13 @@ async fn download_zip(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row nothing vouches for is no row (the proxy path
+    // below resolves it); a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -4856,6 +4873,61 @@ mod virtual_collation_tests {
             "a module no member can resolve is still a 404"
         );
     }
+
+    /// #6577: an untagged module's empty `@v/list` is cached like a non-empty
+    /// one, so repeated reads do not each go to the upstream
+    #[tokio::test]
+    async fn an_empty_version_list_is_cached_6577() {
+        const UNTAGGED: &str = "example.com/untagged-6577";
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{UNTAGGED}/@v/list")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=UTF-8")
+                    .set_body_bytes(Vec::new()),
+            )
+            .mount(&upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at its upstream");
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), &fx.storage_dir.to_string_lossy(), proxy);
+
+        let uri = format!("/{}/{UNTAGGED}/@v/list", fx.repo_key);
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            answers.push(
+                tdh::send(
+                    tdh::router_anon(super::router(), state.clone()),
+                    tdh::get(uri.clone()),
+                )
+                .await,
+            );
+        }
+        let fetched = upstream.received_requests().await.unwrap_or_default().len();
+        fx.teardown().await;
+
+        for (status, body) in &answers {
+            assert_eq!(*status, axum::http::StatusCode::OK);
+            assert!(body.is_empty());
+        }
+        assert_eq!(
+            fetched, 1,
+            "the empty list is served from the cache after the first read"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5376,6 +5448,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -5895,6 +5968,7 @@ mod sumdb_cache_5344_tests {
 // same retryable 502/503 as `.mod`, not with the 404 `go` reads as "missing".
 // ---------------------------------------------------------------------------
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod upstream_failure_6214_unit_tests {
     use super::{upstream_failure, virtual_list_is_outage};

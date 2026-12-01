@@ -117,8 +117,15 @@ use std::path::{Path, PathBuf};
 /// advisories through `post_json_uncached_capped` instead of a hand-rolled
 /// capped `axum::body::to_bytes`, so npm.rs drops one exempt site.
 /// Phase progress: npm.rs 6 -> 5, total 33 -> 32.
+///
+/// #5005 (#6586): synthesised Remote conda shards replay a failed synthesis's
+/// local error response (a one-line body, mostly from map_proxy_error, read
+/// once under a 64 KiB bound) to each waiting request; it never touches an
+/// upstream body, an artifact or a metadata document. New file conda/shard_synth.rs: 1,
+/// total 32 -> 33.
 const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/handlers/conda/merge_gate.rs", 1),
+    ("src/api/handlers/conda/shard_synth.rs", 1),
     ("src/api/handlers/goproxy.rs", 1),
     ("src/api/handlers/npm.rs", 5),
     ("src/api/handlers/oci_v2.rs", 2),
@@ -483,8 +490,8 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 
     let total: usize = actual_marks.values().sum();
     assert_eq!(
-        total, 32,
-        "expected 32 exempt sites after #1608 Phase 4b + #2491 reconciliation \
+        total, 33,
+        "expected 33 exempt sites after #1608 Phase 4b + #2491 reconciliation \
          + PF-005 (#2517) generic multipart streaming (repositories.rs -2) \
          + RPM curation-sync reconciliation (scheduler_service.rs +1) \
          + packument HTTP caching (#3052, npm.rs +1) \
@@ -493,7 +500,8 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
          + the virtual conda merge error replay (#4608, merge_gate.rs +1) \
          + the OCI completion retry replay (#4902, oci_v2.rs +1) \
          + the MCP resolver's capped metadata read (#5253, mcp_resolver.rs +1) \
-         + the npm audit read through the proxy's capped helper (#5778, npm.rs -1); \
+         + the npm audit read through the proxy's capped helper (#5778, npm.rs -1) \
+         + the conda shard synthesis error replay (#5005, shard_synth.rs +1); \
          got {total}"
     );
 }

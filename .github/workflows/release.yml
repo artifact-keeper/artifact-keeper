@@ -725,8 +725,9 @@ jobs:
     # Pinned to an artifact-keeper-test commit, not @main (#6170): a gate
     # change reaches a candidate only through a bump PR in this repo, which
     # Mergify does not auto-merge. CODEOWNERS lists this file to mark
-    # ownership; a code-owner review is enforced only once branch protection
-    # on main and release/* requires it (#6216). The pin does not wait on
+    # ownership only; no code-owner review is enforced yet (#4071), and
+    # ruleset 20038606 still requires zero approvals on release/* (#6216).
+    # Changing that ruleset is a maintainer decision. The pin does not wait on
     # protection for artifact-keeper-test (#6178). All five callers carry ONE
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
@@ -922,24 +923,29 @@ jobs:
       #   cargo-audit      reads the embedded graph back out, so the claim is
       #                    checked here rather than asserted in a doc
       - name: Install SBOM tooling
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           # Exact versions (#6178): the ones v1.12.3 resolved from @latest.
           # Keep them equal to release-cli-caches.yml's.
           tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.10,cargo-audit@0.23.0
 
-      - name: Set version from tag
+      # The build below is `--locked` (#6180): it builds the committed
+      # Cargo.lock, the one `cargo audit` checked, or fails. This step used to
+      # rewrite Cargo.toml's version from the tag, which `--locked` refuses
+      # (Cargo.lock records the workspace version too), and which could only
+      # make the tarball differ from the certified commit. The release-prep
+      # PR sets the version, so check it instead. A prerelease tag
+      # (vX.Y.Z-rc.N) builds the X.Y.Z it was cut from, as the image does.
+      - name: Check the workspace version matches the tag
+        shell: bash
         run: |
-          VERSION=${GITHUB_REF_NAME#v}
-          echo "Setting workspace version to ${VERSION}"
-          # Portable in-place edit: GNU `sed -i` and BSD/macOS `sed -i` take
-          # incompatible arguments (BSD requires a backup suffix), which broke
-          # the macOS release builds (#1538: "sed: 1: Cargo.toml: invalid
-          # command code C"). Use a temp file so the same step works on the
-          # Linux and macOS runners alike.
-          sed "s/^version = \".*\"/version = \"${VERSION}\"/" Cargo.toml > Cargo.toml.tmp
-          mv Cargo.toml.tmp Cargo.toml
-          head -5 Cargo.toml
+          VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${VERSION%%-*}" != "${CARGO_VERSION}" ]; then
+            echo "::error title=Tag does not match Cargo.toml::Tag ${GITHUB_REF_NAME} but Cargo.toml says ${CARGO_VERSION}. Land the release-prep PR that sets version = \"${VERSION%%-*}\" and tag that commit."
+            exit 1
+          fi
+          echo "Cargo.toml version ${CARGO_VERSION} matches ${GITHUB_REF_NAME}"
 
       # jemalloc fixes its page size at compile time. The aarch64 Linux leg is
       # cross-compiled on a 4 KiB-page x86_64 runner, so build it for 64 KiB
@@ -976,7 +982,11 @@ jobs:
         # that `cargo audit bin` read a complete graph out of. cargo-auditable's
         # own CI covers native macOS and an ELF cross with a GCC cross-toolchain
         # (i686), which is the shape of the aarch64-unknown-linux-gnu leg.
-        run: cargo auditable build --release --target ${{ matrix.target }} --features ${{ matrix.features }}
+        #
+        # GIT_SHA is the commit /health and the startup log report. build.rs
+        # no longer reads git itself (#6181), so a shipped build passes it,
+        # from the commit actually checked out, as git rev-parse gave before.
+        run: GIT_SHA="$(git rev-parse HEAD)" cargo auditable build --locked --release --target ${{ matrix.target }} --features ${{ matrix.features }}
 
       - name: Package binary (Unix)
         if: "!contains(matrix.target, 'windows')"
@@ -1046,7 +1056,7 @@ jobs:
         run: ./scripts/ci/assert-binary-sbom.sh
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}
           path: |
@@ -1421,7 +1431,7 @@ jobs:
       # job that cannot be rehearsed without cutting a tag, so it should not
       # also be the place a silent CLI bump lands.
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.3
 
@@ -1577,7 +1587,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           # Pin the release to the commit this run tested. The tag already

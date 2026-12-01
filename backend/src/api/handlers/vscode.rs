@@ -3400,6 +3400,9 @@ fn hosted_extension_json(
         "extensionName": extension.name,
         "displayName": extension.display_name.as_deref().unwrap_or(&extension.name),
         "shortDescription": extension.description.as_deref().unwrap_or_default(),
+        // VS Code and VSCodium read `flags` as a string to tell preview
+        // extensions apart, a missing one fails the whole search (#6514)
+        "flags": "public",
         "versions": versions,
         "statistics": [],
         "tags": [],
@@ -4148,7 +4151,14 @@ async fn download_vsix(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Extension not found").into_response());
 
     let artifact = match artifact {
@@ -9328,6 +9338,10 @@ mod hosted_gallery_tests {
         assert!(version["lastUpdated"].is_string());
         assert_eq!(json["displayName"], "Acme Demo");
         assert_eq!(json["shortDescription"], "Demonstrates things.");
+        assert_eq!(
+            json["flags"], "public",
+            "#6514: clients read `flags` as a string, null fails their search"
+        );
         assert_eq!(json["categories"], serde_json::json!(["Linters"]));
 
         // A platform-independent build omits `targetPlatform`.

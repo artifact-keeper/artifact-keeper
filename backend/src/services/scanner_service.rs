@@ -23,7 +23,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use sqlx::PgPool;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -3361,6 +3361,49 @@ fn is_iso_excluded_package_file(filename: &str) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
+impl ScannerService {
+    /// Whether the upload `source` was graded for expected a catalog too
+    /// (#4324). The bytes are the same, so its repository format and file name
+    /// decide. A failed lookup counts as not expected,
+    /// and the upload scans
+    async fn source_expected_a_catalog(
+        &self,
+        source: &crate::models::security::ScanResult,
+        content: &[u8],
+        pinned: bool,
+    ) -> bool {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT r.format::text, a.path, a.name FROM artifacts a \
+             JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+        )
+        .bind(source.artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        row.is_some_and(|(format, path, name)| {
+            let filename = path.rsplit('/').next().unwrap_or(name.as_str());
+            upload_expects_catalog(&format, filename, content, pinned)
+        })
+    }
+}
+
+/// Whether reusing `source` would hand an upload that expects a catalog
+/// another artifact's zero-findings verdict, which may have been graded
+/// without one (#4324). A verdict with findings had a catalog to find them
+/// in, and the artifact's own verdict is its own
+fn takes_over_a_verdict_without_catalog(
+    expects_catalog: bool,
+    cve_authoritative: bool,
+    source: &crate::models::security::ScanResult,
+    artifact_id: Uuid,
+) -> bool {
+    expects_catalog
+        && cve_authoritative
+        && source.findings_count == 0
+        && source.artifact_id != artifact_id
+}
+
 /// Whether this upload expects a catalog: [`format_expects_catalog`] for its
 /// format and file name, or an ISO9660 image the scan workspace stages as
 /// a rootfs package database (#1966, [`ScanWorkspace::stages_iso_rootfs`]),
@@ -4039,6 +4082,16 @@ fn scan_extraction_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(max_concurrent_scan_extractions())))
 }
 
+/// Signalled each time a scan returns a [`scan_extraction_semaphore`] permit
+/// (#5243), so a scan waiting over its tenant's fair share can take a permit no
+/// other scan is queued for. Without it such a scan woke only when one of its
+/// own tenant's fair-share scans finished, and a lone repository settled at its
+/// fair share (2 of the default 4) after its first burst.
+fn scan_extraction_freed() -> &'static Arc<Notify> {
+    static FREED: OnceLock<Arc<Notify>> = OnceLock::new();
+    FREED.get_or_init(|| Arc::new(Notify::new()))
+}
+
 /// Env var pinning the per-tenant fair-share floor used by the #2555 fairness
 /// layer. A blank, non-numeric, or zero value falls back to the computed
 /// `ceil(N/2)` default (see [`scan_extraction_per_tenant_fair_share`]).
@@ -4055,7 +4108,9 @@ const MAX_CONCURRENT_SCAN_EXTRACTIONS_PER_TENANT_ENV: &str =
 ///
 /// * When a tenant is alone, the opportunistic path in
 ///   [`acquire_scan_extraction_permit_from`] lets it burst to the full global
-///   `N` (no throttle without contention).
+///   `N` (no throttle without contention), and keep it there: a scan over its
+///   share takes any permit that frees while no other scan is queued for one
+///   (#5243).
 /// * When multiple tenants contend, each tenant only ever crowds up to
 ///   `fair_share` requests into the global FIFO, so the remaining backlog waits
 ///   on the tenant's *own* semaphore instead of blocking peers. Under sustained
@@ -4079,6 +4134,10 @@ fn scan_extraction_per_tenant_fair_share() -> usize {
 /// map stays bounded even with many short-lived tenants.
 struct TenantExtractionEntry {
     sem: Arc<Semaphore>,
+    /// One permit: held by the tenant's one over-share scan that watches the
+    /// global pool for a free permit (#5243), so a freed permit wakes one task
+    /// per tenant rather than the tenant's whole backlog.
+    burst: Arc<Semaphore>,
     refs: usize,
 }
 
@@ -4106,6 +4165,8 @@ fn scan_extraction_tenant_registry() -> TenantExtractionRegistry {
 struct ScanExtractionPermit {
     repository_id: Uuid,
     registry: TenantExtractionRegistry,
+    // Told when `_global` is returned (#5243).
+    freed: Arc<Notify>,
     // Held for the whole scan; `None` only in the impossible closed-semaphore
     // case (we fall through rather than shed a legitimate scan, matching the
     // prior `.ok()` behaviour).
@@ -4128,7 +4189,12 @@ impl Drop for ScanExtractionPermit {
                 }
             }
         }
-        // `_global` releases when the field drops after this method returns.
+        // Return the global permit, then wake the over-share scans watching for
+        // one (#5243). A scan queued on the global semaphore is handed the
+        // permit first, so the over-share scans only find it when none is.
+        if self._global.take().is_some() {
+            self.freed.notify_waiters();
+        }
     }
 }
 
@@ -4142,6 +4208,7 @@ async fn acquire_scan_extraction_permit_from(
     repository_id: Uuid,
     global: Arc<Semaphore>,
     registry: TenantExtractionRegistry,
+    freed: Arc<Notify>,
     fair_share: usize,
 ) -> ScanExtractionPermit {
     // Register this scan against its tenant and fetch the tenant's semaphore.
@@ -4149,20 +4216,23 @@ async fn acquire_scan_extraction_permit_from(
     // refcount bump: if this future is dropped at a later `.await` (permit
     // acquisition), the guard's `Drop` still decrements the refcount and prunes
     // the entry, keeping acquire/release symmetric on every exit path (#2595).
-    let (tenant_sem, mut permit) = {
+    let (tenant_sem, burst_gate, mut permit) = {
         let mut reg = registry.lock().expect("tenant registry mutex poisoned");
         let entry = reg
             .entry(repository_id)
             .or_insert_with(|| TenantExtractionEntry {
                 sem: Arc::new(Semaphore::new(fair_share.max(1))),
+                burst: Arc::new(Semaphore::new(1)),
                 refs: 0,
             });
         entry.refs += 1;
         (
             entry.sem.clone(),
+            entry.burst.clone(),
             ScanExtractionPermit {
                 repository_id,
                 registry: registry.clone(),
+                freed: freed.clone(),
                 _global: None,
                 _tenant: None,
             },
@@ -4183,20 +4253,60 @@ async fn acquire_scan_extraction_permit_from(
         Err(_) => match global.clone().try_acquire_owned() {
             Ok(gp) => (None, Some(gp)),
             // Global is contended too, so do NOT jump the FIFO ahead of other
-            // tenants: wait for this tenant's OWN fair-share slot first, then the
+            // tenants: wait for this tenant's OWN fair-share slot, then the
             // global slot. This bounds a busy tenant to `fair_share` requests in
-            // the global queue, leaving room for peers.
-            Err(_) => {
-                let tp = tenant_sem.acquire_owned().await.ok();
-                let gp = global.acquire_owned().await.ok();
-                (tp, gp)
-            }
+            // the global queue, leaving room for peers. Meanwhile take a global
+            // permit that frees while nobody is queued for it (#5243), as the
+            // burst above does, so a lone tenant stays at `N`.
+            Err(_) => wait_over_share(tenant_sem, burst_gate, global, &freed).await,
         },
     };
 
     permit._global = global_permit;
     permit._tenant = tenant_permit;
     permit
+}
+
+/// The wait of a scan over its tenant's fair share while the global pool is
+/// full: `(tenant permit, global permit)` once it has its turn.
+///
+/// The scan queues for a tenant slot, then the global slot, as before (#2555).
+/// While it waits, the tenant's first such scan also watches the pool: each
+/// time a permit is returned it tries to take one at once (#5243).
+/// `try_acquire` only succeeds when no scan is queued on the global semaphore,
+/// since a returned permit goes to the head of that queue first, so this never
+/// overtakes another tenant's queued scan. Before it, a scan here woke only
+/// when one of its own tenant's fair-share scans finished, so the permits its
+/// burst scans returned sat idle and a lone repository ran `fair_share` scans
+/// at a time after the first wave.
+async fn wait_over_share(
+    tenant_sem: Arc<Semaphore>,
+    burst_gate: Arc<Semaphore>,
+    global: Arc<Semaphore>,
+    freed: &Notify,
+) -> (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>) {
+    let tenant_turn = tenant_sem.acquire_owned();
+    tokio::pin!(tenant_turn);
+    let _watching = tokio::select! {
+        biased;
+        tp = &mut tenant_turn => return (tp.ok(), global.acquire_owned().await.ok()),
+        gate = burst_gate.acquire_owned() => gate.ok(),
+    };
+    loop {
+        // Registered before the try, so a permit returned between the two is
+        // not missed.
+        let returned = freed.notified();
+        tokio::pin!(returned);
+        returned.as_mut().enable();
+        if let Ok(gp) = global.clone().try_acquire_owned() {
+            return (None, Some(gp));
+        }
+        tokio::select! {
+            biased;
+            tp = &mut tenant_turn => return (tp.ok(), global.acquire_owned().await.ok()),
+            _ = &mut returned => {}
+        }
+    }
 }
 
 /// Process-wired entry point for [`acquire_scan_extraction_permit_from`], using
@@ -4207,6 +4317,7 @@ async fn acquire_scan_extraction_permit(repository_id: Uuid) -> ScanExtractionPe
         repository_id,
         scan_extraction_semaphore().clone(),
         scan_extraction_tenant_registry(),
+        scan_extraction_freed().clone(),
         scan_extraction_per_tenant_fair_share(),
     )
     .await
@@ -4807,10 +4918,20 @@ pub(crate) fn validate_trivy_purl(raw: &str) -> Option<String> {
 /// pre-joined expressions like `"MIT OR Apache-2.0"` are wrapped as
 /// `LicenseRef-<sanitised>` so a downstream policy engine cannot silently
 /// classify them as permissive. (#1152)
+///
+/// An element that is already a conjunctive SPDX expression (`AND` /
+/// `WITH`, no `OR`, such as `MIT AND PSF-2.0`) is kept as an expression,
+/// each operand canonicalised (an unlisted id wrapped on its own), so
+/// `["MIT AND PSF-2.0", "ISC"]` is stored as `MIT AND LicenseRef-PSF-2.0 AND ISC`
+/// instead of `LicenseRef-MIT-AND-PSF-2.0 AND ISC`, an expression with an
+/// opaque operand (#6379). Every arm of a conjunction applies, so this
+/// cannot green-light a package on one of them; an element with `OR` stays
+/// wrapped. See [`crate::services::spdx_licenses::conjunctive_spdx_expression`].
 pub(crate) fn sanitize_trivy_licenses(raw: &[String]) -> Option<String> {
+    use crate::services::spdx_licenses::{conjunctive_spdx_expression, sanitize_license_term};
     let terms: Vec<String> = raw
         .iter()
-        .filter_map(|s| crate::services::spdx_licenses::sanitize_license_term(s))
+        .filter_map(|s| conjunctive_spdx_expression(s).or_else(|| sanitize_license_term(s)))
         .collect();
     if terms.is_empty() {
         None
@@ -10409,6 +10530,44 @@ impl ScannerService {
                 Some(since) => reusable.filter(|r| r.completed_at.is_some_and(|c| c >= since)),
                 None => reusable,
             };
+            // #4324: another artifact's zero-findings verdict may come from an
+            // upload of these bytes whose format expects no catalog, where an
+            // empty catalog still counts as complete. An upload that expects a
+            // catalog does not take it over: it keeps its own verdict if it has
+            // one (so it never gains a second completed row) and scans
+            // otherwise. A source that expected a catalog too was graded with
+            // one, so its clean stays reusable
+            let reusable = match reusable {
+                Some(r)
+                    if takes_over_a_verdict_without_catalog(
+                        expects_catalog,
+                        scanner.is_cve_authoritative(),
+                        &r,
+                        artifact_id,
+                    ) && !self
+                        .source_expected_a_catalog(&r, &content, upload_pin.is_some())
+                        .await =>
+                {
+                    self.scan_result_service
+                        .find_own_reusable_scan(
+                            artifact_id,
+                            checksum,
+                            scanner.scan_type(),
+                            DEDUP_TTL_DAYS,
+                            ZERO_FINDINGS_DEDUP_TTL_DAYS,
+                            pin_identity.as_deref(),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        // #5947: a rescan's own row predates the new database
+                        .filter(|own| {
+                            fresh_since
+                                .is_none_or(|since| own.completed_at.is_some_and(|c| c >= since))
+                        })
+                }
+                other => other,
+            };
             if let Some(mut source_scan) = reusable {
                 // #4425: `find_reusable_scan` only returns ORIGINAL scans, so
                 // an artifact whose own row is a reused copy is handed the
@@ -10983,7 +11142,7 @@ impl ScannerService {
                     // identity) must fail THIS scan, named, and the set moves
                     // on. The `?` here used to abandon the row `running` and
                     // skip every later scanner.
-                    if let Err(e) = self
+                    let settled = match self
                         .scan_result_service
                         .complete_scan(
                             scan_result.id,
@@ -11004,18 +11163,28 @@ impl ScannerService {
                         )
                         .await
                     {
-                        let reason =
-                            format!("{} could not record its scan result: {e}", scanner.name());
-                        error!("Scan of artifact {}: {}", artifact_id, reason);
-                        self.record_failed_scan(
-                            artifact_id,
-                            &artifact.checksum_sha256,
-                            scan_result.id,
-                            scanner.as_ref(),
-                            &reason,
-                            started_at,
-                        )
-                        .await?;
+                        Ok(settled) => settled,
+                        Err(e) => {
+                            let reason =
+                                format!("{} could not record its scan result: {e}", scanner.name());
+                            error!("Scan of artifact {}: {}", artifact_id, reason);
+                            self.record_failed_scan(
+                                artifact_id,
+                                &artifact.checksum_sha256,
+                                scan_result.id,
+                                scanner.as_ref(),
+                                &reason,
+                                started_at,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    // #6423: a queued job whose claim was recovered for a rerun
+                    // left the row as recovery recorded it. These totals were
+                    // discarded, so neither log them as a completed scan nor
+                    // grade quarantine on them: the rerun does both.
+                    if !settled {
                         continue;
                     }
                     catalog_set.record_completed(
@@ -12724,6 +12893,36 @@ pub async fn trigger_scan_on_upload(
     artifact_id: Uuid,
 ) -> bool {
     record_upload_metrics(db, repository_id, artifact_id).await;
+    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+}
+
+/// [`trigger_scan_on_upload`] for a caller that already holds the
+/// repository's key and format and the artifact's size (the shared upload
+/// service's finalize, #6318): the upload is counted from them instead of a
+/// lookup, which saved nothing but a pool checkout per upload. The scan gate
+/// and the scan itself are the same code.
+pub async fn trigger_scan_on_upload_for(
+    db: &PgPool,
+    scanner: Option<Arc<ScannerService>>,
+    upload: (&str, &str, i64),
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> bool {
+    let (repo_key, format, size_bytes) = upload;
+    crate::services::metrics_service::record_artifact_upload(
+        repo_key,
+        format,
+        u64::try_from(size_bytes).unwrap_or(0),
+    );
+    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+}
+
+async fn trigger_scan_after_upload_metrics(
+    db: &PgPool,
+    scanner: Option<Arc<ScannerService>>,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> bool {
     let Some(scanner) = scanner else {
         return false;
     };
@@ -26082,6 +26281,7 @@ tonic-build = "0.12"
     async fn test_scan_extraction_lone_tenant_reaches_full_global() {
         let global = Arc::new(Semaphore::new(4));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 2; // ceil(4/2)
         let tenant = Uuid::new_v4();
 
@@ -26089,7 +26289,13 @@ tonic-build = "0.12"
         for i in 0..4 {
             let permit = tokio::time::timeout(
                 Duration::from_millis(500),
-                acquire_scan_extraction_permit_from(tenant, global.clone(), registry.clone(), fair),
+                acquire_scan_extraction_permit_from(
+                    tenant,
+                    global.clone(),
+                    registry.clone(),
+                    freed.clone(),
+                    fair,
+                ),
             )
             .await
             .unwrap_or_else(|_| panic!("lone tenant throttled at permit {} of N=4", i));
@@ -26104,7 +26310,13 @@ tonic-build = "0.12"
         // The 5th scan is correctly bounded by the GLOBAL cap, not per-tenant.
         let blocked = tokio::time::timeout(
             Duration::from_millis(150),
-            acquire_scan_extraction_permit_from(tenant, global.clone(), registry.clone(), fair),
+            acquire_scan_extraction_permit_from(
+                tenant,
+                global.clone(),
+                registry.clone(),
+                freed.clone(),
+                fair,
+            ),
         )
         .await;
         assert!(
@@ -26115,6 +26327,102 @@ tonic-build = "0.12"
         drop(held);
     }
 
+    /// #5243: a lone tenant STAYS at `N` past its first wave. With N=4 and a
+    /// fair share of 2, its first four scans are two fair-share scans and two
+    /// bursts, and the rest wait over its share. When the bursts finish, the
+    /// waiting scans take the two permits they returned. Before the fix those
+    /// scans woke only when a fair-share scan finished, so the permits sat
+    /// idle and the tenant ran two scans at a time from then on. A second
+    /// tenant queued on the pool still gets the next permit ahead of the first
+    /// tenant's backlog.
+    #[tokio::test]
+    async fn test_scan_extraction_lone_tenant_stays_at_full_global_after_first_wave() {
+        let global = Arc::new(Semaphore::new(4));
+        let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
+        let fair = 2;
+        let tenant = Uuid::new_v4();
+        let acquire = |t: Uuid| {
+            let (g, r, f) = (global.clone(), registry.clone(), freed.clone());
+            tokio::spawn(async move { acquire_scan_extraction_permit_from(t, g, r, f, fair).await })
+        };
+
+        let mut wave = Vec::new();
+        for _ in 0..4 {
+            wave.push(
+                acquire_scan_extraction_permit_from(
+                    tenant,
+                    global.clone(),
+                    registry.clone(),
+                    freed.clone(),
+                    fair,
+                )
+                .await,
+            );
+        }
+        let bursts: Vec<_> = wave.split_off(2);
+        assert!(
+            bursts.iter().all(|p| p._tenant.is_none()),
+            "scans 3 and 4 burst"
+        );
+        let backlog: Vec<_> = (0..4).map(|_| acquire(tenant)).collect();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(backlog.iter().all(|h| !h.is_finished()), "the pool is full");
+
+        // The two bursts finish: two of the waiting scans take their permits.
+        drop(bursts);
+        let mut started = Vec::new();
+        let mut waiting = Vec::new();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for h in backlog {
+            if h.is_finished() {
+                started.push(h.await.expect("scan task"));
+            } else {
+                waiting.push(h);
+            }
+        }
+        assert_eq!(
+            started.len(),
+            2,
+            "a lone tenant fell back to its fair share once its bursts finished"
+        );
+        assert_eq!(
+            global.available_permits(),
+            0,
+            "every permit is in use again"
+        );
+
+        // Contention: a second tenant queues on the pool, and the next permit a
+        // first-tenant burst returns goes to it, not to the first tenant's
+        // remaining backlog.
+        let peer = acquire(Uuid::new_v4());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let burst = started.pop().expect("a burst");
+        assert!(burst._tenant.is_none());
+        drop(burst);
+        let peer_permit = tokio::time::timeout(Duration::from_millis(1000), peer)
+            .await
+            .expect("the second tenant starved behind the first tenant's backlog")
+            .expect("peer task");
+        assert!(
+            waiting.iter().all(|h| !h.is_finished()),
+            "the first tenant's backlog overtook the queued second tenant"
+        );
+
+        drop(peer_permit);
+        drop(started);
+        drop(wave);
+        for h in waiting {
+            drop(
+                tokio::time::timeout(Duration::from_millis(1000), h)
+                    .await
+                    .expect("backlog drains")
+                    .expect("scan task"),
+            );
+        }
+        assert_eq!(global.available_permits(), 4);
+    }
+
     /// Under contention a busy tenant cannot monopolize the FIFO: a second
     /// tenant's single scan acquires a global permit ahead of the first tenant's
     /// backlog, because that backlog waits on tenant 1's OWN semaphore rather
@@ -26123,18 +26431,29 @@ tonic-build = "0.12"
     async fn test_scan_extraction_second_tenant_not_starved_by_backlog() {
         let global = Arc::new(Semaphore::new(2));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 1; // ceil(2/2)
         let tenant1 = Uuid::new_v4();
         let tenant2 = Uuid::new_v4();
 
         // Tenant 1 saturates the global pool alone: one fair-share permit plus
         // one opportunistic burst permit.
-        let p1_fair =
-            acquire_scan_extraction_permit_from(tenant1, global.clone(), registry.clone(), fair)
-                .await;
-        let p1_burst =
-            acquire_scan_extraction_permit_from(tenant1, global.clone(), registry.clone(), fair)
-                .await;
+        let p1_fair = acquire_scan_extraction_permit_from(
+            tenant1,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
+        let p1_burst = acquire_scan_extraction_permit_from(
+            tenant1,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
         assert_eq!(
             global.available_permits(),
             0,
@@ -26145,18 +26464,20 @@ tonic-build = "0.12"
         let backlog = {
             let g = global.clone();
             let r = registry.clone();
-            tokio::spawn(
-                async move { acquire_scan_extraction_permit_from(tenant1, g, r, fair).await },
-            )
+            let f = freed.clone();
+            tokio::spawn(async move {
+                acquire_scan_extraction_permit_from(tenant1, g, r, f, fair).await
+            })
         };
 
         // Tenant 2 arrives and queues on the global semaphore.
         let t2 = {
             let g = global.clone();
             let r = registry.clone();
-            tokio::spawn(
-                async move { acquire_scan_extraction_permit_from(tenant2, g, r, fair).await },
-            )
+            let f = freed.clone();
+            tokio::spawn(async move {
+                acquire_scan_extraction_permit_from(tenant2, g, r, f, fair).await
+            })
         };
 
         // Let both queued tasks register their waiters.
@@ -26184,6 +26505,7 @@ tonic-build = "0.12"
     async fn test_scan_extraction_no_deadlock_and_prunes_idle_tenants() {
         let global = Arc::new(Semaphore::new(4));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 2;
         let tenants: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
 
@@ -26192,8 +26514,9 @@ tonic-build = "0.12"
             let tenant = tenants[i % tenants.len()];
             let g = global.clone();
             let r = registry.clone();
+            let f = freed.clone();
             handles.push(tokio::spawn(async move {
-                let _permit = acquire_scan_extraction_permit_from(tenant, g, r, fair).await;
+                let _permit = acquire_scan_extraction_permit_from(tenant, g, r, f, fair).await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }));
         }
@@ -26224,21 +26547,33 @@ tonic-build = "0.12"
     async fn test_scan_extraction_cancelled_acquire_does_not_leak_refcount() {
         let global = Arc::new(Semaphore::new(1));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 1;
         let blocker = Uuid::new_v4();
         let victim = Uuid::new_v4();
 
         // Saturate the global pool so the next acquire parks on the global await.
-        let held =
-            acquire_scan_extraction_permit_from(blocker, global.clone(), registry.clone(), fair)
-                .await;
+        let held = acquire_scan_extraction_permit_from(
+            blocker,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
 
         // The victim is within its fair share (fresh tenant), so it reserves its
         // tenant slot and then blocks at `global.acquire_owned().await`. The
         // timeout drops the acquire future at exactly that cancellation point.
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            acquire_scan_extraction_permit_from(victim, global.clone(), registry.clone(), fair),
+            acquire_scan_extraction_permit_from(
+                victim,
+                global.clone(),
+                registry.clone(),
+                freed.clone(),
+                fair,
+            ),
         )
         .await;
         assert!(
@@ -26254,9 +26589,14 @@ tonic-build = "0.12"
 
         // Normal acquire/release cycle stays symmetric after the cancellation.
         drop(held);
-        let permit =
-            acquire_scan_extraction_permit_from(victim, global.clone(), registry.clone(), fair)
-                .await;
+        let permit = acquire_scan_extraction_permit_from(
+            victim,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
         assert_eq!(
             registry.lock().unwrap().get(&victim).map(|e| e.refs),
             Some(1),
@@ -28206,6 +28546,81 @@ tonic-build = "0.12"
             Some("Apache-2.0"),
             "canonical-case promotion must happen at conversion time"
         );
+    }
+
+    /// #6379: a Trivy license list that joins a conjunctive compound
+    /// expression with other terms keeps the expression, so the SBOM
+    /// exports an expression of real licenses, not one with an opaque
+    /// `LicenseRef-MIT-AND-PSF-2.0` operand. Parentheses, `+` and an
+    /// element longer than the 64-character LicenseRef body survive too.
+    /// An element with `OR` stays wrapped (#1152), alone or joined, and so
+    /// does prose that is not an SPDX expression.
+    #[test]
+    fn test_sanitize_trivy_licenses_keeps_conjunctive_expressions_6379() {
+        let long = "Apache-2.0 AND BSD-3-Clause AND MIT AND ISC AND Zlib AND BSL-1.0 AND 0BSD";
+        assert!(long.len() > 64);
+        let long_want = format!("{long} AND MIT");
+        for (raw, want) in [
+            (
+                vec!["MIT AND PSF-2.0", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            (
+                vec!["ISC", "MIT AND PSF-2.0"],
+                "ISC AND MIT AND LicenseRef-PSF-2.0",
+            ),
+            (vec!["MIT AND PSF-2.0"], "MIT AND LicenseRef-PSF-2.0"),
+            (
+                vec!["(MIT AND PSF-2.0)", "isc"],
+                "(MIT AND LicenseRef-PSF-2.0) AND ISC",
+            ),
+            (vec!["GPL-2.0+ AND MIT", "ISC"], "GPL-2.0+ AND MIT AND ISC"),
+            (
+                vec!["Apache-2.0 WITH LLVM-exception", "MIT"],
+                "Apache-2.0 WITH LLVM-exception AND MIT",
+            ),
+            (
+                vec!["  MIT   AND\tPSF-2.0 ", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            // Operands are canonicalised: known ids take their case, an
+            // unlisted id is wrapped on its own.
+            (vec!["mit AND zlib", "isc"], "MIT AND Zlib AND ISC"),
+            (
+                vec!["MIT AND Acme-EULA", "ISC"],
+                "MIT AND LicenseRef-Acme-EULA AND ISC",
+            ),
+            (vec![long, "MIT"], long_want.as_str()),
+            // #1152 unchanged: a choice is never kept as an expression.
+            (
+                vec!["MIT OR Apache-2.0", "ISC"],
+                "LicenseRef-MIT-OR-Apache-2.0 AND ISC",
+            ),
+            (
+                vec!["(MIT AND ISC) OR GPL-3.0-only"],
+                "LicenseRef-MIT-AND-ISC-OR-GPL-3.0-only",
+            ),
+            // Prose with operator words is not an expression.
+            (
+                vec!["GPL v2 and MIT", "ISC"],
+                "LicenseRef-GPL-v2-and-MIT AND ISC",
+            ),
+            (
+                vec!["MIT/Apache-2.0 AND ISC"],
+                "LicenseRef-MIT-Apache-2.0-AND-ISC",
+            ),
+        ] {
+            let raw: Vec<String> = raw.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                sanitize_trivy_licenses(&raw).as_deref(),
+                Some(want),
+                "{raw:?}"
+            );
+        }
+        // An oversized element is still wrapped and capped.
+        let huge = vec![format!("MIT{}", " AND MIT".repeat(64))];
+        let out = sanitize_trivy_licenses(&huge).unwrap();
+        assert!(out.starts_with("LicenseRef-") && out.len() <= 75, "{out}");
     }
 
     // -----------------------------------------------------------------------
@@ -32818,6 +33233,177 @@ tonic-build = "0.12"
         );
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
+    }
+
+    /// #4324: the same bytes scanned first as a plain file (no catalog
+    /// expected, an empty catalog is a complete clean) and then as an archive
+    /// in a generic repository (a catalog expected). The archive must get its
+    /// own verdict, not the plain file's clean one
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_does_not_reuse_a_clean_without_catalog_4324() {
+        struct EmptyCatalogCve;
+        #[async_trait::async_trait]
+        impl Scanner for EmptyCatalogCve {
+            fn name(&self) -> &str {
+                "empty-catalog-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(Vec::new()),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(EmptyCatalogCve));
+        let bytes = npm_tarball_bytes("shared4324", "1.0.0");
+        let checksum = fresh_checksum();
+
+        let plain = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "plain",
+            "shared4324.bin",
+            &checksum,
+            bytes.clone(),
+        )
+        .await;
+        service
+            .scan_artifact_with_options(plain, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+        let archive = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "archive",
+            "shared4324.tar.gz",
+            &checksum,
+            bytes,
+        )
+        .await;
+        service
+            .scan_artifact_with_options(archive, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+
+        let (_, _, plain_reused, _, plain_complete) = read_reuse_row(&fx.pool, plain).await;
+        let (_, _, archive_reused, _, archive_complete) = read_reuse_row(&fx.pool, archive).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (plain_reused, plain_complete.as_deref()),
+            (false, Some("complete")),
+            "a plain file expects no catalog, its empty one is a complete clean"
+        );
+        assert!(
+            !archive_reused,
+            "the archive expects a catalog and must not be handed the plain file's clean"
+        );
+        assert_eq!(
+            archive_complete.as_deref(),
+            Some("not_cataloged"),
+            "its own scan found nothing to catalog"
+        );
+    }
+
+    /// #4324: a clean graded with a catalog (an archive that cataloged a
+    /// component and found nothing) stays reusable by another archive with
+    /// the same bytes, the reuse that keeps 1.13.0 from rescanning everything
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_reuses_a_clean_graded_with_a_catalog_4324() {
+        struct CatalogedCleanCve;
+        #[async_trait::async_trait]
+        impl Scanner for CatalogedCleanCve {
+            fn name(&self) -> &str {
+                "cataloged-clean-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(vec![CatalogedComponent {
+                        name: "left-pad".to_string(),
+                        version: "1.3.0".to_string(),
+                    }]),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(CatalogedCleanCve));
+        let bytes = npm_tarball_bytes("cataloged4324", "1.0.0");
+        let checksum = fresh_checksum();
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let id = insert_artifact_named(
+                &fx,
+                "cataloged4324",
+                Some("1.0.0"),
+                name,
+                &format!("{name}-cataloged4324.tar.gz"),
+                &checksum,
+                bytes.clone(),
+            )
+            .await;
+            service
+                .scan_artifact_with_options(id, true, false)
+                .await
+                .expect("scan orchestration must succeed");
+            ids.push(id);
+        }
+
+        let (_, _, first_reused, _, first_complete) = read_reuse_row(&fx.pool, ids[0]).await;
+        let (_, _, second_reused, _, _) = read_reuse_row(&fx.pool, ids[1]).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (first_reused, first_complete.as_deref()),
+            (false, Some("complete"))
+        );
+        assert!(
+            second_reused,
+            "the second archive reuses the cataloged clean"
+        );
     }
 
     /// 64-hex checksum (unique per call so two parallel tests don't share a

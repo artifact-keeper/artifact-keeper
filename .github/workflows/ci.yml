@@ -348,6 +348,14 @@ jobs:
                 manifest=true
                 rust=true
                 ;;
+              # The two advisory ignore lists (#6180) decide the Security
+              # Audit verdict as much as the lockfile does, so a change to
+              # either is held to it. Otherwise as the default arm.
+              .cargo/audit.toml|osv-scanner.toml)
+                code=true
+                manifest=true
+                rust=true
+                ;;
               backend/*|Cargo.toml|Cargo.lock|.sqlx/*|\
               .config/nextest.toml|\
               scripts/ci/run-measured-build.sh)
@@ -747,6 +755,22 @@ jobs:
       - name: Start the memory sampler
         run: ./scripts/ci/memory-watch.sh start "$RUNNER_TEMP/memory-watch.tsv" 5
 
+      # Every shipped build (Dockerfile.backend, release.yml) runs with
+      # `--locked` (#6180), so a Cargo.toml change whose Cargo.lock update
+      # was not committed could merge here and then fail the release. Fail
+      # it here, first, with the fix in the message. `--locked` only refuses
+      # a lock that would have to CHANGE: a PR that commits its updated
+      # Cargo.lock passes.
+      - name: Check Cargo.lock is up to date
+        run: |
+          if ! out="$(cargo metadata --locked --format-version 1 2>&1 >/dev/null)"; then
+            printf '%s\n' "$out" >&2
+            if grep -q -- "--locked" <<<"$out"; then
+              echo "::error title=Cargo.lock is out of date::Cargo.toml needs a Cargo.lock change that is not committed. Run \`cargo update -w\` (or the cargo command that changed Cargo.toml) and commit Cargo.lock."
+            fi
+            exit 1
+          fi
+
       - name: Run Clippy
         # CARGO_BUILD_JOBS is the hosted runner's core count. It was capped
         # at 2 and then 4 on the self-hosted pool after lib-test compiles
@@ -793,10 +817,10 @@ jobs:
           ./scripts/ci/memory-cap.sh -- timeout --signal=TERM --kill-after=60s 30m bash -c '
             set -e
             echo "::group::clippy pass 1: lib, bins, example, integration tests"
-            cargo clippy --workspace --lib --bins --examples --test "*" -- -D warnings
+            cargo clippy --locked --workspace --lib --bins --examples --test "*" -- -D warnings
             echo "::endgroup::"
             echo "clippy pass 2: the unit-test targets (all targets; the rest is fresh)"
-            cargo clippy --workspace --all-targets -- -D warnings
+            cargo clippy --locked --workspace --all-targets -- -D warnings
           ' || rc=$?
           if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
             echo "::error title=Clippy stopped after 30 minutes::cargo clippy ran past 30 minutes (5-8 normally) and was stopped so this job keeps its log. The memory numbers below say whether the VM was swapping (#6242)."
@@ -828,6 +852,13 @@ jobs:
           du -sh target 2>/dev/null || true
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
+
+      # The heap and CPU profile routes are compiled only with `profiling`,
+      # which is not in any default clippy or test-shard build. Check the
+      # feature here so a change to those admin-only handlers cannot rot
+      # unnoticed until an operator builds it.
+      - name: Check profiling feature
+        run: cargo check -p artifact-keeper-backend --lib --features profiling
 
   # WINDOWS CROSS-CHECK (#6022). Every other Rust job here compiles for
   # Linux only, so code that needs a Unix-only API without a cfg guard
@@ -997,7 +1028,7 @@ jobs:
       matrix:
         # Must equal `SHARDS` in scripts/ci/test-shards.py (its `check`
         # compares them, and it runs in Check Rust).
-        shard: [handlers-1, handlers-2, services-1, services-2, router]
+        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router]
     env:
       # Debuginfo off: coverage mapping comes from the instrumentation
       # (`__llvm_covmap`), not DWARF, and debuginfo is the largest peak-RSS
@@ -1046,20 +1077,27 @@ jobs:
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
-      # #5273 drives npm through a pending scan and its eventual verdict.
-      - uses: actions/setup-node@v7.1.0
-        if: matrix.shard == 'handlers-1'
+      # #5273 drives npm through a pending scan and its eventual verdict
+      # (npm.rs is in handlers-3).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.shard == 'handlers-3'
         with:
           node-version: '22'
 
       - name: Install npm regression client
-        if: matrix.shard == 'handlers-1'
+        if: matrix.shard == 'handlers-3'
         run: npm install --global npm@10.9.9
 
+      # Exact versions (#6178): an unversioned `tool:` installs whatever
+      # was released last, so a new upstream release could change every leg
+      # at once with no commit here. These are the versions the floating
+      # entries resolved to on main on 2026-11-23. Bump them together with
+      # the other install-action steps; check-action-pins.sh refuses an
+      # unversioned entry.
       - name: Install cargo-llvm-cov, cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-llvm-cov,cargo-nextest,sqlx-cli
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
       # The self-hosted runner image ships protoc; ubuntu-24.04 does not,
       # and build scripts in the dependency tree need it. services-1 also
@@ -1075,7 +1113,7 @@ jobs:
       # The instrumented dependency graph (~750 crates, 3.3 GB) is identical
       # in every leg, so all legs share one cache entry. Saved from `main`
       # only (see the note on check-rust's rust-cache step; a merge group's
-      # ref is as unrestorable as a PR's) and from one leg only, so five legs
+      # ref is as unrestorable as a PR's) and from one leg only, so the legs
       # do not race to write the same key.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1091,7 +1129,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if cargo fetch; then
+            if cargo fetch --locked; then
               exit 0
             fi
             echo "cargo fetch failed (attempt ${attempt}/3) — retrying" >&2
@@ -1240,7 +1278,7 @@ jobs:
           # External-tool tests must not skip in the legs that install
           # their required tools.
           AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
-          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-1' && '1' || '' }}
+          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-3' && '1' || '' }}
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
           source <(cargo llvm-cov show-env --sh)
@@ -1265,7 +1303,7 @@ jobs:
         if: always()
         # Report-only: an artifact-storage outage must not fail a green job.
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-unit-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
@@ -1287,7 +1325,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: ${{ !cancelled() && steps.coverage.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lcov-shard-${{ matrix.shard }}
           path: coverage/
@@ -1388,9 +1426,9 @@ jobs:
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
       - name: Install cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-nextest,sqlx-cli
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
       # The self-hosted image shipped protoc; ubuntu-24.04 does not, and
       # build scripts in the dependency tree need it.
@@ -1416,14 +1454,14 @@ jobs:
       # Resolve and fetch in a step of its own with a retry, after a
       # stale/truncated crates.io index failed `main` before any test ran
       # (run 31176621357, 2026-08-07). This retries resolution and download
-      # ONLY; no test step is ever retried. No `--locked`: the build steps do
-      # not use it either, so adding it here would newly fail PRs with a
-      # legitimately-updated Cargo.lock.
+      # ONLY; no test step is ever retried. `--locked` (#6180) fails only a
+      # Cargo.lock that would have to change, never a PR that commits its
+      # updated lock, and nothing later in the job can rewrite the lock.
       - name: Fetch dependencies
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if cargo fetch; then
+            if cargo fetch --locked; then
               exit 0
             fi
             echo "cargo fetch failed (attempt ${attempt}/3) — retrying" >&2
@@ -1816,7 +1854,7 @@ jobs:
         if: always()
         # Report-only: an artifact-storage outage must not fail a green job.
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-integration
           path: junit/
@@ -1896,9 +1934,9 @@ jobs:
         run: python3 scripts/ci/test-shards.py check
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
 
       # Bounded (#6272): scripts/ci/apt-install-bounded.sh caps each download
       # attempt at 3 minutes and retries on azure.archive.ubuntu.com, so a
@@ -1919,7 +1957,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if cargo fetch; then
+            if cargo fetch --locked; then
               exit 0
             fi
             echo "cargo fetch failed (attempt ${attempt}/3) — retrying" >&2
@@ -2111,6 +2149,13 @@ jobs:
       - name: Check Trivy gate severity filter
         run: ./scripts/ci/check-trivy-gate-severity.sh
 
+      # #4799: the weekly scan's classifier decides which findings open an
+      # issue, so a wrong verdict is invisible until the next Monday scan.
+      # The self-test pins the stale-:latest and still-live cases offline with
+      # Node; no Docker or network needed.
+      - name: Check Trivy finding classification
+        run: bash scripts/ci/test-trivy-findings.sh
+
       # Stock compose image names (#4479): a short name like
       # `postgres:18-alpine` resolves per host under podman's enforcing
       # short-name mode, so the same file could run different images.
@@ -2271,12 +2316,14 @@ jobs:
 
       # The nightly release gate (#6073): which lines and images it tests,
       # how it gives way to a release candidate on the shared pool, and the
-      # one-issue-per-red-tier tracking plus the verdict record #6075 reads.
-      # Stubs `gh`; offline, ~2s.
-      - name: Check the nightly release gate's line resolver, sentinel and report
+      # one-issue-per-red-tier tracking plus the verdict record #6075 reads,
+      # and (#6155) the guard that keeps its scheduled triggers to one gate a
+      # night. Stubs `gh`; offline, ~2s.
+      - name: Check the nightly release gate's line resolver, sentinel, once-a-night guard and report
         run: |
           bash scripts/ci/test-nightly-gate-lines.sh
           bash scripts/ci/test-nightly-gate-sentinel.sh
+          bash scripts/ci/test-nightly-gate-once.sh
           bash scripts/ci/test-nightly-gate-report.sh
 
       # #6080: no merge freeze during a candidate. The stale-run finder
@@ -2334,6 +2381,20 @@ jobs:
       # code PR, or by the release preflight (check 5), at the latest.
       - name: Check CHANGELOG has an open [Unreleased] section and valid fragments
         run: ./scripts/ci/check-changelog-unreleased.sh
+
+      # #6363 found six `ci(...)` PRs in the 1.12.2 range that touched shipped
+      # paths and reached the cut without a citation: the subject reads CI-only,
+      # but check 5's exemption is path-based. Warn at PR time, using the same
+      # path set as check 5, before making this blocking (#6476). Advisory: the
+      # step never fails, including when it cannot read the base ref.
+      - name: 'Warn when a ci: PR changes non-CI paths without a fragment'
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: bash scripts/ci/warn-ci-changelog-fragment.sh "origin/${GITHUB_BASE_REF}"
+
+      - name: 'Check the ci: PR changelog warning catches what it must'
+        run: bash scripts/ci/test-warn-ci-changelog-fragment.sh
 
       - name: Check the CHANGELOG gate catches what it must
         run: bash scripts/ci/test-check-changelog-unreleased.sh
@@ -2495,6 +2556,15 @@ jobs:
 
       - name: Check the toolchain-pin gate catches what it must
         run: bash scripts/ci/test-check-toolchain-pin.sh
+
+      # Every `uses:` is a full commit sha and every install-action tool has
+      # an exact version (#6178), so no action or tool can change under this
+      # repo without a commit. Pure file inspection, no network, ~1s.
+      - name: Check every action and installed tool is pinned
+        run: bash scripts/ci/check-action-pins.sh
+
+      - name: Check the action-pin gate catches what it must
+        run: bash scripts/ci/test-check-action-pins.sh
 
       # The daily curl advisory watch (scheduled-curl-advisory-watch.yml,
       # #6003) is the only control over the curl / libcurl the backend and
@@ -2869,7 +2939,7 @@ jobs:
           sparse-checkout: docker/scanner-adapter
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: docker/scanner-adapter/go.mod
           # Stdlib-only module with no go.sum: nothing to cache.
@@ -3035,7 +3105,7 @@ jobs:
 
       - name: Upload the merged coverage report
         if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lcov-coverage
           path: coverage/
@@ -3108,7 +3178,7 @@ jobs:
       - name: Setup Node.js for jscpd
         if: ${{ !cancelled() && steps.mb.outcome == 'success' }}
         continue-on-error: true
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '20'
 
@@ -3358,7 +3428,7 @@ jobs:
       - name: Upload coverage verdicts
         if: ${{ !cancelled() }}
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-verdict
           path: coverage-verdict/
@@ -3705,6 +3775,7 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
+            GIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Verify image starts
         run: |
@@ -3730,7 +3801,7 @@ jobs:
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-image
           path: /tmp/backend-image.tar.gz
@@ -3768,7 +3839,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -3857,12 +3928,36 @@ jobs:
           toolchain: 1.98.0
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-audit
+          # Exact version (#6180), the one release.yml pins (#6178).
+          tool: cargo-audit@0.23.0
 
       - name: Audit Rust dependencies
         run: cargo audit
+
+      # osv-scanner beside cargo audit (#6180), under the same blocking rule
+      # (see ci-complete). cargo audit reads only RustSec; OSV also carries
+      # GitHub advisories with crates.io ranges. GHSA-m665-v7pm-7grj (zip
+      # 2.4.2) was published with no RUSTSEC id and cargo audit never saw
+      # it. The ignores, each with a reason and an expiry, are in
+      # osv-scanner.toml. Pinned by version and sha256.
+      - name: Install osv-scanner
+        env:
+          OSV_SCANNER_VERSION: 2.7.0
+          OSV_SCANNER_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$bin" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${bin}" | sha256sum -c -
+          chmod +x "$bin"
+          "$bin" --version
+
+      - name: Scan Cargo.lock with osv-scanner
+        run: |
+          "$RUNNER_TEMP/osv-scanner" scan source --config osv-scanner.toml --lockfile Cargo.lock
 
   # ════════════════════════════════════════════════════════════════════════════
   # FINAL STATUS

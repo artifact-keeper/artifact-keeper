@@ -2917,6 +2917,7 @@ async fn proxy_v3_flatcontainer(
             content_type,
             content_encoding,
             stale_since,
+            ..
         } = proxy_helpers::proxy_fetch_capped_with_cache_key_encoded(
             proxy,
             fetch_repo_id,
@@ -4159,7 +4160,14 @@ async fn flatcontainer_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Package version not found").into_response());
 
     let artifact = match artifact {
@@ -5349,12 +5357,12 @@ async fn push_package(
     let filename = build_nupkg_filename(&package_id, &version);
     let artifact_path = build_nuget_artifact_path(&package_id, &version);
 
-    // #3976: this push writes the catalog twice -- once in the finalize tail of
-    // the upload below, once in the registration after it -- and `packages` is
-    // `UNIQUE (repository_id, name)`, which is case-sensitive while a NuGet id
-    // is not. Both writes therefore take ONE name, resolved here: the casing an
-    // earlier push of this id already registered, or, for an id the catalog has
-    // not seen, the casing the `.nuspec` declares. `artifacts.name` stays
+    // #3976: `packages` is `UNIQUE (repository_id, name)`, which is
+    // case-sensitive while a NuGet id is not, so the catalog write below takes
+    // ONE name, resolved here: the casing an earlier push of this id already
+    // registered, or, for an id the catalog has not seen, the casing the
+    // `.nuspec` declares. (#6346: the upload service no longer writes a second
+    // catalog row of its own for this push.) `artifacts.name` stays
     // lowercased -- every NuGet read compares `LOWER(name)` and none of them
     // read `packages`.
     let catalog_name = existing_catalog_name(&state.db, repo.id, &package_id)
@@ -5378,8 +5386,12 @@ async fn push_package(
         .map_err(|e| e.into_response())?;
     let artifact_service = state.create_artifact_service(storage);
     let content = staged.upload_content().await?;
+    // #6383: the `nuget` document the feed is served from commits in the same
+    // transaction as the artifact row. Written after the commit with its
+    // result discarded, a failure there (a pool timeout) left a stored package
+    // without its metadata and out of the feed.
     let artifact = artifact_service
-        .upload_content_with_sync_options(
+        .upload_content_with_commit_metadata(
             repo.id,
             &artifact_path,
             &package_id,
@@ -5389,31 +5401,21 @@ async fn push_package(
             digests,
             size_bytes,
             Some(user_id),
-            // #4889: queue after the metadata write below, not before it.
+            // #4889: queue after the commit below.
             false,
-            Some(&catalog_name),
+            // #6346: registered once, below, under `catalog_name` and with the
+            // `.nuspec` description.
+            crate::services::artifact_service::CatalogRegistration::Caller,
             None,
+            Some(crate::services::artifact_service::CommitMetadata {
+                format: "nuget",
+                metadata: build_nuget_push_metadata(&nuspec),
+            }),
         )
         .await
         .map_err(|e| e.into_response())?;
     // The staging copy is no longer needed once the service has consumed it.
     staged.discard().await;
-
-    // Build metadata JSON.
-    let metadata = build_nuget_push_metadata(&nuspec);
-
-    // Store metadata.
-    let _ = sqlx::query!(
-        r#"
-        INSERT INTO artifact_metadata (artifact_id, format, metadata)
-        VALUES ($1, 'nuget', $2)
-        ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
-        "#,
-        artifact.id,
-        metadata,
-    )
-    .execute(&state.db)
-    .await;
 
     // #4889: the metadata document is now written, so a worker that claims the
     // task immediately can send it. The helper also applies the #4725 guard
@@ -5586,7 +5588,7 @@ fn build_nuget_search_pattern(query_term: &str) -> String {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6920,7 +6922,7 @@ mod tests {
 // in environments without Postgres.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod push_db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -6967,6 +6969,85 @@ mod push_db_tests {
     // reach `push_package`. We confirm via end-to-end success (HTTP 201 or
     // similar 2xx) for each URL shape.
     // -----------------------------------------------------------------------
+
+    /// #6383: the `nuget` document the feed is served from commits with the
+    /// artifact row. The push used to write it after the commit and discard
+    /// the result, so a failure there stored a package the feed never listed
+    /// and its retry was refused with 409. Now the failure stores nothing and
+    /// the retry is a clean push. The catalog row is written once (#6346).
+    #[tokio::test]
+    async fn push_metadata_commits_with_the_row_and_catalog_is_written_once_6383() {
+        let Some(f) = tdh::Fixture::setup("local", "nuget").await else {
+            return;
+        };
+        let id = format!("Fault6383x{}", uuid::Uuid::new_v4().simple());
+        let fault = tdh::install_write_fault(&f.pool, "artifact_metadata", "metadata", &id).await;
+        let app = f.router_with_auth(super::router());
+        let req = put_nupkg(
+            format!("/{}/api/v2/package", f.repo_key),
+            build_nupkg(&id, "1.0.0", "fault 6383"),
+        )
+        .await;
+        let (status, body) = tdh::send(app, req).await;
+        fault.remove().await;
+        let rows = |pool: sqlx::PgPool, repo_id: uuid::Uuid, name: String| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM artifacts \
+                 WHERE repository_id = $1 AND LOWER(name) = LOWER($2) AND NOT is_deleted",
+            )
+            .bind(repo_id)
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .expect("count rows")
+        };
+        assert!(
+            !status.is_success(),
+            "a push whose metadata write fails must not answer {status}: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            rows(f.pool.clone(), f.repo_id, id.clone()).await,
+            0,
+            "a push whose metadata write fails must store nothing"
+        );
+
+        let app = f.router_with_auth(super::router());
+        let req = put_nupkg(
+            format!("/{}/api/v2/package", f.repo_key),
+            build_nupkg(&id, "1.0.0", "fault 6383"),
+        )
+        .await;
+        let (status, body) = tdh::send(app, req).await;
+        assert!(
+            status.is_success(),
+            "the retry is a clean push, got {status}: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        let (metadata_rows, catalog_description): (i64, Option<String>) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM artifact_metadata m JOIN artifacts a ON a.id = m.artifact_id \
+                      WHERE a.repository_id = $1 AND LOWER(a.name) = LOWER($2) AND m.format = 'nuget'), \
+                    (SELECT description FROM packages WHERE repository_id = $1 AND name = $2)",
+        )
+        .bind(f.repo_id)
+        .bind(&id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read metadata and catalog");
+        assert_eq!(metadata_rows, 1, "the pushed package has its metadata");
+        assert_eq!(catalog_description.as_deref(), Some("fault 6383"));
+        let catalog_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM packages WHERE repository_id = $1 AND LOWER(name) = LOWER($2)",
+        )
+        .bind(f.repo_id)
+        .bind(&id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("count catalog rows");
+        assert_eq!(catalog_rows, 1, "one catalog row, in the .nuspec casing");
+
+        f.teardown().await;
+    }
 
     #[tokio::test]
     async fn push_package_route_accepts_no_trailing_slash() {
@@ -7523,7 +7604,7 @@ mod push_db_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod read_db_tests {
     // Bring the handler + the #2775 proxy/rewrite helpers into scope for the
@@ -9849,7 +9930,7 @@ mod read_db_tests {
 
 /// A Virtual NuGet repository must federate a package id across its members
 /// instead of letting whichever half answers first hide the other.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_federation_tests {
     use super::{proxy_v2_download, ProbeFallback};
@@ -11924,7 +12005,7 @@ mod virtual_federation_tests {
 /// `resolve_virtual_download`; V2 now uses the same
 /// `proxy_helpers::try_authorize_virtual_members` predicate via
 /// `effective_local_repo_locations_for_caller`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_member_authz_tests {
     use axum::http::StatusCode;
@@ -12136,7 +12217,7 @@ mod virtual_member_authz_tests {
 /// Remote version discovery (#3870): the version list, autocomplete and the
 /// paginated registration pages a NuGet client follows to find versions it
 /// has not restored yet. In-crate so the new-code coverage gate measures them.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_discovery_tests {
     use axum::http::StatusCode;
@@ -12983,7 +13064,7 @@ mod remote_discovery_tests {
 /// member walk.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     use super::*;
@@ -14111,7 +14192,7 @@ mod scan_on_proxy_tests {
 
 /// #4365 item 1: NuGet `(cache_key, scannable)` decisions. The key is the
 /// flat-container / V2 cache path the fetch already used.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -14171,6 +14252,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -14240,7 +14322,7 @@ mod duplicate_entry_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;
