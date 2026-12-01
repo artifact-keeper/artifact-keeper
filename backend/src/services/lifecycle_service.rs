@@ -3374,14 +3374,22 @@ mod tests {
             .expect("execute lifecycle policy");
         assert_eq!(execution.artifacts_removed, 1);
 
-        let after: (i32, i32, String) = sqlx::query_as(
-            "SELECT total_findings, high_count, grade FROM repo_security_scores \
-             WHERE repository_id = $1",
-        )
-        .bind(repository_id)
-        .fetch_one(&pool)
-        .await
-        .expect("score row");
+        // The recalculation runs in the background once the fan-out completes
+        let mut after: (i32, i32, String) = (-1, -1, String::new());
+        for _ in 0..200 {
+            after = sqlx::query_as(
+                "SELECT total_findings, high_count, grade FROM repo_security_scores \
+                 WHERE repository_id = $1",
+            )
+            .bind(repository_id)
+            .fetch_one(&pool)
+            .await
+            .expect("score row");
+            if after.0 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)

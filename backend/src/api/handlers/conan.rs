@@ -4088,13 +4088,6 @@ async fn conan_remove(
     if removed == 0 {
         return Err(target.not_found());
     }
-    // #5244: no `artifact.deleted` from here, so refresh the score, off the
-    // request path because a large repository takes a while
-    let db = state.db.clone();
-    let repository_id = repo.id;
-    tokio::spawn(async move {
-        crate::services::scan_result_service::refresh_existing_score(&db, repository_id).await;
-    });
 
     let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
