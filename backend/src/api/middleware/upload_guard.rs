@@ -1,7 +1,7 @@
 //! Admission and progress limits for artifact byte transfers
 //! (GHSA-9f9r-c4w8-rjv9).
 //!
-//! Byte-transfer routes ([`crate::api::routes::is_byte_transfer_path`]) are
+//! Byte-transfer routes ([`crate::api::routes::is_byte_transfer_request`]) are
 //! exempt from the router-wide wall-clock timeout (#3263), because that clock
 //! also covers the time a client spends uploading, and on a slow link it turns
 //! into a size cap. Without some other bound, a writer could open many uploads,
