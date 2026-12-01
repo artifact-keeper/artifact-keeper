@@ -39,9 +39,10 @@ fn require_auth(auth: Option<AuthExtension>) -> Result<AuthExtension> {
 
 /// Build records belong to the principal that created them: changing one
 /// (status, attached artifacts) needs the `write:artifacts` token scope,
-/// deleting one `delete:artifacts`, and either administrator rights
-/// (`is_admin`) or being its creator. A build created before the creator was
-/// recorded is administrator-only (GHSA-mvmh-g8wm-r3cp)
+/// deleting one `delete:artifacts`, and either administrator rights with an
+/// unrestricted credential ([`mutate_as_admin`]) or being its creator. A build
+/// created before the creator was recorded is administrator-only
+/// (GHSA-mvmh-g8wm-r3cp)
 async fn require_build_owner(
     state: &SharedState,
     auth: &AuthExtension,
@@ -813,7 +814,7 @@ pub struct UpdateBuildRequest {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Build updated successfully", body = BuildResponse),
-        (status = 403, description = "Caller is neither the build's creator nor an administrator, or the token lacks write:artifacts"),
+        (status = 403, description = "Caller is neither the build's creator nor an administrator with an unrestricted credential, or the token lacks write:artifacts"),
         (status = 401, description = "Authentication required"),
         (status = 404, description = "Build not found"),
     )
@@ -825,7 +826,7 @@ pub async fn update_build(
     Json(payload): Json<UpdateBuildRequest>,
 ) -> Result<Json<BuildResponse>> {
     let auth = require_auth(auth)?;
-    require_build_owner(&state, &auth, id, "write:artifacts", auth.is_admin).await?;
+    require_build_owner(&state, &auth, id, "write:artifacts", mutate_as_admin(&auth)).await?;
 
     let service = BuildService::new(state.db.clone());
     let build = service
@@ -895,7 +896,7 @@ pub struct AddBuildArtifactsResponse {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Artifacts added to build", body = AddBuildArtifactsResponse),
-        (status = 403, description = "Caller is neither the build's creator nor an administrator, or the token lacks write:artifacts"),
+        (status = 403, description = "Caller is neither the build's creator nor an administrator with an unrestricted credential, or the token lacks write:artifacts"),
         (status = 401, description = "Authentication required"),
         (status = 404, description = "Build not found"),
     )
@@ -907,7 +908,7 @@ pub async fn add_build_artifacts(
     Json(payload): Json<AddBuildArtifactsRequest>,
 ) -> Result<Json<AddBuildArtifactsResponse>> {
     let auth = require_auth(auth)?;
-    require_build_owner(&state, &auth, id, "write:artifacts", auth.is_admin).await?;
+    require_build_owner(&state, &auth, id, "write:artifacts", mutate_as_admin(&auth)).await?;
 
     let service = BuildService::new(state.db.clone());
     let inputs: Vec<BuildArtifactInput> = payload
@@ -946,10 +947,10 @@ pub async fn add_build_artifacts(
 /// Most builds one `POST /api/v1/builds/delete` takes
 pub const MAX_BULK_DELETE: usize = 100;
 
-/// Whether `auth` may delete builds it did not create. A build can name
-/// artifacts in any repository, so a repository-scoped token, even an
-/// administrator's, deletes only its own builds
-fn delete_as_admin(auth: &AuthExtension) -> bool {
+/// Whether `auth` may change or delete builds it did not create. A build can
+/// name artifacts in any repository, so a repository-scoped token, even an
+/// administrator's, updates, attaches to and deletes only its own builds
+fn mutate_as_admin(auth: &AuthExtension) -> bool {
     auth.is_admin && !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_))
 }
 
@@ -984,7 +985,7 @@ pub async fn delete_build(
         &auth,
         id,
         "delete:artifacts",
-        delete_as_admin(&auth),
+        mutate_as_admin(&auth),
     )
     .await?;
 
@@ -998,7 +999,8 @@ pub async fn delete_build(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct DeleteBuildsRequest {
-    /// Build ids, at most 100
+    /// Build ids, 1 to 100 distinct ids. Duplicates are dropped before the
+    /// count, so repeating one id never fails the size check
     pub ids: Vec<Uuid>,
 }
 
@@ -1029,7 +1031,7 @@ pub struct DeleteBuildsResponse {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Per-id result", body = DeleteBuildsResponse),
-        (status = 400, description = "No ids, or more than 100"),
+        (status = 400, description = "No ids, or more than 100 distinct ids, duplicates are dropped before the count"),
         (status = 403, description = "The token lacks delete:artifacts"),
         (status = 401, description = "Authentication required"),
     )
@@ -1054,7 +1056,7 @@ pub async fn delete_builds(
     let service = BuildService::new(state.db.clone());
     let owners = service.owners(&ids).await?;
     let (allowed, mut failed) =
-        partition_bulk_delete(&ids, &owners, delete_as_admin(&auth), auth.user_id);
+        partition_bulk_delete(&ids, &owners, mutate_as_admin(&auth), auth.user_id);
     let deleted = service.delete(&allowed).await?;
 
     // A build deleted by someone else between the two queries is gone too
@@ -2276,6 +2278,30 @@ mod tests {
             .await
             .expect("admin updates");
 
+        // A repository-scoped admin token changes only its own builds, the
+        // rule delete applies
+        let scoped_admin = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["write:artifacts".to_string()]),
+            allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+            ..admin.clone()
+        };
+        assert!(forbidden(
+            update(scoped_admin.clone(), build.id).await.err()
+        ));
+        assert!(forbidden(
+            attach(scoped_admin.clone(), build.id).await.err()
+        ));
+        let Json(own) = create(scoped_admin.clone())
+            .await
+            .expect("scoped admin creates");
+        update(scoped_admin.clone(), own.id)
+            .await
+            .expect("scoped admin updates its own build");
+        attach(scoped_admin, own.id)
+            .await
+            .expect("scoped admin attaches to its own build");
+
         // A build with no recorded creator (created before this change).
         let legacy: Uuid = sqlx::query_scalar(
             "INSERT INTO builds (name, build_number, status) \
@@ -2290,7 +2316,7 @@ mod tests {
             .expect("admin updates a legacy build");
 
         let _ = sqlx::query("DELETE FROM builds WHERE id = ANY($1)")
-            .bind(vec![build.id, legacy])
+            .bind(vec![build.id, legacy, own.id])
             .execute(&pool)
             .await;
         tdh::cleanup_user(&pool, owner_id).await;
