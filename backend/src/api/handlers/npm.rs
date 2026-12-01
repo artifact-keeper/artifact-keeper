@@ -19073,7 +19073,7 @@ mod tests {
     #[tokio::test]
     async fn test_remote_packument_attestation_url_stays_in_the_repository_6572() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, ResponseTemplate};
 
         let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
