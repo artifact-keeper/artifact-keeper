@@ -11,7 +11,10 @@ ALTER TABLE age_gate_reviews
     ADD COLUMN IF NOT EXISTS requesters UUID[] NOT NULL DEFAULT '{}',
     ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
     -- Scan gate only: the content digest the exception was granted for, so republished bytes re-block
-    ADD COLUMN IF NOT EXISTS basis_digest TEXT;
+    ADD COLUMN IF NOT EXISTS basis_digest TEXT,
+    -- Scan gate only: what the gate refused those bytes for, so a grant for unscannable bytes does not cover a later vulnerable verdict
+    ADD COLUMN IF NOT EXISTS basis_refusal TEXT
+        CHECK (basis_refusal IN ('blocked', 'unscannable'));
 
 -- Reviewer queue reads: pending rows for one gate, newest demand first
 CREATE INDEX IF NOT EXISTS idx_age_gate_reviews_gate_pending
