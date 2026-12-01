@@ -751,6 +751,7 @@ pub async fn update_repo_age_gate(
                     age_gate_change: Some(age_gate_change_details(previous, next, tier)),
                     upstream_mode_change: None,
                     immutability_change: None,
+                    upstream_limits_change: None,
                 }),
         )
         .await;

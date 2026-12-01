@@ -55,6 +55,7 @@ use crate::services::rpm_repodata_builder::{self, RepodataMode};
 use crate::services::signing_service::SigningService;
 use crate::services::upload_service;
 use crate::services::upstream_filter::{self, UpstreamFilter};
+use crate::services::upstream_limits;
 use crate::services::upstream_mode::{self, UpstreamMode};
 use crate::services::upstream_not_found_policy::OnUpstreamNotFound;
 
@@ -931,6 +932,11 @@ pub fn router() -> Router<SharedState> {
         .route(
             "/:key/on-upstream-not-found",
             put(set_on_upstream_not_found).get(get_on_upstream_not_found),
+        )
+        // Upstream transfer limits of proxy/remote repositories (#6400)
+        .route(
+            "/:key/upstream-limits",
+            put(set_upstream_limits).get(get_upstream_limits),
         )
         // Declared cache-only (offline) mode for proxy/remote repositories (#5282)
         .route(
@@ -3252,6 +3258,159 @@ pub async fn get_on_upstream_not_found(
     }))
 }
 
+/// The upstream limits of a remote (proxy) repository (#6400). A `PUT`
+/// replaces both limits: a field that is omitted, `null` or `0` clears that
+/// limit, so send both to change one.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetUpstreamLimitsRequest {
+    /// Largest object this remote (proxy) repository reads from its
+    /// upstream, in bytes, metadata documents included. An upstream response
+    /// that advertises a larger `Content-Length` is refused before its body
+    /// is read with `502 UPSTREAM_OBJECT_TOO_LARGE`. A body without one is
+    /// cut off once it passes the limit: a buffered read or a stream that has
+    /// not started answers the same `502`, a stream already sending ends
+    /// early (the client sees a truncated body). The URL is then refused
+    /// without a fetch for a minute. Cached content is not affected.
+    /// `null`, `0` or an omitted field is no limit (the default).
+    #[serde(default)]
+    pub max_object_bytes: Option<u64>,
+    /// Bytes this remote (proxy) repository may read from its upstream per
+    /// UTC day, counted as they come off the upstream connection (detached
+    /// cache fills included). Once they are spent, a request that would
+    /// contact the upstream gets `429 UPSTREAM_BUDGET_EXCEEDED` with
+    /// `Retry-After` until the next UTC midnight; cached content keeps
+    /// serving. A fetch under way when the budget runs out finishes.
+    /// `null`, `0` or an omitted field is no budget (the default).
+    #[serde(default)]
+    pub bytes_per_day: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UpstreamLimitsResponse {
+    pub repository_key: String,
+    /// Largest upstream object, in bytes, or `null` for no limit.
+    pub max_object_bytes: Option<u64>,
+    /// Daily upstream byte budget, or `null` for none.
+    pub bytes_per_day: Option<u64>,
+    /// Bytes recorded against the budget today (UTC). Counted only while a
+    /// budget is set; reads still in flight are added within seconds.
+    pub bytes_today: u64,
+    /// When today's count starts over (the next UTC midnight).
+    pub resets_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl UpstreamLimitsResponse {
+    fn new(
+        repository_key: String,
+        limits: upstream_limits::RemoteUpstreamLimits,
+        bytes_today: u64,
+    ) -> Self {
+        Self {
+            repository_key,
+            max_object_bytes: limits.max_object_bytes,
+            bytes_per_day: limits.bytes_per_day,
+            bytes_today,
+            resets_at: upstream_limits::next_reset(chrono::Utc::now()),
+        }
+    }
+}
+
+/// Set the upstream transfer limits of a remote (proxy) repository (#6400)
+#[utoipa::path(
+    put,
+    path = "/{key}/upstream-limits",
+    context_path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+    ),
+    request_body = SetUpstreamLimitsRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Upstream limits updated", body = UpstreamLimitsResponse),
+        (status = 400, description = "Invalid value, or not a remote repository"),
+        (status = 401, description = "Authentication required"),
+        (status = 404, description = "Repository not found"),
+    )
+)]
+pub async fn set_upstream_limits(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+    Json(payload): Json<SetUpstreamLimitsRequest>,
+) -> Result<Json<UpstreamLimitsResponse>> {
+    let auth = require_auth(auth)?;
+    auth.require_scope("write:repositories")?;
+
+    let service = RepositoryService::new(state.db.clone());
+    let repo = service.get_by_key(&key).await?;
+    require_repo_write_access(&auth, &repo, &service).await?;
+    // Same administrative tier as `upstream_mode`: a pull-through proxy
+    // control. Refused to a caller who cannot read the repository, it is the
+    // unknown-key 404 (#5645).
+    let admin = require_repo_admin(&auth, repo.id, &state.permission_service).await;
+    hide_write_denial_from_non_readers(admin, &auth, &repo, &service).await?;
+    if repo.repo_type != RepositoryType::Remote {
+        return Err(AppError::Validation(
+            "upstream limits are only configurable on remote (proxy) repositories".to_string(),
+        ));
+    }
+
+    let limits = upstream_limits::RemoteUpstreamLimits {
+        max_object_bytes: payload.max_object_bytes.filter(|v| *v > 0),
+        bytes_per_day: payload.bytes_per_day.filter(|v| *v > 0),
+    };
+    let previous = upstream_limits::load_limits(&state.db, repo.id).await?;
+    upstream_limits::save_limits(&state.db, repo.id, limits).await?;
+    // The proxy caches the limits per process for a minute; this process
+    // applies the new ones at once, other replicas within that minute.
+    if let Some(proxy_service) = state.proxy_service.as_ref() {
+        proxy_service.invalidate_upstream_limits(repo.id);
+    }
+    audit_remote_setting_change(&state, &auth, &repo, |details| {
+        details.upstream_limits_change = Some(audit_details::UpstreamLimitsChangeAudit {
+            previous_max_object_bytes: previous.max_object_bytes,
+            max_object_bytes: limits.max_object_bytes,
+            previous_bytes_per_day: previous.bytes_per_day,
+            bytes_per_day: limits.bytes_per_day,
+        });
+    })
+    .await;
+    let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
+
+    Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
+}
+
+/// Get the upstream transfer limits of a repository (#6400)
+#[utoipa::path(
+    get,
+    path = "/{key}/upstream-limits",
+    context_path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+    ),
+    responses(
+        (status = 200, description = "Current upstream limits", body = UpstreamLimitsResponse),
+        (status = 404, description = "Repository not found"),
+    )
+)]
+// GET stays permissive for any repo_type (mirrors `get_upstream_mode`): a
+// non-Remote repository reports no limits.
+pub async fn get_upstream_limits(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+) -> Result<Json<UpstreamLimitsResponse>> {
+    let service = RepositoryService::new(state.db.clone());
+    let repo = service.get_by_key(&key).await?;
+    // #4815: a repository the caller may not read answers like a missing key.
+    require_visible(&repo, &auth, &service).await?;
+    let limits = upstream_limits::load_limits(&state.db, repo.id).await?;
+    let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
+    Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
+}
+
 /// Reject `upstream_mode` writes against non-Remote repositories (#5282): only
 /// the proxy reads the row, so on any other type it would be dead state.
 fn is_upstream_mode_configurable(repo_type: &RepositoryType) -> Result<()> {
@@ -5487,6 +5646,7 @@ pub async fn create_repository(
                 age_gate_change: None,
                 upstream_mode_change: born_remote.upstream_mode_audit(),
                 immutability_change: None,
+                upstream_limits_change: None,
             }),
     )
     .await;
@@ -7066,6 +7226,7 @@ pub async fn update_repository(
                         immutability: repo.immutability,
                     },
                 ),
+                upstream_limits_change: None,
             }),
     )
     .await;
@@ -7831,6 +7992,7 @@ pub async fn delete_repository(
                     age_gate_change: None,
                     upstream_mode_change: None,
                     immutability_change: None,
+                    upstream_limits_change: None,
                 }),
         )
         .await;
@@ -12769,9 +12931,16 @@ async fn persist_generic_staged_upload(
     } else {
         crate::services::artifact_service::CatalogRegistration::Derive
     };
+    // #6527: a trusted peer's replication PUT carries when the source row
+    // entered its index; it is written in the upload's own transaction
+    // (#6561), so both peers serve the same CEP-47 `indexed_timestamp` and
+    // this server's own time is never committed first. An untrusted caller's
+    // header is ignored.
+    let replicated_indexed_at = crate::services::index_time::header_value(headers)
+        .filter(|_| super::trusted_peer_replication(auth, headers));
     let content = staged.upload_content().await?;
     let artifact = artifact_service
-        .upload_content_with_commit_metadata(
+        .upload_content_replicated(
             repo.id,
             &path,
             &name,
@@ -12787,6 +12956,7 @@ async fn persist_generic_staged_upload(
             commit_document.map(|(format, metadata)| {
                 crate::services::artifact_service::CommitMetadata { format, metadata }
             }),
+            replicated_indexed_at,
         )
         .await;
     // The staging copy is no longer needed once the service has consumed it,
@@ -13374,40 +13544,136 @@ fn parse_byte_range(header_value: Option<&str>, total: u64) -> RangeOutcome {
 /// skipping leading bytes and truncating trailing ones at chunk boundaries.
 /// Used to satisfy a 206 Partial Content response without buffering the whole
 /// artifact in memory.
-fn slice_byte_stream(
+///
+/// The source is dropped as soon as the window is complete, without polling
+/// it again (#4183 review): `bytes=0-9` of a 300 MB object reads the first
+/// chunk, not 300 MB. A proxy fill that tees the same upstream body into the
+/// cache keeps reading on its own (#5509); only this response stops.
+pub(crate) fn slice_byte_stream(
     body: futures::stream::BoxStream<'static, Result<Bytes>>,
     start: u64,
     end: u64,
 ) -> futures::stream::BoxStream<'static, Result<Bytes>> {
     use futures::StreamExt;
 
-    // Number of bytes to emit (inclusive range).
-    let mut remaining = end - start + 1;
-    // Number of leading bytes still to discard before the window begins.
-    let mut to_skip = start;
-
-    let stream = body.filter_map(move |chunk| {
-        let out = match chunk {
-            Ok(mut bytes) => {
-                if to_skip > 0 {
-                    let skip = (to_skip as usize).min(bytes.len());
-                    let _ = bytes.split_to(skip);
-                    to_skip -= skip as u64;
-                }
-                if remaining == 0 || bytes.is_empty() {
-                    None
-                } else {
+    // (source, leading bytes still to discard, bytes still to emit)
+    let state = (Some(body), start, end - start + 1);
+    futures::stream::unfold(state, |(body, mut to_skip, mut remaining)| async move {
+        let mut body = body?;
+        loop {
+            if remaining == 0 {
+                return None;
+            }
+            match body.next().await {
+                None => return None,
+                // An error ends the window: nothing after it can be trusted.
+                Some(Err(e)) => return Some((Err(e), (None, 0, 0))),
+                Some(Ok(mut bytes)) => {
+                    if to_skip > 0 {
+                        let skip = (to_skip as usize).min(bytes.len());
+                        let _ = bytes.split_to(skip);
+                        to_skip -= skip as u64;
+                    }
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     let take = (remaining as usize).min(bytes.len());
                     let slice = bytes.split_to(take);
                     remaining -= take as u64;
-                    Some(Ok(slice))
+                    // Drop the source with the last byte of the window.
+                    let next = (remaining > 0).then_some(body);
+                    return Some((Ok(slice), (next, to_skip, remaining)));
                 }
             }
-            Err(e) => Some(Err(e)),
-        };
-        async move { out }
-    });
-    stream.boxed()
+        }
+    })
+    .boxed()
+}
+
+/// Largest piece [`ranged_storage_stream`] asks the backend for at once.
+const RANGED_READ_PIECE: u64 = 1024 * 1024;
+
+/// The inclusive `[start, end]` window of the object at `key`, read with the
+/// backend's ranged read (`StorageBackend::get_range`) one piece at a time, so
+/// a range request reads only its window and holds at most one piece. The
+/// default `get_range` of a backend without native ranges still streams from
+/// byte 0 to the end of each piece.
+pub(crate) fn ranged_storage_stream(
+    storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
+    key: String,
+    start: u64,
+    end: u64,
+) -> futures::stream::BoxStream<'static, Result<Bytes>> {
+    use futures::StreamExt;
+    futures::stream::unfold(Some(start), move |next| {
+        let storage = storage.clone();
+        let key = key.clone();
+        async move {
+            let offset = next?;
+            let len = (end - offset + 1).min(RANGED_READ_PIECE);
+            match storage.get_range(&key, offset, len as usize).await {
+                Ok(bytes) if bytes.is_empty() => None,
+                Ok(bytes) => {
+                    let after = offset + bytes.len() as u64;
+                    Some((Ok(bytes), (after <= end).then_some(after)))
+                }
+                Err(e) => Some((Err(e), None)),
+            }
+        }
+    })
+    .boxed()
+}
+
+/// A stored object's response to a `Range` it can answer without reading the
+/// rest of the object: `Some((206, start))` for a proper sub-range, read with
+/// [`ranged_storage_stream`]; `Some((416, total))` for an unsatisfiable one;
+/// `None` when the whole object is to be served (no range, a malformed or
+/// multi-range one, or a window covering every byte), which the caller serves
+/// as it always has. `base_headers` go on the 206.
+pub(crate) fn ranged_storage_response(
+    storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
+    key: &str,
+    range_header: Option<&str>,
+    total: u64,
+    base_headers: Vec<(header::HeaderName, String)>,
+) -> Result<Option<(Response, u64)>> {
+    let mk_err =
+        |e: axum::http::Error| AppError::Internal(format!("failed to build response: {e}"));
+    match parse_byte_range(range_header, total) {
+        RangeOutcome::Full => Ok(None),
+        RangeOutcome::Satisfiable { start, end } if start == 0 && end + 1 == total => Ok(None),
+        RangeOutcome::Satisfiable { start, end } => {
+            let mut b = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ACCEPT_RANGES, "bytes");
+            for (name, value) in &base_headers {
+                b = b.header(name.clone(), value.clone());
+            }
+            let resp = b
+                .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {}-{}/{}", start, end, total),
+                )
+                .body(Body::from_stream(ranged_storage_stream(
+                    storage,
+                    key.to_string(),
+                    start,
+                    end,
+                )))
+                .map_err(mk_err)?;
+            Ok(Some((resp, start)))
+        }
+        RangeOutcome::Unsatisfiable => Ok(Some((
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                .body(Body::empty())
+                .map_err(mk_err)?,
+            total,
+        ))),
+    }
 }
 
 /// Build a range-aware streaming download response, shared by the generic
@@ -14095,9 +14361,14 @@ pub async fn download_artifact(
         .map_err(|e| AppError::Database(e.to_string()))?
         {
             let expiry = Duration::from_secs(state.config.presigned_download_expiry_secs);
-            // Try to get presigned URL from the shared storage backend
+            // Try to get presigned URL from the shared storage backend. The
+            // key is a digest, so the URL carries the artifact's file name for
+            // the object store to answer with (#6495)
+            let file_name = path.rsplit('/').next().unwrap_or(&path);
+            let disposition =
+                crate::api::download_response::content_disposition_attachment(file_name);
             if let Some(presigned) = storage
-                .get_presigned_url(&artifact.storage_key, expiry)
+                .get_presigned_download_url(&artifact.storage_key, expiry, &disposition)
                 .await?
             {
                 // Record download analytics (best-effort; must not block the
@@ -14755,7 +15026,12 @@ pub async fn delete_artifact(
     // in preference to dynamic generation, so leaving it in place keeps
     // advertising the just-removed version (#2845). Clearing it lets the next GET
     // regenerate the version list from the live (non-deleted) artifact rows.
-    if repo.format == RepositoryFormat::Maven {
+    // A Gradle repository is served by the same handler and stores the same
+    // documents (#6333).
+    if matches!(
+        repo.format,
+        RepositoryFormat::Maven | RepositoryFormat::Gradle
+    ) {
         if let Ok(coords) = MavenHandler::parse_coordinates(&path) {
             crate::api::handlers::maven::clear_stored_maven_metadata(
                 &state,
@@ -15451,6 +15727,7 @@ async fn audit_remote_setting_change(
         age_gate_change: None,
         upstream_mode_change: None,
         immutability_change: None,
+        upstream_limits_change: None,
     };
     fill(&mut details);
     audit_fire_and_forget(
@@ -16601,6 +16878,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         get_on_upstream_not_found,
         set_upstream_mode,
         get_upstream_mode,
+        set_upstream_limits,
+        get_upstream_limits,
         set_stale_if_error_grace,
         get_stale_if_error_grace,
         invalidate_cache,
@@ -16655,6 +16934,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         SetUpstreamModeRequest,
         UpstreamModeResponse,
         UpstreamMode,
+        SetUpstreamLimitsRequest,
+        UpstreamLimitsResponse,
         proxy_helpers::VirtualMemberFallback,
         SetStaleIfErrorGraceRequest,
         StaleIfErrorGraceResponse,
@@ -18527,6 +18808,154 @@ mod tests {
             .await
             .concat();
         assert_eq!(collected, b"defg");
+    }
+
+    /// #4183 review: the slicer stops reading its source once the window is
+    /// out. A 300-chunk "object" (300 MiB at 1 MiB a chunk) asked for
+    /// `bytes=0-9` is read for one chunk, and a window in chunk 3 for three.
+    #[tokio::test]
+    async fn slice_byte_stream_stops_reading_after_the_window() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const CHUNK: usize = 1024 * 1024;
+        let read = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = read.clone();
+        let body = futures::stream::iter(0..300u32)
+            .map(move |_| {
+                counter.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                Ok(Bytes::from(vec![7u8; CHUNK]))
+            })
+            .boxed();
+        let got: Vec<u8> = slice_byte_stream(body, 0, 9)
+            .filter_map(|r| async move { r.ok() })
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(got.len(), 10);
+        assert_eq!(read.load(Ordering::SeqCst), CHUNK as u64, "one chunk read");
+
+        let read = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = read.clone();
+        let body = futures::stream::iter(0..300u32)
+            .map(move |_| {
+                counter.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                Ok(Bytes::from(vec![7u8; CHUNK]))
+            })
+            .boxed();
+        let (start, end) = (2 * CHUNK as u64 + 5, 2 * CHUNK as u64 + 14);
+        let got: Vec<u8> = slice_byte_stream(body, start, end)
+            .filter_map(|r| async move { r.ok() })
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(got.len(), 10);
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            3 * CHUNK as u64,
+            "three chunks read"
+        );
+    }
+
+    /// A backend that serves `len` bytes (`byte i = i % 251`) and counts the
+    /// bytes each read path returned.
+    struct CountingBackend {
+        len: u64,
+        ranged: std::sync::atomic::AtomicU64,
+        whole: std::sync::atomic::AtomicU64,
+    }
+
+    impl CountingBackend {
+        fn byte(i: u64) -> u8 {
+            (i % 251) as u8
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for CountingBackend {
+        async fn put(&self, _key: &str, _content: Bytes) -> Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _key: &str) -> Result<Bytes> {
+            self.whole
+                .fetch_add(self.len, std::sync::atomic::Ordering::SeqCst);
+            Ok((0..self.len).map(Self::byte).collect::<Vec<u8>>().into())
+        }
+        async fn get_range(&self, _key: &str, offset: u64, length: usize) -> Result<Bytes> {
+            let end = (offset + length as u64).min(self.len);
+            self.ranged.fetch_add(
+                end.saturating_sub(offset),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok((offset..end).map(Self::byte).collect::<Vec<u8>>().into())
+        }
+        async fn exists(&self, _key: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn delete(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, Result<Bytes>>,
+        ) -> Result<crate::storage::PutStreamResult> {
+            crate::storage::buffered_put_stream_fallback(self, key, stream).await
+        }
+    }
+
+    /// #4183 review: a stored object's sub-range is answered from the
+    /// backend's ranged read: the 206 body is the window, the backend
+    /// returned only the window's bytes, and the whole object was never
+    /// read. A window over every byte, and no range, are left to the caller.
+    #[tokio::test]
+    async fn ranged_storage_response_reads_only_the_window() {
+        let total = 5 * RANGED_READ_PIECE + 123;
+        let backend = std::sync::Arc::new(CountingBackend {
+            len: total,
+            ranged: Default::default(),
+            whole: Default::default(),
+        });
+        let start = 3 * RANGED_READ_PIECE - 10;
+        let end = start + RANGED_READ_PIECE + 19; // spans two pieces
+        let range = format!("bytes={start}-{end}");
+        let (resp, at) = ranged_storage_response(backend.clone(), "k", Some(&range), total, vec![])
+            .unwrap()
+            .expect("a sub-range is answered here");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(at, start);
+        assert_eq!(
+            resp.headers()[header::CONTENT_RANGE],
+            format!("bytes {start}-{end}/{total}").as_str()
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let want: Vec<u8> = (start..=end).map(CountingBackend::byte).collect();
+        assert_eq!(&body[..], &want[..]);
+        let ord = std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(
+            backend.ranged.load(ord),
+            end - start + 1,
+            "only the window is read"
+        );
+        assert_eq!(backend.whole.load(ord), 0, "the whole object is never read");
+
+        let past = format!("bytes={total}-");
+        let (resp, _) = ranged_storage_response(backend.clone(), "k", Some(&past), total, vec![])
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert!(
+            ranged_storage_response(backend.clone(), "k", None, total, vec![])
+                .unwrap()
+                .is_none()
+        );
+        let all = format!("bytes=0-{}", total - 1);
+        assert!(
+            ranged_storage_response(backend, "k", Some(&all), total, vec![])
+                .unwrap()
+                .is_none()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -23757,6 +24186,7 @@ mod tests {
             "cache-ttl",
             "on-upstream-not-found",
             "upstream-mode",
+            "upstream-limits",
             "stale-if-error-grace",
             "routing-rules",
             "pypi-tracks",
@@ -28126,6 +28556,102 @@ mod tests {
         );
 
         fx.teardown().await;
+    }
+
+    /// #6400, through the HTTP surface: a Remote has no upstream limits by
+    /// default; `PUT` stores both and audits the before and after; a `PUT`
+    /// that sends one field clears the other (full replace); a non-Remote
+    /// repository is 400.
+    #[tokio::test]
+    async fn upstream_limits_round_trip_through_the_api_6400() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let Some(local) = tdh::Fixture::setup("local", "generic").await else {
+            fx.teardown().await;
+            return;
+        };
+        let admin_app = |fx: &tdh::Fixture| {
+            tdh::router_with_auth_ext(
+                super::router(),
+                fx.state.clone(),
+                tdh::admin_auth(fx.user_id, &fx.username),
+            )
+        };
+        let put = |fx: &tdh::Fixture, body: &'static [u8]| {
+            let req = tdh::put_json(
+                format!("/{}/upstream-limits", fx.repo_key),
+                axum::body::Bytes::from_static(body),
+            );
+            tdh::send(admin_app(fx), req)
+        };
+        let get = |fx: &tdh::Fixture| {
+            tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::get(format!("/{}/upstream-limits", fx.repo_key)),
+            )
+        };
+        let json =
+            |body: &[u8]| -> serde_json::Value { serde_json::from_slice(body).expect("JSON body") };
+
+        let (default_status, default_body) = get(&fx).await;
+        let (put_status, _) = put(&fx, br#"{"max_object_bytes":1000,"bytes_per_day":5000}"#).await;
+        let (_, both_body) = get(&fx).await;
+        let (_, _) = put(&fx, br#"{"bytes_per_day":7000}"#).await;
+        let (_, one_body) = get(&fx).await;
+        let (local_status, _) = put(&local, br#"{"max_object_bytes":1}"#).await;
+        let mut audited = 0i64;
+        for _ in 0..50 {
+            audited = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1 \
+                 AND action = 'REPOSITORY_UPDATED' \
+                 AND details->'upstream_limits_change'->>'previous_max_object_bytes' = '1000' \
+                 AND details->'upstream_limits_change'->>'bytes_per_day' = '7000' \
+                 AND details->'upstream_limits_change'->'max_object_bytes' = 'null'::jsonb",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap_or(0);
+            if audited > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        local.teardown().await;
+        fx.teardown().await;
+
+        assert_eq!(default_status, StatusCode::OK);
+        let d = json(&default_body);
+        assert!(
+            d["max_object_bytes"].is_null() && d["bytes_per_day"].is_null(),
+            "{d}"
+        );
+        assert_eq!(d["bytes_today"], 0);
+        assert_eq!(put_status, StatusCode::OK);
+        let b = json(&both_body);
+        assert_eq!(
+            (b["max_object_bytes"].clone(), b["bytes_per_day"].clone()),
+            (1000.into(), 5000.into())
+        );
+        let o = json(&one_body);
+        assert!(
+            o["max_object_bytes"].is_null(),
+            "a PUT replaces both limits: {o}"
+        );
+        assert_eq!(o["bytes_per_day"], 7000);
+        assert_eq!(local_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            audited, 1,
+            "the second PUT is audited with the before and after"
+        );
     }
 
     /// #5282, through the HTTP surface: a Remote defaults to `online`, `PUT`

@@ -414,15 +414,12 @@ async fn simple_root(
         // zero anchors (B8 / #1377). Proxy-cached artifacts are not recorded
         // in `artifacts` (#1278), making the cache the only local record of
         // which projects exist for a Remote repo.
-        if let Some(proxy) = state.proxy_service.as_ref() {
-            merged.extend(
-                proxy
-                    .list_cached_pypi_packages(&repo.key)
-                    .await
-                    .into_iter()
-                    .map(|n| normalize_pep503(&n)),
-            );
-        }
+        merged.extend(
+            cached_pypi_projects(&state, repo.id, &repo.key)
+                .await
+                .into_iter()
+                .map(|n| normalize_pep503(&n)),
+        );
     }
 
     // Virtual repos have no artifacts of their own. Aggregate package names
@@ -459,21 +456,51 @@ async fn simple_root(
                 {
                     merged.extend(names);
                 }
-                if let Some(proxy) = state.proxy_service.as_ref() {
-                    merged.extend(
-                        proxy
-                            .list_cached_pypi_packages(&member.key)
-                            .await
-                            .into_iter()
-                            .map(|n| normalize_pep503(&n)),
-                    );
-                }
+                merged.extend(
+                    cached_pypi_projects(&state, member.id, &member.key)
+                        .await
+                        .into_iter()
+                        .map(|n| normalize_pep503(&n)),
+                );
             }
         }
     }
 
     let packages: Vec<String> = merged.into_iter().collect();
     build_simple_root_response(&headers, &repo_key, &packages)
+}
+
+/// The projects a Remote has a cached `simple/<name>/` index for, read from
+/// the `proxy_cache_artifacts` catalog: one indexed query instead of a
+/// storage LIST of the whole cache prefix on every root index request
+/// (#6402). Only a repository with no cataloged project index, a cache filled
+/// before the catalog existed, still lists storage
+async fn cached_pypi_projects(
+    state: &SharedState,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+) -> Vec<String> {
+    match sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT split_part(path, '/', 2) FROM proxy_cache_artifacts \
+         WHERE repository_id = $1 AND path LIKE 'simple/%/%' \
+           AND split_part(path, '/', 2) <> ''",
+    )
+    .bind(repo_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(names) if !names.is_empty() => return names,
+        Ok(_) => {}
+        Err(e) => tracing::debug!(
+            repo_key = %repo_key,
+            error = %e,
+            "reading cached pypi projects from the catalog failed; listing storage"
+        ),
+    }
+    match state.proxy_service.as_ref() {
+        Some(proxy) => proxy.list_cached_pypi_packages(repo_key).await,
+        None => Vec::new(),
+    }
 }
 
 /// Maximum size of an upstream PEP 503 root simple-index body we will parse.
@@ -1145,6 +1172,9 @@ async fn simple_project(
             // union answers 503 + Retry-After instead of a 404 pip reports as
             // "no matching distribution".
             let mut remote_unavailable = false;
+            // #6589: a member refused by its own upstream limits is what an
+            // empty union answers, in place of the 503.
+            let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
             for member in &members {
                 if member.repo_type != RepositoryType::Remote {
                     continue;
@@ -1263,7 +1293,7 @@ async fn simple_project(
                             member_key = %member.key,
                             "simple index proxy fetch missed for virtual member"
                         );
-                        remote_unavailable |= proxy_helpers::is_member_unavailable_response(&e);
+                        remote_unavailable |= limit_refusals.note(&e);
                     }
                 }
             }
@@ -1281,7 +1311,7 @@ async fn simple_project(
             // Render the union.
             match (local_artifacts.is_empty(), remote_response) {
                 (true, None) if remote_unavailable => {
-                    return Err(proxy_helpers::member_unavailable_response());
+                    return Err(limit_refusals.unavailable());
                 }
                 (true, None) => {
                     return Err(AppError::NotFound(
@@ -2755,6 +2785,7 @@ async fn serve_remote_metadata(
         content_type: _,
         content_encoding,
         stale_since,
+        ..
     })) = proxy
         .cached_metadata_if_servable(
             &proxy_helpers::build_remote_repo_with_format(
@@ -2812,6 +2843,7 @@ async fn serve_remote_metadata(
             content_type: _,
             content_encoding,
             stale_since,
+            ..
         }) => Ok(pep658_metadata_response(
             content,
             content_encoding.as_deref(),
@@ -3714,6 +3746,9 @@ async fn serve_file(
                 // served then answers 503 + Retry-After instead of the 404
                 // pip reports as "no matching distribution" (#5504).
                 let mut unavailable = false;
+                // #6589: the first member refusal by its own upstream limits,
+                // the walk's answer in place of the 503.
+                let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
                 for member in &members {
                     // #3404: apply the ownership guard BEFORE this member is
@@ -3860,7 +3895,10 @@ async fn serve_file(
                             return Err(e);
                         }
                         Err(e) => {
-                            unavailable |= proxy_helpers::is_transient_local_failure(&e);
+                            if proxy_helpers::is_transient_local_failure(&e) {
+                                unavailable = true;
+                                limit_refusals.mark_outage();
+                            }
                             debug!(
                                 member_key = %member.key,
                                 error = %e.status(),
@@ -3917,12 +3955,11 @@ async fn serve_file(
                                             return Err(resp);
                                         }
                                         if strict_unavailable(&resp) {
-                                            return Err(
-                                                proxy_helpers::member_unavailable_response(),
-                                            );
+                                            return Err(proxy_helpers::member_unavailable_answer(
+                                                &resp,
+                                            ));
                                         }
-                                        unavailable |=
-                                            proxy_helpers::is_member_unavailable_response(&resp);
+                                        unavailable |= limit_refusals.note(&resp);
                                         debug!(
                                             member_key = %member.key,
                                             status = %status,
@@ -3986,11 +4023,10 @@ async fn serve_file(
                                     return Ok(build_streaming_file_response(filename, result));
                                 }
                                 Err(e) if strict_unavailable(&e) => {
-                                    return Err(proxy_helpers::member_unavailable_response());
+                                    return Err(proxy_helpers::member_unavailable_answer(&e));
                                 }
                                 Err(e) => {
-                                    unavailable |=
-                                        proxy_helpers::is_member_unavailable_response(&e);
+                                    unavailable |= limit_refusals.note(&e);
                                     debug!(
                                         member_key = %member.key,
                                         error = %e.status(),
@@ -4002,7 +4038,7 @@ async fn serve_file(
                     }
                 }
 
-                return Err(file_walk_miss(unavailable));
+                return Err(file_walk_miss(unavailable, &limit_refusals));
             }
             return Err(AppError::NotFound("File not found".to_string()).into_response());
         }
@@ -4190,11 +4226,11 @@ async fn serve_file(
 }
 
 /// The answer of a virtual distribution walk no member served (#6417): the
-/// retryable 503 + `Retry-After` when a member could not answer, the 404
-/// otherwise.
-fn file_walk_miss(unavailable: bool) -> Response {
+/// retryable 503 + `Retry-After` when a member could not answer, or the
+/// member's own upstream-limit refusal (#6589); the 404 otherwise.
+fn file_walk_miss(unavailable: bool, limit_refusals: &proxy_helpers::LimitRefusalSlot) -> Response {
     if unavailable {
-        proxy_helpers::member_unavailable_response()
+        limit_refusals.unavailable()
     } else {
         AppError::NotFound("Artifact not found in any member repository".to_string())
             .into_response()
@@ -6510,6 +6546,8 @@ async fn serve_legacy_json(
     // the project. When no member describes it, "not found" is unknowable and
     // the view answers the retryable 503, as `/simple/` does.
     let mut remote_unavailable = false;
+    // #6589: a member refused by its own upstream limits.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for (rank, member) in members.iter().enumerate() {
         let member_info = proxy_helpers::repo_info_from_member(member);
         if enforce_pypi_curation(state, &member_info, normalized.as_str(), version)
@@ -6565,7 +6603,7 @@ async fn serve_legacy_json(
                             member_key = %member.key,
                             "legacy JSON API miss for virtual member"
                         );
-                        remote_unavailable |= proxy_helpers::is_member_unavailable_response(&e);
+                        remote_unavailable |= limit_refusals.note(&e);
                     }
                 }
             }
@@ -6591,15 +6629,19 @@ async fn serve_legacy_json(
         version,
     ) {
         Some(doc) => Ok(respond(doc)),
-        None => Err(legacy_json_walk_miss(remote_unavailable)),
+        None => Err(legacy_json_walk_miss(remote_unavailable, &limit_refusals)),
     }
 }
 
 /// The answer of a virtual legacy JSON API view no member described (#5620):
-/// the retryable 503 when a Remote member could not answer, the 404 otherwise.
-fn legacy_json_walk_miss(unavailable: bool) -> Response {
+/// the retryable 503 when a Remote member could not answer, or the member's
+/// own upstream-limit refusal (#6589); the 404 otherwise.
+fn legacy_json_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
     if unavailable {
-        proxy_helpers::member_unavailable_response()
+        limit_refusals.unavailable()
     } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
     }
@@ -16372,6 +16414,71 @@ mod tests {
     const _: () = assert!(super::MAX_SIMPLE_ROOT_BODY_BYTES >= _MIN_CAP);
     const _: () = assert!(super::MAX_SIMPLE_ROOT_BODY_BYTES <= _MAX_CAP);
 
+    /// #6402: the projects a Remote already cached come from the catalog, so
+    /// the root index lists them without walking the storage prefix. The
+    /// storage here is empty and the upstream has no root index, so only the
+    /// catalog can name them
+    #[tokio::test]
+    async fn test_simple_root_lists_cached_projects_from_the_catalog_6402() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock_server.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("update upstream_url");
+        for path in [
+            "simple/cataloged-proj/",
+            "simple/cataloged-proj/cataloged_proj-1.0-py3-none-any.whl",
+            "simple/other-proj/",
+        ] {
+            crate::services::proxy_catalog::upsert(
+                &fx.pool, fx.repo_id, path, path, path, 1, None, None, None, None,
+            )
+            .await
+            .expect("catalog row");
+        }
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        let result = super::simple_root(
+            axum::extract::State(state),
+            axum::Extension(None),
+            axum::extract::Path(fx.repo_key.clone()),
+            HeaderMap::new(),
+        )
+        .await;
+        let body = match result {
+            Ok(r) => axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+            Err(r) => bytes::Bytes::from(format!("status {}", r.status())),
+        };
+        let body = String::from_utf8_lossy(&body).into_owned();
+        tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
+        let _ = std::fs::remove_dir_all(&fx.storage_dir);
+
+        for project in ["cataloged-proj", "other-proj"] {
+            assert!(
+                body.contains(&format!(">{project}<")),
+                "the root index lists the cataloged project {project}: {body}"
+            );
+        }
+    }
+
     /// Regression: a Remote PyPI repo with NO local artifacts must proxy
     /// upstream `/simple/` and return the upstream's package list. Before
     /// #1377 this returned an empty index because `simple_root` only ever
@@ -19127,10 +19234,44 @@ mod tests {
     /// retryable 503 when a member could not answer, and the 404 otherwise.
     #[test]
     fn test_file_walk_miss_6417() {
-        let down = file_walk_miss(true);
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = file_walk_miss(true, &none);
         assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
-        assert_eq!(file_walk_miss(false).status(), StatusCode::NOT_FOUND);
+        assert_eq!(file_walk_miss(false, &none).status(), StatusCode::NOT_FOUND);
+    }
+
+    /// #6589: a virtual walk whose unavailable member was refused by its own
+    /// `max_object_bytes` answers that 502 code, not the generic 503; the
+    /// legacy JSON view does the same with a spent budget's 429.
+    #[tokio::test]
+    async fn walk_miss_answers_a_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let large =
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("too large".into()).into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(slot.note(&large));
+        let answer = file_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+
+        let budget = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "pypi-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                60,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(slot.note(&budget));
+        let answer = legacy_json_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "60");
     }
 
     /// #3356 item 3. The #3333 regression test above covers the HANDLER half of
@@ -27098,6 +27239,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

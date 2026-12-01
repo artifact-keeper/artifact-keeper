@@ -20,6 +20,18 @@ host, 2026-09-23:
                                           test build uses 256 codegen units,
                                           #4223; the others not re-measured)
 
+Re-measured 2026-11-30 (#6336), same flags, `/usr/bin/time -v` around
+`cargo test --lib --no-run`, x86_64 (grace), after gating the router out of
+every leg and splitting handlers-1 (a-o, 18.7 GiB on main) in two:
+
+    handlers-1 (a-h)    15.2 GiB      services-1    14.4 GiB
+    handlers-3 (i-o)    14.9 GiB      services-2    14.3 GiB
+    handlers-2 (p-z)    16.1 GiB      router        14.8 GiB
+
+About 12 GB of each is the front end for the whole crate (it is done
+before monomorphization, so it is the same in every leg); only splitting
+the crate moves that.
+
 (The non-test library the BIN_SHARD leg also builds for `--bins` peaks at
 9.6 GiB in a process of its own. Under sccache that rustc is a child of the
 sccache server, not of cargo, so `/usr/bin/time -v cargo ...` -- and with it
@@ -41,6 +53,14 @@ harness with no test modules peaked at 14.7 GiB, and all five legs ran at
 15.3-18.1 GiB, into swap (#6143). `check` therefore refuses `pub async fn`
 anywhere in test code, and `apply` rewrites it to `pub(crate) async fn`,
 which means the same there.
+
+The same happened again through an UNGATED module (#6336): an ungated test
+module is compiled in every leg, and by late November one of them
+(api/handlers/virtual_token_scope_tests.rs) built the router, while
+handlers-1 also reached it through conda's scan_on_proxy_tests and three
+modules calling a router-building helper in test_db_helpers. `check` now
+fails on an ungated module that builds the router, and a call through such
+a helper counts as building it (see ROUTER_MARKER).
 
 HOW
 ---
@@ -128,7 +148,7 @@ import os
 import re
 import sys
 
-SHARDS = ["handlers-1", "handlers-2", "services-1", "services-2", "router"]
+SHARDS = ["handlers-1", "handlers-2", "handlers-3", "services-1", "services-2", "router"]
 
 # file (relative to backend/src) -> (shard, why). The test module in the
 # file must be compiled in the same shard as the tests that import it.
@@ -170,12 +190,46 @@ def is_bin(rel):
 # Measured: a shard with such a module peaked at 10.4-10.8 GiB, the same
 # volume of tests without one at 7.5-8.4 GiB. Keeping them together pays
 # that cost once instead of in every shard.
-ROUTER_MARKER = re.compile(r"\bcreate_router\(")
+#
+# A call through a shared test helper counts too (#6336): `scan` adds the
+# name of every `pub`/`pub(crate)` fn of a helper module (a `#[cfg(test)]`
+# module with no tests, such as test_db_helpers) whose body builds the
+# router, directly or through another such helper. Before that,
+# admin.rs, admin_security.rs and download_holds.rs reached the whole router
+# through `tdh::assert_admin_routes_refuse_repo_scoped_tokens` and were
+# hand-gated to `router`, which `check` reported as unexpected.
+ROUTER_ROOT = "create_router"
+ROUTER_MARKER = re.compile(rf"\b{ROUTER_ROOT}\(")
+HELPER_FN = re.compile(r"^(\s*)pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+(\w+)")
+
+
+def router_helpers(modules):
+    """Names of the helper-module fns that build the whole router."""
+    helpers = [m for m in modules if m["tests"] == 0]
+    names = set()
+    while True:
+        marker = re.compile(r"\b(?:" + "|".join(sorted(names | {ROUTER_ROOT})) + r")\(")
+        found = set(names)
+        for mod in helpers:
+            lines = mod["body"].split("\n")
+            for n, line in enumerate(lines):
+                m = HELPER_FN.match(line)
+                if not m or m.group(2) in found:
+                    continue
+                closing = m.group(1) + "}"
+                k = n + 1
+                while k < len(lines) and lines[k].rstrip() != closing:
+                    k += 1
+                if marker.search("\n".join(lines[n + 1:k + 1])):
+                    found.add(m.group(2))
+        if found == names:
+            return names
+        names = found
 
 # Otherwise files under each prefix are split by the first letter of the
 # path below it: (last letter, shard) in ascending order.
 RANGES = [
-    ("api/handlers/", [("o", "handlers-1"), ("z", "handlers-2")]),
+    ("api/handlers/", [("h", "handlers-1"), ("o", "handlers-3"), ("z", "handlers-2")]),
     ("services/", [("q", "services-1"), ("z", "services-2")]),
 ]
 # formats, middleware, storage, models, config, ... (bin targets: BIN_SHARD)
@@ -308,6 +362,9 @@ def scan(src):
             modules.append(mod)
             if mod["body_file"] and mod["tests"]:
                 gated_files.add(mod["body_file"])
+    global ROUTER_MARKER
+    ROUTER_MARKER = re.compile(
+        r"\b(?:" + "|".join(sorted(router_helpers(modules) | {ROUTER_ROOT})) + r")\(")
     for rel, (lines, mods) in per_file.items():
         if rel in gated_files:
             continue
@@ -518,7 +575,17 @@ def cmd_check(src, repo):
         want = it["want"]
         if have is None and want is None:
             continue  # used from several shards: ungated by design
-        if have is None:
+        if have is None and not is_bin(mod["file"]) and ROUTER_MARKER.search(mod["body"]):
+            # Compiled in every leg, it puts the whole router into each of
+            # them: the regression that took every leg from ~10 to ~18 GiB
+            # (#6143, again in #6336). A plain ungated module only costs its
+            # own compile, so that stays a warning.
+            problems.append(f"{where}: {mod['tests']} tests that build the whole router "
+                            "(create_router) but no shard gate, so EVERY unit-test leg "
+                            "compiles the router (several GiB of rustc peak each, "
+                            f'#6336); add #[cfg(ak_test_shard = "router")] above '
+                            "#[cfg(test)] (`apply` does)")
+        elif have is None:
             warnings.append((mod["file"], mod["attr"] + 1, "Test module has no shard gate",
                              f"{where}: {mod['tests']} tests but no "
                              f'#[cfg(ak_test_shard = "{want}")] above #[cfg(test)]. They '

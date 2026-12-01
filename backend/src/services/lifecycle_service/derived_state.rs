@@ -155,7 +155,7 @@ struct RepoRow {
 
 /// What a run of [`finish_swept_deletes`] did, for logs and tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct SweptFanout {
+pub(crate) struct SweptFanout {
     pub artifacts: usize,
     pub pages: usize,
     pub peer_tasks: u64,
@@ -183,11 +183,32 @@ pub(super) async fn record_pending_fanout(
     .map(|_| ())
 }
 
+/// Owe the step for whatever the caller's transaction soft-deletes in
+/// `repository_id`, for a bulk soft delete outside a lifecycle sweep (#6581:
+/// the migration worker's legacy-row retirement, the Debian backfill). Call
+/// it in that transaction; it returns the transaction's `NOW()`, the
+/// `deleted_at` migration 261's trigger stamps on every row the transaction
+/// soft-deletes. Once the transaction commits, run the step with
+/// [`finish_swept_deletes`] (that stamp only) or [`finish_pending_fanouts_of`]
+/// (everything the repository owes, for a run that recorded many). A
+/// restart in between leaves the pending row for the next lifecycle tick.
+/// Idempotent within a transaction.
+pub(crate) async fn owe_fanout_in_tx(
+    conn: &mut PgConnection,
+    repository_id: Uuid,
+) -> sqlx::Result<DateTime<Utc>> {
+    let deleted_at: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *conn)
+        .await?;
+    record_pending_fanout(conn, repository_id, deleted_at).await?;
+    Ok(deleted_at)
+}
+
 /// Run the per-artifact delete's remaining steps for every artifact the
 /// sweep of `repository_id` soft-deleted in the transaction stamped
 /// `deleted_at`, resuming after whatever an earlier run finished. A sweep
 /// with no pending row (finished, or never recorded) is a no-op.
-pub(super) async fn finish_swept_deletes(
+pub(crate) async fn finish_swept_deletes(
     db: &PgPool,
     derived: &SweepDerivedState,
     repository_id: Uuid,
@@ -211,6 +232,18 @@ pub(super) async fn resume_pending_sweep_fanouts(
     derived: &SweepDerivedState,
 ) -> usize {
     resume_pending_in(db, derived, None).await
+}
+
+/// Finish every fan-out owed in `repository_id` (#6581): the per-item debts
+/// a migration job or a Debian backfill recorded with [`owe_fanout_in_tx`],
+/// settled once at the end of the run instead of after each item. Stops when
+/// a batch completes nothing (a failing row is left for the lifecycle tick).
+pub(crate) async fn finish_pending_fanouts_of(
+    db: &PgPool,
+    derived: &SweepDerivedState,
+    repository_id: Uuid,
+) {
+    while resume_pending_in(db, derived, Some(repository_id)).await > 0 {}
 }
 
 /// [`resume_pending_sweep_fanouts`], optionally for one repository only.
@@ -593,7 +626,9 @@ async fn clear_package_caches(
     rows: &[SweptRow],
 ) -> (usize, usize) {
     match repo.format.as_str() {
-        "maven" => {
+        // A Gradle repository is served by the Maven handler and stores the
+        // same `maven-metadata.xml` documents (#6333).
+        "maven" | "gradle" => {
             let mut gas: BTreeSet<(String, String)> = BTreeSet::new();
             let mut snapshot_dirs: BTreeMap<String, String> = BTreeMap::new();
             for row in rows {
@@ -980,6 +1015,51 @@ mod tests {
             "a run that removes nothing adds nothing"
         );
         assert_eq!(audit_after_rerun, 2);
+    }
+
+    /// #6333: a Gradle repository is served by the Maven handler, so a sweep
+    /// drops its stored `maven-metadata.xml` too; before, only `maven` did,
+    /// and the stored document kept listing the swept version.
+    #[tokio::test]
+    async fn test_sweep_drops_stored_metadata_of_a_gradle_repository_6333() {
+        let Some(fx) = tdh::Fixture::setup("local", "gradle").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let repo = fx.repo_id;
+        insert_artifact(
+            &pool,
+            repo,
+            "com/example/demo/1.0.0/demo-1.0.0.jar",
+            "demo",
+            "1.0.0",
+            30,
+        )
+        .await;
+        let storage = fx
+            .state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".into(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage");
+        let ga_doc = "maven/com/example/demo/maven-metadata.xml";
+        storage
+            .put(ga_doc, bytes::Bytes::from_static(b"<metadata/>"))
+            .await
+            .expect("seed stored metadata");
+        let service = LifecycleService::new(pool.clone())
+            .with_derived_state(SweepDerivedState::from_state(&fx.state));
+        let policy = max_age_policy(&service, repo).await;
+        let run = service.execute_policy(policy, false).await.expect("run");
+        let ga_left = storage.exists(ga_doc).await.unwrap();
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&pool)
+            .await;
+        fx.teardown().await;
+        assert_eq!(run.artifacts_removed, 1);
+        assert!(!ga_left, "the stored GA maven-metadata.xml is dropped");
     }
 
     /// #6469: a Cargo sweep drops the swept crate's cached sparse-index file

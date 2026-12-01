@@ -28,6 +28,11 @@
 //!   repository: AK renders and signs its own. Migration-origin `dists/` rows
 //!   are soft-deleted from the artifact list, matching what the migration
 //!   importer now skips; hosted rows are left alone.
+//! - Both soft deletes (a retired misfiled row, the `dists/` rows) get the
+//!   per-artifact delete's remaining steps (#6581): peer delete tasks,
+//!   `ARTIFACT_DELETED` audit rows, `artifact.deleted` events and search
+//!   deletes, through the lifecycle sweep's batched, resumable step
+//!   (`lifecycle_service::finish_swept_deletes`).
 //! - Idempotent: candidates are selected by the missing control document, so a
 //!   second run does nothing. A package whose bytes are unreadable or whose
 //!   control file disagrees with its file name is reported and skipped; the
@@ -51,6 +56,7 @@ use crate::error::{AppError, Result};
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::artifact_service::ArtifactService;
 use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
+use crate::services::lifecycle_service::SweepDerivedState;
 use crate::storage::{StorageBackend, StorageRegistry};
 
 /// Advisory-lock class for the per-repository Debian backfill.
@@ -113,6 +119,9 @@ enum Relocated {
 pub struct DebianBackfillService {
     db: PgPool,
     storage_registry: Arc<StorageRegistry>,
+    /// Services the delete steps of the rows this service retires reach
+    /// (#6581); a missing one skips only its step.
+    derived: SweepDerivedState,
 }
 
 impl DebianBackfillService {
@@ -120,7 +129,27 @@ impl DebianBackfillService {
         Self {
             db,
             storage_registry,
+            derived: SweepDerivedState::default(),
         }
+    }
+
+    /// The search, event and cache services the delete steps use (#6581).
+    pub fn with_derived_state(mut self, derived: SweepDerivedState) -> Self {
+        self.derived = derived;
+        self
+    }
+
+    /// The per-artifact delete's remaining steps for every row this run
+    /// retired (#6581), once, after the last retirement committed. Each
+    /// retirement recorded its debt in its own transaction, so a failure or
+    /// a restart before this is finished on the next lifecycle tick.
+    async fn finish_deletes(&self, repo_id: Uuid) {
+        crate::services::lifecycle_service::finish_pending_fanouts_of(
+            &self.db,
+            &self.derived,
+            repo_id,
+        )
+        .await;
     }
 
     /// Register every live package that has no Debian control document, and
@@ -339,6 +368,9 @@ impl DebianBackfillService {
         }
 
         result.dists_removed = self.remove_migration_dists(repo.id, dry_run).await?;
+        if !dry_run {
+            self.finish_deletes(repo.id).await;
+        }
         Ok(result)
     }
 
@@ -396,6 +428,9 @@ impl DebianBackfillService {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+                crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo_id)
+                    .await
+                    .map_err(db_err)?;
                 Relocated::MergedInto(id)
             }
         };
@@ -467,16 +502,26 @@ impl DebianBackfillService {
             return Ok(count.max(0) as u64);
         }
 
+        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let mut tx = self.db.begin().await.map_err(db_err)?;
         let removed = sqlx::query(
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
              WHERE repository_id = $1 AND is_deleted = false AND path LIKE 'dists/%' \
                AND origin->>'kind' = 'migration'",
         )
         .bind(repo_id)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
+        .map_err(db_err)?
         .rows_affected();
+        if removed == 0 {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(0);
+        }
+        crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo_id)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(removed)
     }
 }
@@ -920,6 +965,94 @@ mod tests {
         assert!(!letter.contains("Package: hello"), "{letter}");
 
         f.teardown().await;
+    }
+
+    /// #6581: the rows the backfill soft-deletes (a misfiled copy merged into
+    /// a same-bytes row, the source's `dists/` copies) get the per-artifact
+    /// delete's remaining steps: one `ARTIFACT_DELETED` audit row each, and no
+    /// pending fan-out left behind. On main neither had any.
+    #[tokio::test]
+    async fn retired_rows_get_the_delete_steps_6581() {
+        let Some(f) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let repo = fixture_repository(&f).await;
+        let seed = |path: &'static str| {
+            let f = &f;
+            async move {
+                tdh::seed_artifact_with_checksum(
+                    &f.state,
+                    &f.pool,
+                    &f.repo_info("local", None),
+                    &format!("debian-backfill-{}", Uuid::new_v4()),
+                    path,
+                    "dup6581",
+                    "1.0",
+                    "application/vnd.debian.binary-package",
+                    Bytes::from(minimal_deb("dup6581", "1.0", "amd64", "dup6581")),
+                    f.user_id,
+                    "same6581",
+                )
+                .await
+            }
+        };
+        let kept = seed("pool/main/d/dup6581/dup6581_1.0_amd64.deb").await;
+        let misfiled = seed("pool/d/dup6581/dup6581_1.0_amd64.deb").await;
+        let dists = seed_dists_row(
+            &f,
+            "dists/bookworm/Release",
+            ArtifactOrigin::migration(&f.repo_key, None).to_json(),
+        )
+        .await;
+
+        let result = DebianBackfillService::new(f.pool.clone(), f.state.storage_registry.clone())
+            .with_derived_state(SweepDerivedState::from_state(&f.state))
+            .backfill(&repo, false, 100, None)
+            .await
+            .expect("backfill succeeds");
+        let audited = |id: Uuid| {
+            let pool = f.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM audit_log \
+                     WHERE action = 'ARTIFACT_DELETED' AND resource_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count audit rows")
+            }
+        };
+        let (misfiled_audit, dists_audit, kept_audit) = (
+            audited(misfiled).await,
+            audited(dists).await,
+            audited(kept).await,
+        );
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("count pending fan-outs");
+        let (misfiled_gone, dists_gone) = (
+            is_deleted(&f.pool, misfiled).await,
+            is_deleted(&f.pool, dists).await,
+        );
+        f.teardown().await;
+
+        assert_eq!(result.dists_removed, 1);
+        assert!(misfiled_gone && dists_gone, "both rows are retired");
+        assert_eq!(
+            misfiled_audit, 1,
+            "the merged misfiled copy is audited as deleted"
+        );
+        assert_eq!(
+            dists_audit, 1,
+            "the source's dists/ copy is audited as deleted"
+        );
+        assert_eq!(kept_audit, 0, "the row that keeps the package is not");
+        assert_eq!(pending, 0, "the fan-out finished");
     }
 
     /// A misfiled row whose bytes are already live at the destination is

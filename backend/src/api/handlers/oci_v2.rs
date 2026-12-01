@@ -267,6 +267,39 @@ fn oci_member_unavailable() -> Response {
     )
 }
 
+/// The `/v2` answer for a Remote's refusal by its own upstream limits
+/// (#6400, #6589): a spent `bytes_per_day` is `429 TOOMANYREQUESTS` with
+/// `Retry-After` (the quota envelope renders the refusal's OCI body), an
+/// object over `max_object_bytes` is `502 UPSTREAM_OBJECT_TOO_LARGE`. Either
+/// way the client is told what it can do, which the generic
+/// `503 UNAVAILABLE` did not: retry after the budget resets, or not at all.
+fn oci_limit_refusal(refusal: proxy_helpers::UpstreamLimitRefusal) -> Response {
+    match refusal {
+        proxy_helpers::UpstreamLimitRefusal::Budget(_) => refusal.into_response(),
+        proxy_helpers::UpstreamLimitRefusal::TooLarge(ref message) => {
+            let mut response = oci_error(
+                StatusCode::BAD_GATEWAY,
+                crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                message,
+            );
+            response
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            response.extensions_mut().insert(refusal);
+            response
+        }
+    }
+}
+
+/// The `/v2` answer of a walk, or a direct Remote fetch, that ended because a
+/// member could not answer: its limit refusal when it met one (#6589), else
+/// the generic `503 UNAVAILABLE`.
+fn oci_unavailable_answer(refusal: Option<proxy_helpers::UpstreamLimitRefusal>) -> Response {
+    refusal
+        .map(oci_limit_refusal)
+        .unwrap_or_else(oci_member_unavailable)
+}
+
 fn oci_internal_error(message: &str) -> Response {
     oci_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", message)
 }
@@ -3264,6 +3297,16 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    // 0. #6581: the per-(repository, digest) manifest lock on this manifest
+    //    and, for an index, its children, before any index write, so a
+    //    lifecycle unwind of the same digests either sees this push's rows
+    //    (it waits for the commit) or finishes before they are written.
+    let mut locked = vec![manifest_digest.to_string()];
+    if matches!(class, ManifestClass::Index) {
+        locked.extend(extract_child_digests(manifest_body));
+    }
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
+
     // 1. Tag upsert (identical SQL/semantics to the previous standalone form),
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
@@ -4342,6 +4385,11 @@ async fn try_resolve_virtual_blob(
     // member served then answers `503 UNAVAILABLE` + `Retry-After`, not the
     // `404 BLOB_UNKNOWN` a client reports as a missing layer (#5504).
     let mut unavailable = false;
+    // #6589: member refusals by their own upstream limits (a spent budget, a
+    // blob over `max_object_bytes`). The walk answers the highest-priority
+    // one in place of that 503 when no member serves and no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
         let local = match sqlx::query!(
@@ -4408,6 +4456,7 @@ async fn try_resolve_virtual_blob(
                 let Some(_admission) = breaker.admit(member.id) else {
                     indeterminate = true;
                     unavailable = true;
+                    limit_refusals.mark_outage();
                     continue;
                 };
                 for image in candidate_upstream_images(image_name, upstream_url) {
@@ -4455,6 +4504,7 @@ async fn try_resolve_virtual_blob(
                                     // Not evidence the blob is absent (#3836).
                                     indeterminate = true;
                                     unavailable = true;
+                                    limit_refusals.mark_outage();
                                     break;
                                 }
                             }
@@ -4477,7 +4527,10 @@ async fn try_resolve_virtual_blob(
                         }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
-                            unavailable |= upstream_error_is_unavailable(&error);
+                            if upstream_error_is_unavailable(&error) {
+                                unavailable = true;
+                                limit_refusals.note(&error);
+                            }
                             continue;
                         }
                     }
@@ -4490,7 +4543,7 @@ async fn try_resolve_virtual_blob(
         return Err(resp);
     }
     if unavailable {
-        return Err(oci_member_unavailable());
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -4617,6 +4670,10 @@ async fn try_resolve_virtual_manifest(
     // answers `503 UNAVAILABLE` + `Retry-After` rather than the
     // `404 MANIFEST_UNKNOWN` docker and containerd report as "not found".
     let mut any_unavailable = false;
+    // #6589: member refusals by their own upstream limits, the highest
+    // priority one answered in place of that 503 when no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     // The `Accept` a Remote member's upstream is asked with: the client's,
     // supplemented with the canonical manifest media types as on the direct
@@ -4764,8 +4821,14 @@ async fn try_resolve_virtual_manifest(
             )
             .await;
             indeterminate |= outcome.is_indeterminate();
-            upstream_unavailable = matches!(outcome, UpstreamFetchOutcome::Unavailable);
+            upstream_unavailable = outcome.is_unavailable();
             any_unavailable |= upstream_unavailable;
+            if upstream_unavailable {
+                limit_refusals.note(&match outcome.limit_refusal() {
+                    Some(refusal) => refusal.into_response(),
+                    None => proxy_helpers::member_unavailable_response(),
+                });
+            }
             if let Some((content, content_type)) = outcome.into_fetched() {
                 // #1348 round 1, concern #3 (CRITICAL):
                 // When the manifest reference is itself a digest
@@ -4824,7 +4887,9 @@ async fn try_resolve_virtual_manifest(
                     reference = %reference,
                     "virtual member could not answer; strict member fallback ends the walk"
                 );
-                return Err(member_failure.unwrap_or_else(oci_member_unavailable));
+                return Err(
+                    member_failure.unwrap_or_else(|| oci_unavailable_answer(limit_refusals.take()))
+                );
             }
         }
         lookup_failed = earlier_failure.or(member_failure);
@@ -4834,7 +4899,7 @@ async fn try_resolve_virtual_manifest(
         return Err(resp);
     }
     if any_unavailable {
-        return Err(oci_member_unavailable());
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -5471,6 +5536,11 @@ enum UpstreamFetchOutcome {
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// [`Self::Unavailable`] because the Remote refused the fetch by its own
+    /// upstream limits (#6400): its daily budget is spent, or the manifest is
+    /// over `max_object_bytes`. A walk answers with it when no member serves
+    /// (#6589).
+    LimitRefused(proxy_helpers::UpstreamLimitRefusal),
 }
 
 impl UpstreamFetchOutcome {
@@ -5489,7 +5559,25 @@ impl UpstreamFetchOutcome {
             UpstreamFetchOutcome::Indeterminate
                 | UpstreamFetchOutcome::Unavailable
                 | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::LimitRefused(_)
         )
+    }
+
+    /// Whether the member could not answer at all: [`Self::Unavailable`] or
+    /// [`Self::LimitRefused`].
+    fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            UpstreamFetchOutcome::Unavailable | UpstreamFetchOutcome::LimitRefused(_)
+        )
+    }
+
+    /// The member's limit refusal, if this is one.
+    fn limit_refusal(&self) -> Option<proxy_helpers::UpstreamLimitRefusal> {
+        match self {
+            UpstreamFetchOutcome::LimitRefused(refusal) => Some(refusal.clone()),
+            _ => None,
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -5578,7 +5666,13 @@ async fn try_upstream_fetch_with_accept(
         }
         // #4527: a permanent refusal from the token endpoint (an anonymous
         // 401/403) is a miss, though it carries `MemberUnavailable`.
-        Err(error) if upstream_error_is_unavailable(&error) => UpstreamFetchOutcome::Unavailable,
+        // #6589: a refusal by the Remote's own limits is kept.
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
+                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
+                None => UpstreamFetchOutcome::Unavailable,
+            }
+        }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
     }
 }
@@ -5607,9 +5701,10 @@ async fn fetch_remote_manifest(
     if let Some(resp) = outcome.upstream_auth_error() {
         return Err(resp);
     }
-    // #6417: an upstream that could not answer is not a missing manifest.
-    if matches!(outcome, UpstreamFetchOutcome::Unavailable) {
-        return Err(oci_member_unavailable());
+    // #6417: an upstream that could not answer is not a missing manifest;
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    if outcome.is_unavailable() {
+        return Err(oci_unavailable_answer(outcome.limit_refusal()));
     }
     Ok(outcome.into_fetched())
 }
@@ -5797,10 +5892,13 @@ async fn try_upstream_fetch_streaming_blob_with_range(
     .await;
     // #6417: an upstream that could not answer is the retryable 503, not the
     // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
+    // #6589: a refusal by the Remote's own limits is answered as itself.
     let result = match result {
         Ok(result) => result,
         Err(error) if upstream_error_is_unavailable(&error) => {
-            return Some(oci_member_unavailable());
+            return Some(oci_unavailable_answer(
+                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
+            ));
         }
         Err(_) => return None,
     };
@@ -14725,7 +14823,9 @@ async fn fetch_upstream_tags_page(
         // #6417: an upstream that could not answer is the retryable 503,
         // marked so a virtual's tag walk can tell it from a refusal.
         _ if upstream_error_is_unavailable(&resp) => {
-            let mut unavailable = oci_member_unavailable();
+            // #6589: a refusal by the Remote's own limits as itself.
+            let mut unavailable =
+                oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&resp));
             unavailable
                 .extensions_mut()
                 .insert(proxy_helpers::MemberUnavailable);
@@ -15968,6 +16068,9 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     digest: &str,
     scope: OciIndexDeleteScope,
 ) -> Result<(), sqlx::Error> {
+    // #6581: the per-(repository, digest) manifest lock a push and the
+    // lifecycle unwind take, before any index row.
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &[digest.to_string()]).await?;
     // Remove tag rows for this delete. A content-addressed delete (the OCI
     // `DELETE .../manifests/<digest>` contract) removes every tag OF THIS IMAGE
     // NAME pointing at that digest: `<name>` in the distribution spec is
@@ -16035,24 +16138,7 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     .unwrap_or(false);
 
     if !digest_still_tagged {
-        // Drop stale index relationships for this digest. Live child edges are
-        // preserved so a still-tagged parent index keeps the child relationship
-        // live and the child's blobs protected.
-        clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
-
-        // #1409: drop the manifest's blob refs so its config + layer blobs
-        // become reclaimable once nothing else references them.
-        delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
-
-        // #3108: drop this manifest's referrers subject edge so a deleted
-        // referrer stops appearing in `GET /v2/<name>/referrers/<digest>`.
-        sqlx::query(
-            "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
-        )
-        .bind(repo_id)
-        .bind(digest)
-        .execute(&mut **tx)
-        .await?;
+        clear_untagged_manifest_edges_in_tx(tx, repo_id, digest).await?;
 
         // #1683 / #4433: a delete that names the manifest by digest deletes
         // the manifest itself, so forget its existence record (kept while a
@@ -16084,6 +16170,285 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     }
 
     Ok(())
+}
+
+/// The index edges of a manifest that no tag in the repository names any
+/// more: its `oci_manifest_refs` edges (a child edge stays while its parent is
+/// live, so a still-tagged index keeps its child and the child's blobs), its
+/// `manifest_blob_refs` (#1409, so its config and layer blobs become
+/// reclaimable once nothing else references them) and its referrers subject
+/// edge (#3108). Used by [`delete_oci_manifest_content_in_tx`]; the lifecycle
+/// sweep's unwind ([`unwind_swept_manifests`]) runs the same statements for
+/// a set of digests. The caller holds the manifest's locks.
+async fn clear_untagged_manifest_edges_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    digest: &str,
+) -> Result<(), sqlx::Error> {
+    clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
+    delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
+    sqlx::query(
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The manifest digests whose `artifacts` rows the lifecycle sweep of
+/// repository `$1` stamped `deleted_at = $2` and that the OCI index still
+/// records (a non-OCI repository, or a manifest with nothing left to unwind,
+/// yields nothing), indexes first (a manifest that is the parent of an
+/// `oci_manifest_refs` edge), so a child is unwound after the index that held
+/// it. Same manifest path shape as the reindex scan.
+const SWEPT_MANIFEST_DIGESTS_SQL: &str = concat!(
+    r#"
+    SELECT d.digest
+    FROM (
+        SELECT DISTINCT 'sha256:' || a.checksum_sha256::text AS digest
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = true
+          AND a.deleted_at = $2
+          AND "#,
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+    r#"
+    ) d
+    WHERE EXISTS (SELECT 1 FROM oci_manifests om
+                  WHERE om.repository_id = $1 AND om.digest = d.digest)
+       OR EXISTS (SELECT 1 FROM manifest_blob_refs mbr
+                  WHERE mbr.repository_id = $1 AND mbr.manifest_digest = d.digest)
+       OR EXISTS (SELECT 1 FROM oci_manifest_refs omr
+                  WHERE omr.repository_id = $1
+                    AND (omr.parent_digest = d.digest OR omr.child_digest = d.digest))
+       OR EXISTS (SELECT 1 FROM oci_manifest_subjects s
+                  WHERE s.repository_id = $1 AND s.manifest_digest = d.digest)
+    ORDER BY EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1 AND omr.parent_digest = d.digest
+    ) DESC, d.digest
+    "#
+);
+
+/// The digests of `$2` that repository `$1` no longer holds after a sweep: no
+/// tag (any image name) names it, and no live `artifacts` row stores it (by
+/// checksum, which covers a pre-#2457 migrated row at a generic CAS key, or
+/// by the canonical `oci-manifests/<digest>` key). The same two tests the
+/// sweep's `oci_tags` cascade applies (#1682, #3732), so the unwind never
+/// touches a manifest the cascade kept.
+const SWEPT_MANIFESTS_UNHELD_SQL: &str = r#"
+    SELECT t.d
+    FROM UNNEST($2::text[]) AS t(d)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM oci_tags ot
+        WHERE ot.repository_id = $1 AND ot.manifest_digest = t.d
+    ) AND NOT EXISTS (
+        SELECT 1 FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (
+              a.checksum_sha256 = SUBSTRING(t.d FROM 8)::bpchar
+              OR a.storage_key = 'oci-manifests/' || t.d
+          )
+    )
+"#;
+
+/// [`clear_repo_manifest_refs`] for every digest of `$2` at once: an edge
+/// naming one of them as the PARENT goes unless that parent is itself a live
+/// child, an edge naming one as the CHILD goes unless its parent is live.
+const UNWIND_MANIFEST_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM oci_manifest_refs omr
+    WHERE omr.repository_id = $1
+      AND (
+        (
+          omr.parent_digest = ANY($2)
+          AND NOT EXISTS (
+            SELECT 1 FROM oci_manifest_refs up
+            WHERE up.repository_id = $1
+              AND up.child_digest = omr.parent_digest
+              AND "#,
+    live_parent_sql!("up"),
+    r#"
+          )
+        )
+        OR (
+          omr.child_digest = ANY($2)
+          AND NOT "#,
+    live_parent_sql!("omr"),
+    r#"
+        )
+      )
+    "#
+);
+
+/// [`delete_manifest_blob_refs`] for every digest of `$2` at once. Runs after
+/// [`UNWIND_MANIFEST_REFS_SQL`], so a child whose index goes in the same
+/// chunk is no longer protected by that index's edge.
+const UNWIND_MANIFEST_BLOB_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM manifest_blob_refs mbr
+    WHERE mbr.repository_id = $1
+      AND mbr.manifest_digest = ANY($2)
+      AND NOT EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1
+          AND omr.child_digest = mbr.manifest_digest
+          AND "#,
+    live_parent_sql!("omr"),
+    r#"
+      )
+    "#
+);
+
+/// Digests unwound per transaction by [`unwind_swept_manifests`]. Each
+/// chunk's transaction holds one advisory lock per digest, so up to this many
+/// at once: within Postgres's default shared lock table
+/// (`max_locks_per_transaction` 64 x `max_connections` 100 slots), but a
+/// deployment that lowered either, or runs many sweeps in parallel, may need
+/// to raise `max_locks_per_transaction`.
+const UNWIND_CHUNK: usize = 500;
+
+/// Passes of [`unwind_swept_manifests`] over the records an earlier pass kept
+/// (a child whose index was in a later chunk, or a deeper index level).
+const UNWIND_MAX_PASSES: usize = 8;
+
+/// What [`unwind_swept_manifests`] did, for logs and tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweptUnwind {
+    /// Swept digests no longer held whose edges were cleared.
+    pub manifests: usize,
+    /// `oci_manifests` records removed.
+    pub records_removed: u64,
+    /// Records kept because a live index still references the manifest.
+    pub records_kept: usize,
+}
+
+/// The rest of the OCI index unwind for the manifests a lifecycle sweep of
+/// `repo_id` trashed in its transaction stamped `deleted_at` (#6581, from
+/// #6489). The sweep's cascade already removed their `oci_tags` rows and the
+/// image links. This removes what a REST or `/v2` delete
+/// ([`delete_oci_manifest_content_in_tx`]) removes once the last tag is gone:
+/// the ref, blob-ref and subject edges and the `oci_manifests` record, which
+/// stays only for a child a live index still references.
+///
+/// Without it the record kept the swept manifest out of the storage GC's
+/// orphan set (arm 2 of its predicate), and an index's record kept its
+/// children's blob refs, until the reconcile (every 6 h by default) retired
+/// it.
+///
+/// Set-based, [`UNWIND_CHUNK`] digests per transaction, a fixed number of
+/// statements each. Each transaction first takes the per-(repository,
+/// digest) manifest lock ([`crate::services::oci_manifests::lock_digests_in_tx`])
+/// that a push takes before its first index write, then the `oci_manifests`
+/// row locks (#4449), and only then reads which digests are still held
+/// ([`SWEPT_MANIFESTS_UNHELD_SQL`]). A concurrent re-push therefore either
+/// committed first, and its tag keeps the manifest, or writes all its rows
+/// after this commit. Records kept because their parent index went in a
+/// later chunk get another pass, up to [`UNWIND_MAX_PASSES`]. A chunk that
+/// fails is logged and skipped; the reconcile is the backstop for it.
+pub(crate) async fn unwind_swept_manifests(
+    db: &PgPool,
+    repo_id: Uuid,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<SweptUnwind, sqlx::Error> {
+    let mut pending: Vec<String> = sqlx::query_scalar(SWEPT_MANIFEST_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(deleted_at)
+        .fetch_all(db)
+        .await?;
+    let mut out = SweptUnwind::default();
+    for pass in 0..UNWIND_MAX_PASSES {
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for chunk in pending.chunks(UNWIND_CHUNK) {
+            match unwind_swept_chunk(db, repo_id, chunk).await {
+                Ok((unwound, n, k)) => {
+                    if pass == 0 {
+                        out.manifests += unwound;
+                    }
+                    removed += n;
+                    kept.extend(k);
+                }
+                Err(e) => tracing::warn!(
+                    repository_id = %repo_id,
+                    digests = chunk.len(),
+                    error = %e,
+                    "Lifecycle: failed to unwind swept manifests' OCI index rows; the reconcile retires them later"
+                ),
+            }
+        }
+        out.records_removed += removed;
+        out.records_kept = kept.len();
+        if kept.is_empty() || removed == 0 {
+            break;
+        }
+        pending = kept;
+    }
+    Ok(out)
+}
+
+/// One transaction of [`unwind_swept_manifests`] over `digests`: returns how
+/// many were no longer held, how many records it removed, and the digests
+/// whose record it kept.
+async fn unwind_swept_chunk(
+    db: &PgPool,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(usize, u64, Vec<String>), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    crate::services::oci_manifests::lock_digests_in_tx(&mut tx, repo_id, digests).await?;
+    sqlx::query(
+        "SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2) \
+         ORDER BY digest FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(digests)
+    .execute(&mut *tx)
+    .await?;
+    let unheld: Vec<String> = sqlx::query_scalar(SWEPT_MANIFESTS_UNHELD_SQL)
+        .bind(repo_id)
+        .bind(digests)
+        .fetch_all(&mut *tx)
+        .await?;
+    if unheld.is_empty() {
+        tx.commit().await?;
+        return Ok((0, 0, Vec::new()));
+    }
+    for sql in [
+        UNWIND_MANIFEST_REFS_SQL,
+        UNWIND_MANIFEST_BLOB_REFS_SQL,
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = ANY($2)",
+    ] {
+        sqlx::query(sql)
+            .bind(repo_id)
+            .bind(&unheld)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `oci_manifests::delete_in_tx` for the whole set: a record stays while
+    // an edge still names it as a child (a live index references it).
+    let removed = sqlx::query(
+        "DELETE FROM oci_manifests om WHERE om.repository_id = $1 AND om.digest = ANY($2) \
+         AND NOT EXISTS (SELECT 1 FROM oci_manifest_refs omr \
+                         WHERE omr.repository_id = $1 AND omr.child_digest = om.digest)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT digest FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((unheld.len(), removed, kept))
 }
 
 // ---------------------------------------------------------------------------
@@ -16271,7 +16636,7 @@ pub fn version_check_handler() -> axum::routing::MethodRouter<SharedState> {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19779,6 +20144,63 @@ mod tests {
         assert!(virtual_tags_walk_result(vec![], false).unwrap().is_empty());
     }
 
+    /// #6589: a walk (or a direct Remote fetch) that ended on a Remote's own
+    /// limit refusal answers it on `/v2`: a spent budget is the `429` with
+    /// `Retry-After` the quota envelope renders as `TOOMANYREQUESTS`, an
+    /// object over `max_object_bytes` the `502 UPSTREAM_OBJECT_TOO_LARGE`
+    /// envelope. With none it is still the generic `503 UNAVAILABLE`.
+    #[tokio::test]
+    async fn oci_unavailable_answer_is_the_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let generic = oci_unavailable_answer(None);
+        assert_eq!(generic.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let refusal = crate::services::quota::QuotaRefusal::upstream_budget(
+            "oci-remote",
+            10,
+            10,
+            chrono::Utc::now(),
+            300,
+        );
+        let budget = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::Budget(
+            Box::new(refusal.clone()),
+        )));
+        assert_eq!(budget.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budget.headers()[axum::http::header::RETRY_AFTER], "300");
+        assert_eq!(
+            budget
+                .extensions()
+                .get::<crate::services::quota::QuotaRefusal>(),
+            Some(&refusal),
+            "the quota envelope re-renders it as TOOMANYREQUESTS on /v2"
+        );
+        assert_eq!(refusal.oci_code(), "TOOMANYREQUESTS");
+
+        let large = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::TooLarge(
+            "over the limit".into(),
+        )));
+        assert_eq!(large.status(), StatusCode::BAD_GATEWAY);
+        assert!(proxy_helpers::is_member_unavailable_response(&large));
+        let body = large.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+        assert_eq!(body["errors"][0]["message"], "over the limit");
+    }
+
+    /// #6589: a buffered fetch refused by the Remote's own limits is an
+    /// unavailable, indeterminate outcome that carries the refusal.
+    #[test]
+    fn limit_refused_outcome_is_unavailable_6589() {
+        let outcome = UpstreamFetchOutcome::LimitRefused(
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("m".into()),
+        );
+        assert!(outcome.is_unavailable() && outcome.is_indeterminate());
+        assert!(outcome.limit_refusal().is_some());
+        assert!(UpstreamFetchOutcome::Unavailable.is_unavailable());
+        assert!(UpstreamFetchOutcome::Unavailable.limit_refusal().is_none());
+        assert!(!UpstreamFetchOutcome::Missing.is_unavailable());
+    }
+
     /// #6417: only an upstream that could not answer is unavailable: not a
     /// 404, not an unmarked failure, and not the token endpoint's permanent
     /// refusal (#4527) though it carries the marker.
@@ -21057,7 +21479,7 @@ mod tests {
 // and the swap.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_claims_isactive_regression_tests {
     use super::*;
@@ -21133,7 +21555,7 @@ mod token_claims_isactive_regression_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod blob_pull_streaming_tests {
     use super::*;
@@ -21333,7 +21755,7 @@ mod blob_pull_streaming_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_repair_tests {
     use super::*;
@@ -21794,7 +22216,7 @@ mod remote_blob_repair_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_streaming_fallback_tests {
     use super::*;
@@ -22167,7 +22589,7 @@ mod remote_blob_streaming_fallback_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_blob_streaming_fallback_tests {
     use super::*;
@@ -22902,7 +23324,7 @@ mod virtual_blob_streaming_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_lockout_regression_tests {
     use super::*;
@@ -23336,7 +23758,7 @@ mod token_lockout_regression_tests {
 // ---------------------------------------------------------------------------
 // Tests for the #1179 multi-arch index-manifest reference helpers.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_manifest_refs_tests {
     use super::*;
@@ -23771,7 +24193,7 @@ mod oci_manifest_refs_tests {
 // without a live database (mirrors verify_digest_or_fall_through tests).
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_fallback_tests {
     use super::*;
@@ -24074,7 +24496,7 @@ mod manifest_digest_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_db_tests {
     use super::*;
@@ -26225,7 +26647,7 @@ mod manifest_digest_db_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_blob_upload_streaming_tests {
     use super::*;
@@ -34647,7 +35069,7 @@ mod oci_blob_upload_streaming_tests {
 // values stay accepted for backward compatibility with curl-style clients.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_service_query_validation_tests {
     use super::*;
@@ -34747,7 +35169,7 @@ mod token_service_query_validation_tests {
 // `proxy-cache/...` backend that drove the #1278 doubled-prefix bug.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_manifest_artifact_indexing_tests {
     use super::*;
@@ -36027,7 +36449,7 @@ mod proxy_manifest_artifact_indexing_tests {
 // `handle_complete_upload` would appear uncovered to the coverage gate.
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cross_repo_session_regression_tests {
     use super::*;
@@ -38256,7 +38678,7 @@ mod cross_repo_session_regression_tests {
 // Content-Length / Content-Range rejection, or the streaming cumulative cap),
 // never 400, so size rejections are distinguishable from malformed bodies.
 // ===========================================================================
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_write_authz_and_size_tests {
     use super::*;
@@ -38727,7 +39149,7 @@ mod oci_write_authz_and_size_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_refresh_grant_tests {
     use super::*;
@@ -39583,7 +40005,7 @@ mod token_refresh_grant_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -45817,7 +46239,7 @@ mod proxy_scan_block_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_scan_gate_tests {
     use super::*;
@@ -46961,7 +47383,7 @@ mod virtual_scan_gate_tests {
 /// discarding the coding, so a registry behind a coding intermediary handed
 /// Docker a layer it could not inflate — and whose digest therefore could not
 /// match `Docker-Content-Digest`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -47513,7 +47935,7 @@ mod content_encoding_forwarding_tests {
 ///   `cache_classifier::classify` fell back to the 5-minute mutable TTL and
 ///   every cached layer expired minutes after the pull (fixed for the
 ///   streaming blob arm by #2312; the buffered manifest arm is fixed here).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_pull_through_cache_tests {
     use super::*;
@@ -48420,7 +48842,7 @@ mod remote_pull_through_cache_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_read_authz_tests {
     use super::*;
@@ -50340,7 +50762,7 @@ mod oci_read_authz_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_error_envelope_db_tests {
     use super::*;
@@ -50654,7 +51076,7 @@ mod oci_error_envelope_db_tests {
 /// These are DB-backed: they no-op when no database is configured and PANIC
 /// under `AK_TESTS_REQUIRE_DB=1` if the pool is missing (revert-proof: a
 /// sub-second "pass" means the body never ran).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod direct_credential_repo_scope_regression_3316 {
     use super::*;
@@ -50969,7 +51391,7 @@ mod direct_credential_repo_scope_regression_3316 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_catalog_read_scope_tests {
     use super::*;
@@ -51329,7 +51751,7 @@ mod oci_catalog_read_scope_tests {
 //
 // Needs no database and runs in the offline lib suite.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod action_scope_structural_tests {
     /// Bytes after an `authenticate_oci_with_scopes(` call in which the
@@ -51518,7 +51940,7 @@ mod action_scope_structural_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod read_scope_db_tests {
     use super::*;
@@ -51820,7 +52242,7 @@ mod read_scope_db_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod public_read_repo_scope_3704 {
     use super::*;
@@ -52683,7 +53105,7 @@ mod public_read_repo_scope_3704 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_v2_resolution_db_error_leak_3761 {
     //! #3761: `/v2` repository resolution must not echo the driver's error
@@ -52991,7 +53413,7 @@ mod oci_v2_resolution_db_error_leak_3761 {
 /// DB-backed: they no-op when no database is configured (CI provisions
 /// Postgres before `cargo test --lib`).
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_expiry_cap_3460 {
     use super::*;
@@ -53142,7 +53564,7 @@ mod token_exchange_expiry_cap_3460 {
 }
 
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_bearer_api_token_4903 {
     use super::*;
@@ -53246,7 +53668,7 @@ mod token_exchange_bearer_api_token_4903 {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cleanup_journal_repository_scope_tests {
     //! #3851: the OCI upload cleanup journal is scoped per (repository, key).
@@ -53539,7 +53961,7 @@ mod cleanup_journal_repository_scope_tests {
 }
 
 /// #4365 item 5: an unreadable scan config is an OCI-shaped 503.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_config_unreadable_4365_tests {
     use super::*;
@@ -53556,7 +53978,7 @@ mod scan_config_unreadable_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_push_replication_4790_tests {
     use super::*;
@@ -54078,7 +54500,7 @@ mod oci_push_replication_4790_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_manifest_strict_fallback_5810 {
     use super::*;
@@ -54424,5 +54846,173 @@ mod virtual_manifest_strict_fallback_5810 {
             assert!(!refusal(&token(status)), "{status}");
         }
         assert!(!refusal(&AppError::Storage("connection reset".into())));
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod virtual_limit_refusal_6589 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{self as tdh, RemoteLimit};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BLOB: &str = "sha256:6589000000000000000000000000000000000000000000000000000000000001";
+
+    /// An upstream answering every GET with `status` (a 4 KiB body on 200).
+    async fn upstream(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .set_body_bytes(vec![b'x'; 4096]),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        virt: Uuid,
+        repos: Vec<(Uuid, std::path::PathBuf)>,
+    }
+
+    impl Rig {
+        /// A docker virtual over Remotes `(upstream, limit)` in priority order.
+        async fn new(members: &[(&MockServer, RemoteLimit)]) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (virt, _, vdir) = tdh::create_repo(&pool, "virtual", "docker").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(virt)
+                .execute(&pool)
+                .await
+                .expect("public virtual");
+            let mut repos = vec![(virt, vdir.clone())];
+            for (priority, (server, limit)) in members.iter().enumerate() {
+                let (id, _, dir) =
+                    tdh::limited_remote(&pool, "docker", &server.uri(), *limit).await;
+                tdh::link_virtual_member(&pool, virt, id, priority as i32 + 1).await;
+                repos.push((id, dir));
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), vdir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), vdir.to_str().unwrap(), proxy);
+            Some(Self {
+                pool,
+                state,
+                virt,
+                repos,
+            })
+        }
+
+        async fn blob(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_blob(&self.state, None, self.virt, "myimage", BLOB, false)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the blob"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn manifest(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_manifest(&self.state, None, self.virt, "myimage", "v1", None)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the manifest"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn teardown(self) {
+            for (id, dir) in self.repos.iter().rev() {
+                tdh::cleanup_member_repo(&self.pool, *id, dir).await;
+            }
+        }
+    }
+
+    async fn oci_code(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let code = json["errors"][0]["code"]
+            .as_str()
+            .or(json["code"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        (status, code)
+    }
+
+    /// #6589 review: a virtual over [a Remote refused by its own limits, a
+    /// Remote whose upstream answers 503] answers the 503 (the outage may end
+    /// in seconds), not the refusal's 429/502, in either priority order, for
+    /// the blob and the manifest walk.
+    #[tokio::test]
+    async fn a_limit_refusal_does_not_mask_another_members_outage_6589() {
+        let ok = upstream(200).await;
+        let down = upstream(503).await;
+        for members in [
+            [(&ok, RemoteLimit::TooLarge), (&down, RemoteLimit::None)],
+            [(&down, RemoteLimit::None), (&ok, RemoteLimit::BudgetSpent)],
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(
+                    got,
+                    (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".to_string()),
+                    "{what} walk over {:?}",
+                    members.map(|(_, l)| l)
+                );
+            }
+        }
+    }
+
+    /// #6589: when every unavailable member was refused by its limits, the
+    /// walk answers the refusal of the highest-priority member.
+    #[tokio::test]
+    async fn every_member_refused_answers_the_highest_priority_refusal_6589() {
+        let ok = upstream(200).await;
+        for (members, want) in [
+            (
+                [
+                    (&ok, RemoteLimit::TooLarge),
+                    (&ok, RemoteLimit::BudgetSpent),
+                ],
+                (StatusCode::BAD_GATEWAY, "UPSTREAM_OBJECT_TOO_LARGE"),
+            ),
+            (
+                [
+                    (&ok, RemoteLimit::BudgetSpent),
+                    (&ok, RemoteLimit::TooLarge),
+                ],
+                (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_BUDGET_EXCEEDED"),
+            ),
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            // The budget refusal is the standard body here; the quota
+            // envelope renders it as TOOMANYREQUESTS on /v2.
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(got, (want.0, want.1.to_string()), "{what} walk");
+            }
+        }
     }
 }

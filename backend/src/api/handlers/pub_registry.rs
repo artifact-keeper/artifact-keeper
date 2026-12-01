@@ -1077,6 +1077,7 @@ async fn proxy_pub_meta_get(
         content_type,
         content_encoding,
         stale_since,
+        ..
     } = match result {
         Ok(body) => body,
         Err(_) => return None,
@@ -2865,6 +2866,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

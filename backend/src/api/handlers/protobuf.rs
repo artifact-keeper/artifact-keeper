@@ -7356,6 +7356,7 @@ pub(crate) mod integrity_tests {
 /// #5197: a `Download` naming a module but no commit or label means "latest
 /// commit". The `_labels` index shares the module's `name`, so the latest-row
 /// query has to skip it.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod download_latest_commit_tests {
     use crate::api::handlers::test_db_helpers as tdh;

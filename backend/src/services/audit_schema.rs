@@ -299,6 +299,7 @@ mod tests {
                     age_gate_change: None,
                     upstream_mode_change: None,
                     immutability_change: None,
+                    upstream_limits_change: None,
                 }),
         ];
         for entry in &entries {
@@ -399,6 +400,12 @@ mod tests {
                     previous_immutability:
                         crate::models::repository::RepositoryImmutability::WriteOnce,
                     immutability: crate::models::repository::RepositoryImmutability::Mutable,
+                }),
+                upstream_limits_change: Some(details::UpstreamLimitsChangeAudit {
+                    previous_max_object_bytes: None,
+                    max_object_bytes: Some(1_048_576),
+                    previous_bytes_per_day: Some(10),
+                    bytes_per_day: None,
                 }),
             })
             .unwrap(),

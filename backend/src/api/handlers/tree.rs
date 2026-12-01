@@ -507,12 +507,27 @@ pub async fn get_content(
         Err(refusal) => return Ok(refusal),
     };
 
-    let content = storage.get(&artifact.storage_key).await?;
-
-    // Truncate to max_bytes if specified
-    let body = match params.max_bytes {
-        Some(max) if max >= 0 && (max as usize) < content.len() => content.slice(..max as usize),
-        _ => content,
+    // #6465: a preview reads only its first `max_bytes` (at most
+    // TREE_PREVIEW_MAX_BYTES), a download streams, so neither holds the whole
+    // object in memory. The download keeps the recorded size as its
+    // Content-Length, so a stream that fails partway is a truncated body the
+    // client can see, not a short 200
+    let (body, content_length) = match params.max_bytes {
+        Some(max) if max >= 0 && max < artifact.size_bytes => {
+            let bytes = storage
+                .get_range(
+                    &artifact.storage_key,
+                    0,
+                    max.min(TREE_PREVIEW_MAX_BYTES) as usize,
+                )
+                .await?;
+            let len = bytes.len() as i64;
+            (axum::body::Body::from(bytes), Some(len))
+        }
+        _ => (
+            axum::body::Body::from_stream(storage.get_stream(&artifact.storage_key).await?),
+            (artifact.size_bytes > 0).then_some(artifact.size_bytes),
+        ),
     };
 
     // Detect content type: use the stored value, fall back to mime_guess
@@ -526,7 +541,7 @@ pub async fn get_content(
         artifact.content_type
     };
 
-    Ok((
+    let mut response = (
         [
             (header::CONTENT_TYPE, content_type),
             (
@@ -540,8 +555,17 @@ pub async fn get_content(
         ],
         body,
     )
-        .into_response())
+        .into_response();
+    if let Some(len) = content_length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, header::HeaderValue::from(len));
+    }
+    Ok(response)
 }
+
+/// The most a `/tree/content` preview reads, whatever `max_bytes` asks for
+const TREE_PREVIEW_MAX_BYTES: i64 = 1024 * 1024;
 
 /// The `Cache-Control` of a `/tree/content` answer. Only a public
 /// repository's bytes may sit in a shared cache. An MCP registry's never do:
@@ -1448,6 +1472,118 @@ mod tests {
             private_anon.0,
             StatusCode::NOT_FOUND,
             "unchanged: an anonymous caller still cannot browse a private tree"
+        );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod content_streaming_tests_6465 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+    use http_body::Body as _;
+    use tower::ServiceExt;
+
+    /// #6465: a download streams the stored object instead of reading it whole
+    /// into memory first, and a preview reads only its first `max_bytes`
+    #[tokio::test]
+    async fn content_streams_downloads_and_range_reads_previews_6465() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _username) = tdh::create_user(&pool).await;
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        tdh::publish_repo(&pool, repo_id).await;
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let info = tdh::make_repo_info(repo_id, &key, &dir, "local", None);
+        let content = Bytes::from_static(b"tree-content-streamed-6465");
+        tdh::seed_artifact(
+            &state,
+            &pool,
+            &info,
+            "pkg/big.bin",
+            "pkg/big.bin",
+            "big.bin",
+            "1.0.0",
+            "application/octet-stream",
+            content.clone(),
+            user_id,
+        )
+        .await;
+
+        let download = tdh::router_anon(router(), state.clone())
+            .oneshot(tdh::get(format!(
+                "/content?repository_key={key}&path=pkg/big.bin"
+            )))
+            .await
+            .expect("download");
+        let download_status = download.status();
+        let download_length = download
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let streamed = download.body().size_hint().exact().is_none();
+        let download_bytes = http_body_util::BodyExt::collect(download.into_body())
+            .await
+            .expect("download body")
+            .to_bytes();
+        let (preview_status, preview, headers) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!(
+                "/content?repository_key={key}&path=pkg/big.bin&max_bytes=4"
+            )),
+        )
+        .await;
+        // A preview asking for all but the last byte of a large file still
+        // reads at most TREE_PREVIEW_MAX_BYTES
+        let large = Bytes::from(vec![b'x'; TREE_PREVIEW_MAX_BYTES as usize + 10]);
+        tdh::seed_artifact(
+            &state,
+            &pool,
+            &info,
+            "pkg/large.bin",
+            "pkg/large.bin",
+            "large.bin",
+            "1.0.0",
+            "application/octet-stream",
+            large.clone(),
+            user_id,
+        )
+        .await;
+        let (capped_status, capped, _) = tdh::send_with_headers(
+            tdh::router_anon(router(), state),
+            tdh::get(format!(
+                "/content?repository_key={key}&path=pkg/large.bin&max_bytes={}",
+                large.len() - 1
+            )),
+        )
+        .await;
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(download_status, StatusCode::OK);
+        assert!(
+            streamed,
+            "the download body is a stream, not a buffer holding the whole object"
+        );
+        assert_eq!(download_bytes, content);
+        assert_eq!(
+            download_length.as_deref(),
+            Some(content.len().to_string().as_str()),
+            "the download keeps the recorded size as its Content-Length"
+        );
+        assert_eq!(capped_status, StatusCode::OK);
+        assert_eq!(capped.len(), TREE_PREVIEW_MAX_BYTES as usize);
+        assert_eq!(preview_status, StatusCode::OK);
+        assert_eq!(&preview[..], b"tree");
+        assert_eq!(
+            headers.get("x-content-size").and_then(|v| v.to_str().ok()),
+            Some(content.len().to_string().as_str()),
+            "the preview still reports the full size"
         );
     }
 }

@@ -404,7 +404,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

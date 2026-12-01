@@ -399,6 +399,18 @@ fn parse_opt_out_flag(value: Option<&str>) -> bool {
     )
 }
 
+/// `DATABASE_TCP_KEEPALIVES` (#4549): on unless set to `false`, `0`, `no` or
+/// `off`. Read by [`Config::from_env`] and by `artifact-keeper db-migrate`,
+/// whose session holds the migration lock for as long as a migration runs.
+pub(crate) fn database_tcp_keepalives_from_env() -> bool {
+    !matches!(
+        env::var("DATABASE_TCP_KEEPALIVES")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("false" | "0" | "no" | "off")
+    )
+}
+
 /// Parse the `TOTP_POLICY` env pin (#2805).
 ///
 /// `None` (unset, or set to something unrecognized) means "no pin": the stored
@@ -631,6 +643,27 @@ pub struct ProxyUpstreamSettings {
     /// (#5617). Env: `PROXY_UPSTREAM_MAX_DETACHED_FILLS`, clamped to
     /// 0..=1024. Default 16. Zero keeps every fill in its request.
     pub max_detached_fills: usize,
+    /// Whether a fill whose client went away is still run to completion so
+    /// the object is cached (#6400). `true` (the default) keeps the #5220
+    /// detached buffered fills and the #5509 streaming drains. `false`
+    /// cancels them: a buffered fill stays in its request and ends with it,
+    /// and a streamed fill whose client stops reading stops reading upstream,
+    /// unless another request on this replica is following the same stream
+    /// (it is then finished, so the follower is served). Off also undoes the #5509 fix for ranged reads: a cold `GET` with a
+    /// `Range` that ends before the object does no longer fills the cache, so
+    /// every such request fetches from upstream again. Env:
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`; only `false` or `0` turns
+    /// it off.
+    pub finish_fill_on_disconnect: bool,
+    /// Overall deadline of one streamed upstream body, in seconds, counted
+    /// from the request to the upstream (#6400). The read timeout restarts on
+    /// every chunk, so without it an upstream that trickles bytes holds a
+    /// client-attached stream for as long as its socket stays open. A body
+    /// still streaming at the deadline is aborted, and the abort is logged
+    /// and counted. The body is read as fast as its client takes it, so a slow
+    /// client counts against the deadline too. Env: `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, clamped to
+    /// 0..=604800. Default 0, no deadline (the behaviour before #6400).
+    pub stream_deadline_secs: u64,
 }
 
 impl Default for ProxyUpstreamSettings {
@@ -640,6 +673,8 @@ impl Default for ProxyUpstreamSettings {
             read_secs: 60,
             fetch_deadline_secs: 600,
             max_detached_fills: 16,
+            finish_fill_on_disconnect: true,
+            stream_deadline_secs: 0,
         }
     }
 }
@@ -661,7 +696,24 @@ impl ProxyUpstreamSettings {
                 d.max_detached_fills,
             )
             .clamp(0, 1024),
+            finish_fill_on_disconnect: parse_opt_out_flag(
+                env::var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT")
+                    .ok()
+                    .as_deref(),
+            ),
+            stream_deadline_secs: env_parse(
+                "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
+                d.stream_deadline_secs,
+            )
+            .clamp(0, 604_800),
         }
+    }
+
+    /// The overall deadline of a streamed upstream body (#6400), or `None`
+    /// when none is configured.
+    pub fn stream_deadline(&self) -> Option<std::time::Duration> {
+        (self.stream_deadline_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.stream_deadline_secs))
     }
 
     /// The connect timeout as a [`std::time::Duration`].
@@ -2687,12 +2739,7 @@ impl Config {
             .min(100),
             database_idle_timeout_secs: env_parse("DATABASE_IDLE_TIMEOUT_SECS", 600),
             database_max_lifetime_secs: env_parse("DATABASE_MAX_LIFETIME_SECS", 1800),
-            database_tcp_keepalives: !matches!(
-                env::var("DATABASE_TCP_KEEPALIVES")
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .as_deref(),
-                Ok("false" | "0" | "no" | "off")
-            ),
+            database_tcp_keepalives: database_tcp_keepalives_from_env(),
             auth_max_concurrency: env_parse("AUTH_MAX_CONCURRENCY", default_auth_max_concurrency()),
             global_max_concurrency: env_parse("GLOBAL_MAX_CONCURRENCY", 512_usize),
             global_request_timeout_secs: env_parse("GLOBAL_REQUEST_TIMEOUT_SECS", 120_u64),
@@ -5517,6 +5564,8 @@ mod tests {
             "PROXY_UPSTREAM_READ_TIMEOUT_SECS",
             "PROXY_UPSTREAM_FETCH_DEADLINE_SECS",
             "PROXY_UPSTREAM_MAX_DETACHED_FILLS",
+            "PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT",
+            "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
         ];
         let saved: Vec<Option<String>> = KEYS.iter().map(|k| env::var(k).ok()).collect();
 
@@ -5532,6 +5581,9 @@ mod tests {
             std::time::Duration::from_secs(600)
         );
         assert_eq!(defaults.max_detached_fills, 16);
+        // #6400: both opt-ins keep the earlier behaviour by default.
+        assert!(defaults.finish_fill_on_disconnect);
+        assert_eq!(defaults.stream_deadline(), None);
 
         env::set_var("PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS", "5");
         env::set_var("PROXY_UPSTREAM_READ_TIMEOUT_SECS", "30");
@@ -5547,6 +5599,20 @@ mod tests {
             ),
             (5, 30, 45, 0)
         );
+
+        env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "false");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "900");
+        let opted = ProxyUpstreamSettings::from_env();
+        assert!(!opted.finish_fill_on_disconnect);
+        assert_eq!(
+            opted.stream_deadline(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "maybe");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "99999999");
+        let odd = ProxyUpstreamSettings::from_env();
+        assert!(odd.finish_fill_on_disconnect, "only false/0 turns it off");
+        assert_eq!(odd.stream_deadline_secs, 604_800);
 
         // Zero would disable a timeout outright and a huge value would pin a
         // stalled connection; both are clamped. Garbage keeps the default.

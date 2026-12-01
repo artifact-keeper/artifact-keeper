@@ -853,6 +853,13 @@ jobs:
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
 
+      # The heap and CPU profile routes are compiled only with `profiling`,
+      # which is not in any default clippy or test-shard build. Check the
+      # feature here so a change to those admin-only handlers cannot rot
+      # unnoticed until an operator builds it.
+      - name: Check profiling feature
+        run: cargo check -p artifact-keeper-backend --lib --features profiling
+
   # WINDOWS CROSS-CHECK (#6022). Every other Rust job here compiles for
   # Linux only, so code that needs a Unix-only API without a cfg guard
   # (`std::os::unix::*`, `PermissionsExt`, `symlink`) passed every PR check.
@@ -1021,7 +1028,7 @@ jobs:
       matrix:
         # Must equal `SHARDS` in scripts/ci/test-shards.py (its `check`
         # compares them, and it runs in Check Rust).
-        shard: [handlers-1, handlers-2, services-1, services-2, router]
+        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router]
     env:
       # Debuginfo off: coverage mapping comes from the instrumentation
       # (`__llvm_covmap`), not DWARF, and debuginfo is the largest peak-RSS
@@ -1070,14 +1077,15 @@ jobs:
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
-      # #5273 drives npm through a pending scan and its eventual verdict.
+      # #5273 drives npm through a pending scan and its eventual verdict
+      # (npm.rs is in handlers-3).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.shard == 'handlers-1'
+        if: matrix.shard == 'handlers-3'
         with:
           node-version: '22'
 
       - name: Install npm regression client
-        if: matrix.shard == 'handlers-1'
+        if: matrix.shard == 'handlers-3'
         run: npm install --global npm@10.9.9
 
       # Exact versions (#6178): an unversioned `tool:` installs whatever
@@ -1087,7 +1095,7 @@ jobs:
       # the other install-action steps; check-action-pins.sh refuses an
       # unversioned entry.
       - name: Install cargo-llvm-cov, cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
@@ -1105,7 +1113,7 @@ jobs:
       # The instrumented dependency graph (~750 crates, 3.3 GB) is identical
       # in every leg, so all legs share one cache entry. Saved from `main`
       # only (see the note on check-rust's rust-cache step; a merge group's
-      # ref is as unrestorable as a PR's) and from one leg only, so five legs
+      # ref is as unrestorable as a PR's) and from one leg only, so the legs
       # do not race to write the same key.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1270,7 +1278,7 @@ jobs:
           # External-tool tests must not skip in the legs that install
           # their required tools.
           AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
-          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-1' && '1' || '' }}
+          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-3' && '1' || '' }}
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
           source <(cargo llvm-cov show-env --sh)
@@ -1295,7 +1303,7 @@ jobs:
         if: always()
         # Report-only: an artifact-storage outage must not fail a green job.
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-unit-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
@@ -1317,7 +1325,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: ${{ !cancelled() && steps.coverage.outcome == 'success' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lcov-shard-${{ matrix.shard }}
           path: coverage/
@@ -1418,7 +1426,7 @@ jobs:
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
       - name: Install cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
@@ -1846,7 +1854,7 @@ jobs:
         if: always()
         # Report-only: an artifact-storage outage must not fail a green job.
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-integration
           path: junit/
@@ -1926,7 +1934,7 @@ jobs:
         run: python3 scripts/ci/test-shards.py check
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2373,6 +2381,20 @@ jobs:
       # code PR, or by the release preflight (check 5), at the latest.
       - name: Check CHANGELOG has an open [Unreleased] section and valid fragments
         run: ./scripts/ci/check-changelog-unreleased.sh
+
+      # #6363 found six `ci(...)` PRs in the 1.12.2 range that touched shipped
+      # paths and reached the cut without a citation: the subject reads CI-only,
+      # but check 5's exemption is path-based. Warn at PR time, using the same
+      # path set as check 5, before making this blocking (#6476). Advisory: the
+      # step never fails, including when it cannot read the base ref.
+      - name: 'Warn when a ci: PR changes non-CI paths without a fragment'
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: bash scripts/ci/warn-ci-changelog-fragment.sh "origin/${GITHUB_BASE_REF}"
+
+      - name: 'Check the ci: PR changelog warning catches what it must'
+        run: bash scripts/ci/test-warn-ci-changelog-fragment.sh
 
       - name: Check the CHANGELOG gate catches what it must
         run: bash scripts/ci/test-check-changelog-unreleased.sh
@@ -3083,7 +3105,7 @@ jobs:
 
       - name: Upload the merged coverage report
         if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lcov-coverage
           path: coverage/
@@ -3406,7 +3428,7 @@ jobs:
       - name: Upload coverage verdicts
         if: ${{ !cancelled() }}
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-verdict
           path: coverage-verdict/
@@ -3779,7 +3801,7 @@ jobs:
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-image
           path: /tmp/backend-image.tar.gz
@@ -3906,7 +3928,7 @@ jobs:
           toolchain: 1.98.0
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           # Exact version (#6180), the one release.yml pins (#6178).
           tool: cargo-audit@0.23.0

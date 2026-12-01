@@ -4607,6 +4607,9 @@ async fn merge_virtual_member_packuments(
     // contributes the packument is unknowable: 503 + Retry-After, as the
     // tarball walk answers (#5504), not a 404 npm reports as E404.
     let mut unavailable = false;
+    // #6589: a member refused by its own upstream limits is the answer when
+    // no member contributes: npm reads the 429's `Retry-After`.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
             virtual_member_packument_contribution(
@@ -4627,7 +4630,7 @@ async fn merge_virtual_member_packuments(
                     None => merged = Some(value),
                 },
                 Ok(None) => {}
-                Err(resp) if proxy_helpers::is_member_unavailable_response(&resp) => {
+                Err(resp) if limit_refusals.note(&resp) => {
                     unavailable = true;
                 }
                 Err(resp) => return Err(resp),
@@ -4635,14 +4638,18 @@ async fn merge_virtual_member_packuments(
         }
     }
 
-    merged.ok_or_else(|| packument_walk_miss(unavailable))
+    merged.ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
 }
 
 /// The answer of a virtual packument walk no member contributed to (#5620):
-/// the retryable 503 when a member could not answer, the 404 otherwise.
-fn packument_walk_miss(unavailable: bool) -> Response {
+/// the retryable 503 when a member could not answer, or the member's own
+/// upstream-limit refusal (#6589); the 404 otherwise.
+fn packument_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
     if unavailable {
-        proxy_helpers::member_unavailable_response()
+        limit_refusals.unavailable()
     } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
     }
@@ -8021,7 +8028,7 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18603,11 +18610,41 @@ mod tests {
     /// is not evicted either), and the 404 otherwise.
     #[test]
     fn test_packument_walk_miss_5620() {
-        let down = packument_walk_miss(true);
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = packument_walk_miss(true, &none);
         assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
         assert!(!is_definitive_missing_status(down.status()));
-        assert_eq!(packument_walk_miss(false).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            packument_walk_miss(false, &none).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// #6589: a packument walk whose only unavailable member was refused by
+    /// its own upstream budget answers that 429 with `Retry-After`, not the
+    /// generic 503.
+    #[test]
+    fn packument_walk_miss_answers_a_member_limit_refusal_6589() {
+        let member = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "npm-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                90,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(
+            slot.note(&member),
+            "a limit refusal is an unavailable member"
+        );
+        let answer = packument_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "90");
+        assert!(!is_definitive_missing_status(answer.status()));
     }
 
     #[test]
@@ -19054,7 +19091,7 @@ mod tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod db_cov_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -20614,7 +20651,7 @@ mod db_cov_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -22333,7 +22370,7 @@ mod proxy_scan_block_tests {
 /// `StreamingFetchResult` and had no `content_encoding` parameter at all, so
 /// every proxied arm served coded bytes advertised as a plain gzip tarball --
 /// npm then writes what it cannot inflate and fails the integrity check.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -22653,11 +22690,98 @@ mod content_encoding_forwarding_tests {
 /// the end-to-end pin of the same property through the cache.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_packument_member_authz_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+
+    /// #6589: a packument merge over Remote members `(upstream status,
+    /// limit)` in priority order, returning the walk's error status and
+    /// `code` (the merge never contributes: every member fails).
+    async fn merge_over(members: &[(u16, tdh::RemoteLimit)]) -> Option<(StatusCode, String)> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let fx = tdh::Fixture::setup("virtual", "npm").await?;
+        let package = "limit-refusal-pkg";
+        let mut repos = Vec::new();
+        let mut servers = Vec::new();
+        for (priority, (status, limit)) in members.iter().enumerate() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(*status).set_body_json(serde_json::json!({
+                        "name": package, "dist-tags": {}, "versions": {},
+                        "padding": "x".repeat(512),
+                    })),
+                )
+                .mount(&server)
+                .await;
+            let (id, _, dir) = tdh::limited_remote(&fx.pool, "npm", &server.uri(), *limit).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority as i32 + 1).await;
+            repos.push((id, dir));
+            servers.push(server);
+        }
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let repo = fx.repo_info("virtual", None);
+        let merged = super::collect_virtual_packument(
+            &state,
+            None,
+            &repo,
+            &fx.repo_key,
+            package,
+            "http://localhost",
+            false,
+        )
+        .await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+        let resp = merged.expect_err("no member contributes");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        Some((
+            status,
+            json["code"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
+    /// #6589 review: a refused member does not mask another member's outage
+    /// (503 either way round); with every member refused, the
+    /// highest-priority refusal answers, whichever finished first.
+    #[tokio::test]
+    async fn packument_merge_answers_a_refusal_only_without_an_outage_6589() {
+        use tdh::RemoteLimit::{BudgetSpent, None as NoLimit, TooLarge};
+        for (members, want) in [
+            (
+                [(200, BudgetSpent), (503, NoLimit)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(503, NoLimit), (200, TooLarge)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(200, TooLarge), (200, BudgetSpent)],
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                [(200, BudgetSpent), (200, TooLarge)],
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let Some((status, code)) = merge_over(&members).await else {
+                return;
+            };
+            assert_eq!(status, want, "{members:?}: code={code}");
+        }
+    }
 
     #[test]
     fn a_packument_request_holds_at_most_half_the_metadata_budget() {
@@ -23055,7 +23179,7 @@ mod virtual_packument_member_authz_tests {
 
 /// #4365 item 1: npm decides by route (every tarball is a package); the
 /// cache key is the tarball path the fetch already used.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -23088,7 +23212,7 @@ mod serve_key_4365_tests {
 /// `DELETE /{pkg}/-rev/{rev}` (the whole package). None of them was routed, so
 /// the client read the 404 as "already gone" and exited 0 having removed
 /// nothing.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unpublish_4025_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -23680,6 +23804,7 @@ mod unpublish_4025_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -23742,7 +23867,7 @@ mod duplicate_entry_tests {
 
 /// #5150: only a gated member that hosts the requested version may veto it
 /// through an npm virtual, and every other unknown stays fail-closed.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_member_miss_5150_tests {
@@ -24289,7 +24414,7 @@ mod age_gate_member_miss_5150_tests {
 /// repository is cache-only) answers with a status and message naming that
 /// cause. Before, every such request fell through to the Local stub and
 /// answered `501 "... is not implemented for local repositories"`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod meta_upstream_failure_5345_tests {
     use super::*;
@@ -24490,7 +24615,7 @@ mod meta_upstream_failure_5345_tests {
 /// `npm unpublish` — must stop advertising it: no dist-tag may keep naming it
 /// (a stale `latest` comes back into force when the version is republished),
 /// and the package catalog's Latest and version list must move off it.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod delete_cleanup_5604_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -24873,7 +24998,7 @@ mod delete_cleanup_5604_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod publish_race_5399_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -25122,7 +25247,7 @@ mod publish_race_5399_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod hosted_serve_verification_4989_tests {
     use crate::api::handlers::test_db_helpers as tdh;
