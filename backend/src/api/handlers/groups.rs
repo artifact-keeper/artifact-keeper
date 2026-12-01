@@ -658,33 +658,38 @@ pub async fn update_group(
 
     // An SSO group is matched to the identity provider's group by name, so
     // renaming a group that holds a global role would hand that role to every
-    // member of whichever IdP group carries the new name at their next login
-    if !auth.is_admin
-        && before
-            .as_ref()
-            .is_some_and(|(name, _)| *name != payload.name)
-        && group_holds_global_role(&state.db, id).await?
-    {
-        return Err(AppError::Authorization(
-            "Only an administrator can rename a group that holds a global role".to_string(),
-        ));
-    }
-
-    let group: CreatedGroupRow = sqlx::query_as(
+    // member of whichever IdP group carries the new name at their next login.
+    // Only an unscoped admin may, checked in the UPDATE so a grant made while
+    // the rename is in flight still counts
+    let unscoped_admin = auth.require_unscoped_admin(GLOBAL_ROLE_GROUPS).is_ok();
+    let group: Option<CreatedGroupRow> = sqlx::query_as(
         r#"
         UPDATE groups
         SET name = $2, description = $3, updated_at = NOW()
         WHERE id = $1
+          AND ($4 OR name = $2
+               OR NOT EXISTS (SELECT 1 FROM group_global_roles WHERE group_id = $1))
         RETURNING id, name, description, external_source, created_at, updated_at
         "#,
     )
     .bind(id)
     .bind(&payload.name)
     .bind(&payload.description)
+    .bind(unscoped_admin)
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?
-    .ok_or_else(|| AppError::NotFound("Group not found".to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let group = match group {
+        Some(group) => group,
+        None if before.is_some() && group_holds_global_role(&state.db, id).await? => {
+            return Err(AppError::Authorization(
+                "Only an administrator with an unscoped token can rename a group that holds a \
+                 global role"
+                    .to_string(),
+            ));
+        }
+        None => return Err(AppError::NotFound("Group not found".to_string())),
+    };
 
     let member_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
@@ -814,10 +819,13 @@ fn check_membership_editable(external_source: Option<Option<String>>) -> Result<
     }
 }
 
-/// Look up a group's `external_source` and enforce [`check_membership_editable`].
+/// What `require_unscoped_admin` names when it refuses a change to a reviewer group
+const GLOBAL_ROLE_GROUPS: &str = "groups that hold a global role";
+
 /// Does this group carry an instance-wide role (`group_global_roles`, migration
-/// 405)? Such a group confers that role on every member, so only an admin may
-/// add members to it or rename it.
+/// 454)? Such a group confers that role on every member, so only an unscoped
+/// admin may add members to it or rename it. The writes check this in their own
+/// statement, this read only picks the error after one was refused.
 async fn group_holds_global_role(db: &sqlx::PgPool, id: Uuid) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_global_roles WHERE group_id = $1)")
@@ -827,6 +835,7 @@ async fn group_holds_global_role(db: &sqlx::PgPool, id: Uuid) -> Result<bool> {
     )
 }
 
+/// Look up a group's `external_source` and enforce [`check_membership_editable`].
 async fn ensure_membership_editable(db: &sqlx::PgPool, id: Uuid) -> Result<()> {
     let external_source =
         sqlx::query_scalar::<_, Option<String>>("SELECT external_source FROM groups WHERE id = $1")
@@ -916,34 +925,39 @@ pub async fn add_members(
                 "Insufficient permissions to manage group membership".to_string(),
             ));
         }
-        // A delegated group admin must not hand out a global role (security reviewer) by adding members
-        if group_holds_global_role(&state.db, id).await? {
-            return Err(AppError::Authorization(
-                "Only an administrator can add members to a group that holds a global role"
-                    .to_string(),
-            ));
-        }
     }
 
     ensure_membership_editable(&state.db, id).await?;
 
-    let mut added = Vec::new();
-    for user_id in payload.user_ids {
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO user_group_members (user_id, group_id)
-            VALUES ($1, $2)
-            ON CONFLICT DO NOTHING
-            "#,
-        )
-        .bind(user_id)
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-        if inserted.rows_affected() > 0 {
-            added.push(user_id);
-        }
+    // Only an unscoped admin may hand out a global role (security reviewer) by
+    // adding members, checked in the INSERT so a grant made while the add is in
+    // flight still counts
+    let unscoped_admin = auth.require_unscoped_admin(GLOBAL_ROLE_GROUPS).is_ok();
+    let added: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        INSERT INTO user_group_members (user_id, group_id)
+        SELECT u, $2 FROM UNNEST($1::uuid[]) AS u
+        WHERE $3 OR NOT EXISTS (SELECT 1 FROM group_global_roles WHERE group_id = $2)
+        ON CONFLICT DO NOTHING
+        RETURNING user_id
+        "#,
+    )
+    .bind(&payload.user_ids)
+    .bind(id)
+    .bind(unscoped_admin)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if added.is_empty()
+        && !unscoped_admin
+        && !payload.user_ids.is_empty()
+        && group_holds_global_role(&state.db, id).await?
+    {
+        return Err(AppError::Authorization(
+            "Only an administrator with an unscoped token can add members to a group that \
+             holds a global role"
+                .to_string(),
+        ));
     }
 
     state.permission_service.invalidate_cache();
