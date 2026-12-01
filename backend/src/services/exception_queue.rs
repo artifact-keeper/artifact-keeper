@@ -1,5 +1,5 @@
 //! Package-exception queue reads and auto-filing for the non-age gates
-//! (migration 432).
+//! (migration 452).
 //!
 //! The age gate owns its own rows through `age_gate_service`, because its
 //! decisions are bound to an age-specific policy identity (mode + upstream
@@ -41,6 +41,11 @@ pub const MAX_ATTEMPTED_PER_REPOSITORY: i64 = 1000;
 /// (name, version) would hand that property straight back, so the scan gate
 /// always carries one. The curation gate has no bytes in hand at its seam and
 /// passes `None`.
+///
+/// `refusal` is what the scan gate refused those bytes for
+/// ([`REFUSAL_BLOCKED`] or [`REFUSAL_UNSCANNABLE`]), so a grant made while
+/// nothing could grade the bytes does not cover a later vulnerable verdict.
+/// `None` on the other gates and on a request.
 #[derive(Debug, Clone)]
 pub struct ExceptionCoord {
     pub gate: &'static str,
@@ -48,7 +53,13 @@ pub struct ExceptionCoord {
     pub package_name: String,
     pub package_version: String,
     pub digest: Option<String>,
+    pub refusal: Option<&'static str>,
 }
+
+/// The scan gate graded the bytes and they fail the repository's threshold
+pub const REFUSAL_BLOCKED: &str = "blocked";
+/// The scan gate could not grade the bytes at all (no scanner, or the scan failed)
+pub const REFUSAL_UNSCANNABLE: &str = "unscannable";
 
 /// Is there a live exception that permits serving these exact bytes?
 ///
@@ -58,6 +69,9 @@ pub struct ExceptionCoord {
 /// * when the caller supplies a digest, a row whose `basis_digest` is NULL or
 ///   different does NOT match, so republished bytes under the same version
 ///   re-block rather than inheriting the acceptance.
+/// * when the caller supplies a refusal, the grant must have been made for
+///   that same refusal, so a grant for unscannable bytes stops serving once a
+///   scanner grades them vulnerable.
 /// * a curation row for the whole package (`*`) also covers every version, so
 ///   the seams that know the version (PyPI) honour a whole-package grant. The
 ///   scan gate stays per version, bound to bytes.
@@ -77,6 +91,7 @@ pub async fn exception_allows(db: &PgPool, coord: &ExceptionCoord) -> Result<boo
               AND status = 'approved'
               AND (expires_at IS NULL OR expires_at > NOW())
               AND ($5::text IS NULL OR basis_digest = $5)
+              AND ($6::text IS NULL OR basis_refusal = $6)
         )
         "#,
     )
@@ -85,6 +100,7 @@ pub async fn exception_allows(db: &PgPool, coord: &ExceptionCoord) -> Result<boo
     .bind(&coord.package_name)
     .bind(&coord.package_version)
     .bind(coord.digest.as_deref())
+    .bind(coord.refusal)
     .fetch_one(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))
@@ -119,11 +135,18 @@ pub async fn scan_digest_excepted(db: &PgPool, repository_id: Uuid, digest: &str
 /// The row lands with `justification IS NULL`, which is what marks it
 /// `attempted` rather than `requested` in the reviewer UI.
 ///
-/// A CHANGED digest voids any prior decision and returns the row to `pending`:
-/// the reviewer accepted specific bytes, and these are not those bytes. This
-/// is the scan gate's analogue of the age gate's mode/upstream identity check.
-/// An explicit `rejected` is the one decision a re-file does not disturb,
-/// matching the age gate, where a rejection blocks coordinate-wide.
+/// A scan row is keyed on its digest as well as its coordinate, so sibling
+/// files of one version (two wheels, a classifier jar) each get their own row
+/// and a refusal of one never touches the decision on another. A decided row
+/// never moves to other bytes: new bytes are a new row. The one row that does
+/// take a digest here is a request filed before any refusal, which the first
+/// refused file binds while it is still pending.
+///
+/// A grant made for another refusal (`unscannable` when the bytes are now
+/// graded `blocked`) returns to `pending`, because the reviewer accepted a
+/// different risk. An explicit `rejected` is the one decision a re-file does
+/// not disturb, matching the age gate, where a rejection blocks
+/// coordinate-wide.
 ///
 /// Best-effort by contract: the caller is already refusing the request, so a
 /// failure to record must not turn a clean 403 into a 500. Errors are returned
@@ -143,46 +166,70 @@ pub async fn record_refusal(
     let stale_before = Utc::now() - Duration::seconds(REFUSAL_DEBOUNCE_SECS);
     let row: Option<(Uuid, bool)> = sqlx::query_as(
         r#"
-        INSERT INTO age_gate_reviews (
-            gate, repository_id, package_name, package_version, status, basis_digest
+        WITH bound AS (
+            UPDATE age_gate_reviews
+            SET basis_digest = $5, basis_refusal = $8,
+                request_count = request_count + 1, last_requested_at = NOW()
+            WHERE id = (
+                    SELECT id FROM age_gate_reviews
+                    WHERE gate = $1 AND repository_id = $2
+                      AND package_name = $3 AND package_version = $4
+                      AND basis_digest IS NULL AND status = 'pending'
+                    LIMIT 1
+                )
+              AND $5::text IS NOT NULL
+              AND basis_digest IS NULL AND status = 'pending'
+              AND NOT EXISTS (
+                    SELECT 1 FROM age_gate_reviews
+                    WHERE gate = $1 AND repository_id = $2
+                      AND package_name = $3 AND package_version = $4
+                      AND basis_digest = $5
+                )
+            RETURNING id
         )
-        SELECT $1, $2, $3, $4, 'pending', $5
-        WHERE EXISTS (
+        INSERT INTO age_gate_reviews (
+            gate, repository_id, package_name, package_version, status,
+            basis_digest, basis_refusal
+        )
+        SELECT $1, $2, $3, $4, 'pending', $5, $8
+        WHERE NOT EXISTS (SELECT 1 FROM bound)
+          AND (EXISTS (
                 SELECT 1 FROM age_gate_reviews
                 WHERE gate = $1 AND repository_id = $2
                   AND package_name = $3 AND package_version = $4
+                  AND COALESCE(basis_digest, '') = COALESCE($5, '')
             )
            OR (SELECT COUNT(*) FROM (
                 SELECT 1 FROM age_gate_reviews
                 WHERE repository_id = $2 AND status = 'pending'
                   AND gate = $1 AND justification IS NULL
                 LIMIT $7
-            ) attempted) < $7
-        ON CONFLICT (gate, repository_id, package_name, package_version)
+            ) attempted) < $7)
+        ON CONFLICT (gate, repository_id, package_name, package_version, (COALESCE(basis_digest, '')))
         DO UPDATE SET
             request_count = age_gate_reviews.request_count + 1,
             last_requested_at = NOW(),
             status = CASE
-                WHEN age_gate_reviews.status = 'rejected' THEN age_gate_reviews.status
-                WHEN age_gate_reviews.basis_digest IS DISTINCT FROM EXCLUDED.basis_digest
+                WHEN age_gate_reviews.status = 'approved'
+                 AND age_gate_reviews.basis_refusal IS DISTINCT FROM EXCLUDED.basis_refusal
                 THEN 'pending'
                 ELSE age_gate_reviews.status
             END,
             reviewed_by = CASE
-                WHEN age_gate_reviews.status = 'rejected' THEN age_gate_reviews.reviewed_by
-                WHEN age_gate_reviews.basis_digest IS DISTINCT FROM EXCLUDED.basis_digest
+                WHEN age_gate_reviews.status = 'approved'
+                 AND age_gate_reviews.basis_refusal IS DISTINCT FROM EXCLUDED.basis_refusal
                 THEN NULL
                 ELSE age_gate_reviews.reviewed_by
             END,
             expires_at = CASE
-                WHEN age_gate_reviews.status = 'rejected' THEN age_gate_reviews.expires_at
-                WHEN age_gate_reviews.basis_digest IS DISTINCT FROM EXCLUDED.basis_digest
+                WHEN age_gate_reviews.status = 'approved'
+                 AND age_gate_reviews.basis_refusal IS DISTINCT FROM EXCLUDED.basis_refusal
                 THEN NULL
                 ELSE age_gate_reviews.expires_at
             END,
-            basis_digest = EXCLUDED.basis_digest
+            basis_refusal = EXCLUDED.basis_refusal
         WHERE age_gate_reviews.last_requested_at < $6
-           OR age_gate_reviews.basis_digest IS DISTINCT FROM EXCLUDED.basis_digest
+           OR age_gate_reviews.basis_refusal IS DISTINCT FROM EXCLUDED.basis_refusal
         RETURNING id, (request_count = 1) AS is_new
         "#,
     )
@@ -193,6 +240,7 @@ pub async fn record_refusal(
     .bind(coord.digest.as_deref())
     .bind(stale_before)
     .bind(MAX_ATTEMPTED_PER_REPOSITORY)
+    .bind(coord.refusal)
     .fetch_optional(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -371,19 +419,6 @@ pub fn validate_request(
     Ok(())
 }
 
-/// Has `user_id` ever filed a request on this row? `requested_by` only names
-/// the latest requester, so this is what keeps an earlier one from granting it
-pub async fn has_requested(db: &PgPool, id: Uuid, user_id: Uuid) -> Result<bool> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM age_gate_reviews WHERE id = $1 AND $2 = ANY(requesters))",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))
-}
-
 /// Most undecided requests one user may have open at once. Filing is open to
 /// every authenticated user and a request may name a coordinate no gate has
 /// refused, so without a bound one account could fill the reviewer queue.
@@ -400,8 +435,10 @@ pub async fn require_open_request_budget(
     let (open, already_mine): (i64, bool) = sqlx::query_as(
         r#"
         SELECT
+            -- One request can hold several scan rows (one per refused file), it counts once
             (SELECT COUNT(*) FROM (
-                SELECT 1 FROM age_gate_reviews
+                SELECT DISTINCT gate, repository_id, package_name, package_version
+                FROM age_gate_reviews
                 WHERE requested_by = $1 AND status = 'pending' AND justification IS NOT NULL
                 LIMIT $6
             ) open_rows)::bigint,
@@ -447,6 +484,12 @@ pub async fn require_open_request_budget(
 /// The last requester wins on `justification` and `requested_by`. Two people
 /// wanting the same package is one request with the newer reason, not two
 /// rows; `request_count` is what carries the "many people want this" signal.
+///
+/// A scan request names a version, not bytes, so it lands on every row the
+/// gate refused for that version (one per refused file, each decided on its
+/// own digest). Before any refusal it waits on one row without a digest,
+/// which the first refused file binds (see [`record_refusal`]). The id
+/// returned is the undecided row with the most demand.
 pub async fn file_request(
     db: &PgPool,
     event_bus: Option<&Arc<EventBus>>,
@@ -456,25 +499,46 @@ pub async fn file_request(
 ) -> Result<Uuid> {
     let (id, is_new): (Uuid, bool) = sqlx::query_as(
         r#"
-        INSERT INTO age_gate_reviews (
-            gate, repository_id, package_name, package_version, status,
-            basis_digest, justification, requested_by, requesters
+        WITH attached AS (
+            UPDATE age_gate_reviews
+            SET requesters = CASE WHEN $7 = ANY(requesters)
+                    THEN requesters ELSE array_append(requesters, $7) END,
+                justification = CASE WHEN status = 'approved' THEN justification ELSE $6 END,
+                requested_by = CASE WHEN status = 'approved' THEN requested_by ELSE $7 END,
+                last_requested_at = NOW()
+            WHERE $1 = 'scan' AND $5::text IS NULL
+              AND gate = $1 AND repository_id = $2
+              AND package_name = $3 AND package_version = $4
+              AND basis_digest IS NOT NULL
+            RETURNING id, status, request_count
+        ),
+        filed AS (
+            INSERT INTO age_gate_reviews (
+                gate, repository_id, package_name, package_version, status,
+                basis_digest, justification, requested_by, requesters
+            )
+            SELECT $1, $2, $3, $4, 'pending', $5, $6, $7, ARRAY[$7]::uuid[]
+            WHERE NOT EXISTS (SELECT 1 FROM attached)
+            ON CONFLICT (gate, repository_id, package_name, package_version, (COALESCE(basis_digest, '')))
+            DO UPDATE SET
+                requesters = CASE WHEN $7 = ANY(age_gate_reviews.requesters)
+                    THEN age_gate_reviews.requesters
+                    ELSE array_append(age_gate_reviews.requesters, $7) END,
+                -- An approved row keeps the justification and requester it was
+                -- granted on, so a later request cannot rewrite what the
+                -- reviewer and the audit trail saw
+                justification = CASE WHEN age_gate_reviews.status = 'approved'
+                    THEN age_gate_reviews.justification ELSE EXCLUDED.justification END,
+                requested_by = CASE WHEN age_gate_reviews.status = 'approved'
+                    THEN age_gate_reviews.requested_by ELSE EXCLUDED.requested_by END,
+                last_requested_at = NOW()
+            RETURNING id, (request_count = 1 AND reviewed_at IS NULL) AS is_new
         )
-        VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, ARRAY[$7]::uuid[])
-        ON CONFLICT (gate, repository_id, package_name, package_version)
-        DO UPDATE SET
-            requesters = CASE WHEN $7 = ANY(age_gate_reviews.requesters)
-                THEN age_gate_reviews.requesters
-                ELSE array_append(age_gate_reviews.requesters, $7) END,
-            -- An approved row keeps the justification and requester it was
-            -- granted on, so a later request cannot rewrite what the
-            -- reviewer and the audit trail saw
-            justification = CASE WHEN age_gate_reviews.status = 'approved'
-                THEN age_gate_reviews.justification ELSE EXCLUDED.justification END,
-            requested_by = CASE WHEN age_gate_reviews.status = 'approved'
-                THEN age_gate_reviews.requested_by ELSE EXCLUDED.requested_by END,
-            last_requested_at = NOW()
-        RETURNING id, (request_count = 1 AND reviewed_at IS NULL) AS is_new
+        SELECT id, is_new FROM filed
+        UNION ALL
+        (SELECT id, false FROM attached
+         ORDER BY (status = 'approved'), request_count DESC, id
+         LIMIT 1)
         "#,
     )
     .bind(coord.gate)
@@ -521,6 +585,7 @@ mod tests {
             package_name: "lodash".to_string(),
             package_version: "4.17.20".to_string(),
             digest: digest.map(str::to_string),
+            refusal: digest.map(|_| REFUSAL_BLOCKED),
         }
     }
 
@@ -591,37 +656,46 @@ mod tests {
             "an exception must not carry over to a republished digest"
         );
 
-        // Re-filing with the new digest voids the approval entirely.
+        // A refusal of the other bytes files its own row and leaves the grant alone
         record_refusal(&pool, Some(&bus), &other)
             .await
             .expect("record");
         assert!(
-            !exception_allows(&pool, &c).await.expect("query ok"),
-            "a digest change returns the row to pending"
+            exception_allows(&pool, &c).await.expect("query ok"),
+            "a refused sibling file must not void the grant on the first"
         );
-        let (status, reviewed, expires): (String, Option<Uuid>, Option<DateTime<Utc>>) =
-            sqlx::query_as(
-                "SELECT status, reviewed_by, expires_at FROM age_gate_reviews WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .expect("reread");
-        assert_eq!(status, "pending");
-        assert!(reviewed.is_none());
-        assert!(expires.is_none(), "a voided decision keeps no expiry");
+        assert!(!exception_allows(&pool, &other).await.expect("query ok"));
+        let (status, digest): (String, Option<String>) =
+            sqlx::query_as("SELECT status, basis_digest FROM age_gate_reviews WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("reread");
+        assert_eq!(status, "approved");
+        assert_eq!(
+            digest.as_deref(),
+            Some("sha256:aaa"),
+            "a decided row keeps its bytes"
+        );
+        let other_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM age_gate_reviews WHERE repository_id = $1 AND basis_digest = 'sha256:bbb'",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the sibling has its own row");
+        assert_ne!(other_id, id);
 
         // An EXPIRED approval stops serving without any sweep running.
         sqlx::query(
-            "UPDATE age_gate_reviews SET status = 'approved',
-             expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+            "UPDATE age_gate_reviews SET expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
         )
         .bind(id)
         .execute(&pool)
         .await
         .expect("expire");
-        assert!(!exception_allows(&pool, &other).await.expect("query ok"));
-        assert!(!scan_digest_excepted(&pool, repo_id, "sha256:bbb")
+        assert!(!exception_allows(&pool, &c).await.expect("query ok"));
+        assert!(!scan_digest_excepted(&pool, repo_id, "sha256:aaa")
             .await
             .expect("query ok"));
 
@@ -635,7 +709,7 @@ mod tests {
         .await
         .expect("null digest");
         assert!(
-            !exception_allows(&pool, &other).await.expect("query ok"),
+            !exception_allows(&pool, &c).await.expect("query ok"),
             "an ungraded row must not satisfy a digest-bound check"
         );
         // ...but the same row does satisfy a gate that asks without one, which
@@ -643,35 +717,260 @@ mod tests {
         let curation_shaped = ExceptionCoord {
             gate: GATE_SCAN,
             digest: None,
-            ..other.clone()
+            refusal: None,
+            ..c.clone()
         };
         assert!(exception_allows(&pool, &curation_shaped)
             .await
             .expect("query ok"));
 
-        // A rejection survives a re-file, as it does on the age gate.
+        // A rejection survives a re-file of its own bytes, as it does on the age gate
         sqlx::query("UPDATE age_gate_reviews SET status = 'rejected' WHERE id = $1")
-            .bind(id)
+            .bind(other_id)
             .execute(&pool)
             .await
             .expect("reject");
-        let mut third = other.clone();
-        third.digest = Some("sha256:ccc".to_string());
-        record_refusal(&pool, Some(&bus), &third)
+        sqlx::query(
+            "UPDATE age_gate_reviews SET last_requested_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+        )
+        .bind(other_id)
+        .execute(&pool)
+        .await
+        .expect("age the row");
+        record_refusal(&pool, Some(&bus), &other)
             .await
             .expect("record");
         let status: String =
             sqlx::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
-                .bind(id)
+                .bind(other_id)
                 .fetch_one(&pool)
                 .await
                 .expect("reread");
-        assert_eq!(status, "rejected", "a rejection is not undone by new bytes");
+        assert_eq!(
+            status, "rejected",
+            "a rejection is not undone by a repeat pull"
+        );
 
         let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
+    }
+
+    async fn seed_pypi_remote(pool: &PgPool, tag: &str) -> Uuid {
+        let repo_id = Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO repositories (id, key, name, format, repo_type, storage_path, upstream_url)
+               VALUES ($1, $2, $2, 'pypi', 'remote', '/tmp/ph-exq-sib', 'https://pypi.org/simple')"#,
+        )
+        .bind(repo_id)
+        .bind(format!("{tag}-{repo_id}"))
+        .execute(pool)
+        .await
+        .expect("seed repo");
+        repo_id
+    }
+
+    async fn drop_repo(pool: &PgPool, repo_id: Uuid) {
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(pool)
+            .await;
+    }
+
+    fn wheel(repo_id: Uuid, digest: &str, refusal: &'static str) -> ExceptionCoord {
+        ExceptionCoord {
+            gate: GATE_SCAN,
+            repository_id: repo_id,
+            package_name: "numpy".to_string(),
+            package_version: "1.26.4".to_string(),
+            digest: Some(digest.to_string()),
+            refusal: Some(refusal),
+        }
+    }
+
+    async fn approve_digest(pool: &PgPool, repo_id: Uuid, digest: &str) -> Uuid {
+        sqlx::query_scalar(
+            "UPDATE age_gate_reviews SET status = 'approved', expires_at = NOW() + INTERVAL '90 days'
+             WHERE repository_id = $1 AND basis_digest = $2 RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .expect("approve")
+    }
+
+    /// Two wheels of one version: refusing the second must not re-pend or
+    /// rebind the grant on the first
+    #[tokio::test]
+    async fn db_a_refused_sibling_file_keeps_the_grant_on_the_first() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo_id = seed_pypi_remote(&pool, "ph-exq-sib").await;
+        let d1 = wheel(repo_id, "sha256:d1", REFUSAL_BLOCKED);
+        let d2 = wheel(repo_id, "sha256:d2", REFUSAL_BLOCKED);
+
+        record_refusal(&pool, None, &d1).await.expect("refuse d1");
+        let id = approve_digest(&pool, repo_id, "sha256:d1").await;
+        assert!(exception_allows(&pool, &d1).await.expect("query ok"));
+
+        record_refusal(&pool, None, &d2).await.expect("refuse d2");
+        assert!(
+            exception_allows(&pool, &d1).await.expect("query ok"),
+            "D1 must stay allowed after D2 is refused"
+        );
+        assert!(!exception_allows(&pool, &d2).await.expect("query ok"));
+        // And back again: D1's next pull does not disturb D2's row either
+        record_refusal(&pool, None, &d1)
+            .await
+            .expect("refuse d1 again");
+        let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, basis_digest FROM age_gate_reviews
+             WHERE repository_id = $1 ORDER BY basis_digest",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+        assert_eq!(rows.len(), 2, "one row per refused file");
+        assert_eq!(
+            rows[0],
+            (id, "approved".to_string(), Some("sha256:d1".to_string()))
+        );
+        assert_eq!(rows[1].1, "pending");
+        assert_eq!(rows[1].2.as_deref(), Some("sha256:d2"));
+
+        drop_repo(&pool, repo_id).await;
+    }
+
+    /// A grant made while nothing could grade the bytes does not cover a
+    /// later vulnerable verdict on the same digest: it goes back to the queue
+    #[tokio::test]
+    async fn db_an_unscannable_grant_does_not_cover_a_vulnerable_verdict() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo_id = seed_pypi_remote(&pool, "ph-exq-unsc").await;
+        let unscannable = wheel(repo_id, "sha256:d1", REFUSAL_UNSCANNABLE);
+        let blocked = wheel(repo_id, "sha256:d1", REFUSAL_BLOCKED);
+
+        record_refusal(&pool, None, &unscannable)
+            .await
+            .expect("refuse");
+        let id = approve_digest(&pool, repo_id, "sha256:d1").await;
+        assert!(exception_allows(&pool, &unscannable)
+            .await
+            .expect("query ok"));
+        assert!(
+            !exception_allows(&pool, &blocked).await.expect("query ok"),
+            "an unscannable grant must not serve a vulnerable verdict"
+        );
+
+        // The vulnerable refusal is recorded inside the debounce window and still re-queues the row
+        record_refusal(&pool, None, &blocked).await.expect("refuse");
+        let (status, refusal, expires): (String, Option<String>, Option<DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT status, basis_refusal, expires_at FROM age_gate_reviews WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("reread");
+        assert_eq!(status, "pending");
+        assert_eq!(refusal.as_deref(), Some(REFUSAL_BLOCKED));
+        assert!(expires.is_none());
+        assert!(!exception_allows(&pool, &unscannable)
+            .await
+            .expect("query ok"));
+
+        drop_repo(&pool, repo_id).await;
+    }
+
+    /// A scan request names a version, not bytes: before any refusal it waits
+    /// on one row that the first refused file binds, after refusals it lands
+    /// on every refused file of the version
+    #[tokio::test]
+    async fn db_a_scan_request_follows_the_refused_files_of_its_version() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let repo_id = seed_pypi_remote(&pool, "ph-exq-req").await;
+        let asked = ExceptionCoord {
+            digest: None,
+            refusal: None,
+            ..wheel(repo_id, "unused", REFUSAL_BLOCKED)
+        };
+
+        let early = file_request(&pool, None, &asked, user_id, "needed before the build")
+            .await
+            .expect("file");
+        record_refusal(&pool, None, &wheel(repo_id, "sha256:d1", REFUSAL_BLOCKED))
+            .await
+            .expect("refuse d1");
+        record_refusal(
+            &pool,
+            None,
+            &wheel(repo_id, "sha256:d2", REFUSAL_UNSCANNABLE),
+        )
+        .await
+        .expect("refuse d2");
+        let rows: Vec<(Uuid, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, basis_digest, basis_refusal, justification FROM age_gate_reviews
+             WHERE repository_id = $1 ORDER BY basis_digest",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].0, early,
+            "the first refused file binds the early request"
+        );
+        assert_eq!(rows[0].1.as_deref(), Some("sha256:d1"));
+        assert_eq!(rows[0].2.as_deref(), Some(REFUSAL_BLOCKED));
+        assert_eq!(rows[0].3.as_deref(), Some("needed before the build"));
+        assert_eq!(rows[1].1.as_deref(), Some("sha256:d2"));
+        assert!(rows[1].3.is_none(), "the sibling is only attempted");
+
+        let again = file_request(&pool, None, &asked, user_id, "both wheels please")
+            .await
+            .expect("re-file");
+        assert!(again == rows[0].0 || again == rows[1].0);
+        let justified: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM age_gate_reviews
+             WHERE repository_id = $1 AND justification = 'both wheels please'
+               AND $2 = ANY(requesters)",
+        )
+        .bind(repo_id)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        assert_eq!(justified, 2, "the request lands on every refused file");
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM age_gate_reviews WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(total, 2, "no digest-less row is left behind");
+
+        drop_repo(&pool, repo_id).await;
+        tdh::cleanup_user(&pool, user_id).await;
     }
 
     #[test]
@@ -755,6 +1054,7 @@ mod tests {
             package_name: "left-pad".to_string(),
             package_version: format!("1.0.{v}"),
             digest: None,
+            refusal: None,
         };
 
         for v in 0..MAX_OPEN_REQUESTS_PER_USER {
@@ -1149,6 +1449,7 @@ mod tests {
             package_name: "requests".to_string(),
             package_version: version.to_string(),
             digest: None,
+            refusal: None,
         };
 
         assert!(exception_allows(&pool, &asked(GATE_CURATION, "2.32.3"))
