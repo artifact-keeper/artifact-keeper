@@ -48,8 +48,10 @@ pub const SCAN_QUEUE_SECONDS_BUCKETS: &[f64] = &[
     0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
 ];
 
-/// The configured (not yet installed) Prometheus builder: bucketed export of
-/// the HTTP latency and scan queue histograms, defaults for everything else.
+/// Time requests spend queued for database admission under pool contention.
+pub(crate) const DB_POOL_ACQUIRE_WAIT_METRIC: &str = "ak_db_pool_acquire_wait_seconds";
+
+/// The configured (not yet installed) Prometheus builder for bucketed histograms.
 /// Split out of [`init_metrics`] so tests can build a local recorder from the
 /// exact production configuration without installing a process-global one.
 pub fn prometheus_builder() -> PrometheusBuilder {
@@ -58,7 +60,14 @@ pub fn prometheus_builder() -> PrometheusBuilder {
             Matcher::Full(HTTP_REQUEST_DURATION_METRIC.to_string()),
             HTTP_REQUEST_DURATION_BUCKETS,
         )
-        .expect("HTTP_REQUEST_DURATION_BUCKETS is a non-empty constant");
+        .expect("HTTP_REQUEST_DURATION_BUCKETS is a non-empty constant")
+        .set_buckets_for_metric(
+            Matcher::Full(DB_POOL_ACQUIRE_WAIT_METRIC.to_string()),
+            &[
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+            ],
+        )
+        .expect("admission histogram bucket bounds are non-empty");
     ["ak_scan_queue_wait_seconds", "ak_scan_job_duration_seconds"]
         .into_iter()
         .fold(builder, |b, name| {
@@ -1064,8 +1073,10 @@ pub fn sync_peer_consecutive_failures_gauges(values: &[(uuid::Uuid, i32)]) {
 
 /// Update database connection pool gauge metrics.
 pub fn set_db_pool_gauges(pool: &sqlx::PgPool) {
+    let idle = pool.num_idle();
     let size = pool.size() as f64;
-    let idle = pool.num_idle() as f64;
+    // The pool can open or close connections between these two reads.
+    let idle = (idle as f64).min(size);
     gauge!("ak_db_pool_connections_active").set(size - idle);
     gauge!("ak_db_pool_connections_idle").set(idle);
     gauge!("ak_db_pool_connections_max").set(pool.options().get_max_connections() as f64);
