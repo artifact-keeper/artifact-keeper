@@ -379,9 +379,12 @@ pub struct ListBuildsQuery {
     pub branch: Option<String>,
     /// Exact agent
     pub agent: Option<String>,
-    /// Builds created at or after this time (RFC 3339)
+    /// Builds created at or after this time (RFC 3339). Send a `+hh:mm`
+    /// offset percent-encoded (`%2B02:00`) or use `Z`: a bare `+` in a query
+    /// string decodes to a space and the value is refused with 400
     pub created_after: Option<chrono::DateTime<chrono::Utc>>,
-    /// Builds created before this time (RFC 3339)
+    /// Builds created before this time (RFC 3339, `+` percent-encoded as for
+    /// `created_after`)
     pub created_before: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -389,7 +392,10 @@ pub struct ListBuildsQuery {
 /// search pattern, `$3` to `$7` the exact filters, `$8` the creator a branch
 /// filter is limited to (NULL for an administrator). `vcs_branch` is owner or
 /// admin only on read (#6240), so filtering another user's builds by it would
-/// let a caller guess a hidden branch
+/// let a caller guess a hidden branch. The exact `name` match is served by
+/// `idx_builds_name_owner_created` (#6099), whose leading column is `name`;
+/// none of the list's orders can be read off an index once the rows are
+/// filtered, so a `(name, created_at)` index would add nothing
 const LIST_FILTER: &str = r#"
         WHERE ($1::text IS NULL OR status = $1)
           AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\')
@@ -403,9 +409,9 @@ const LIST_FILTER: &str = r#"
 /// The creator whose builds a branch filter may match: the caller, or nobody
 /// in particular for an administrator with an unrestricted credential. A
 /// repository-scoped token, even an administrator's, matches only its own
-/// builds, the same rule as [`delete_as_admin`]
+/// builds, the same rule as [`mutate_as_admin`]
 fn branch_filter_owner(auth: &AuthExtension) -> Option<Uuid> {
-    (!delete_as_admin(auth)).then_some(auth.user_id)
+    (!mutate_as_admin(auth)).then_some(auth.user_id)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -534,7 +540,7 @@ pub struct BuildListResponse {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "List of builds", body = BuildListResponse),
-        (status = 400, description = "A query parameter is not valid, e.g. created_after or created_before is not RFC 3339"),
+        (status = 400, description = "A query parameter is not valid, e.g. created_after or created_before is not RFC 3339 (a `+` offset must be sent as `%2B`)"),
         (status = 401, description = "Authentication required"),
     )
 )]
@@ -3036,6 +3042,38 @@ mod tests {
             [3]
         );
         assert!(numbers("name=nope".to_string()).await.is_empty());
+
+        // A build exactly at the cutoff is in created_after and not in
+        // created_before, and a percent-encoded offset names the same instant
+        sqlx::query(
+            "UPDATE builds SET created_at = '2020-01-01T12:00:00Z' WHERE name = $1 AND build_number = 2",
+        )
+        .bind(&app_name)
+        .execute(&pool)
+        .await
+        .expect("pin build 2 at the cutoff");
+        let cutoff = "2020-01-01T12:00:00Z";
+        assert_eq!(
+            numbers(format!("created_after={cutoff}")).await,
+            [1, 2, 3, 4]
+        );
+        assert!(numbers(format!("created_before={cutoff}")).await.is_empty());
+        assert_eq!(
+            numbers("created_before=2020-01-01T14:00:01%2B02:00".to_string()).await,
+            [2]
+        );
+        for bad in ["not-a-date", "2020-01-01T14:00:00+02:00"] {
+            let (status, _) = tdh::send(
+                app.clone(),
+                tdh::get(format!("/?search={p}&created_after={bad}")),
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::BAD_REQUEST,
+                "created_after={bad}"
+            );
+        }
 
         let _ = sqlx::query("DELETE FROM builds WHERE name LIKE $1")
             .bind(format!("{p}-%"))
