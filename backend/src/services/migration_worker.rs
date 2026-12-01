@@ -369,7 +369,7 @@ impl MigrationWorker {
                 a.size_bytes,
                 a.created_at,
                 CASE WHEN $3 THEN (SELECT COUNT(*) FROM download_statistics ds
-                                   WHERE ds.artifact_id = a.id)
+                                   WHERE ds.artifact_id = a.id AND ds.user_agent <> $4)
                      ELSE 0 END AS download_count,
                 r.key AS repository_key,
                 r.name AS repository_name,
@@ -386,6 +386,8 @@ impl MigrationWorker {
         // Only an imported last-download marker gives a migrated row a count
         // (#6519), so a migration without it indexes 0 as before
         .bind(self.config.import_source_timestamps)
+        // The imported last-download marker is a date, not a download
+        .bind(SOURCE_LAST_DOWNLOADED_AGENT)
         .fetch_optional(&self.db)
         .await;
 
@@ -1817,8 +1819,8 @@ impl MigrationWorker {
     /// re-run never adds a second marker row and a skewed source clock never
     /// dates anything in the future. Only rows the migration wrote
     /// (`origin.kind = 'migration'`) are touched, and the search document is
-    /// rewritten only when a value changed. OCI is out of scope, and so is
-    /// conda: its `indexed_timestamp` falls back to `created_at` (CEP 47), so
+    /// rewritten only when a value changed. OCI is out of scope, and so is a
+    /// conda target: its `indexed_timestamp` falls back to `created_at` (CEP 47), so
     /// moving that after the row was listed would change a value clients have
     /// already seen.
     async fn import_source_timestamps(
@@ -1829,10 +1831,7 @@ impl MigrationWorker {
         debian_component: Option<&str>,
         source: &crate::services::artifactory_client::AqlResult,
     ) {
-        if !self.config.import_source_timestamps
-            || is_oci_package_type(package_type)
-            || matches!(package_type, "conda" | "conda_native")
-        {
+        if !self.config.import_source_timestamps || is_oci_package_type(package_type) {
             return;
         }
         let parse = |raw: &Option<String>| {
@@ -1852,6 +1851,7 @@ impl MigrationWorker {
                  JOIN repositories r ON r.id = a.repository_id \
                  WHERE r.key = $1 AND a.path = $2 AND a.is_deleted = false \
                    AND a.origin->>'kind' = 'migration' \
+                   AND r.format::text NOT IN ('conda', 'conda_native') \
              ), dated AS ( \
                  UPDATE artifacts a SET created_at = LEAST($3, NOW()) \
                  FROM target t WHERE a.id = t.id AND $3::TIMESTAMPTZ IS NOT NULL \
@@ -13377,11 +13377,7 @@ mod tests {
             .expect("row versions")
         };
 
-        let before_conda = versions().await;
-        worker
-            .import_source_timestamps(&repo_key, "conda", &path, None, &listed)
-            .await;
-        let after_conda = versions().await;
+        let before = versions().await;
         worker
             .import_source_timestamps(&repo_key, "maven", &path, None, &listed)
             .await;
@@ -13390,10 +13386,44 @@ mod tests {
             .import_source_timestamps(&repo_key, "maven", &path, None, &listed)
             .await;
         let second = versions().await;
-        cleanup_repo(&pool, repo_id).await;
 
-        assert_eq!(before_conda, after_conda, "a conda row is left as it is");
-        assert_ne!(first, before_conda, "the first import writes the dates");
+        // A migrated row in a conda repository, listed with a mixed-case type
+        let (conda_worker, _cs, _ct, conda_id, conda_key) =
+            setup_repo_for_import(&pool, "mig6519-conda", "conda").await;
+        let mut conda_worker = conda_worker;
+        conda_worker.config.import_source_timestamps = true;
+        let conda_path = "linux-64/dated-1.0-0.conda";
+        let conda_row: (Uuid, String) = sqlx::query_as(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, origin) \
+             VALUES ($1, $2, 'dated', 3, repeat('c', 64), 'application/octet-stream', $2, \
+             '{\"kind\":\"migration\"}'::jsonb) RETURNING id, xmin::text",
+        )
+        .bind(conda_id)
+        .bind(conda_path)
+        .fetch_one(&pool)
+        .await
+        .expect("seed a migrated conda row");
+        conda_worker
+            .import_source_timestamps(&conda_key, "Conda", conda_path, None, &listed)
+            .await;
+        let conda_after: (String, i64) = sqlx::query_as(
+            "SELECT a.xmin::text, (SELECT COUNT(*) FROM download_statistics ds \
+                 WHERE ds.artifact_id = a.id) FROM artifacts a WHERE a.id = $1",
+        )
+        .bind(conda_row.0)
+        .fetch_one(&pool)
+        .await
+        .expect("conda row");
+        cleanup_repo(&pool, repo_id).await;
+        cleanup_repo(&pool, conda_id).await;
+
+        assert_eq!(
+            conda_after,
+            (conda_row.1, 0),
+            "a conda target is left as it is, whatever the source's case"
+        );
+        assert_ne!(first, before, "the first import writes the dates");
         assert!(first.1.is_some(), "and the marker row");
         assert_eq!(second, first, "an unchanged re-run writes nothing");
     }
