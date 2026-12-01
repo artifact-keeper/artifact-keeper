@@ -7713,22 +7713,6 @@ mod tests {
         .expect("rows at path");
         assert_eq!(live, 1, "exactly one row holds the path");
 
-        // A re-publish over a soft-deleted row is not an overwrite of a live
-        // file, so it is not audited as one.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
-            .bind(second.id)
-            .execute(&pool)
-            .await
-            .expect("soft delete");
-        upload(b"build-3")
-            .await
-            .expect("re-publish over the tombstone");
-        assert_eq!(
-            count(OVERWRITES, second.id).await,
-            0,
-            "a tombstone is not an overwritten file"
-        );
-
         let journaled = |key: String| {
             let pool = pool.clone();
             async move {
@@ -7755,6 +7739,22 @@ mod tests {
             journaled(second.storage_key.clone()).await,
             0,
             "an identical re-upload must not journal the live object"
+        );
+
+        // A re-publish over a soft-deleted row is not an overwrite of a live
+        // file, so it is not audited as one.
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(third.id)
+            .execute(&pool)
+            .await
+            .expect("soft delete");
+        upload(b"build-3")
+            .await
+            .expect("re-publish over the tombstone");
+        assert_eq!(
+            count(OVERWRITES, third.id).await,
+            0,
+            "a tombstone is not an overwritten file"
         );
 
         sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
