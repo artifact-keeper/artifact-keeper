@@ -108,6 +108,7 @@ pub fn create_router(state: SharedState) -> Router {
         .nest("/conan", handlers::conan::router())
         .nest("/alpine", handlers::alpine::router())
         .nest("/pacman", handlers::pacman::router())
+        // Keep Conda upload routes in sync with is_byte_transfer_request below.
         .nest("/conda", handlers::conda::router())
         .nest("/conda/t", handlers::conda::token_router())
         // rattler (pixi `auth login --conda-token`) puts the token in FRONT of
@@ -517,7 +518,7 @@ fn record_backstop_shed(reason: &'static str) {
 /// Native-protocol path prefixes whose own routers already declare that they
 /// carry artifact-sized bodies (`DefaultBodyLimit::disable()` for incus/lxc,
 /// streamed object uploads bounded by `MAX_UPLOAD_SIZE` for Git LFS). See
-/// [`is_byte_transfer_path`].
+/// [`is_byte_transfer_request`].
 const BYTE_TRANSFER_PREFIXES: &[&str] = &["/incus/", "/lxc/", "/lfs/"];
 
 /// Whether `path` is an artifact **byte transfer** — a request whose duration is
@@ -591,6 +592,8 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
     false
 }
 
+/// Classify artifact transfers for the global timeout and upload guards.
+/// Conda exemptions match package PUT and POST requests on all three mounts.
 pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
 
@@ -648,7 +651,7 @@ fn request_timed_out_response() -> Response {
 /// Replaces the previous `tower::timeout::TimeoutLayer`: `Timeout` cannot be
 /// made conditional on the request, and applying it to upload/download routes
 /// silently converts the duration cap into a size cap (see
-/// [`is_byte_transfer_path`]).
+/// [`is_byte_transfer_request`]).
 async fn conditional_request_timeout(
     State(timeout): State<Duration>,
     req: Request,
@@ -680,7 +683,7 @@ async fn conditional_request_timeout(
 /// happen before any work), and health and readiness probes bypass it
 /// (GHSA-9f9r-c4w8-rjv9). The request timeout is applied just inside it as an
 /// axum middleware rather than a `TimeoutLayer` so it can skip artifact byte
-/// transfers — see [`is_byte_transfer_path`] and #3263.
+/// transfers — see [`is_byte_transfer_request`] and #3263.
 fn apply_global_backstop(
     router: Router,
     max_concurrency: usize,
@@ -2632,12 +2635,19 @@ mod tests {
             StatusCode::OK
         }
 
+        let rattler = axum::Router::new()
+            .route(
+                "/:token/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/:token/conda/:repo/upload", post(delayed_response));
         let router = axum::Router::new()
             .route(
                 "/conda/:repo/:subdir/:file",
                 put(delayed_response).get(delayed_response),
             )
-            .route("/conda/:repo/upload", post(delayed_response));
+            .route("/conda/:repo/upload", post(delayed_response))
+            .nest("/t", rattler);
         let app = super::apply_global_backstop(router, 0, 1);
         for (method, path, expected) in [
             (
@@ -2649,6 +2659,21 @@ mod tests {
             (
                 Method::GET,
                 "/conda/local/linux-64/repodata.json",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::PUT,
+                "/t/example/conda/local/noarch/package.tar.bz2",
+                StatusCode::OK,
+            ),
+            (
+                Method::POST,
+                "/t/example/conda/local/upload",
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/t/example/conda/local/noarch/package.tar.bz2",
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
@@ -3022,7 +3047,7 @@ mod tests {
             // Split so this needle does not match its own source line.
             !ROUTES_RS_SRC.contains(concat!("Timeout", "Layer::new")),
             "the router-wide timeout must stay conditional \
-             (see is_byte_transfer_path / #3263); a blanket TimeoutLayer \
+             (see is_byte_transfer_request / #3263); a blanket TimeoutLayer \
              re-imposes a wall-clock cap on artifact uploads and downloads"
         );
         assert!(
