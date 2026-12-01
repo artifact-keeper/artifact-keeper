@@ -12353,6 +12353,120 @@ mod tests {
         );
     }
 
+    /// An upstream on a raw socket that drops the first `drops` connections
+    /// after reading the request, without an answer, and answers `404` to
+    /// every later one. Returns its base URL and the count of connections.
+    async fn dropping_upstream_6602(
+        drops: usize,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let addr = listener.local_addr().expect("upstream addr");
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(got) => read += got,
+                    }
+                }
+                if n >= drops {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+        (format!("http://{addr}/maven2"), accepted)
+    }
+
+    /// #6602: member A's upstream drops a connection before answering once
+    /// (a pooled keep-alive connection the upstream closed while idle) and
+    /// member B misses. The send is retried once, member A then misses too,
+    /// so the Virtual answers `404` instead of the `503` of a member that
+    /// could not answer. A member that drops every connection, or one whose
+    /// port is closed, still could not answer, and the walk stays `503`.
+    #[tokio::test]
+    async fn test_virtual_retries_a_dropped_member_send_before_503_6602() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::sync::atomic::Ordering;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let miss = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&miss)
+            .await;
+
+        let path = "com/acme6602/lib/1.0/lib-1.0.pom";
+        let mut got = Vec::new();
+        for (case, drops) in [
+            ("dropped once", Some(1)),
+            ("always dropped", Some(usize::MAX)),
+            ("closed port", None),
+        ] {
+            let (upstream, accepted) = match drops {
+                Some(drops) => {
+                    let (url, accepted) = dropping_upstream_6602(drops).await;
+                    (url, Some(accepted))
+                }
+                None => ("http://127.0.0.1:1/maven2".to_string(), None),
+            };
+            let (virtual_id, virtual_key, dir) = tdh::create_repo(&pool, "virtual", "maven").await;
+            tdh::publish_repo(&pool, virtual_id).await;
+            let mut ids = vec![virtual_id];
+            for (priority, url) in [(0, upstream), (1, format!("{}/maven2", miss.uri()))] {
+                let (id, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                    .bind(url)
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("point remote upstream");
+                tdh::publish_repo(&pool, id).await;
+                tdh::link_virtual_member(&pool, virtual_id, id, priority).await;
+                ids.push(id);
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), dir.to_str().unwrap(), proxy);
+            let (status, body) = tdh::send(
+                tdh::router_anon(router(), state),
+                tdh::get(format!("/{virtual_key}/{path}")),
+            )
+            .await;
+            for id in ids {
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            got.push((
+                case,
+                status,
+                accepted.map(|a| a.load(Ordering::SeqCst)),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+
+        assert_eq!(got[0].1, StatusCode::NOT_FOUND, "{got:?}");
+        assert_eq!(got[0].2, Some(2), "one retry after the drop: {got:?}");
+        assert_eq!(got[1].1, StatusCode::SERVICE_UNAVAILABLE, "{got:?}");
+        assert_eq!(got[1].2, Some(2), "one retry, no more: {got:?}");
+        assert_eq!(got[2].1, StatusCode::SERVICE_UNAVAILABLE, "{got:?}");
+    }
+
     /// #5504: a walk that answers 503 because a member could not answer
     /// yields to a member's age refusal (451), as a 404 does; any other
     /// answer (a hit, a quarantine block) keeps precedence over it.

@@ -1377,6 +1377,42 @@ fn map_transport_error(
     }
 }
 
+/// The redacted URL a failed upstream send was for, for its log line.
+fn send_error_url(err: &reqwest::Error) -> String {
+    err.url()
+        .map(|url| redact_url_for_diagnostics(url.as_str()))
+        .unwrap_or_default()
+}
+
+/// Whether a request with `method` may be sent again after a transport
+/// failure without changing anything on the upstream.
+fn is_idempotent_upstream_method(method: &reqwest::Method) -> bool {
+    matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD)
+}
+
+/// Whether an upstream send that failed before any response is worth one
+/// more attempt (#6602): a connect error or a request the connection dropped,
+/// such as a pooled keep-alive connection the upstream closed while idle.
+/// Timeouts are not retried, they would double an already long wait, and
+/// neither is an SSRF refusal, which answers the same again.
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && (err.is_connect() || err.is_request()) && !is_ssrf_block_error(err)
+}
+
+/// The `source()` chain of `err`, each cause prefixed with `: `, so a reset,
+/// an idle close, a TLS failure and a refused connect read differently in
+/// the logs (#6602).
+fn transport_error_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = String::new();
+    let mut cur = err.source();
+    while let Some(e) = cur {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        cur = e.source();
+    }
+    out
+}
+
 /// Shared classifier for a `reqwest` transport error from an upstream
 /// `send()`, reused by the buffered / streaming / token-exchange fetch paths
 /// so the mapping (and the #2570 proxy-egress diagnostic) lives in exactly
@@ -5086,6 +5122,7 @@ impl UpstreamClient {
             let env_proxy_recheck = self.uses_env_proxy(repo_id).await;
             let (client, built) = request.build_split();
             let built = built.map_err(UpstreamSendError::Transport)?;
+            let method = built.method().clone();
             let call = match repo_id {
                 Some(repo_id) => Some(
                     self.circuits
@@ -5095,7 +5132,34 @@ impl UpstreamClient {
                 None => None,
             };
             let request = reqwest::RequestBuilder::from_parts(client, built);
-            let result = send_upstream_audited(request, audit, env_proxy_recheck).await;
+            let retry = request
+                .try_clone()
+                .filter(|_| is_idempotent_upstream_method(&method));
+            let mut result = send_upstream_audited(request, audit.clone(), env_proxy_recheck).await;
+            let mut retried = false;
+            if let (Err(err), Some(retry)) = (&result, retry) {
+                if is_retryable_send_error(err) {
+                    tracing::debug!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        "upstream send failed before a response, retrying once"
+                    );
+                    retried = true;
+                    result = send_upstream_audited(retry, audit, env_proxy_recheck).await;
+                }
+            }
+            if let Err(err) = &result {
+                if !is_ssrf_block_error(err) {
+                    tracing::warn!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        retried,
+                        "upstream send failed"
+                    );
+                }
+            }
             if let Some(call) = call {
                 call.finish(match &result {
                     Ok(response) => CallOutcome::of_status(response.status()),
