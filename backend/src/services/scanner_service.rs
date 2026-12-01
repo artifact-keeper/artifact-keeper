@@ -1931,7 +1931,7 @@ impl ScanWorkspace {
                 .await
             }
             ComponentEcosystem::Cargo => {
-                Self::drop_bundled_dependency_files(extract_root).await;
+                Self::drop_bundled_dependency_files(extract_root, pin).await;
                 Self::write_pin_file(
                     workspace,
                     &PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME),
@@ -2188,10 +2188,11 @@ impl ScanWorkspace {
     /// graded as before this change, which can over-block but never
     /// under-grade. A hard error would turn into an inconclusive scan, which
     /// a `fail_open` remote serves ungraded.
-    async fn drop_bundled_dependency_files(extract_root: &Path) {
+    async fn drop_bundled_dependency_files(extract_root: &Path, pin: &ExpectedComponent) {
         let root = extract_root.to_path_buf();
+        let pin = pin.clone();
         let removed = tokio::task::spawn_blocking(move || {
-            let names: &[&str] = if crate_runs_code_at_build(&root) {
+            let names: &[&str] = if crate_runs_code_at_build(&root, &pin) {
                 &[CARGO_LOCK_NAME]
             } else {
                 BUNDLED_DEPENDENCY_FILE_NAMES
@@ -2698,14 +2699,19 @@ fn widen_owner_modes(root: &Path) {
 /// crate keeps its non-Cargo lockfiles graded, because its code could install
 /// from them ([`ScanWorkspace::drop_bundled_dependency_files`]).
 ///
-/// Read from the crate's own `Cargo.toml`, the single manifest one level
-/// below `extract_root` (`<name>-<version>/Cargo.toml`, as `cargo package`
-/// lays it out). `cargo package` writes `build = false` when there is no build
-/// script; an absent `build` key falls back to cargo's own rule, a `build.rs`
+/// Read from the crate's own `Cargo.toml`: the single manifest one level
+/// below `extract_root`, in the `<name>-<version>` directory `cargo package`
+/// lays it out in, whose `[package]` name and version are the `pin` that
+/// [`pin_agrees_with_content`] already verified. Cargo's two rules follow:
+/// a proc-macro library (`[lib] proc-macro = true`, `proc_macro = true`, or
+/// the legacy `crate-type`/`crate_type` list containing `"proc-macro"`) runs
+/// at build time; otherwise `cargo package` writes `build = false` when there
+/// is no build script, and an absent `build` key falls back to a `build.rs`
 /// next to the manifest. Anything that cannot be decided (no manifest, more
-/// than one, unreadable, unparsable, an unexpected `build` value) answers
-/// `true`, so the files stay graded. Blocking; run it off the async workers.
-fn crate_runs_code_at_build(extract_root: &Path) -> bool {
+/// than one, one in another directory or for another crate, unreadable,
+/// unparsable, an unexpected `build` value) answers `true`, so the files stay
+/// graded. Blocking; run it off the async workers.
+fn crate_runs_code_at_build(extract_root: &Path, pin: &ExpectedComponent) -> bool {
     let Ok(entries) = std::fs::read_dir(extract_root) else {
         return true;
     };
@@ -2723,19 +2729,48 @@ fn crate_runs_code_at_build(extract_root: &Path) -> bool {
     else {
         return true;
     };
-    let is_proc_macro = parsed
-        .get("lib")
-        .and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro")))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    if is_proc_macro {
+    let package = parsed.get("package");
+    let field = |key: &str| {
+        package
+            .and_then(|p| p.get(key))
+            .and_then(toml::Value::as_str)
+    };
+    let (Some(name), Some(version)) = (field("name"), field("version")) else {
+        return true;
+    };
+    let dir_name = manifest
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str);
+    if !pin_agrees_with(pin, name, version) || dir_name != Some(&*format!("{name}-{version}")) {
         return true;
     }
-    match parsed.get("package").and_then(|p| p.get("build")) {
+    if lib_is_proc_macro(parsed.get("lib")) {
+        return true;
+    }
+    match package.and_then(|p| p.get("build")) {
         Some(toml::Value::Boolean(false)) => false,
         None => manifest.with_file_name("build.rs").exists(),
         Some(_) => true,
     }
+}
+
+/// Whether a `[lib]` table declares a proc-macro, in any spelling cargo
+/// accepts: `proc-macro`/`proc_macro = true`, or a `crate-type`/`crate_type`
+/// list containing `"proc-macro"` (the legacy form).
+fn lib_is_proc_macro(lib: Option<&toml::Value>) -> bool {
+    let Some(lib) = lib else {
+        return false;
+    };
+    let flag = ["proc-macro", "proc_macro"]
+        .iter()
+        .any(|key| lib.get(*key).and_then(toml::Value::as_bool) == Some(true));
+    let crate_type = ["crate-type", "crate_type"].iter().any(|key| {
+        lib.get(*key)
+            .and_then(toml::Value::as_array)
+            .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("proc-macro")))
+    });
+    flag || crate_type
 }
 
 /// Remove every regular file under `root` whose name is exactly one of
@@ -18624,6 +18659,42 @@ mod tests {
             (
                 "proc-macro",
                 format!("{pkg}build = false\n\n[lib]\nproc-macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "proc_macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\nproc_macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate-type proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate_type proc-macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\ncrate_type = [\"rlib\", \"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "crate-type without proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n"),
+                &[],
+                &pin_only,
+            ),
+            (
+                "manifest names another crate than the pin",
+                "[package]\nname = \"other\"\nversion = \"1.0.0\"\nbuild = false\n".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "manifest names another version than the pin",
+                "[package]\nname = \"demo\"\nversion = \"1.0.1\"\nbuild = false\n".to_string(),
                 &[],
                 &foreign_kept,
             ),
