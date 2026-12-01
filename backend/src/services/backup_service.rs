@@ -7868,6 +7868,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A security-reviewer grant to a user and one to a group survive a
+    /// backup and a restore: both rows come back and the user holds the
+    /// capability again through each of them
+    #[tokio::test]
+    async fn full_backup_restores_user_and_group_reviewer_grants_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::permission_service::PermissionService;
+        use crate::services::storage_service::FilesystemBackend;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let (member_id, _) = tdh::create_user(&pool).await;
+        let role_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE name = 'security-reviewer'")
+                .fetch_one(&pool)
+                .await
+                .expect("the security-reviewer role");
+        let group_id: Uuid =
+            sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+                .bind(format!("bk-grants-{}", Uuid::new_v4()))
+                .fetch_one(&pool)
+                .await
+                .expect("insert group");
+        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+            .bind(member_id)
+            .bind(group_id)
+            .execute(&pool)
+            .await
+            .expect("insert member");
+        sqlx::query("INSERT INTO group_global_roles (group_id, role_id) VALUES ($1, $2)")
+            .bind(group_id)
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .expect("grant the group");
+        sqlx::query("INSERT INTO user_global_roles (user_id, role_id) VALUES ($1, $2)")
+            .bind(fx.user_id)
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .expect("grant the user");
+        let perms = PermissionService::new(pool.clone());
+        let can_review = |user_id: Uuid| {
+            let perms = &perms;
+            async move {
+                perms
+                    .has_global_capability(user_id, "security_review")
+                    .await
+                    .expect("capability query")
+            }
+        };
+        assert!(can_review(fx.user_id).await && can_review(member_id).await);
+
+        let archive_root = std::env::temp_dir().join(format!("bk-grants-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&archive_root).expect("create archive dir");
+        let service = BackupService::new(
+            pool.clone(),
+            Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
+                archive_root.clone(),
+            )))),
+        )
+        .with_storage_registry(fx.state.storage_registry.clone());
+        let backup = service
+            .create(full_backup_of(fx.repo_id))
+            .await
+            .expect("create backup job");
+        let run = service
+            .execute_run(backup.id)
+            .await
+            .expect("execute backup");
+        assert!(run.failure.is_none(), "{:?}", run.failure);
+        let manifest = read_manifest_from_backup(&service, &run.backup).await;
+        for table in ["user_global_roles", "group_global_roles"] {
+            assert!(
+                manifest.database_tables.iter().any(|t| t == table),
+                "the archive must carry {table}: {:?}",
+                manifest.database_tables
+            );
+        }
+        // Restore this test's rows only (#5934): see keep_only_rows_of_this_test.
+        super::test_archives::keep_only_rows_of_this_test(
+            &service,
+            &run.backup,
+            &[
+                fx.repo_id.to_string(),
+                fx.user_id.to_string(),
+                member_id.to_string(),
+                group_id.to_string(),
+            ],
+        )
+        .await;
+
+        // Lose both grants, the group with its membership
+        sqlx::query("DELETE FROM user_global_roles WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&pool)
+            .await
+            .expect("revoke the user");
+        sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await
+            .expect("delete group");
+        assert!(!can_review(fx.user_id).await && !can_review(member_id).await);
+
+        let result = service
+            .restore(
+                backup.id,
+                RestoreOptions {
+                    restore_database: true,
+                    restore_artifacts: false,
+                    target_repository_id: None,
+                    allow_unverified_archive: false,
+                    actor: None,
+                },
+            )
+            .await
+            .expect("restore runs");
+        let user_after = can_review(fx.user_id).await;
+        let member_after = can_review(member_id).await;
+
+        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+            .bind(backup.id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM user_global_roles WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&archive_root);
+        tdh::cleanup_user(&pool, member_id).await;
+        fx.teardown().await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(user_after, "the user grant is restored");
+        assert!(member_after, "the group grant is restored");
+    }
+
     /// #5654 end to end: an image pushed through the real OCI routes, a group
     /// with a member and a permission, a webhook and an admin setting are
     /// backed up, the repository and those rows are deleted (bytes too), and

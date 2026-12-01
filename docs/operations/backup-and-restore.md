@@ -20,7 +20,7 @@ webhook, settings and scan state around them.
 | `artifacts` rows (filtered by `repository_ids` / `exclude_repository_ids`; `since` for incremental) | yes | changed rows only | yes |
 | `download_statistics` | for the archived artifacts | for the archived artifacts | for the archived artifacts |
 | Docker/OCI images: `oci_blobs`, `oci_manifests`, `oci_tags`, `oci_manifest_refs`, `oci_manifest_subjects`, `manifest_blob_refs` | yes | yes | yes (rows only) |
-| Groups and access: `groups`, `user_group_members`, `role_assignments`, `permissions`, `api_token_repositories`, `virtual_repo_members` | yes | yes | yes |
+| Groups and access: `groups`, `user_group_members`, `user_global_roles`, `group_global_roles`, `role_assignments`, `permissions`, `api_token_repositories`, `virtual_repo_members` | yes | yes | yes |
 | Webhooks: `webhooks`, `webhook_signing_keys` | yes | yes | yes |
 | Settings: `system_settings`, `telemetry_settings`, `repository_config`, `ldap_configs`, `oidc_configs`, `saml_configs` | yes | yes | yes |
 | Scan data: `scan_configs`, `scan_policies`, `scan_results`, `scan_findings`, `scan_packages`, `sbom_documents`, `sbom_components`, `finding_acknowledgements` | yes | for the archived artifacts | yes |

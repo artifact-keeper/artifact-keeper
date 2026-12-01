@@ -758,4 +758,83 @@ mod tests {
             .execute(&pool)
             .await;
     }
+
+    /// A repository-scoped admin token is held to the same rule as the grant
+    /// routes: it cannot add members to, or rename, a group that holds the role
+    #[tokio::test]
+    async fn db_a_scoped_admin_token_cannot_widen_a_reviewer_group() {
+        let Some((pool, state, admin)) = setup().await else {
+            return;
+        };
+        let (group_id, group_name) = tdh::create_group(&pool).await;
+        let (newcomer, _) = tdh::create_user(&pool).await;
+        let mut scoped = admin.clone();
+        scoped.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![Uuid::new_v4()]);
+        let groups =
+            |auth: AuthExtension, method: &'static str, uri: String, body: serde_json::Value| {
+                let state = state.clone();
+                async move {
+                    call(
+                        crate::api::handlers::groups::router(),
+                        &state,
+                        &auth,
+                        method,
+                        uri,
+                        Some(body),
+                    )
+                    .await
+                    .0
+                }
+            };
+        assert_eq!(
+            reviewers(&state, &admin, "PUT", format!("/groups/{group_id}")).await,
+            StatusCode::NO_CONTENT
+        );
+
+        assert_eq!(
+            groups(
+                scoped.clone(),
+                "POST",
+                format!("/{group_id}/members"),
+                serde_json::json!({ "user_ids": [newcomer] }),
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!can_review(&pool, newcomer).await);
+        assert_eq!(
+            groups(
+                scoped.clone(),
+                "PUT",
+                format!("/{group_id}"),
+                serde_json::json!({ "name": format!("{group_name}-renamed"), "description": "x" }),
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        let name: String = sqlx::query_scalar("SELECT name FROM groups WHERE id = $1")
+            .bind(group_id)
+            .fetch_one(&pool)
+            .await
+            .expect("group");
+        assert_eq!(name, group_name);
+
+        assert_eq!(
+            groups(
+                admin,
+                "POST",
+                format!("/{group_id}/members"),
+                serde_json::json!({ "user_ids": [newcomer] }),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(can_review(&pool, newcomer).await);
+
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+    }
 }
