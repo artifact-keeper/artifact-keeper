@@ -259,11 +259,17 @@ echo "  Consumer builds against the downloaded modules"
 # and names the dependency by {commit id, registry}; the server resolves its
 # b5 through the remote repository whose upstream is that registry, and a
 # consumer then gets the foreign commit from GetGraph and downloads it from
-# buf.build itself. Needs network access to buf.build; set
-# SKIP_BUF_FEDERATION=1 to leave it out.
+# buf.build itself. Needs network access to buf.build, so Tests 5 and 6 run
+# only where it answers; set SKIP_BUF_FEDERATION=1 to leave them out anyway.
 # --------------------------------------------------------------------------
+BUF_FEDERATION_SKIP=""
 if [ "${SKIP_BUF_FEDERATION:-0}" = "1" ]; then
-  echo "==> Test 5: skipped (SKIP_BUF_FEDERATION=1)"
+  BUF_FEDERATION_SKIP="SKIP_BUF_FEDERATION=1"
+elif ! curl -s -o /dev/null --max-time 10 https://buf.build; then
+  BUF_FEDERATION_SKIP="https://buf.build is not reachable"
+fi
+if [ -n "$BUF_FEDERATION_SKIP" ]; then
+  echo "==> Tests 5 and 6: skipped ($BUF_FEDERATION_SKIP)"
 else
   echo "==> Test 5: push a module that depends on buf.build/bufbuild/protovalidate..."
   curl -sf -X POST "$REGISTRY_URL/api/v1/repositories" \

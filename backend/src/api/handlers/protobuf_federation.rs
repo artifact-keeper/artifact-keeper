@@ -118,6 +118,15 @@ impl ExternalGraph {
         self.edges = edges.into_iter().collect();
     }
 
+    /// The registries other than `own` that commits are tagged with.
+    pub fn other_registries(&self, own: &str) -> BTreeSet<String> {
+        self.commits
+            .iter()
+            .filter(|c| c.registry != own)
+            .map(|c| c.registry.clone())
+            .collect()
+    }
+
     /// Read an upstream v1 graph. Commits the upstream itself tagged with a
     /// third registry keep that tag; every other commit is `registry`'s.
     pub fn from_pb(graph: pb1::Graph, registry: &str) -> Result<Self, String> {
@@ -274,6 +283,25 @@ pub(crate) async fn resolve(
                      '{missing}'"
                 ),
             ));
+        }
+        // A consumer's buf CLI connects to every registry the graph names, so
+        // a tag the upstream chose is passed on only for a registry this
+        // instance is configured to reach as well.
+        for other in graph.other_registries(&registry) {
+            if remote_repos_for_registry(state, auth, &other)
+                .await?
+                .is_empty()
+            {
+                return Err(connect_error(
+                    StatusCode::BAD_GATEWAY,
+                    "unavailable",
+                    &format!(
+                        "registry '{registry}' answered a dependency graph naming registry \
+                         '{other}', which no remote protobuf repository here has as its \
+                         upstream"
+                    ),
+                ));
+            }
         }
         resolved.merge(graph);
     }
@@ -479,6 +507,13 @@ mod tests {
         assert_eq!(c1.b5_digest, format!("b5:{}", "ab".repeat(64)));
         assert_eq!(c1.create_time_seconds, 1_700_000_000);
         assert_eq!(external.commit("c2").unwrap().registry, "third.example");
+        assert_eq!(
+            external.other_registries("buf.build"),
+            BTreeSet::from(["third.example".to_string()])
+        );
+        assert!(external
+            .other_registries("third.example")
+            .contains("buf.build"));
         assert_eq!(
             external.edges,
             vec![ExternalEdge {
@@ -756,6 +791,38 @@ mod tests {
         assert!(text.contains("failed_precondition"), "{text}");
         assert!(text.contains("remote protobuf repository"), "{text}");
         assert!(!text.contains("virtual"), "{text}");
+    }
+
+    /// An upstream graph tagging a commit with a registry nothing here is
+    /// configured to reach is refused rather than passed on to consumers.
+    #[tokio::test]
+    async fn an_upstream_naming_an_unconfigured_registry_is_refused_6010() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        const THIRD_ID: &str = "fedcba9876543210fedcba9876543210";
+        let reply = pb1::GetGraphResponse {
+            graph: Some(pb1::Graph {
+                commits: vec![pb_commit(DEP_ID, 0x5a), pb_commit(THIRD_ID, 0x6b)],
+                edges: vec![edge(DEP_ID, THIRD_ID)],
+                registry_commit_ids: vec![pb1::graph::RegistryCommitId {
+                    commit_id: THIRD_ID.to_string(),
+                    registry: "elsewhere.invalid".to_string(),
+                }],
+            }),
+        };
+        let (remote, upstream, _ssrf, registry) = mock_registry(reply).await.expect("remote");
+        let _no_proxy = tdh::pin_no_proxy(&upstream);
+
+        let (status, body) = push_with_foreign_dep(&fx, &registry).await;
+        remote.teardown().await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("elsewhere.invalid"), "{text}");
     }
 
     /// An upstream that answers without the commit asked for cannot give the
