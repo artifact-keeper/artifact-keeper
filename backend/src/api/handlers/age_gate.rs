@@ -187,6 +187,12 @@ pub struct AgeGateReviewResponse {
     /// mixed queue renders as one undifferentiated list. A NULL column reads
     /// as `age`, the only gate that predates the column.
     pub gate: String,
+    /// Scan gate only: the digest of the refused bytes this row decides. An
+    /// approval sends it back as `expected_digest`.
+    pub basis_digest: Option<String>,
+    /// Scan gate only: `blocked` (graded and over the threshold) or
+    /// `unscannable` (could not be graded). A grant covers only that refusal.
+    pub basis_refusal: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -239,6 +245,11 @@ pub struct ApproveReviewRequest {
     /// states, never something they reach by leaving a field blank.
     #[serde(default)]
     pub never_expires: bool,
+    /// The `basis_digest` of the scan row the reviewer looked at. Required to
+    /// approve a scan exception (400 without it), and the approval answers 409
+    /// when the row no longer decides those bytes.
+    #[serde(default)]
+    pub expected_digest: Option<String>,
 }
 
 /// A scan exception is bound to the digest of the bytes the gate refused, so
@@ -275,20 +286,26 @@ fn require_grant_reason(reason: Option<&str>) -> Result<&str> {
     }
 }
 
-/// Separation of duties on a scan or curation grant: whoever filed the
-/// justification on the row cannot be the one who grants it, admins included,
-/// like promotion approvals (`approval_separation_of_duties_ok`). The age gate
-/// keeps its old contract, an admin could always approve any age row.
-///
-/// `requested_by` is the latest requester, so this stops the plain "ask and
-/// grant it yourself" case, and `exception_queue::has_requested` stops an
-/// earlier requester. It does not stop a reviewer granting an auto-filed row
-/// for a pull they made, which needs no request at all.
-fn require_not_own_request(requested_by: Option<Uuid>, actor: Uuid, age: bool) -> Result<()> {
-    if !age && requested_by == Some(actor) {
-        return Err(AppError::Authorization(
-            "Separation of duties: you cannot grant an exception you requested. \
-             A different reviewer must decide it."
+/// Separation of duties on a scan or curation grant: nobody who filed a
+/// request on the row can be the one who grants it, admins included, like
+/// promotion approvals (`approval_separation_of_duties_ok`). Checked by the
+/// approval's own UPDATE (`ApproveGuard::excluded_requester`), so a request
+/// filed between reading the row and approving it still counts. The age gate
+/// keeps its old contract, an admin could always approve any age row. It does
+/// not stop a reviewer granting an auto-filed row for a pull they made, which
+/// needs no request at all.
+fn excluded_requester(actor: Uuid, age: bool) -> Option<Uuid> {
+    (!age).then_some(actor)
+}
+
+/// A scan approval names the bytes the reviewer saw
+fn require_expected_digest(gate: Option<&str>, expected: Option<&str>) -> Result<()> {
+    if gate == Some(crate::services::age_gate_service::GATE_SCAN)
+        && expected.is_none_or(|d| d.trim().is_empty())
+    {
+        return Err(AppError::Validation(
+            "expected_digest is required to approve a scan exception: send the basis_digest \
+             of the row you reviewed"
                 .to_string(),
         ));
     }
@@ -380,6 +397,8 @@ fn review_to_response(review: AgeGateReview) -> AgeGateReviewResponse {
             "attempted"
         },
         justification: review.justification,
+        basis_digest: review.basis_digest,
+        basis_refusal: review.basis_refusal,
     }
 }
 
@@ -403,6 +422,9 @@ fn build_review_audit_details(review: &AgeGateReview, reason: Option<&str>) -> s
         // The acceptance window is the substance of the decision, so it belongs
         // in the audit trail. `null` here means granted permanently.
         "expires_at": review.expires_at,
+        // The bytes and the refusal a scan decision was made for
+        "basis_digest": review.basis_digest,
+        "basis_refusal": review.basis_refusal,
     })
 }
 
@@ -618,7 +640,7 @@ async fn apply_review_decision(
     id: Uuid,
     decision: ReviewDecision,
     reason: Option<&str>,
-    (expires_in_days, never_expires): (Option<u32>, bool),
+    (expires_in_days, never_expires, expected_digest): (Option<u32>, bool, Option<&str>),
     scope: Option<Uuid>,
 ) -> Result<Json<AgeGateReviewResponse>> {
     // Reject and reopen clear any expiry, so an expiry on them is refused
@@ -626,6 +648,11 @@ async fn apply_review_decision(
     if decision != ReviewDecision::Approve && (expires_in_days.is_some() || never_expires) {
         return Err(AppError::Validation(
             "An expiry applies only to approve".to_string(),
+        ));
+    }
+    if decision != ReviewDecision::Approve && expected_digest.is_some() {
+        return Err(AppError::Validation(
+            "expected_digest applies only to approve".to_string(),
         ));
     }
     let svc = age_gate_service(state)?;
@@ -641,18 +668,8 @@ async fn apply_review_decision(
     let tier = ActorTier::of(auth.is_admin);
     let (review, mut details) = match decision {
         ReviewDecision::Approve => {
-            require_not_own_request(current.requested_by, auth.user_id, age)?;
-            if !age
-                && crate::services::exception_queue::has_requested(&state.db, id, auth.user_id)
-                    .await?
-            {
-                return Err(AppError::Authorization(
-                    "Separation of duties: you also requested this exception. \
-                     A different reviewer must decide it."
-                        .to_string(),
-                ));
-            }
             require_scan_digest(current.gate.as_deref(), current.basis_digest.as_deref())?;
+            require_expected_digest(current.gate.as_deref(), expected_digest)?;
             let reason = if age {
                 reason
             } else {
@@ -661,7 +678,17 @@ async fn apply_review_decision(
             let never = never_expires || (age && expires_in_days.is_none());
             let expires_at = resolve_expiry(expires_in_days, never, chrono::Utc::now())?;
             let review = svc
-                .approve_as(id, auth.user_id, tier, reason, expires_at)
+                .approve_as(
+                    id,
+                    auth.user_id,
+                    tier,
+                    reason,
+                    expires_at,
+                    crate::services::age_gate_service::ApproveGuard {
+                        expected_digest: expected_digest.map(str::trim),
+                        excluded_requester: excluded_requester(auth.user_id, age),
+                    },
+                )
                 .await?;
             let details = build_review_audit_details(&review, reason);
             (review, details)
@@ -911,11 +938,11 @@ pub async fn get_review(
     request_body = ApproveReviewRequest,
     responses(
         (status = 200, body = AgeGateReviewResponse),
-        (status = 400, description = "Already approved, a scan or curation grant without a reason, or an invalid expiry"),
+        (status = 400, description = "Already approved, a scan or curation grant without a reason, a scan grant without expected_digest, or an invalid expiry"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "No security_review capability, a narrowed token, the caller requested this exception, or an instance administrator decided it"),
         (status = 404, description = "Review not found"),
-        (status = 409, description = "A scan exception with no refused download recorded yet, or the review changed concurrently"),
+        (status = 409, description = "A scan exception with no refused download recorded yet, a row that no longer decides expected_digest, or the review changed concurrently"),
     )
 )]
 pub async fn approve_review(
@@ -931,7 +958,11 @@ pub async fn approve_review(
         id,
         ReviewDecision::Approve,
         body.reason.as_deref(),
-        (body.expires_in_days, body.never_expires),
+        (
+            body.expires_in_days,
+            body.never_expires,
+            body.expected_digest.as_deref(),
+        ),
         None,
     )
     .await
@@ -966,7 +997,7 @@ pub async fn reject_review(
         id,
         ReviewDecision::Reject,
         body.reason.as_deref(),
-        (None, false),
+        (None, false, None),
         None,
     )
     .await
@@ -1001,7 +1032,7 @@ pub async fn reopen_review(
         id,
         ReviewDecision::Reopen,
         body.reason.as_deref(),
-        (None, false),
+        (None, false, None),
         None,
     )
     .await
@@ -1037,11 +1068,11 @@ pub async fn get_exception(
     request_body = ApproveReviewRequest,
     responses(
         (status = 200, body = AgeGateReviewResponse),
-        (status = 400, description = "Already approved, a scan or curation grant without a reason, or an invalid expiry"),
+        (status = 400, description = "Already approved, a scan or curation grant without a reason, a scan grant without expected_digest, or an invalid expiry"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "No security_review capability, a narrowed token, the caller requested this exception, or an instance administrator decided it"),
         (status = 404, description = "Review not found"),
-        (status = 409, description = "A scan exception with no refused download recorded yet, or the review changed concurrently"),
+        (status = 409, description = "A scan exception with no refused download recorded yet, a row that no longer decides expected_digest, or the review changed concurrently"),
     )
 )]
 pub async fn approve_exception(
@@ -1161,6 +1192,7 @@ pub async fn request_exception(
         // evidence recorded by the seam when it refused specific bytes, not
         // something the person asking gets to choose.
         digest: None,
+        refusal: None,
     };
 
     exception_queue::require_open_request_budget(&state.db, auth.user_id, &coord).await?;
@@ -1565,7 +1597,11 @@ pub async fn decide_repo_review(
         id,
         decision,
         body.reason.as_deref(),
-        (body.expires_in_days, body.never_expires),
+        (
+            body.expires_in_days,
+            body.never_expires,
+            body.expected_digest.as_deref(),
+        ),
         Some(repo.id),
     )
     .await
@@ -1739,6 +1775,7 @@ mod tests {
             requested_by_username: None,
             expires_at: None,
             basis_digest: None,
+            basis_refusal: None,
         }
     }
 
@@ -1814,14 +1851,21 @@ mod tests {
     }
 
     #[test]
-    fn a_requester_never_grants_their_own_exception() {
+    fn a_requester_is_excluded_from_granting_only_off_the_age_gate() {
         let me = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        assert!(require_not_own_request(Some(me), me, false).is_err());
-        assert!(require_not_own_request(Some(other), me, false).is_ok());
-        assert!(require_not_own_request(None, me, false).is_ok());
+        assert_eq!(excluded_requester(me, false), Some(me));
         // The age gate keeps its contract: an admin could always approve any age row
-        assert!(require_not_own_request(Some(me), me, true).is_ok());
+        assert_eq!(excluded_requester(me, true), None);
+    }
+
+    #[test]
+    fn a_scan_approval_names_the_bytes_it_grants() {
+        use crate::services::age_gate_service::{GATE_CURATION, GATE_SCAN};
+        assert!(require_expected_digest(Some(GATE_SCAN), None).is_err());
+        assert!(require_expected_digest(Some(GATE_SCAN), Some("  ")).is_err());
+        assert!(require_expected_digest(Some(GATE_SCAN), Some("sha256:aa")).is_ok());
+        assert!(require_expected_digest(Some(GATE_CURATION), None).is_ok());
+        assert!(require_expected_digest(None, None).is_ok());
     }
 
     #[test]
@@ -2665,6 +2709,11 @@ mod tests {
         let caller = tdh::make_auth(user_id, &username);
         let app = || tdh::router_with_auth_ext(exceptions_router(), state.clone(), caller.clone());
         let body = || bytes::Bytes::from_static(br#"{"reason":"decided in a test"}"#);
+        let approve_body = || {
+            bytes::Bytes::from_static(
+                br#"{"reason":"decided in a test","expected_digest":"sha256:aaa"}"#,
+            )
+        };
 
         for req in [
             tdh::get(format!("/reviews?repository_key={key}")),
@@ -2672,7 +2721,7 @@ mod tests {
             tdh::post(
                 format!("/reviews/{scan_id}/approve"),
                 "application/json",
-                body(),
+                approve_body(),
             ),
             tdh::post(
                 format!("/reviews/{scan_id}/reject"),
@@ -2711,7 +2760,8 @@ mod tests {
 
         // Separation of duties: the reviewer who asked for it cannot grant it
         sqlx::query(
-            "UPDATE age_gate_reviews SET requested_by = $2, justification = 'mine' WHERE id = $1",
+            "UPDATE age_gate_reviews SET requested_by = $2, requesters = ARRAY[$2], \
+             justification = 'mine' WHERE id = $1",
         )
         .bind(scan_id)
         .bind(user_id)
@@ -2723,24 +2773,26 @@ mod tests {
             tdh::post(
                 format!("/reviews/{scan_id}/approve"),
                 "application/json",
-                body(),
+                approve_body(),
             ),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(review_status(&pool, scan_id).await, "pending");
-        sqlx::query("UPDATE age_gate_reviews SET requested_by = NULL WHERE id = $1")
-            .bind(scan_id)
-            .execute(&pool)
-            .await
-            .expect("clear requester");
+        sqlx::query(
+            "UPDATE age_gate_reviews SET requested_by = NULL, requesters = '{}' WHERE id = $1",
+        )
+        .bind(scan_id)
+        .execute(&pool)
+        .await
+        .expect("clear requester");
 
         let (status, _) = tdh::send(
             app(),
             tdh::post(
                 format!("/reviews/{scan_id}/approve"),
                 "application/json",
-                body(),
+                approve_body(),
             ),
         )
         .await;
@@ -3114,15 +3166,19 @@ mod tests {
             ..auth(true)
         };
         let app = || tdh::router_with_auth_ext(exceptions_router(), state.clone(), caller.clone());
-        let approve = || {
+        let approve = |body: &'static str| {
             tdh::post(
                 format!("/reviews/{id}/approve"),
                 "application/json",
-                bytes::Bytes::from_static(br#"{"reason":"decided in a test"}"#),
+                bytes::Bytes::from_static(body.as_bytes()),
             )
         };
 
-        let (status, _) = tdh::send(app(), approve()).await;
+        let (status, _) = tdh::send(
+            app(),
+            approve(r#"{"reason":"decided in a test","expected_digest":"sha256:aaa"}"#),
+        )
+        .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
         assert_eq!(review_status(&pool, id).await, "pending");
 
@@ -3131,9 +3187,69 @@ mod tests {
             .execute(&pool)
             .await
             .expect("a refusal recorded the digest");
-        let (status, _) = tdh::send(app(), approve()).await;
+        let (status, _) = tdh::send(app(), approve(r#"{"reason":"decided in a test"}"#)).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "a scan approval must name the bytes it grants"
+        );
+        assert_eq!(review_status(&pool, id).await, "pending");
+        let (status, _) = tdh::send(
+            app(),
+            approve(r#"{"reason":"decided in a test","expected_digest":"sha256:aaa"}"#),
+        )
+        .await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(review_status(&pool, id).await, "approved");
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        tdh::cleanup_user(&pool, user_id).await;
+    }
+
+    /// The reviewer read the findings for one digest, the row now decides
+    /// other bytes: the approval answers 409 and grants nothing
+    #[tokio::test]
+    async fn a_scan_approval_for_bytes_the_row_no_longer_decides_is_refused_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO age_gate_reviews \
+             (gate, repository_id, package_name, package_version, status, basis_digest, basis_refusal) \
+             VALUES ('scan', $1, 'left-pad', '1.0.0', 'pending', 'sha256:d2', 'blocked') RETURNING id",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seed scan row");
+        let state = gated_state(pool.clone(), &dir);
+        let caller = AuthExtension {
+            user_id,
+            username,
+            ..auth(true)
+        };
+        let app = tdh::router_with_auth_ext(exceptions_router(), state, caller);
+        let (status, body) = tdh::send(
+            app,
+            tdh::post(
+                format!("/reviews/{id}/approve"),
+                "application/json",
+                bytes::Bytes::from_static(
+                    br#"{"reason":"the moderate CVE is fine","expected_digest":"sha256:d1"}"#,
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("re-review"));
+        assert_eq!(review_status(&pool, id).await, "pending");
 
         tdh::cleanup(&pool, repo_id, user_id).await;
         tdh::cleanup_user(&pool, user_id).await;

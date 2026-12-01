@@ -11885,7 +11885,7 @@ pub async fn evaluate_curation<'a>(
         return Ok(());
     };
     // A rule said no; the exception queue is where a human can say
-    // otherwise (migration 432). Unlike the scan gate there is no
+    // otherwise (migration 452). Unlike the scan gate there is no
     // digest at this seam, so the exception is keyed on the coordinate
     // alone. npm and OCI pass no version here at all (a tarball
     // filename cannot be split unambiguously, and a manifest is
@@ -11899,6 +11899,7 @@ pub async fn evaluate_curation<'a>(
         package_name: package.to_string(),
         package_version: version.unwrap_or("*").to_string(),
         digest: None,
+        refusal: None,
     };
     match crate::services::exception_queue::exception_allows(db, &coord).await {
         Ok(true) => {
@@ -12582,6 +12583,14 @@ pub(crate) enum ScanRefusal {
 }
 
 impl ScanRefusal {
+    /// The `basis_refusal` a grant for this refusal is recorded and matched under
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => crate::services::exception_queue::REFUSAL_BLOCKED,
+            Self::Unscannable => crate::services::exception_queue::REFUSAL_UNSCANNABLE,
+        }
+    }
+
     fn render(self, filename: &str, request_url: Option<&str>) -> Response {
         match self {
             Self::Blocked => scan_blocked_response_with_link(filename, request_url),
@@ -14387,6 +14396,7 @@ pub(crate) fn scan_exception_coord(
         package_name: name,
         package_version: version,
         digest: Some(digest.to_string()),
+        refusal: None,
     })
 }
 
@@ -14410,13 +14420,14 @@ async fn scan_deny_unless_excepted(
 ) -> ProxyScanServeOutcome {
     use crate::services::exception_queue;
 
-    let Some(coord) = scan_exception_coord(repo_id, identity, mode, digest) else {
+    let Some(mut coord) = scan_exception_coord(repo_id, identity, mode, digest) else {
         tracing::warn!(
             repo_id = %repo_id, file = %filename, digest = %digest,
             "blocking proxy pull: {why} (no coordinate, so no exception is possible)"
         );
         return ProxyScanServeOutcome::Deny(refusal.render(filename, None));
     };
+    coord.refusal = Some(refusal.as_str());
 
     match exception_queue::exception_allows(&state.db, &coord).await {
         Ok(true) => {
@@ -31768,7 +31779,7 @@ mod tests {
     }
 
     /// A curation block is auto-filed on the exception queue, and an approved,
-    /// unexpired exception releases it (migration 432).
+    /// unexpired exception releases it (migration 452).
     #[tokio::test]
     async fn test_curation_block_files_and_honours_an_exception() {
         use crate::services::age_gate_service::GATE_CURATION;

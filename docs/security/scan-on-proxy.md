@@ -318,8 +318,12 @@ the response carries `exception_request_url` and an `X-AK-Exception-Request` hea
 holder of `security_review` (the `security-reviewer` role) or an instance administrator
 decides it under `/api/v1/exceptions/reviews`. An approved row serves exactly the refused
 digest under that package version until `expires_at`, with `X-AK-Scan: recorded`; other
-bytes under the same version are refused again. The verdict and its findings are not
-changed. Unlike a finding acknowledgement (see [download holds](download-holds.md)), an
+bytes under the same version are refused again. Each refused file of a version (two
+wheels, a classifier jar) is its own row with its own decision. A grant also matches only
+the refusal it was made for: one made for a `423` that could not clear stops serving once a
+scanner grades the same bytes vulnerable, and the row goes back to the queue. A scan
+approval sends the row's `basis_digest` as `expected_digest` and answers `409` when the
+row no longer decides those bytes. The verdict and its findings are not changed. Unlike a finding acknowledgement (see [download holds](download-holds.md)), an
 exception covers the whole verdict for those bytes, not one advisory.
 
 An approval with no `expires_in_days` lasts 90 days on a scan or curation row and never
