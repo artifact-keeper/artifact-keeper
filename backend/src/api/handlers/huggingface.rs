@@ -5607,6 +5607,7 @@ mod catalog_registration_tests {
 /// #5145: the `resolve` route honours HTTP `Range` on every serving path, so an
 /// interrupted `hf download` can resume instead of appending the whole file to
 /// its `.incomplete` copy.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod range_tests {
     use crate::api::handlers::test_db_helpers as tdh;

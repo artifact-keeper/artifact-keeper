@@ -218,6 +218,15 @@ pub struct MigrationWorker {
     /// (#2784). Best-effort by contract: indexing failures are logged and
     /// never fail a migration item.
     search_service: Option<Arc<OpenSearchService>>,
+    /// Optional event bus, so a row this worker retires emits
+    /// `artifact.deleted` as a delete does (#6581).
+    event_bus: Option<Arc<crate::services::event_bus::EventBus>>,
+    /// Optional Cargo sparse-index cache, so retiring a crate row drops its
+    /// cached index file as a delete does (#6581).
+    index_cache: Option<crate::api::IndexCache>,
+    /// Repositories this run retired rows in, whose delete steps are owed
+    /// and run once at the end of the job (#6581).
+    fanout_debt: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
 }
 
 impl MigrationWorker {
@@ -238,7 +247,63 @@ impl MigrationWorker {
             shutdown_token: CancellationToken::new(),
             claim_lost: CancellationToken::new(),
             search_service: None,
+            event_bus: None,
+            index_cache: None,
+            fanout_debt: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
+    }
+
+    /// Attach the Cargo sparse-index cache the delete steps of retired rows
+    /// invalidate (#6581). `None` skips only that step.
+    pub fn with_index_cache(mut self, index_cache: Option<crate::api::IndexCache>) -> Self {
+        self.index_cache = index_cache;
+        self
+    }
+
+    /// Remember that `repository_id` owes delete steps (#6581).
+    fn note_fanout_debt(&self, repository_id: Uuid) {
+        if let Ok(mut debt) = self.fanout_debt.lock() {
+            debt.insert(repository_id);
+        }
+    }
+
+    /// Run the delete steps every retirement of this run recorded (#6581),
+    /// once per repository. Best-effort; what fails stays pending for the
+    /// next lifecycle tick.
+    pub(crate) async fn finish_fanout_debt(&self) {
+        let repositories: Vec<Uuid> = match self.fanout_debt.lock() {
+            Ok(mut debt) => std::mem::take(&mut *debt).into_iter().collect(),
+            Err(_) => return,
+        };
+        let derived = self.derived_state();
+        for repository_id in repositories {
+            crate::services::lifecycle_service::finish_pending_fanouts_of(
+                &self.db,
+                &derived,
+                repository_id,
+            )
+            .await;
+        }
+    }
+
+    /// Attach the event bus the delete steps of retired rows publish
+    /// `artifact.deleted` on (#6581). `None` skips only that step.
+    pub fn with_event_bus(
+        mut self,
+        event_bus: Option<Arc<crate::services::event_bus::EventBus>>,
+    ) -> Self {
+        self.event_bus = event_bus;
+        self
+    }
+
+    /// The services the delete steps of retired rows reach (#6581).
+    fn derived_state(&self) -> crate::services::lifecycle_service::SweepDerivedState {
+        crate::services::lifecycle_service::SweepDerivedState::new(
+            Some(self.storage_registry.clone()),
+            self.search_service.clone(),
+            self.event_bus.clone(),
+            self.index_cache.clone(),
+        )
     }
 
     /// Write the job row only while it still carries `claim_token`, the
@@ -382,6 +447,23 @@ impl MigrationWorker {
 
     /// Process a migration job
     pub async fn process_job(
+        &self,
+        job_id: Uuid,
+        client: Arc<dyn SourceRegistry>,
+        conflict_resolution: ConflictResolution,
+        progress_tx: Option<mpsc::Sender<ProgressUpdate>>,
+    ) -> Result<(), MigrationError> {
+        let outcome = self
+            .process_job_items(job_id, client, conflict_resolution, progress_tx)
+            .await;
+        // #6581: the delete steps of the rows the job retired, once for the
+        // job (each retirement recorded its debt in its own transaction).
+        self.finish_fanout_debt().await;
+        outcome
+    }
+
+    /// [`Self::process_job`] without the closing fan-out.
+    async fn process_job_items(
         &self,
         job_id: Uuid,
         client: Arc<dyn SourceRegistry>,
@@ -2546,6 +2628,18 @@ impl MigrationWorker {
                 use tokio::io::BufReader;
                 use tokio_util::io::ReaderStream;
 
+                // The disk usage threshold (#5191), from its cached reading:
+                // an item that would take the volume to the block threshold is
+                // not written. The job pauses at the next artifact while the
+                // volume stays blocked (`is_paused`).
+                let staged = tokio::fs::metadata(&temp_path).await.map(|m| m.len()).ok();
+                if let Some(refusal) = crate::services::quota::disk::refusal(staged) {
+                    return Err(MigrationError::StorageError(format!(
+                        "{} ({})",
+                        refusal.message,
+                        refusal.code()
+                    )));
+                }
                 let file = tokio::fs::File::open(&temp_path).await.map_err(|e| {
                     MigrationError::StorageError(format!(
                         "Failed to reopen temp file for upload: {e}"
@@ -2584,6 +2678,9 @@ impl MigrationWorker {
                 // transaction just wraps the same INSERT + metadata upsert as
                 // before, a behaviour-preserving no-op.
                 let mut tx = self.db.begin().await?;
+                // Set when this item retires earlier-import rows: the stamp
+                // their per-artifact delete steps are owed under (#6581).
+                let mut retired_at: Option<chrono::DateTime<chrono::Utc>> = None;
                 let filename = extract_name_from_path(artifact_path);
                 // Sniff the manifest media type up front (before the
                 // artifacts INSERT) so a migrated Docker/OCI manifest stores
@@ -2698,7 +2795,7 @@ impl MigrationWorker {
                         // this manifest under a legacy `<repo_key>/<source
                         // path>` row; retire it now that the canonical row is
                         // in place, so a re-run repairs instead of duplicating.
-                        retire_legacy_migration_rows(
+                        retired_at = retired_at.or(retire_legacy_migration_rows(
                             &mut tx,
                             repository_id,
                             keys,
@@ -2706,7 +2803,7 @@ impl MigrationWorker {
                             Some(&identity.path),
                             None,
                         )
-                        .await?;
+                        .await?);
                         Some(id)
                     }
                     (OciRole::Blob { .. }, _) | (_, None) => {
@@ -2714,7 +2811,7 @@ impl MigrationWorker {
                         // (mirroring the live push path). A pre-#3533 import
                         // wrote one `artifacts` row per blob — the spurious
                         // flat-listing entries — so retire those here too.
-                        retire_legacy_migration_rows(
+                        retired_at = retired_at.or(retire_legacy_migration_rows(
                             &mut tx,
                             repository_id,
                             keys,
@@ -2722,7 +2819,7 @@ impl MigrationWorker {
                             None,
                             None,
                         )
-                        .await?;
+                        .await?);
                         None
                     }
                     (OciRole::NotOci, Some(identity)) => {
@@ -2750,7 +2847,16 @@ impl MigrationWorker {
                                 checksum_sha1 = EXCLUDED.checksum_sha1,
                                 storage_key = EXCLUDED.storage_key,
                                 is_deleted = false,
-                                updated_at = NOW()
+                                updated_at = NOW(),
+                                -- #6525: the same bytes keep their indexing
+                                -- time; other bytes drop it. No NOW() stamp:
+                                -- the served CEP 47 indexed_timestamp then
+                                -- falls back to created_at, which the import
+                                -- seeds from the source registry (#6528).
+                                indexed_at = CASE
+                                    WHEN LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
+                                    THEN artifacts.indexed_at END,
+                                index_pending = false
                             RETURNING id
                             "#,
                         )
@@ -2775,7 +2881,7 @@ impl MigrationWorker {
                         // checksum — see `retire_legacy_migration_rows` — so a
                         // hand-uploaded row that merely spells the legacy
                         // shape is never touched.
-                        retire_legacy_migration_rows(
+                        retired_at = retired_at.or(retire_legacy_migration_rows(
                             &mut tx,
                             repository_id,
                             keys,
@@ -2783,21 +2889,21 @@ impl MigrationWorker {
                             Some(&identity.path),
                             Some(&sha256_hex),
                         )
-                        .await?;
+                        .await?);
                         // #4657: a `.deb` an earlier import kept at its source
                         // path outside `pool/<component>/` now lives under
                         // `pool/main/`; retire the old row (same bytes only).
                         if package_type.eq_ignore_ascii_case("debian")
                             && identity.path != artifact_path
                         {
-                            retire_rows_at_paths(
+                            retired_at = retired_at.or(retire_rows_at_paths(
                                 &mut tx,
                                 repository_id,
                                 &[artifact_path.to_string()],
                                 Some(&identity.path),
                                 Some(&sha256_hex),
                             )
-                            .await?;
+                            .await?);
                         }
                         Some(id)
                     }
@@ -2864,23 +2970,6 @@ impl MigrationWorker {
                         let content_type = manifest_content_type.as_ref().ok_or_else(|| {
                             MigrationError::Other("OCI manifest content type missing".to_string())
                         })?;
-                        crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx(
-                            &mut tx,
-                            repository_id,
-                            image,
-                            reference,
-                            &computed_digest,
-                            content_type,
-                            class,
-                            body,
-                        )
-                        .await
-                        .map_err(|e| {
-                            MigrationError::Other(format!(
-                                "Failed to register OCI manifest '{artifact_path}' in the index: {e}"
-                            ))
-                        })?;
-
                         // #2457 ROOT FIX: a Docker/OCI source enumerates only
                         // the tag manifests; the config/layer blobs and per-arch
                         // child manifests they reference are addressed by digest
@@ -2911,6 +3000,26 @@ impl MigrationWorker {
                                 "Failed to fetch/register content referenced by OCI manifest '{artifact_path}': {e}"
                             ))
                         })?;
+                        // The root after its referenced content (#6581): the walk
+                        // took the per-digest manifest lock on the root and every
+                        // child in one sorted call, so this re-takes nothing new.
+                        crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx(
+                            &mut tx,
+                            repository_id,
+                            image,
+                            reference,
+                            &computed_digest,
+                            content_type,
+                            class,
+                            body,
+                        )
+                        .await
+                        .map_err(|e| {
+                            MigrationError::Other(format!(
+                                "Failed to register OCI manifest '{artifact_path}' in the index: {e}"
+                            ))
+                        })?;
+
                         tracing::debug!(
                             image = %image,
                             reference = %reference,
@@ -2924,6 +3033,13 @@ impl MigrationWorker {
                 }
 
                 tx.commit().await?;
+
+                // #6581: the retired rows are owed the per-artifact delete's
+                // remaining steps (recorded in the transaction above); they
+                // run once for the whole job, in `finish_fanout_debt`.
+                if retired_at.is_some() {
+                    self.note_fanout_debt(repository_id);
+                }
 
                 // #3925: record the RPM header metadata through the helper the
                 // native and generic upload paths share (it also bumps the
@@ -3476,8 +3592,29 @@ impl MigrationWorker {
         Ok(())
     }
 
-    /// Check if the job has been paused via the database
+    /// Check if the job has been paused via the database.
+    ///
+    /// Also pauses a running job while the storage volume is at its disk
+    /// block threshold (#5191): the import would fill the disk, and a paused
+    /// job resumes where it stopped once space is freed (`/resume`).
     async fn is_paused(&self, job_id: Uuid) -> Result<bool, MigrationError> {
+        if crate::services::quota::disk::refusal(None).is_some() {
+            let paused = sqlx::query(
+                "UPDATE migration_jobs SET status = 'paused', error_summary = $2 \
+                 WHERE id = $1 AND status = 'running'",
+            )
+            .bind(job_id)
+            .bind(DISK_PAUSE_SUMMARY)
+            .execute(&self.db)
+            .await?;
+            if paused.rows_affected() > 0 {
+                tracing::warn!(
+                    job_id = %job_id,
+                    "migration paused: storage volume at its disk block threshold; free disk \
+                     or add storage, then resume the job"
+                );
+            }
+        }
         let status: (String,) = sqlx::query_as("SELECT status FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .fetch_one(&self.db)
@@ -3529,6 +3666,11 @@ impl MigrationWorker {
             .await
     }
 }
+
+/// The `error_summary` of a job paused at the disk block threshold (#5191).
+pub(crate) const DISK_PAUSE_SUMMARY: &str = "Paused: server storage nearly full: free disk or add \
+     storage (DISK_THRESHOLD_EXCEEDED). Resume the job once usage is below \
+     STORAGE_DISK_BLOCK_PERCENT.";
 
 /// Result of a successful artifact transfer.
 ///
@@ -3928,6 +4070,10 @@ fn migration_artifact_path(
         // #4657: Debian packages live under `pool/<component>/`, the layout
         // `Packages` indexes and `apt` downloads from.
         "debian" => debian_destination_path(artifact_path, None),
+        // #6532: a channel is `<subdir>/<file>`, the layout `repodata.json`
+        // is built from. `<name>/<version>/<file>` filed the package under a
+        // subdir named after it, so no index listed it
+        "conda" | "conda_native" => artifact_path.to_string(),
         _ => match version {
             Some(ver) if !ver.is_empty() => format!("{}/{}/{}", parsed_name, ver, filename),
             _ => artifact_path.to_string(),
@@ -4368,7 +4514,8 @@ fn legacy_migration_paths(keys: &RepoKeys, artifact_path: &str) -> Vec<String> {
 /// the usage-ledger trigger stops billing the row and the CAS object it
 /// pointed at is reclaimed by GC. `keep_path` is the canonical row just
 /// written (never retired even if a legacy shape happens to equal it).
-/// Returns the number of rows retired.
+/// Returns the stamp the retired rows' per-artifact delete steps are owed
+/// under (#6581), or `None` when nothing was retired.
 ///
 /// `require_checksum`, when set, additionally restricts the retirement to rows
 /// whose `checksum_sha256` equals the bytes just imported. Docker/OCI passes
@@ -4393,7 +4540,7 @@ async fn retire_legacy_migration_rows(
     artifact_path: &str,
     keep_path: Option<&str>,
     require_checksum: Option<&str>,
-) -> Result<u64, sqlx::Error> {
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
     let legacy = legacy_migration_paths(keys, artifact_path);
     retire_rows_at_paths(tx, repository_id, &legacy, keep_path, require_checksum).await
 }
@@ -4402,13 +4549,16 @@ async fn retire_legacy_migration_rows(
 /// holding `require_checksum` when given). The statement behind
 /// [`retire_legacy_migration_rows`], also used for a `.deb` a pre-#4657
 /// import stored outside `pool/<component>/` (see [`debian_destination_path`]).
+/// When it retires anything, the per-artifact delete's remaining steps are
+/// recorded as owed in the same transaction (#6581); the caller runs them
+/// with the returned stamp once it commits.
 async fn retire_rows_at_paths(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     repository_id: Uuid,
     paths: &[String],
     keep_path: Option<&str>,
     require_checksum: Option<&str>,
-) -> Result<u64, sqlx::Error> {
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
          WHERE repository_id = $1 AND is_deleted = false \
@@ -4429,8 +4579,11 @@ async fn retire_rows_at_paths(
             retired,
             "retired legacy-shaped artifacts rows from an earlier import"
         );
+        let deleted_at =
+            crate::services::lifecycle_service::owe_fanout_in_tx(tx, repository_id).await?;
+        return Ok(Some(deleted_at));
     }
-    Ok(retired)
+    Ok(None)
 }
 
 /// `artifacts.content_type` is `VARCHAR(255)`. The manifest media type is
@@ -5128,6 +5281,43 @@ mod tests {
             duplicate_lookup_path("maven", "org/ex/lib/1.0/lib-1.0.jar", None),
             "org/ex/lib/1.0/lib-1.0.jar"
         );
+    }
+
+    /// #6532: a conda package keeps its `<subdir>/<file>` path, the layout
+    /// the channel's `repodata.json` is built from, for the row and for the
+    /// duplicate check alike
+    #[test]
+    fn test_conda_package_keeps_its_subdir_path_6532() {
+        for package_type in ["conda", "conda_native"] {
+            for source in [
+                "noarch/tzdata-2024a-h0c530f3_0.conda",
+                "linux-64/zlib-1.3.1-hb9d3cd8_2.tar.bz2",
+            ] {
+                let filename = source.rsplit('/').next().unwrap();
+                let parsed = crate::services::artifact_metadata::parse_name_and_version(
+                    package_type,
+                    filename,
+                    source,
+                );
+                assert!(parsed.version.is_some(), "{source} parses with a version");
+                let identity = migration_artifact_identity(
+                    package_type,
+                    &OciRole::NotOci,
+                    None,
+                    &parsed,
+                    filename,
+                    source,
+                    None,
+                )
+                .expect("a conda package produces a row");
+                assert_eq!(identity.path, source, "{package_type}: row path");
+                assert_eq!(
+                    duplicate_lookup_path(package_type, source, None),
+                    source,
+                    "{package_type}: duplicate check path"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -11965,6 +12155,26 @@ mod tests {
             retired.0,
             "the legacy row is soft-deleted, not hard-deleted"
         );
+        // #6581: the retired row gets the per-artifact delete's remaining
+        // steps (here, its ARTIFACT_DELETED audit row) once the job settles
+        // its debt, and nothing is left pending.
+        worker.finish_fanout_debt().await;
+        let (audited, pending): (i64, i64) = sqlx::query_as(
+            "SELECT \
+               (SELECT COUNT(*) FROM audit_log a JOIN artifacts r ON r.id = a.resource_id \
+                 WHERE a.action = 'ARTIFACT_DELETED' AND r.repository_id = $1 AND r.path = $2), \
+               (SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1)",
+        )
+        .bind(repo_id)
+        .bind(&legacy_path)
+        .fetch_one(&pool)
+        .await
+        .expect("count audit rows and pending fan-outs");
+        assert_eq!(
+            audited, 1,
+            "the retired legacy row is audited as deleted (#6581)"
+        );
+        assert_eq!(pending, 0, "the retirement's fan-out finished (#6581)");
 
         // Both rows are content-addressed on the same key, so retiring one
         // moves no bytes and `storage_gc_service`'s orphan predicate cannot
@@ -13847,6 +14057,61 @@ mod tests {
     /// worker can observe. If someone later makes the in-process token real
     /// (a registry of running workers, per the issue's second option), the
     /// token assertion here fails and points at this exit.
+    /// #5191: at the disk block threshold a running import pauses (resumable,
+    /// with a summary naming the cause) instead of filling the volume.
+    #[tokio::test]
+    async fn test_a_blocked_disk_pauses_the_running_job_5191() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "disk-5191").await;
+        sqlx::query("UPDATE migration_jobs SET status='running', started_at=NOW() WHERE id=$1")
+            .bind(job_id)
+            .execute(&pool)
+            .await
+            .expect("running");
+        let staging = tempfile::tempdir().expect("tempdir");
+        let registry = Arc::new(StorageRegistry::new(
+            std::collections::HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let worker = MigrationWorker::new(
+            pool.clone(),
+            registry,
+            WorkerConfig {
+                staging_path: staging.path().to_str().unwrap().to_string(),
+                ..WorkerConfig::default()
+            },
+            CancellationToken::new(),
+        );
+
+        crate::services::quota::disk::block_for_tests(false);
+        assert!(
+            !worker.is_paused(job_id).await.unwrap(),
+            "not blocked: runs on"
+        );
+        crate::services::quota::disk::block_for_tests(true);
+        assert!(
+            worker.is_paused(job_id).await.unwrap(),
+            "blocked: the job stops"
+        );
+        crate::services::quota::disk::block_for_tests(false);
+        assert_eq!(
+            worker.job_status(job_id).await.unwrap().as_deref(),
+            Some("paused")
+        );
+        assert_eq!(
+            read_error_summary(&pool, job_id).await.as_deref(),
+            Some(DISK_PAUSE_SUMMARY)
+        );
+        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+            .bind(&repo_key)
+            .execute(&pool)
+            .await;
+        cleanup_single_repo_job(&pool, job_id, conn_id).await;
+    }
+
     #[tokio::test]
     async fn test_the_real_api_cancel_is_what_the_worker_observes_3498() {
         use crate::api::handlers::test_db_helpers as tdh;

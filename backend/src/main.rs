@@ -116,11 +116,18 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         .install_default()
         .expect("Failed to install rustls CryptoProvider");
 
-    // Resolve the shutdown token early so background workers spawned during
-    // startup (email dispatcher, webhook producer) share the same
-    // cancellation source as the HTTP/gRPC servers spawned later. If the
-    // caller did not pass one (console mode) we create our own and bind it
-    // to the OS signal listener.
+    // Resolve the stop token early so background workers spawned during
+    // startup share one cancellation source. If the caller did not pass one
+    // (console mode) we create our own and bind it to the OS signal listener.
+    //
+    // #5921: shutdown is two-phase. `runtime_shutdown_token` is cancelled
+    // the moment a stop is requested: readiness fails and the workers that
+    // claim background work stop claiming. `serve_token` is cancelled only
+    // after the SHUTDOWN_DRAIN_SECS drain (see `services::shutdown_drain`):
+    // it closes the listeners and stops the services requests still feed
+    // during the drain (download events, the webhook producer, cache
+    // invalidation, score refresh).
+    let signal_driven = shutdown_token.is_none();
     let runtime_shutdown_token = match shutdown_token {
         Some(token) => token,
         None => {
@@ -133,6 +140,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             token
         }
     };
+    let serve_token = CancellationToken::new();
 
     // Load environment variables
     if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
@@ -166,6 +174,27 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         "audit event stream configured"
     );
 
+    // #5921: the drain between a stop request and closing the listeners,
+    // read once the env file is loaded.
+    tokio::spawn(
+        artifact_keeper_backend::services::shutdown_drain::drain_then_close(
+            runtime_shutdown_token.clone(),
+            serve_token.clone(),
+            artifact_keeper_backend::services::shutdown_drain::drain_from_env(),
+        ),
+    );
+    // A second SIGTERM or Ctrl+C, during the drain or the close, exits at
+    // once: the operator has asked twice.
+    if signal_driven {
+        let first = runtime_shutdown_token.clone();
+        tokio::spawn(async move {
+            first.cancelled().await;
+            shutdown_signal().await;
+            tracing::warn!("shutdown: second signal, exiting now without waiting for requests");
+            std::process::exit(1);
+        });
+    }
+
     // Load configuration
     let config = Config::from_env()?;
     artifact_keeper_backend::api::middleware::tracing::warn_if_trace_context_untrusted(&config);
@@ -182,6 +211,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     tracing::info!("Global allocator: system");
     #[cfg(feature = "profiling")]
     tracing::info!("Jemalloc profiling enabled - set _RJEM_MALLOC_CONF=prof:true to activate");
+    #[cfg(all(feature = "profiling", not(target_os = "windows")))]
+    tracing::info!("CPU profiling endpoint enabled at /api/v1/admin/cpu-profile");
 
     tracing::info!(
         version = artifact_keeper_backend::build_info::VERSION,
@@ -197,55 +228,38 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // needs nothing from the database or the rest of startup.
     let metrics_handle = metrics_service::init_metrics();
     tracing::info!("Prometheus metrics recorder initialized");
+
+    // #4182: a container starts with an open-file soft limit of 1024; lift it
+    // to the hard limit before any listener or pool opens a descriptor.
+    artifact_keeper_backend::services::fd_limit::raise_open_files_limit();
+    metrics_service::publish_build_info();
+    metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
 
     // Connect to database
     let db_pool = db::create_pool(&config).await?;
     tracing::info!("Connected to database");
 
-    // Reconcile stale/diverged `_sqlx_migrations` ledgers BEFORE the
-    // SKIP_MIGRATIONS gate. These repairs each no-op on fresh and healthy
-    // databases, so running them unconditionally is safe -- and it is
-    // necessary: an operator who applies migrations out-of-band with
-    // SKIP_MIGRATIONS=true still needs the ledger renumbered, otherwise the
-    // v1.5.7/v1.5.8 -> 1.6.0 upgrade aborts (issue #2686) and any later
-    // out-of-band `sqlx migrate` hits the same VersionMismatch the repair
-    // exists to clear.
-    artifact_keeper_backend::migration_repair::repair_legacy_073_checksum(&db_pool).await?;
-    artifact_keeper_backend::migration_repair::repair_release_1_1_9_divergence(&db_pool).await?;
-    artifact_keeper_backend::migration_repair::repair_release_1_5_x_divergence(&db_pool).await?;
+    // #5941: the read retry replays only once a write statement has been
+    // seen through this process's real subscriber; otherwise it stays off.
+    if artifact_keeper_backend::api::middleware::db_read_retry::enabled_from_env() {
+        artifact_keeper_backend::api::middleware::db_read_retry::prove_write_detection(&db_pool)
+            .await;
+    }
 
-    // Run migrations (skip with SKIP_MIGRATIONS=true for pre-applied migrations)
+    // Run migrations (skip with SKIP_MIGRATIONS=true when they run out of
+    // band, e.g. `artifact-keeper db-migrate` in a pre-upgrade Job). The
+    // ledger repairs run either way (#2686).
     let skip_migrations = std::env::var("SKIP_MIGRATIONS")
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
     if skip_migrations {
+        artifact_keeper_backend::migration_repair::repair_migration_ledger(&db_pool).await?;
         tracing::info!("SKIP_MIGRATIONS=true, skipping automatic database migrations");
     } else {
         tracing::info!("Running database migrations...");
-        // Some migrations (e.g. CREATE INDEX on a populated `artifacts` table
-        // or backfill UPDATEs) take longer than the per-query
-        // `statement_timeout` that operators commonly set on their Postgres
-        // parameter group as an app-query safeguard (10 s on AWS RDS for many
-        // tunings). `with_migration_session` marks the startup connection
-        // close-on-drop before raising the timeouts and closes it afterwards
-        // (keeping its pool slot until then), so these session-local settings
-        // cannot leak into normal app queries (#6319).
-        // Takes the migration lock without blocking in pg_advisory_lock (a
-        // blocked waiter deadlocks a CREATE INDEX CONCURRENTLY in the holder,
-        // #5993), repairs INVALID concurrent index leftovers under that lock
-        // (#4426, #5993), then applies pending migrations.
-        db::with_migration_session(&db_pool, |conn| {
-            Box::pin(async move {
-                artifact_keeper_backend::migration_repair::run_startup_migrations(
-                    conn,
-                    &artifact_keeper_backend::MIGRATOR,
-                )
-                .await
-            })
-        })
-        .await?;
+        artifact_keeper_backend::migration_repair::apply_schema_migrations(&db_pool).await?;
         tracing::info!("Database migrations complete");
     }
 
@@ -326,25 +340,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                             tokio::spawn(async move {
                                 match svc.is_index_empty().await {
                                     Ok(true) => {
-                                        // Singleton lease (cluster_work): on a
-                                        // fresh multi-replica deployment every
-                                        // replica sees an empty index and would
-                                        // otherwise start its own full reindex.
-                                        // The 6h TTL bounds a crashed holder;
-                                        // the heartbeat below keeps a live
-                                        // large-instance reindex from becoming
-                                        // reclaimable mid-stream. Release on
-                                        // completion lets a retry happen (via
-                                        // the admin endpoint or a restart)
-                                        // without waiting out the TTL.
-                                        let reindex_lease_ttl_secs = 6.0 * 3600.0;
+                                        // Singleton lease: on a fresh
+                                        // multi-replica deployment every replica
+                                        // sees an empty index and would otherwise
+                                        // start its own full reindex. The admin
+                                        // endpoints take the same lease (#6404)
                                         let Some(lease) =
-                                            artifact_keeper_backend::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                                                &pool,
-                                                "opensearch_bootstrap_reindex",
-                                                reindex_lease_ttl_secs,
-                                            )
-                                            .await
+                                            artifact_keeper_backend::services::opensearch_service::try_acquire_reindex_lease(&pool)
+                                                .await
                                         else {
                                             tracing::info!(
                                                 "OpenSearch index is empty but another replica owns the bootstrap reindex; skipping"
@@ -354,21 +357,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                                         tracing::info!(
                                             "OpenSearch index is empty, starting background reindex"
                                         );
-                                        // The lease-loss token stops the
-                                        // reindex between batches if another
-                                        // replica reclaims the job (#3502).
-                                        let (lease_renewal, lease_lost) = lease
-                                            .spawn_renewal_with_cancellation(
-                                                pool.clone(),
-                                                reindex_lease_ttl_secs,
-                                            );
-                                        if let Err(e) =
-                                            svc.full_reindex(&pool, Some(&lease_lost)).await
+                                        if let Err(e) = svc.full_reindex_leased(&pool, lease).await
                                         {
                                             tracing::error!("Background reindex failed: {}", e);
                                         }
-                                        drop(lease_renewal);
-                                        lease.release(&pool).await;
                                     }
                                     Ok(false) => {
                                         tracing::info!(
@@ -954,7 +946,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ),
     };
     app_state.set_scanner_service(scanner_service);
-    app_state.shutdown_token = runtime_shutdown_token.clone();
+    // Migrations started through the API run until the listeners close and
+    // are paused at shutdown (#6253), so a migration started during the drain
+    // is not handed an already-cancelled token (#5921).
+    app_state.shutdown_token = serve_token.clone();
     // Health and readiness probes read the database through their own small
     // pool, so a burst that fills the request pool cannot fail them (#4182).
     app_state.probe_pool = db::create_probe_pool(&config)?;
@@ -1144,11 +1139,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     artifact_keeper_backend::services::scan_result_service::spawn_score_refresher(
         app_state.event_bus.clone(),
         app_state.db.clone(),
-        runtime_shutdown_token.clone(),
+        serve_token.clone(),
     );
 
     // Start webhooks v2 producer: subscribes to EventBus and enqueues rows
-    // into webhook_deliveries. The retry scheduler (every 30s) drives
+    // into webhook_deliveries. The delivery worker (woken on enqueue) drives
     // actual HTTP delivery. See backend/src/services/webhook_producer.rs.
     //
     // Gated behind WEBHOOKS_V2_PRODUCER_ENABLED (default off) so v1.1.9
@@ -1161,7 +1156,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         artifact_keeper_backend::services::webhook_producer::start_webhook_producer(
             app_state.event_bus.clone(),
             app_state.db.clone(),
-            runtime_shutdown_token.clone(),
+            serve_token.clone(),
         );
         tracing::info!("Webhook producer started (WEBHOOKS_V2_PRODUCER_ENABLED=true)");
     } else {
@@ -1180,7 +1175,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // dispatcher. Sizing: DOWNLOAD_EVENT_QUEUE_DEPTH / DOWNLOAD_EVENT_FLUSH_WORKERS.
     artifact_keeper_backend::services::download_event_dispatch::start_download_event_dispatch(
         app_state.db.clone(),
-        runtime_shutdown_token.clone(),
+        serve_token.clone(),
     );
 
     app_state
@@ -1230,7 +1225,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             permission_service: state.permission_service.clone(),
             npm_packument_cache: state.npm_packument_cache.clone(),
         },
-        runtime_shutdown_token.clone(),
+        // Served requests read the caches it invalidates, so it runs until
+        // the listeners close (#5921).
+        serve_token.clone(),
     )
     .await;
 
@@ -1244,6 +1241,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             tracing::warn!(event = "upstream_jobs_paused", "{message}");
         }
     }
+
+    // #4184: resume the conda warm jobs a previous process left running.
+    // Detached deliberately: lifecycle is governed by the shutdown token.
+    let _conda_warm_resume = artifact_keeper_backend::api::handlers::conda_warm::spawn_resume(
+        state.clone(),
+        runtime_shutdown_token.clone(),
+    );
 
     // #2249: proactive packument invalidation from npm's replication feed.
     // Opt-in (NPM_UPSTREAM_FEED_ENABLED); one replica consumes cluster-wide
@@ -1267,9 +1271,20 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         runtime_shutdown_token.clone(),
     );
 
+    // #5005: remove the shard synthesis spill directories a previous process
+    // killed mid-synthesis (SIGKILL, OOM) left in TMPDIR. Off the startup
+    // path; only directories untouched for an hour.
+    let _conda_spill_sweep =
+        artifact_keeper_backend::api::handlers::conda::sweep_conda_shard_synth_spills();
+
     // Instance quotas: add this replica's download transfer count to the
     // shared monthly counter, and keep the quota gauges current.
     let _transfer_quota_flusher = state.transfer_meter.spawn_flusher();
+    // #5191: read how full the storage volume is, for the disk thresholds.
+    let _disk_monitor = artifact_keeper_backend::services::quota::disk::spawn_monitor(
+        &state.config,
+        runtime_shutdown_token.clone(),
+    );
     if state.config.quotas.storage_quota_bytes > 0 || state.config.quotas.transfer_quota_bytes > 0 {
         tracing::info!(
             storage_quota_bytes = state.config.quotas.storage_quota_bytes,
@@ -1329,6 +1344,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         advisory_client.clone(),
         state.proxy_service.clone(),
         state.npm_packument_cache.clone(),
+        artifact_keeper_backend::services::lifecycle_service::SweepDerivedState::from_state(&state),
     );
 
     // Drains the durable scan queue (migration 362) when SCAN_QUEUE_ENABLED and
@@ -1342,6 +1358,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
             None => state.clone(),
         },
+        runtime_shutdown_token.clone(),
+    );
+
+    // #5177: keep each scanner's vulnerability-database age (API + gauges)
+    // current and warn when it passes SCAN_VULN_DB_MAX_AGE_HOURS.
+    artifact_keeper_backend::services::vuln_db_status::spawn_refresher(
+        state.clone(),
         runtime_shutdown_token.clone(),
     );
 
@@ -1517,11 +1540,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ),
     );
 
-    // The concrete shutdown token used by all servers and background tasks
-    // is resolved earlier in run_server (see `runtime_shutdown_token`) so
-    // that long-lived workers (email dispatcher, webhook producer)
-    // share the same cancellation source as the HTTP/gRPC servers.
-    let shutdown_token = runtime_shutdown_token.clone();
+    // The listeners close on `serve_token`, after the shutdown drain
+    // (#5921); see where it is created in run_server.
+    let shutdown_token = serve_token.clone();
 
     // Start HTTP server
     let addr: SocketAddr = config.bind_address.parse()?;
@@ -1742,10 +1763,35 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #6253: a migration worker may be mid-transfer and never reach its next
     // status check before the process exits
     artifact_keeper_backend::services::migration_service::pause_jobs_on_shutdown(
-        migration_db_pool,
+        migration_db_pool.clone(),
         artifact_keeper_backend::services::cluster_work::WorkerIdentity::for_process().as_str(),
     )
     .await;
+
+    // #5921: hand the singleton jobs this process holds to the next replica
+    // now rather than at their lease TTL. The jobs were told to stop when
+    // the drain began; wait for them until the bounded job-wait deadline set
+    // then (#6487), and leave the lease of any still running to lapse, so no
+    // other replica starts one while it may still run here.
+    let still_running = artifact_keeper_backend::services::cluster_work::wait_for_scheduler_jobs(
+        artifact_keeper_backend::services::shutdown_drain::scheduler_job_wait_deadline()
+            .unwrap_or_else(tokio::time::Instant::now),
+    )
+    .await;
+    if !still_running.is_empty() {
+        tracing::warn!(
+            running_scheduler_jobs = still_running.len(),
+            "shutdown: scheduler jobs still running at the end of the job wait; their leases lapse at their TTL"
+        );
+    }
+    let released =
+        artifact_keeper_backend::services::cluster_work::release_scheduler_leases_held_by(
+            &migration_db_pool,
+            artifact_keeper_backend::services::cluster_work::WorkerIdentity::for_process().as_str(),
+            &still_running,
+        )
+        .await;
+    tracing::info!(released_scheduler_leases = released, "shutdown complete");
 
     Ok(())
 }
@@ -1848,9 +1894,20 @@ fn run_healthcheck_subcommand_if_requested() {
     }
 }
 
+/// `artifact-keeper db-migrate`: apply the schema migrations and exit (see
+/// `cli::db_migrate`). Exits the process when the subcommand is given.
+fn run_db_migrate_subcommand_if_requested() {
+    use artifact_keeper_backend::cli::db_migrate;
+    let args: Vec<String> = std::env::args().collect();
+    if db_migrate::requested(&args) {
+        std::process::exit(db_migrate::main(&args));
+    }
+}
+
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
     run_healthcheck_subcommand_if_requested();
+    run_db_migrate_subcommand_if_requested();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1864,6 +1921,7 @@ fn main() -> Result<()> {
     use artifact_keeper_backend::error::AppError;
 
     run_healthcheck_subcommand_if_requested();
+    run_db_migrate_subcommand_if_requested();
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--service") {

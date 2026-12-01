@@ -566,6 +566,7 @@ pub mod metadata_epoch;
 #[cfg(test)]
 pub(crate) mod test_db_helpers;
 
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 pub(crate) mod mcp_shadow_fixtures;
 
@@ -623,8 +624,10 @@ pub mod ci_auth;
 pub mod ci_auth_admin;
 pub mod cocoapods;
 pub mod composer;
+pub mod composer_upstream_search;
 pub mod conan;
 pub mod conda;
+pub mod conda_warm;
 pub mod cran;
 pub mod curation;
 pub mod debian;
@@ -726,7 +729,7 @@ pub mod webhooks;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,7 +1582,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod like_pattern_escape_class_tests {
     // ---------------------------------------------------------------------------
@@ -2623,7 +2626,7 @@ mod like_pattern_escape_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod raw_error_body_class_tests {
     // ---------------------------------------------------------------------------
@@ -2811,6 +2814,21 @@ mod raw_error_body_class_tests {
             "operator config",
         ),
         ("health.rs", "Failed to dump profile", "operator config"),
+        (
+            "health.rs",
+            "Failed to encode CPU profile",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to start CPU profiler",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to build CPU profile",
+            "operator config",
+        ),
         ("health.rs", "Failed to read profile", "operator config"),
         ("migration.rs", "Failed to create client", "operator config"),
         (
@@ -3289,7 +3307,7 @@ mod raw_error_body_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod replication_peer_identity_gate_5455 {
     // -----------------------------------------------------------------------

@@ -252,6 +252,16 @@ pub fn validate_promotion_target_and_format(
     Ok(())
 }
 
+/// The per-item error of a bulk promotion whose copy failed. A disk-threshold
+/// refusal (#5191) names its code, so the item reads as refused for disk
+/// rather than as an internal error, and the rest of the batch goes on.
+fn bulk_copy_failure_message(e: &AppError) -> String {
+    match e {
+        AppError::QuotaRefused(refusal) => format!("{} ({})", refusal.message, refusal.code()),
+        e => crate::api::handlers::internal_err_message("Failed to copy artifact", e).to_string(),
+    }
+}
+
 /// Copy an artifact body from `source` storage to `target` storage by streaming
 /// rather than buffering the whole object in memory (#1608, Core Invariant ①).
 ///
@@ -272,6 +282,11 @@ pub async fn stream_copy_artifact(
     target: &dyn crate::storage::StorageBackend,
     storage_key: &str,
 ) -> Result<crate::storage::PutStreamResult> {
+    // A promotion writes the bytes again: refused at the disk block
+    // threshold (#5191), as an OCI promotion's copy is.
+    if let Some(refusal) = crate::services::quota::disk::refusal(None) {
+        return Err(AppError::QuotaRefused(Box::new(refusal)));
+    }
     let stream = source.get_stream(storage_key).await?;
     target.put_stream(storage_key, stream).await
 }
@@ -440,8 +455,9 @@ pub fn gate_block_message(eval: &QualityGateEvaluation) -> String {
     format!(
         "Promotion blocked by quality gate '{}' (health score: {}, grade: {}, violations: {})",
         eval.gate_name,
-        eval.health_score,
-        eval.health_grade,
+        eval.health_score
+            .map_or_else(|| "unrated".to_string(), |s| s.to_string()),
+        eval.health_grade.as_deref().unwrap_or("unrated"),
         eval.violations.len(),
     )
 }
@@ -1138,7 +1154,31 @@ async fn insert_promoted_artifact_row(
             .register_in_tx(&mut tx, target_repo_id, uploaded_by)
             .await?;
     }
+    // #6525: a conda package promoted into a hosted channel is indexed there
+    // when it is visible there: now, or (under the target's scan policy) at
+    // its first listing. A promotion is not an upload, so no upload hold.
+    crate::services::index_time::settle_written_row(&mut tx, new_artifact_id, None).await?;
     Ok(tx.commit().await?)
+}
+
+/// A promotion copy is a new artifact in the target repository, written with
+/// raw SQL rather than through `finalize_upload`, so each promote path
+/// announces it like an upload: the target's `artifact.uploaded` (#3939) and a
+/// push to the target's subscribed push/mirror peers (#6549). For a Docker/OCI
+/// manifest the sync worker sends the blob closure with it (#4790).
+pub(crate) async fn announce_promoted_copy(
+    state: &SharedState,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+    path: &str,
+    size_bytes: i64,
+    promoted_by: Uuid,
+) {
+    state
+        .event_bus
+        .emit_artifact_uploaded(new_artifact_id, target_repo_id, Some(promoted_by));
+    super::queue_push_sync_tasks_now(&state.db, target_repo_id, new_artifact_id, path, size_bytes)
+        .await;
 }
 
 /// One row of the promotion audit trail. A struct rather than a parameter list
@@ -1467,6 +1507,7 @@ pub async fn promote_artifact(
         source_repo.id,
         &target_repo.storage_backend,
         &artifact.storage_key,
+        &artifact.checksum_sha256,
     )
     .await?;
 
@@ -1478,7 +1519,11 @@ pub async fn promote_artifact(
     // same tee helper as the bulk path.
     stream_copy_artifact(&*source_storage, &*target_storage, &artifact.storage_key)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to copy artifact: {}", e)))?;
+        .map_err(|e| match e {
+            // The disk threshold's 403 (#5191) keeps its code.
+            e @ AppError::QuotaRefused(_) => e,
+            e => AppError::Internal(format!("Failed to copy artifact: {}", e)),
+        })?;
 
     // A Docker/OCI manifest needs its child manifests and blobs in the target
     // too, and the rows a pull resolves through (#4578). `None` for every
@@ -1572,12 +1617,15 @@ pub async fn promote_artifact(
     )
     .await;
 
-    // #3939: the copy is a new artifact in the target repository, written
-    // with raw SQL rather than through `finalize_upload`, so the promotion
-    // emits the target repository's `artifact.uploaded` itself.
-    state
-        .event_bus
-        .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+    announce_promoted_copy(
+        &state,
+        new_artifact_id,
+        target_repo.id,
+        &artifact.path,
+        artifact.size_bytes,
+        auth.user_id,
+    )
+    .await;
 
     tracing::info!(
         source_repo = %repo_key,
@@ -1915,6 +1963,7 @@ pub async fn promote_artifacts_bulk(
             source_repo.id,
             &target_repo.storage_backend,
             &artifact.storage_key,
+            &artifact.checksum_sha256,
         )
         .await
         {
@@ -1941,8 +1990,7 @@ pub async fn promote_artifacts_bulk(
             results.push(failed_response(
                 source_display,
                 target_display,
-                crate::api::handlers::internal_err_message("Failed to copy artifact", &e)
-                    .to_string(),
+                bulk_copy_failure_message(&e),
             ));
             continue;
         }
@@ -2066,10 +2114,15 @@ pub async fn promote_artifacts_bulk(
         )
         .await;
 
-        // #3939: same per-copy event as the single-promote path.
-        state
-            .event_bus
-            .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+        announce_promoted_copy(
+            &state,
+            new_artifact_id,
+            target_repo.id,
+            &artifact.path,
+            artifact.size_bytes,
+            auth.user_id,
+        )
+        .await;
 
         promoted += 1;
         let resp = PromotionResponse {
@@ -3442,8 +3495,8 @@ mod tests {
             passed,
             action: action.to_string(),
             gate_name: "test-gate".to_string(),
-            health_score: 42,
-            health_grade: "D".to_string(),
+            health_score: Some(42),
+            health_grade: Some("D".to_string()),
             violations,
             component_scores: ComponentScores {
                 security: Some(50),
@@ -4700,6 +4753,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stream_copy_artifact_is_refused_at_the_disk_block_threshold_5191() {
+        let source = ChunkedSource {
+            payload: Bytes::from_static(b"bytes"),
+            missing: false,
+        };
+        let target = CapturingTarget::default();
+        crate::services::quota::disk::block_for_tests(true);
+        let err = stream_copy_artifact(&source, &target, "rpm/repo/pkg.rpm")
+            .await
+            .expect_err("blocked: no copy");
+        crate::services::quota::disk::block_for_tests(false);
+        let AppError::QuotaRefused(ref refusal) = err else {
+            panic!("want the disk refusal, got {err:?}");
+        };
+        assert_eq!(refusal.code(), "DISK_THRESHOLD_EXCEEDED");
+        assert!(
+            target.received.lock().unwrap().is_empty(),
+            "nothing written"
+        );
+        // The bulk path reports the item as refused for disk, by code.
+        let msg = bulk_copy_failure_message(&err);
+        assert!(msg.starts_with("server storage nearly full"), "{msg}");
+        assert!(msg.ends_with("(DISK_THRESHOLD_EXCEEDED)"), "{msg}");
+        // Any other copy error keeps the generic message.
+        assert!(
+            !bulk_copy_failure_message(&AppError::Internal("x".into())).contains("DISK_THRESHOLD")
+        );
+        // Unblocked, the copy goes through.
+        stream_copy_artifact(&source, &target, "rpm/repo/pkg.rpm")
+            .await
+            .expect("copies once freed");
+    }
+
+    #[tokio::test]
     async fn test_stream_copy_artifact_propagates_source_not_found() {
         // A missing source object must surface as AppError::NotFound from
         // get_stream (the storage NotFound contract, #1016) and never reach
@@ -5271,6 +5358,88 @@ mod tests {
             }
 
             cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #6549: a copy arriving by promotion is pushed to the target's
+        /// subscribed peers right away, on both promote routes, like an upload.
+        #[tokio::test]
+        async fn test_promote_queues_push_to_subscribed_peers_6549() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr6549-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr6549-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "c6549-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "c6549-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "c6549").await;
+            let peer = tdh::subscribe_push_peer(&pool, tgt, "promote-6549").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let single = make_artifact(&pool, src, &storage, "c6549a").await;
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), single)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("single promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+
+            let bulk = make_artifact(&pool, src, &storage, "c6549b").await;
+            let res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote");
+            assert_eq!(res.0.promoted, 1, "{:?}", res.0.results);
+
+            let mut expected: Vec<String> =
+                sqlx::query_scalar("SELECT path FROM artifacts WHERE id = ANY($1)")
+                    .bind(vec![single, bulk])
+                    .fetch_all(&pool)
+                    .await
+                    .expect("source paths");
+            expected.sort();
+            let queued = tdh::queued_push_paths(&pool, peer, tgt).await;
+            tdh::delete_push_peer(&pool, peer).await;
+            cleanup(&pool, &[src, tgt], user).await;
+            assert_eq!(
+                queued, expected,
+                "both promoted copies must be queued for the peer"
+            );
+        }
+
+        /// #6549: the approval execute path is the third promote route and
+        /// announces its copy through the same helper.
+        #[test]
+        fn every_promote_route_announces_its_copy_6549() {
+            let promotion = include_str!("promotion.rs");
+            for handler in [
+                "pub async fn promote_artifact(",
+                "pub async fn promote_artifacts_bulk(",
+            ] {
+                let body = handler_source_body(promotion, handler);
+                assert!(body.contains("announce_promoted_copy("), "{handler}");
+            }
+            let approval = include_str!("approval.rs");
+            let body = handler_source_body(approval, "pub async fn approve_promotion(");
+            assert!(body.contains("announce_promoted_copy("));
         }
 
         /// #5153 finding 5: `promote:artifacts` does not include deciding for the

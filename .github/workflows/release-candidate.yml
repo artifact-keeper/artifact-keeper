@@ -1133,7 +1133,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload the record
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-candidate-record
           path: record/record.json
@@ -1164,8 +1164,9 @@ jobs:
     # Pinned to an artifact-keeper-test commit, not @main (#6170): a gate
     # change reaches a candidate only through a bump PR in this repo, which
     # Mergify does not auto-merge. CODEOWNERS lists this file to mark
-    # ownership; a code-owner review is enforced only once branch protection
-    # on main and release/* requires it (#6216). The pin does not wait on
+    # ownership only; no code-owner review is enforced yet (#4071), and
+    # ruleset 20038606 still requires zero approvals on release/* (#6216).
+    # Changing that ruleset is a maintainer decision. The pin does not wait on
     # protection for artifact-keeper-test (#6178). All five callers carry ONE
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
@@ -1428,7 +1429,7 @@ jobs:
           cat certification/certification.txt
 
       - name: Upload the certification record
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-candidate-${{ env.SHA }}
           path: certification/

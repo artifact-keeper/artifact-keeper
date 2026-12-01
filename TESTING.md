@@ -189,7 +189,11 @@ attributes and `check` (run by Check Rust) verifies them. A new test module
 needs nothing but `apply`. Forgetting it does not fail CI: a module without
 the gate is compiled in every leg, `filter` (the `-E` above) runs its tests in
 only the leg its file maps to, and `check` leaves a warning on the pull
-request naming the module and the `apply` command. A test module that calls
+request naming the module and the `apply` command. The exception is a module
+that builds the whole router (`create_router`, directly or through a shared
+helper such as `test_db_helpers::assert_admin_routes_refuse_repo_scoped_tokens`):
+ungated, it puts the router into every leg's compile, several GiB of rustc
+peak each (#6336), so `check` fails on it. A test module that calls
 helpers in another test module (`super::other_tests::helper()`,
 `crate::formats::pypi::tests::..`) pulls that module into its own shard;
 `apply` works this out, and `check` fails if the gates as written would leave

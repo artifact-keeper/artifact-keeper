@@ -94,6 +94,7 @@ mod shard_synth_tests;
 mod virtual_merge;
 
 pub use shard_store::spawn_backfill as spawn_conda_shard_backfill;
+pub use shard_synth::sweep_leftover_spills as sweep_conda_shard_synth_spills;
 
 /// Drop this process's kept documents of `repo_id`'s `subdirs` (every subdir
 /// when empty): the cross-replica half of a shard rebuild (#4174).
@@ -718,7 +719,7 @@ pub fn router() -> Router<SharedState> {
         // Package download, upload, and withdrawal
         .route(
             "/:repo_key/:subdir/:filename",
-            get(download_package)
+            get(download_package_ranged)
                 .put(upload_package_put)
                 .delete(withdraw_package),
         )
@@ -1033,14 +1034,20 @@ async fn download_package_with_token(
     headers: HeaderMap,
     ctx: crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
-    download_package(
+    // The gated serve is called by name here, like the plain route's, so the
+    // #4099 source invariant sees this route reach the scan-on-proxy gate;
+    // the range is applied to its response, as `download_package_ranged`
+    // does (#4183).
+    let is_head = ctx.is_head;
+    let response = download_package(
         state,
         auth,
         Path((repo_key, subdir, filename)),
-        headers,
+        headers.clone(),
         ctx,
     )
-    .await
+    .await?;
+    proxy_helpers::apply_range_to_streamed_serve(response, &headers, is_head)
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,9 +1131,15 @@ struct CondaArtifact {
     checksum_sha256: String,
     storage_key: String,
     metadata: Option<serde_json::Value>,
-    /// When the package entered this channel's index: the row's `created_at`,
-    /// written once at upload and never rewritten, so every rebuild of the
-    /// repodata reports the same value (CEP-47 `indexed_timestamp`).
+    /// When the package entered this channel's index (CEP-47
+    /// `indexed_timestamp`): the row's `indexed_at`, stamped the first time a
+    /// build listed it and never rewritten, or `created_at` for a row from
+    /// before migration 426 (#6525, [`index_time::served`]). So every rebuild
+    /// and every encoding reports the same value, and a package that was held,
+    /// policy-blocked or trashed reports when it became visible, not when it
+    /// was uploaded.
+    ///
+    /// [`index_time::served`]: crate::services::index_time::served
     indexed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -1146,6 +1159,83 @@ struct CondaArtifactRow {
     quarantine_status: Option<String>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
     created_at: chrono::DateTime<chrono::Utc>,
+    /// `artifacts.indexed_at` (#6525): NULL until first listed, and on rows
+    /// from before migration 426.
+    indexed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `artifacts.index_pending` (#6525): not listed yet; the build that
+    /// first lists the row stamps it ([`stamp_listed_rows`]).
+    index_pending: bool,
+}
+
+/// The columns of [`CondaArtifactRow`], for the queries that read one (`a` is
+/// `artifacts`, `am` its `artifact_metadata`).
+const CONDA_ARTIFACT_ROW_COLUMNS: &str =
+    "a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256, \
+     a.storage_key, am.metadata, a.quarantine_status, a.quarantine_until, \
+     a.created_at, a.indexed_at, a.index_pending";
+
+impl CondaArtifactRow {
+    /// The listed artifact; `indexed_at` is [`index_time::served`].
+    ///
+    /// [`index_time::served`]: crate::services::index_time::served
+    fn to_artifact(&self) -> CondaArtifact {
+        CondaArtifact {
+            id: self.id,
+            path: self.path.clone(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            size_bytes: self.size_bytes,
+            checksum_sha256: self.checksum_sha256.clone(),
+            storage_key: self.storage_key.clone(),
+            metadata: self.metadata.clone(),
+            indexed_at: Some(crate::services::index_time::served(
+                self.indexed_at,
+                self.created_at,
+            )),
+        }
+    }
+}
+
+/// Stamp the pending rows among `rows`, every one of which the caller is
+/// about to list (it already left out the held and refused ones), and carry
+/// the stamps into `rows` (#6525). A build with no pending row runs nothing,
+/// so the steady state costs no statement beyond the listing query.
+///
+/// Never fails the request: when the stamp cannot be written (a lock held
+/// past its timeout, the database refusing writes) the pending rows are left
+/// out of this build, counted under `site`, and their shards are marked so
+/// the next read rebuilds and stamps them. Serving them unstamped would hand
+/// a client their upload time, the very value #6525 replaces.
+async fn stamp_listed_rows(
+    db: &sqlx::PgPool,
+    rows: &mut Vec<CondaArtifactRow>,
+    mark_dirty: bool,
+    site: &'static str,
+) {
+    let pending: Vec<uuid::Uuid> = rows
+        .iter()
+        .filter(|r| r.index_pending)
+        .map(|r| r.id)
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    match crate::services::index_time::stamp_first_listed(db, &pending, mark_dirty).await {
+        Ok(stamped) => {
+            // A row deleted since it was read has no stamp; it is left out,
+            // as the next build would.
+            rows.retain(|r| !r.index_pending || stamped.contains_key(&r.id));
+            for row in rows.iter_mut().filter(|r| r.index_pending) {
+                row.indexed_at = stamped.get(&row.id).copied();
+                row.index_pending = false;
+            }
+        }
+        Err(e) => {
+            crate::services::index_time::record_stamp_failure(site, &e);
+            rows.retain(|r| !r.index_pending);
+            crate::services::index_time::remark_after_failure(db, &pending);
+        }
+    }
 }
 
 /// Whether an artifact is withdrawn from the channel: the exact predicate the
@@ -1239,24 +1329,21 @@ async fn list_conda_artifacts_at(
     repo_id: uuid::Uuid,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<CondaArtifact>, Response> {
-    let rows = sqlx::query_as::<_, CondaArtifactRow>(
-        r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.storage_key, am.metadata, a.quarantine_status, a.quarantine_until,
-               a.created_at
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1 AND a.is_deleted = false
-        ORDER BY a.created_at DESC
-        "#,
-    )
-    .bind(repo_id)
-    .fetch_all(db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Database error listing conda artifacts: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-    })?;
+    let sql = format!(
+        "SELECT {CONDA_ARTIFACT_ROW_COLUMNS} \
+           FROM artifacts a \
+           LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
+          WHERE a.repository_id = $1 AND a.is_deleted = false \
+          ORDER BY a.created_at DESC"
+    );
+    let rows = sqlx::query_as::<_, CondaArtifactRow>(sqlx::AssertSqlSafe(sql))
+        .bind(repo_id)
+        .fetch_all(db)
+        .await
+        .map_err(|e| {
+            tracing::error!("Database error listing conda artifacts: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        })?;
 
     // #4059: every repodata variant (repodata.json, current_repodata, the
     // bz2/zst/sig encodings, JLAP, CEP-16 shards, run_exports, channeldata)
@@ -1269,21 +1356,15 @@ async fn list_conda_artifacts_at(
     // #4288 item 1 / #4978 item 6: and nothing a scan policy blocks.
     let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
     let refused = policy_refused(db, repo_id, &ids).await?;
-    Ok(rows
+    let mut rows: Vec<CondaArtifactRow> = rows
         .into_iter()
         .filter(|r| !refused.contains(&r.id))
-        .map(|r| CondaArtifact {
-            id: r.id,
-            path: r.path,
-            name: r.name,
-            version: r.version,
-            size_bytes: r.size_bytes,
-            checksum_sha256: r.checksum_sha256,
-            storage_key: r.storage_key,
-            metadata: r.metadata,
-            indexed_at: Some(r.created_at),
-        })
-        .collect())
+        .collect();
+    // #6525: what is left is listed; a row listed for the first time is
+    // stamped now. This listing is the only build that decides the scan
+    // policy, so its stamp also marks the row's stored shard for rebuild.
+    stamp_listed_rows(db, &mut rows, true, "listing").await;
+    Ok(rows.iter().map(CondaArtifactRow::to_artifact).collect())
 }
 
 /// Filter artifacts that belong to a given subdir based on metadata or path prefix.
@@ -6915,6 +6996,49 @@ async fn virtual_package_validator(
     None
 }
 
+/// The package route: [`download_package`], with the client's `Range` applied to
+/// a whole-file `200` (#4183). An installer that loses a connection midway
+/// through a large package resumes it with `Range` instead of fetching it
+/// again, and every package response advertises `Accept-Ranges: bytes`.
+/// Hosted, Remote and Virtual serves are ranged the same way, by the helper
+/// the Alpine, Hugging Face and generic download routes share: `206` with
+/// `Content-Range`, `416 bytes */N` past the end, `If-Range` against the
+/// package's sha256 ETag, and a HEAD reports the whole file.
+///
+/// The range is applied only to the response [`download_package`] returns,
+/// so every serve, ranged or not, passes that function's quarantine and
+/// scan-on-proxy gates first (#4099 invariant).
+async fn download_package_ranged(
+    state: State<SharedState>,
+    auth: Extension<Option<AuthExtension>>,
+    path: Path<(String, String, String)>,
+    request_headers: HeaderMap,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let is_head = ctx.is_head;
+    let response = download_package(state, auth, path, request_headers.clone(), ctx).await?;
+    proxy_helpers::apply_range_to_streamed_serve(response, &request_headers, is_head)
+}
+
+/// Whether a package request counts as a download (#4183): a whole-file
+/// request, or a range that starts at byte 0. An installer resuming an
+/// interrupted package already counted the first attempt.
+fn range_counts_as_download(headers: &HeaderMap, is_head: bool) -> bool {
+    if is_head {
+        return true;
+    }
+    match headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(range) => {
+            let spec = range.trim().strip_prefix("bytes=").unwrap_or("");
+            spec.starts_with("0-") || !spec.contains('-')
+        }
+    }
+}
+
 async fn download_package(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -7077,14 +7201,17 @@ async fn download_package(
                     // reported as invisible included -- while a 404/502 still counts nothing.
                     // Keyed on the proxy-cache path this fetch commits under, so the count
                     // lines up with the catalog row the artifact listing renders.
-                    proxy_helpers::record_proxy_download(
-                        &state,
-                        repo.id,
-                        &repo_key,
-                        &upstream_path,
-                        &ctx,
-                    )
-                    .await;
+                    // A resume (a window past byte 0) is not a download.
+                    if range_counts_as_download(&request_headers, ctx.is_head) {
+                        proxy_helpers::record_proxy_download(
+                            &state,
+                            repo.id,
+                            &repo_key,
+                            &upstream_path,
+                            &ctx,
+                        )
+                        .await;
+                    }
                     return Ok(response);
                 }
             }
@@ -7263,6 +7390,46 @@ async fn download_package(
         return Ok(probe);
     }
 
+    // #4183: a proper sub-range is read with the backend's ranged read, so
+    // a resume of the last megabyte of a large package does not read the
+    // rest of it. A whole-object request takes the stream below.
+    let etag = validator.etag();
+    let range = proxy_helpers::effective_range(&request_headers, Some(&etag), ctx.is_head);
+    let ranged = crate::api::handlers::repositories::ranged_storage_response(
+        storage.clone(),
+        &artifact.storage_key,
+        range,
+        artifact.size_bytes.max(0) as u64,
+        vec![
+            (
+                CONTENT_TYPE,
+                conda_package_content_type(&filename).to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", filename),
+            ),
+            (ETAG, etag.clone()),
+            (
+                axum::http::header::LAST_MODIFIED,
+                http_date(artifact.updated_at),
+            ),
+            (
+                axum::http::HeaderName::from_static("x-checksum-sha256"),
+                artifact.checksum_sha256.clone(),
+            ),
+        ],
+    )
+    .map_err(|e| e.into_response())?;
+    if let Some((response, start)) = ranged {
+        // A resume (a window past byte 0) and a refused range are not
+        // downloads; a ranged fetch from byte 0 is.
+        if response.status() == StatusCode::PARTIAL_CONTENT && start == 0 {
+            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+        }
+        return Ok(response);
+    }
+
     let stream = storage
         .get_stream(&artifact.storage_key)
         .await
@@ -7355,6 +7522,151 @@ async fn serve_scanned_conda_package(
         upstream_url,
     };
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await
+}
+
+/// The proxy-cache key a Remote's `<subdir>/<filename>` package is cached
+/// under: the key [`download_package`] serves and fills (#4184).
+pub(crate) fn conda_package_cache_key(subdir: &str, filename: &str) -> String {
+    conda_package_serve_key(subdir, filename).cache_key
+}
+
+/// The package name a conda file name carries, if it parses (#4184).
+pub(crate) fn conda_package_name(filename: &str) -> Option<&str> {
+    conda_name_from_filename(filename)
+}
+
+/// Whether a Virtual's conda allowlist admits `<subdir>/<filename>` (#4184):
+/// `Ok(true)` with no allowlist. A Virtual does not serve a package its
+/// allowlist refuses, so warming one into a member's cache would be wasted.
+pub(crate) async fn virtual_allowlist_admits(
+    db: &sqlx::PgPool,
+    virtual_repo_id: uuid::Uuid,
+    subdir: &str,
+    filename: &str,
+) -> Result<bool, Response> {
+    Ok(virtual_allowlist(db, virtual_repo_id)
+        .await?
+        .is_none_or(|a| a.admits_filename(subdir, filename)))
+}
+
+/// Fetch one package through a Remote exactly as a client download of
+/// `/conda/<remote>/<subdir>/<filename>` would (#4184), and drain the body so
+/// the proxy cache commits it. Nothing is served and no download is counted.
+///
+/// The fetch takes the same arm [`download_package`] takes: the inline scan
+/// gate when the Remote scans this file, the streaming tee otherwise. Every
+/// gate therefore applies as on a client's cold miss (the Package Age Policy
+/// hold, the origin policy, the scan verdict), and a warmed entry is a
+/// proxy-cache entry like any other: a later serve still passes
+/// [`proxy_helpers::proxy_cache_row_gate`] and the cache-hit gates. Returns
+/// the status the route would have answered, plus the sha256 and size of the
+/// bytes it would have served on a 2xx.
+///
+/// `via_virtual` is the Virtual the warm was asked for, when it was: the scan
+/// policy is then [`warm_scan_policy`]'s stricter of the Virtual's and the
+/// member's, the policy a download through that Virtual is served under. A
+/// warm through a scanning Virtual therefore scans (or answers `403`) instead
+/// of caching the member's bytes unscanned.
+pub(crate) async fn warm_remote_package(
+    state: &SharedState,
+    proxy: &crate::services::proxy_service::ProxyService,
+    remote: &crate::models::repository::Repository,
+    via_virtual: Option<uuid::Uuid>,
+    subdir: &str,
+    filename: &str,
+) -> (StatusCode, Option<(String, u64)>) {
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+
+    let Some(upstream_url) = remote.upstream_url.as_deref() else {
+        return (StatusCode::NOT_FOUND, None);
+    };
+    if !is_conda_package(filename)
+        || proxy_helpers::reject_ambiguous_client_segments(true, &[subdir, filename]).is_err()
+    {
+        return (StatusCode::BAD_REQUEST, None);
+    }
+    let serve_key = conda_package_serve_key(subdir, filename);
+    let fetched = async {
+        if serve_key.scannable {
+            if let Some((action, severity_gate)) =
+                warm_scan_policy(&state.db, remote.id, via_virtual).await?
+            {
+                let req = proxy_helpers::ScannedProxyRequest {
+                    repo_id: remote.id,
+                    repo_key: &remote.key,
+                    fetch_base: upstream_url,
+                    format: crate::models::repository::RepositoryFormat::Conda,
+                    source_path: &serve_key.cache_key,
+                    cache_path: &serve_key.cache_key,
+                    filename,
+                    action,
+                    severity_gate,
+                    // No context: a warm is not a download.
+                    ctx: None,
+                };
+                let file = CondaScannedPackage {
+                    proxy,
+                    upstream_url,
+                };
+                return proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await;
+            }
+        }
+        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format(
+            proxy,
+            remote.id,
+            &remote.key,
+            upstream_url,
+            &serve_key.cache_key,
+            conda_package_content_type(filename),
+            Some(filename),
+            crate::models::repository::RepositoryFormat::Conda,
+            false,
+        )
+        .await
+    }
+    .await;
+    let response = match fetched {
+        Ok(r) | Err(r) => r,
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return (status, None);
+    }
+    let mut body = response.into_body().into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(bytes) => {
+                size += bytes.len() as u64;
+                hasher.update(&bytes);
+            }
+            // A body cut mid-stream is an upstream fault; the tee does not
+            // commit it, and the item is retried.
+            Err(_) => return (StatusCode::BAD_GATEWAY, None),
+        }
+    }
+    (status, Some((format!("{:x}", hasher.finalize()), size)))
+}
+
+/// The scan-on-proxy policy a warm of `remote` fills its cache under
+/// (#4184): the Remote's own for a direct warm, and for a warm through
+/// `via_virtual` the stricter of the Virtual's and the member's
+/// ([`proxy_helpers::effective_virtual_scan_policy`]), as a client download
+/// through that Virtual is. `None` when neither scans; an unreadable config
+/// fails closed with the 503 the download path answers.
+pub(crate) async fn warm_scan_policy(
+    db: &sqlx::PgPool,
+    remote_id: uuid::Uuid,
+    via_virtual: Option<uuid::Uuid>,
+) -> Result<Option<proxy_helpers::MemberScanPolicy>, Response> {
+    match via_virtual {
+        Some(virtual_id) => {
+            proxy_helpers::effective_virtual_scan_policy(db, virtual_id, remote_id).await
+        }
+        None => proxy_helpers::remote_scan_policy(db, remote_id).await,
+    }
 }
 
 /// The conda half of the generic proxy scan gate.
@@ -10191,6 +10503,108 @@ fn resolve_upload_subdir(
     }
 }
 
+/// What a hosted upload does with a package whose builder `timestamp`
+/// (`info/index.json`) lies in the future (#6529). CEP 47: a channel server
+/// SHOULD reject or flag it, since a client without `indexed_timestamp`
+/// falls back to that builder-controlled value for its cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FutureTimestampAction {
+    /// No check.
+    Off,
+    /// Accept, and record it: a warning header on the 201, the
+    /// `ak_conda_future_timestamp_total{action="flagged"}` metric, a
+    /// `future_timestamp` block in the upload's audit details and a log line.
+    /// The default, so existing publishers keep working.
+    Warn,
+    /// Refuse with 400 (and count `action="rejected"`).
+    Reject,
+}
+
+/// `CONDA_FUTURE_TIMESTAMP` (`warn` | `reject` | `off`) and
+/// `CONDA_FUTURE_TIMESTAMP_SKEW_SECS` (allowed clock skew, default 600 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FutureTimestampPolicy {
+    action: FutureTimestampAction,
+    skew_secs: i64,
+}
+
+/// Default allowed clock skew between a build machine and this server.
+const FUTURE_TIMESTAMP_DEFAULT_SKEW_SECS: i64 = 600;
+
+impl FutureTimestampPolicy {
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let action = match get("CONDA_FUTURE_TIMESTAMP")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("reject") => FutureTimestampAction::Reject,
+            Some("off") | Some("false") | Some("0") => FutureTimestampAction::Off,
+            _ => FutureTimestampAction::Warn,
+        };
+        let skew_secs = get("CONDA_FUTURE_TIMESTAMP_SKEW_SECS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(FUTURE_TIMESTAMP_DEFAULT_SKEW_SECS)
+            .clamp(0, 366 * 24 * 3600);
+        Self { action, skew_secs }
+    }
+
+    fn get() -> Self {
+        static POLICY: std::sync::OnceLock<FutureTimestampPolicy> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(|| Self::from_lookup(|k| std::env::var(k).ok()))
+    }
+}
+
+/// A conda `timestamp` in Unix milliseconds. conda-build writes
+/// milliseconds; old packages carry seconds, which conda itself tells apart
+/// the same way (a value below 10^11 cannot be a millisecond time after 1973).
+fn builder_timestamp_millis(ts: u64) -> i64 {
+    let ts = i64::try_from(ts).unwrap_or(i64::MAX);
+    if ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+/// The builder `timestamp` of `info/index.json` as an integer. Some build
+/// tools write it as a JSON float; a negative or non-finite value is none.
+fn builder_timestamp_value(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// How far (ms) the builder `timestamp` lies past `now` plus the allowed
+/// skew, or `None` when it does not (or the package has none).
+fn future_timestamp_excess(
+    timestamp: Option<u64>,
+    now: chrono::DateTime<chrono::Utc>,
+    skew_secs: i64,
+) -> Option<i64> {
+    let ts = builder_timestamp_millis(timestamp?);
+    let limit = now
+        .timestamp_millis()
+        .saturating_add(skew_secs.saturating_mul(1000));
+    (ts > limit).then(|| ts - now.timestamp_millis())
+}
+
+/// Response header naming a flagged future builder `timestamp` (#6529).
+const FUTURE_TIMESTAMP_WARNING_HEADER: &str = "X-Conda-Timestamp-Warning";
+
+/// The message a flagged or refused future `timestamp` reports.
+fn future_timestamp_message(ts: u64, ahead_ms: i64, skew_secs: i64) -> String {
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(builder_timestamp_millis(ts))
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ts.to_string());
+    format!(
+        "package timestamp {at} is {}s in the future (allowed clock skew {skew_secs}s); \
+         check the build machine's clock",
+        ahead_ms / 1000
+    )
+}
+
 async fn store_conda_package(
     state: &SharedState,
     repo: &RepoInfo,
@@ -10248,6 +10662,39 @@ async fn store_conda_package(
     // Validate package structure before storing (under `ingest_permit`).
     validate_conda_package(&content, filename)
         .map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
+
+    // #6529 (CEP 47 timestamp validation): a builder `timestamp` past the
+    // allowed clock skew is flagged (default) or refused before anything is
+    // stored.
+    let future_policy = FutureTimestampPolicy::get();
+    let builder_timestamp = extracted
+        .as_ref()
+        .and_then(|m| m.get("timestamp"))
+        .and_then(builder_timestamp_value);
+    let future_timestamp = match future_policy.action {
+        FutureTimestampAction::Off => None,
+        _ => future_timestamp_excess(
+            builder_timestamp,
+            chrono::Utc::now(),
+            future_policy.skew_secs,
+        )
+        .zip(builder_timestamp)
+        .map(|(ahead_ms, ts)| (ts, ahead_ms)),
+    };
+    if let Some((ts, ahead_ms)) = future_timestamp {
+        let message = future_timestamp_message(ts, ahead_ms, future_policy.skew_secs);
+        if future_policy.action == FutureTimestampAction::Reject {
+            crate::services::metrics_service::record_conda_future_timestamp(&repo.key, "rejected");
+            tracing::warn!(repository = %repo.key, filename, %message, "conda upload refused: future timestamp");
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Conda upload refused: {message}"),
+            )
+                .into_response());
+        }
+        crate::services::metrics_service::record_conda_future_timestamp(&repo.key, "flagged");
+        tracing::warn!(repository = %repo.key, filename, %message, "conda upload accepted with a future timestamp");
+    }
 
     // The install scripts, still under `ingest_permit`, so this best-effort
     // analysis neither queues for a second slot nor is skipped during a
@@ -10328,6 +10775,11 @@ async fn store_conda_package(
         "application/x-tar"
     };
 
+    // The upload hold the repository asks for, applied in the insert's
+    // transaction below (#6525).
+    let hold_until =
+        crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await;
+
     // Insert artifact record
     let mut tx = super::publish_quota::begin_admitted_publish(
         &state.db,
@@ -10361,13 +10813,20 @@ async fn store_conda_package(
         tracing::error!("Database error inserting artifact: {}", e);
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
+    // #6525: the upload hold and the indexing time are decided in the row's
+    // own transaction, so no build can list (and date) the package in the
+    // instant between the commit and the hold: held or under a scan policy it
+    // waits for its first listing, otherwise it is indexed at its creation.
+    crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until)
+        .await
+        .map_err(|e| {
+            tracing::error!("Database error inserting artifact: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        })?;
     tx.commit().await.map_err(|e| {
         tracing::error!("Database error committing artifact: {}", e);
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
-
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
 
     // #4041/#4042: the identity the advisory path queries with. `pkg:conda/<name>`
     // on its own matches nothing — OSV and the GitHub Advisory Database have no
@@ -10506,19 +10965,39 @@ async fn store_conda_package(
             digest: Some(format!("sha256:{computed_sha256}")),
             uploaded_by: Some(user_id),
         },
-        conda_audit_package(
-            Some(&pkg_name),
-            Some(&pkg_version),
-            Some(&build_string),
-            subdir,
-            filename,
-        ),
+        {
+            let mut package = conda_audit_package(
+                Some(&pkg_name),
+                Some(&pkg_version),
+                Some(&build_string),
+                subdir,
+                filename,
+            );
+            if let (Some((ts, ahead_ms)), Some(map)) = (future_timestamp, package.as_object_mut()) {
+                map.insert(
+                    "future_timestamp".to_string(),
+                    serde_json::json!({
+                        "timestamp_ms": builder_timestamp_millis(ts),
+                        "ahead_ms": ahead_ms,
+                        "allowed_skew_secs": future_policy.skew_secs,
+                    }),
+                );
+            }
+            package
+        },
     )
     .await;
 
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::CREATED)
-        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/json");
+    if let Some((ts, ahead_ms)) = future_timestamp {
+        response = response.header(
+            FUTURE_TIMESTAMP_WARNING_HEADER,
+            future_timestamp_message(ts, ahead_ms, future_policy.skew_secs),
+        );
+    }
+    Ok(response
         .body(Body::from(
             build_conda_upload_response(
                 &pkg_name,
@@ -13969,8 +14448,99 @@ mod tests {
         assert!(!entry["depends"].as_array().unwrap().is_empty());
     }
 
-    /// CEP-47: the server-set `indexed_timestamp` is the row's creation time
-    /// in milliseconds, and absent when the row carries none.
+    /// #6529: the builder `timestamp` is compared in milliseconds, seconds
+    /// values (old packages) normalised first.
+    #[test]
+    fn future_timestamp_excess_6529() {
+        let now =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let skew = 600;
+        assert_eq!(future_timestamp_excess(None, now, skew), None);
+        // Now, and inside the skew: fine.
+        assert_eq!(
+            future_timestamp_excess(Some(1_800_000_000_000), now, skew),
+            None
+        );
+        assert_eq!(
+            future_timestamp_excess(Some(1_800_000_000_000 + 599_000), now, skew),
+            None
+        );
+        // A day ahead, in ms and in seconds.
+        let day = 86_400_000_i64;
+        assert_eq!(
+            future_timestamp_excess(Some((1_800_000_000_000 + day) as u64), now, skew),
+            Some(day)
+        );
+        assert_eq!(
+            future_timestamp_excess(Some(1_800_000_000 + 86_400), now, skew),
+            Some(day)
+        );
+        // A past timestamp in seconds is not mistaken for 1970 ms.
+        assert_eq!(
+            future_timestamp_excess(Some(1_600_000_000), now, skew),
+            None
+        );
+        // No skew: one ms ahead is flagged.
+        assert_eq!(
+            future_timestamp_excess(Some(1_800_000_000_001), now, 0),
+            Some(1)
+        );
+        // A float timestamp is read too; garbage is not a timestamp.
+        assert_eq!(
+            builder_timestamp_value(&serde_json::json!(1_800_086_400_000.0_f64)),
+            Some(1_800_086_400_000)
+        );
+        assert_eq!(builder_timestamp_value(&serde_json::json!(-1.0)), None);
+        assert_eq!(builder_timestamp_value(&serde_json::json!("x")), None);
+    }
+
+    /// #6529: warn is the default; reject and off are opt-in; the skew
+    /// defaults to 10 minutes.
+    #[test]
+    fn future_timestamp_policy_from_env_6529() {
+        let policy = |pairs: &'static [(&'static str, &'static str)]| {
+            FutureTimestampPolicy::from_lookup(|k| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(
+            policy(&[]),
+            FutureTimestampPolicy {
+                action: FutureTimestampAction::Warn,
+                skew_secs: 600
+            }
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP", "REJECT")]).action,
+            FutureTimestampAction::Reject
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP", "off")]).action,
+            FutureTimestampAction::Off
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP", "bogus")]).action,
+            FutureTimestampAction::Warn
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP_SKEW_SECS", "30")]).skew_secs,
+            30
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP_SKEW_SECS", "-5")]).skew_secs,
+            0
+        );
+        assert_eq!(
+            policy(&[("CONDA_FUTURE_TIMESTAMP_SKEW_SECS", "x")]).skew_secs,
+            600
+        );
+    }
+
+    /// CEP-47: the server-set `indexed_timestamp` is the artifact's indexing
+    /// time in milliseconds, and absent when the artifact carries none.
     #[test]
     fn test_build_artifact_entry_indexed_timestamp() {
         let mut a = make_conda_artifact("pkg", "noarch/pkg-1.0-0.conda", None);
@@ -21784,7 +22354,6 @@ mod scan_on_upload_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod virtual_channel_tests {
     //! Virtual conda channel merge semantics: hosted members own their names
@@ -24793,7 +25362,7 @@ mod rattler_token_layout_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     //! #4585: the scan-on-proxy gate on conda Remote and Virtual package
@@ -27831,6 +28400,142 @@ mod package_conditional_tests {
         rig.cleanup().await;
     }
 
+    /// Assert the `Range` contract for `key` on every layout (#4183): the 200
+    /// advertises `Accept-Ranges: bytes` and its length; a window is a 206
+    /// with `Content-Range` and exactly those bytes; a suffix range is the
+    /// tail; a start past the end is `416 bytes */N`; `If-Range` with the
+    /// package's ETag keeps the range and a stale one gets the whole file.
+    async fn assert_ranged(state: &SharedState, key: &str, sha: &str, bytes: &[u8]) {
+        use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE};
+        let n = bytes.len();
+        let etag = format!("\"{sha}\"");
+        for uri in layouts(key) {
+            let (status, body, headers) = get(state, &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(&body[..], bytes, "{uri}");
+            assert_eq!(headers[ACCEPT_RANGES], "bytes", "{uri}");
+            assert_eq!(headers[CONTENT_LENGTH], n.to_string().as_str(), "{uri}");
+
+            let (status, body, headers) = get(state, &uri, &[("range", "bytes=0-9")]).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{uri} bytes=0-9");
+            assert_eq!(&body[..], &bytes[..10], "{uri} bytes=0-9");
+            assert_eq!(
+                headers[CONTENT_RANGE],
+                format!("bytes 0-9/{n}").as_str(),
+                "{uri}"
+            );
+            assert_eq!(headers[CONTENT_LENGTH], "10", "{uri}");
+            assert_eq!(headers[ETAG], etag.as_str(), "{uri}: a 206 keeps the ETag");
+
+            let (status, body, _) = get(state, &uri, &[("range", "bytes=-5")]).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{uri} bytes=-5");
+            assert_eq!(&body[..], &bytes[n - 5..], "{uri} bytes=-5");
+
+            let past = format!("bytes={n}-");
+            let (status, body, headers) = get(state, &uri, &[("range", past.as_str())]).await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{uri} {past}");
+            assert!(body.is_empty(), "{uri}: a 416 has no body");
+            assert_eq!(
+                headers[CONTENT_RANGE],
+                format!("bytes */{n}").as_str(),
+                "{uri}"
+            );
+
+            let (status, body, _) = get(
+                state,
+                &uri,
+                &[("range", "bytes=10-19"), ("if-range", etag.as_str())],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::PARTIAL_CONTENT,
+                "{uri} If-Range current"
+            );
+            assert_eq!(&body[..], &bytes[10..20], "{uri} If-Range current");
+            let (status, body, _) = get(
+                state,
+                &uri,
+                &[("range", "bytes=10-19"), ("if-range", "\"0000\"")],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: a stale If-Range is the whole file"
+            );
+            assert_eq!(&body[..], bytes, "{uri}");
+        }
+    }
+
+    /// #4183 review: a resume is not a download; a whole file, a HEAD, a
+    /// range from byte 0 and a malformed range (served whole) are.
+    #[test]
+    fn only_whole_files_and_ranges_from_zero_count_as_downloads_4183() {
+        let with = |r: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(axum::http::header::RANGE, r.parse().unwrap());
+            h
+        };
+        assert!(range_counts_as_download(&HeaderMap::new(), false));
+        assert!(range_counts_as_download(&with("bytes=500-"), true));
+        assert!(range_counts_as_download(&with("bytes=0-99"), false));
+        assert!(range_counts_as_download(&with("bytes=0-"), false));
+        assert!(range_counts_as_download(&with("pages=3"), false));
+        assert!(!range_counts_as_download(&with("bytes=500-"), false));
+        assert!(!range_counts_as_download(&with("bytes=-100"), false));
+    }
+
+    #[tokio::test]
+    async fn hosted_remote_and_virtual_packages_honour_range_4183() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let remote_bytes = b"remote package bytes for the #4183 range test, long enough".to_vec();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/noarch/{FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_bytes.clone()))
+            .mount(&server)
+            .await;
+        let rig = VirtualRig::new(pool, &server.uri()).await;
+        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(rig.hosted_id)
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+
+        let hosted_bytes = b"hosted package bytes for the #4183 range test, long enough".to_vec();
+        let hosted_sha = seed_hosted_package(&rig.state, rig.hosted_id, &hosted_bytes).await;
+        assert_ranged(&rig.state, &hosted_key, &hosted_sha, &hosted_bytes).await;
+        assert_ranged(&rig.state, &rig.virtual_key, &hosted_sha, &hosted_bytes).await;
+
+        // Remote, cold: the first request is a range. It is answered from the
+        // upstream body as a 206 with exactly the window, and the cache still
+        // fills with the whole file (the upstream is never sent `Range`).
+        let (status, body, headers) = get(
+            &rig.state,
+            &format!("/conda/{}/noarch/{FILE}", rig.remote_key),
+            &[("range", "bytes=5-14")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT, "cold Remote range");
+        assert_eq!(&body[..], &remote_bytes[5..15], "cold Remote range");
+        assert_eq!(
+            headers[axum::http::header::CONTENT_RANGE],
+            format!("bytes 5-14/{}", remote_bytes.len()).as_str()
+        );
+        let remote_sha =
+            wait_for_catalog(&rig.pool, rig.remote_id, &format!("noarch/{FILE}")).await;
+        assert_ranged(&rig.state, &rig.remote_key, &remote_sha, &remote_bytes).await;
+
+        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            .bind(rig.remote_id)
+            .execute(&rig.pool)
+            .await;
+        rig.cleanup().await;
+    }
+
     /// A quarantined hosted package is refused before any validator is
     /// consulted: a conditional request is 409, never a 304.
     #[tokio::test]
@@ -27857,8 +28562,18 @@ mod package_conditional_tests {
             &[("if-none-match", etag.as_str())],
         )
         .await;
+        // #4183: a range of a held package is refused the same way, so it
+        // cannot be fetched in pieces past the gate.
+        let (ranged, body, _) = get(
+            &state,
+            &format!("/conda/{}/noarch/{FILE}", fx.repo_key),
+            &[("range", "bytes=0-3")],
+        )
+        .await;
         fx.teardown().await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(ranged, StatusCode::CONFLICT, "a range of a held package");
+        assert!(!body.starts_with(b"held"), "no package bytes are served");
     }
 
     /// #4181: a hosted package request reads the database in ONE statement
@@ -28035,6 +28750,7 @@ mod package_gate_router_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -28116,6 +28832,7 @@ mod duplicate_entry_tests {
 
 /// #5484: the conda path token is checked as the password of the user named
 /// `token`; a TOTP-enrolled account must not pass on its password.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod path_token_totp_5484 {
     use super::authenticate_with_token;

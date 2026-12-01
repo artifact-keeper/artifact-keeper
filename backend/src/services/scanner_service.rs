@@ -3480,6 +3480,49 @@ fn is_iso_excluded_package_file(filename: &str) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
+impl ScannerService {
+    /// Whether the upload `source` was graded for expected a catalog too
+    /// (#4324). The bytes are the same, so its repository format and file name
+    /// decide. A failed lookup counts as not expected,
+    /// and the upload scans
+    async fn source_expected_a_catalog(
+        &self,
+        source: &crate::models::security::ScanResult,
+        content: &[u8],
+        pinned: bool,
+    ) -> bool {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT r.format::text, a.path, a.name FROM artifacts a \
+             JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+        )
+        .bind(source.artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        row.is_some_and(|(format, path, name)| {
+            let filename = path.rsplit('/').next().unwrap_or(name.as_str());
+            upload_expects_catalog(&format, filename, content, pinned)
+        })
+    }
+}
+
+/// Whether reusing `source` would hand an upload that expects a catalog
+/// another artifact's zero-findings verdict, which may have been graded
+/// without one (#4324). A verdict with findings had a catalog to find them
+/// in, and the artifact's own verdict is its own
+fn takes_over_a_verdict_without_catalog(
+    expects_catalog: bool,
+    cve_authoritative: bool,
+    source: &crate::models::security::ScanResult,
+    artifact_id: Uuid,
+) -> bool {
+    expects_catalog
+        && cve_authoritative
+        && source.findings_count == 0
+        && source.artifact_id != artifact_id
+}
+
 /// Whether this upload expects a catalog: [`format_expects_catalog`] for its
 /// format and file name, or an ISO9660 image the scan workspace stages as
 /// a rootfs package database (#1966, [`ScanWorkspace::stages_iso_rootfs`]),
@@ -4994,10 +5037,20 @@ pub(crate) fn validate_trivy_purl(raw: &str) -> Option<String> {
 /// pre-joined expressions like `"MIT OR Apache-2.0"` are wrapped as
 /// `LicenseRef-<sanitised>` so a downstream policy engine cannot silently
 /// classify them as permissive. (#1152)
+///
+/// An element that is already a conjunctive SPDX expression (`AND` /
+/// `WITH`, no `OR`, such as `MIT AND PSF-2.0`) is kept as an expression,
+/// each operand canonicalised (an unlisted id wrapped on its own), so
+/// `["MIT AND PSF-2.0", "ISC"]` is stored as `MIT AND LicenseRef-PSF-2.0 AND ISC`
+/// instead of `LicenseRef-MIT-AND-PSF-2.0 AND ISC`, an expression with an
+/// opaque operand (#6379). Every arm of a conjunction applies, so this
+/// cannot green-light a package on one of them; an element with `OR` stays
+/// wrapped. See [`crate::services::spdx_licenses::conjunctive_spdx_expression`].
 pub(crate) fn sanitize_trivy_licenses(raw: &[String]) -> Option<String> {
+    use crate::services::spdx_licenses::{conjunctive_spdx_expression, sanitize_license_term};
     let terms: Vec<String> = raw
         .iter()
-        .filter_map(|s| crate::services::spdx_licenses::sanitize_license_term(s))
+        .filter_map(|s| conjunctive_spdx_expression(s).or_else(|| sanitize_license_term(s)))
         .collect();
     if terms.is_empty() {
         None
@@ -10595,6 +10648,44 @@ impl ScannerService {
             let reusable = match fresh_since {
                 Some(since) => reusable.filter(|r| r.completed_at.is_some_and(|c| c >= since)),
                 None => reusable,
+            };
+            // #4324: another artifact's zero-findings verdict may come from an
+            // upload of these bytes whose format expects no catalog, where an
+            // empty catalog still counts as complete. An upload that expects a
+            // catalog does not take it over: it keeps its own verdict if it has
+            // one (so it never gains a second completed row) and scans
+            // otherwise. A source that expected a catalog too was graded with
+            // one, so its clean stays reusable
+            let reusable = match reusable {
+                Some(r)
+                    if takes_over_a_verdict_without_catalog(
+                        expects_catalog,
+                        scanner.is_cve_authoritative(),
+                        &r,
+                        artifact_id,
+                    ) && !self
+                        .source_expected_a_catalog(&r, &content, upload_pin.is_some())
+                        .await =>
+                {
+                    self.scan_result_service
+                        .find_own_reusable_scan(
+                            artifact_id,
+                            checksum,
+                            scanner.scan_type(),
+                            DEDUP_TTL_DAYS,
+                            ZERO_FINDINGS_DEDUP_TTL_DAYS,
+                            pin_identity.as_deref(),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        // #5947: a rescan's own row predates the new database
+                        .filter(|own| {
+                            fresh_since
+                                .is_none_or(|since| own.completed_at.is_some_and(|c| c >= since))
+                        })
+                }
+                other => other,
             };
             if let Some(mut source_scan) = reusable {
                 // #4425: `find_reusable_scan` only returns ORIGINAL scans, so
@@ -28796,6 +28887,81 @@ tonic-build = "0.12"
         );
     }
 
+    /// #6379: a Trivy license list that joins a conjunctive compound
+    /// expression with other terms keeps the expression, so the SBOM
+    /// exports an expression of real licenses, not one with an opaque
+    /// `LicenseRef-MIT-AND-PSF-2.0` operand. Parentheses, `+` and an
+    /// element longer than the 64-character LicenseRef body survive too.
+    /// An element with `OR` stays wrapped (#1152), alone or joined, and so
+    /// does prose that is not an SPDX expression.
+    #[test]
+    fn test_sanitize_trivy_licenses_keeps_conjunctive_expressions_6379() {
+        let long = "Apache-2.0 AND BSD-3-Clause AND MIT AND ISC AND Zlib AND BSL-1.0 AND 0BSD";
+        assert!(long.len() > 64);
+        let long_want = format!("{long} AND MIT");
+        for (raw, want) in [
+            (
+                vec!["MIT AND PSF-2.0", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            (
+                vec!["ISC", "MIT AND PSF-2.0"],
+                "ISC AND MIT AND LicenseRef-PSF-2.0",
+            ),
+            (vec!["MIT AND PSF-2.0"], "MIT AND LicenseRef-PSF-2.0"),
+            (
+                vec!["(MIT AND PSF-2.0)", "isc"],
+                "(MIT AND LicenseRef-PSF-2.0) AND ISC",
+            ),
+            (vec!["GPL-2.0+ AND MIT", "ISC"], "GPL-2.0+ AND MIT AND ISC"),
+            (
+                vec!["Apache-2.0 WITH LLVM-exception", "MIT"],
+                "Apache-2.0 WITH LLVM-exception AND MIT",
+            ),
+            (
+                vec!["  MIT   AND\tPSF-2.0 ", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            // Operands are canonicalised: known ids take their case, an
+            // unlisted id is wrapped on its own.
+            (vec!["mit AND zlib", "isc"], "MIT AND Zlib AND ISC"),
+            (
+                vec!["MIT AND Acme-EULA", "ISC"],
+                "MIT AND LicenseRef-Acme-EULA AND ISC",
+            ),
+            (vec![long, "MIT"], long_want.as_str()),
+            // #1152 unchanged: a choice is never kept as an expression.
+            (
+                vec!["MIT OR Apache-2.0", "ISC"],
+                "LicenseRef-MIT-OR-Apache-2.0 AND ISC",
+            ),
+            (
+                vec!["(MIT AND ISC) OR GPL-3.0-only"],
+                "LicenseRef-MIT-AND-ISC-OR-GPL-3.0-only",
+            ),
+            // Prose with operator words is not an expression.
+            (
+                vec!["GPL v2 and MIT", "ISC"],
+                "LicenseRef-GPL-v2-and-MIT AND ISC",
+            ),
+            (
+                vec!["MIT/Apache-2.0 AND ISC"],
+                "LicenseRef-MIT-Apache-2.0-AND-ISC",
+            ),
+        ] {
+            let raw: Vec<String> = raw.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                sanitize_trivy_licenses(&raw).as_deref(),
+                Some(want),
+                "{raw:?}"
+            );
+        }
+        // An oversized element is still wrapped and capped.
+        let huge = vec![format!("MIT{}", " AND MIT".repeat(64))];
+        let out = sanitize_trivy_licenses(&huge).unwrap();
+        assert!(out.starts_with("LicenseRef-") && out.len() <= 75, "{out}");
+    }
+
     // -----------------------------------------------------------------------
     // Trivy partial-scan signal (issue #1153)
     // -----------------------------------------------------------------------
@@ -33406,6 +33572,177 @@ tonic-build = "0.12"
         );
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
+    }
+
+    /// #4324: the same bytes scanned first as a plain file (no catalog
+    /// expected, an empty catalog is a complete clean) and then as an archive
+    /// in a generic repository (a catalog expected). The archive must get its
+    /// own verdict, not the plain file's clean one
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_does_not_reuse_a_clean_without_catalog_4324() {
+        struct EmptyCatalogCve;
+        #[async_trait::async_trait]
+        impl Scanner for EmptyCatalogCve {
+            fn name(&self) -> &str {
+                "empty-catalog-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(Vec::new()),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(EmptyCatalogCve));
+        let bytes = npm_tarball_bytes("shared4324", "1.0.0");
+        let checksum = fresh_checksum();
+
+        let plain = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "plain",
+            "shared4324.bin",
+            &checksum,
+            bytes.clone(),
+        )
+        .await;
+        service
+            .scan_artifact_with_options(plain, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+        let archive = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "archive",
+            "shared4324.tar.gz",
+            &checksum,
+            bytes,
+        )
+        .await;
+        service
+            .scan_artifact_with_options(archive, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+
+        let (_, _, plain_reused, _, plain_complete) = read_reuse_row(&fx.pool, plain).await;
+        let (_, _, archive_reused, _, archive_complete) = read_reuse_row(&fx.pool, archive).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (plain_reused, plain_complete.as_deref()),
+            (false, Some("complete")),
+            "a plain file expects no catalog, its empty one is a complete clean"
+        );
+        assert!(
+            !archive_reused,
+            "the archive expects a catalog and must not be handed the plain file's clean"
+        );
+        assert_eq!(
+            archive_complete.as_deref(),
+            Some("not_cataloged"),
+            "its own scan found nothing to catalog"
+        );
+    }
+
+    /// #4324: a clean graded with a catalog (an archive that cataloged a
+    /// component and found nothing) stays reusable by another archive with
+    /// the same bytes, the reuse that keeps 1.13.0 from rescanning everything
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_reuses_a_clean_graded_with_a_catalog_4324() {
+        struct CatalogedCleanCve;
+        #[async_trait::async_trait]
+        impl Scanner for CatalogedCleanCve {
+            fn name(&self) -> &str {
+                "cataloged-clean-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(vec![CatalogedComponent {
+                        name: "left-pad".to_string(),
+                        version: "1.3.0".to_string(),
+                    }]),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(CatalogedCleanCve));
+        let bytes = npm_tarball_bytes("cataloged4324", "1.0.0");
+        let checksum = fresh_checksum();
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let id = insert_artifact_named(
+                &fx,
+                "cataloged4324",
+                Some("1.0.0"),
+                name,
+                &format!("{name}-cataloged4324.tar.gz"),
+                &checksum,
+                bytes.clone(),
+            )
+            .await;
+            service
+                .scan_artifact_with_options(id, true, false)
+                .await
+                .expect("scan orchestration must succeed");
+            ids.push(id);
+        }
+
+        let (_, _, first_reused, _, first_complete) = read_reuse_row(&fx.pool, ids[0]).await;
+        let (_, _, second_reused, _, _) = read_reuse_row(&fx.pool, ids[1]).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (first_reused, first_complete.as_deref()),
+            (false, Some("complete"))
+        );
+        assert!(
+            second_reused,
+            "the second archive reuses the cataloged clean"
+        );
     }
 
     /// 64-hex checksum (unique per call so two parallel tests don't share a

@@ -321,7 +321,7 @@ pub(crate) fn regen_wait() -> Option<Duration> {
 }
 
 /// The 503 a request gets when its document is not ready within the wait.
-fn regen_busy() -> Response {
+pub(crate) fn regen_busy() -> Response {
     metrics::counter!("ak_conda_repodata_requests_shed_total").increment(1);
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,

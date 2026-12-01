@@ -26,6 +26,82 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
+use crate::services::cluster_work::{try_acquire_scheduler_lease, SchedulerLease, WorkerIdentity};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The one cluster-wide lease every full reindex runs under, the startup
+/// reindex and both admin endpoints alike, so they never overlap (#3502,
+/// #6404). Overlapping runs raced each other's refresh-interval changes and
+/// multiplied the load. The name predates the endpoints sharing it
+const REINDEX_LEASE: &str = "opensearch_bootstrap_reindex";
+
+/// Bounds a crashed holder, the renewal keeps a live reindex from becoming
+/// reclaimable mid-stream
+const REINDEX_LEASE_TTL_SECS: f64 = 6.0 * 3600.0;
+
+/// Set while this process holds the reindex lease. The scheduler lease is
+/// re-entrant for its owner, so without it two calls on one replica would both
+/// get the lease
+static REINDEX_IN_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// The reindex lease and this process's claim on it, both end on drop
+pub struct ReindexLease {
+    lease: Option<SchedulerLease>,
+    db: PgPool,
+}
+
+impl ReindexLease {
+    /// Give the lease back so the next reindex need not wait out its TTL
+    pub async fn release(mut self, db: &PgPool) {
+        if let Some(lease) = self.lease.take() {
+            lease.release(db).await;
+        }
+    }
+}
+
+impl Drop for ReindexLease {
+    fn drop(&mut self) {
+        // A reindex whose future was dropped (an admin request the caller or a
+        // proxy gave up on) never reached `release`: give the lease back here,
+        // or every replica answers 409 until its TTL
+        if let Some(lease) = self.lease.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let db = self.db.clone();
+                handle.spawn(async move { lease.release(&db).await });
+            }
+        }
+        REINDEX_IN_PROCESS.store(false, Ordering::Release);
+    }
+}
+
+/// The reindex lease, `Ok(None)` while another replica or call holds it, an
+/// error when the lease table cannot be read
+pub async fn acquire_reindex_lease(db: &PgPool) -> Result<Option<ReindexLease>> {
+    if REINDEX_IN_PROCESS.swap(true, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    let mut claim = ReindexLease {
+        lease: None,
+        db: db.clone(),
+    };
+    claim.lease = try_acquire_scheduler_lease(
+        db,
+        REINDEX_LEASE,
+        WorkerIdentity::for_process().as_str(),
+        REINDEX_LEASE_TTL_SECS,
+    )
+    .await?;
+    let held = claim.lease.is_some();
+    Ok(held.then_some(claim))
+}
+
+/// [`acquire_reindex_lease`] for the startup reindex, which skips on an error
+pub async fn try_acquire_reindex_lease(db: &PgPool) -> Option<ReindexLease> {
+    acquire_reindex_lease(db).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reindex lease acquire failed; skipping");
+        None
+    })
+}
 use crate::models::access_scope::AccessScope;
 
 /// Base name of the artifacts index, before any configured prefix is applied.
@@ -352,6 +428,51 @@ impl OpenSearchService {
             return Err(AppError::Internal(format!(
                 "Failed to remove artifact from index (HTTP {}): {}",
                 status, text
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove many artifacts from the search index, one `_bulk` request per
+    /// [`BATCH_SIZE`] ids (#6469): a lifecycle sweep removes every document
+    /// it soft-deleted this way instead of one DELETE per artifact.
+    ///
+    /// An id that has no document is `not_found` in the bulk reply, which is
+    /// success, as in [`Self::remove_artifact`]. Any other per-item failure
+    /// fails the call after every chunk has been sent.
+    pub async fn remove_artifacts(&self, artifact_ids: &[Uuid]) -> Result<()> {
+        let mut failed = 0usize;
+        for chunk in artifact_ids.chunks(BATCH_SIZE) {
+            let body: Vec<JsonBody<Value>> = chunk
+                .iter()
+                .map(|id| {
+                    json!({ "delete": { "_index": self.artifacts_index, "_id": id.to_string() } })
+                        .into()
+                })
+                .collect();
+            let response = self
+                .client
+                .bulk(BulkParts::Index(&self.artifacts_index))
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| AppError::Internal(format!("Bulk delete request failed: {}", e)))?;
+            let status = response.status_code();
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                return Err(AppError::Internal(format!(
+                    "Bulk delete failed (HTTP {}): {}",
+                    status, text
+                )));
+            }
+            let reply: Value = response.json().await.unwrap_or(Value::Null);
+            failed += bulk_delete_failures(&reply);
+        }
+        if failed > 0 {
+            return Err(AppError::Internal(format!(
+                "Bulk delete had {} failed items out of {}",
+                failed,
+                artifact_ids.len()
             )));
         }
         Ok(())
@@ -797,6 +918,24 @@ impl OpenSearchService {
         Ok(total)
     }
 
+    /// [`Self::full_reindex`] under the reindex lease, stopped between batches
+    /// if another replica reclaims it, released at the end
+    pub async fn full_reindex_leased(
+        &self,
+        db: &PgPool,
+        lease: ReindexLease,
+    ) -> Result<(usize, usize)> {
+        let (renewal, lost) = lease
+            .lease
+            .as_ref()
+            .expect("an acquired reindex lease")
+            .spawn_renewal_with_cancellation(db.clone(), REINDEX_LEASE_TTL_SECS);
+        let result = self.full_reindex(db, Some(&lost)).await;
+        drop(renewal);
+        lease.release(db).await;
+        result
+    }
+
     /// Run a full reindex of both artifacts and repositories.
     ///
     /// Returns the count of (artifacts, repositories) indexed.
@@ -1215,6 +1354,27 @@ struct ArtifactDownloadCountRow {
 ///
 /// Artifacts with no entry in `download_counts` default to 0,
 /// matching the previous `COALESCE(ds.download_count, 0)` behavior.
+/// Items of a `_bulk` delete reply that failed (#6469). `not_found` (404)
+/// is not a failure: the document was already gone.
+fn bulk_delete_failures(reply: &Value) -> usize {
+    if reply["errors"].as_bool() != Some(true) {
+        return 0;
+    }
+    reply["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item["delete"]["status"]
+                        .as_u64()
+                        .is_none_or(|s| s >= 400 && s != 404)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn build_artifact_batch(
     rows: Vec<ArtifactRow>,
     download_counts: &HashMap<Uuid, i64>,
@@ -1691,6 +1851,56 @@ mod tests {
         );
         // And the scope itself grants nothing.
         assert!(!scope.grants(Uuid::new_v4()));
+    }
+
+    /// #6469: `remove_artifacts` sends one `_bulk` of delete actions per
+    /// BATCH_SIZE ids against the artifacts index, and a `not_found` item is
+    /// success while any other per-item failure is not.
+    #[tokio::test]
+    async fn test_remove_artifacts_sends_bulk_deletes_per_batch_6469() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/artifacts/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "delete": { "status": 404, "result": "not_found" } }]
+            })))
+            .mount(&server)
+            .await;
+        let svc = OpenSearchService::new(&server.uri(), None, None, false).expect("service");
+        let ids: Vec<Uuid> = (0..BATCH_SIZE + 1).map(|_| Uuid::new_v4()).collect();
+        svc.remove_artifacts(&ids)
+            .await
+            .expect("not_found items are success");
+
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 2, "one _bulk per BATCH_SIZE ids");
+        let mut sent = Vec::new();
+        for r in &requests {
+            for line in std::str::from_utf8(&r.body).unwrap().lines() {
+                let action: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(action["delete"]["_index"], "artifacts");
+                sent.push(action["delete"]["_id"].as_str().unwrap().to_string());
+            }
+        }
+        let want: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        assert_eq!(sent, want, "every id is deleted exactly once, in order");
+
+        svc.remove_artifacts(&[]).await.expect("empty is a no-op");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        assert_eq!(
+            bulk_delete_failures(&json!({"errors": true, "items": [
+                {"delete": {"status": 200}}, {"delete": {"status": 404}},
+                {"delete": {"status": 429}}, {"delete": {}}
+            ]})),
+            2
+        );
+        assert_eq!(bulk_delete_failures(&json!({"errors": false})), 0);
+        assert_eq!(bulk_delete_failures(&json!({})), 0);
     }
 
     /// Canned OpenSearch `_search` response carrying one artifact hit.
