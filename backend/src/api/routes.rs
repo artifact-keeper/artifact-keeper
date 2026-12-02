@@ -108,6 +108,7 @@ pub fn create_router(state: SharedState) -> Router {
         .nest("/conan", handlers::conan::router())
         .nest("/alpine", handlers::alpine::router())
         .nest("/pacman", handlers::pacman::router())
+        // Keep Conda upload routes in sync with is_byte_transfer_request below.
         .nest("/conda", handlers::conda::router())
         .nest("/conda/t", handlers::conda::token_router())
         // rattler (pixi `auth login --conda-token`) puts the token in FRONT of
@@ -517,7 +518,7 @@ fn record_backstop_shed(reason: &'static str) {
 /// Native-protocol path prefixes whose own routers already declare that they
 /// carry artifact-sized bodies (`DefaultBodyLimit::disable()` for incus/lxc,
 /// streamed object uploads bounded by `MAX_UPLOAD_SIZE` for Git LFS). See
-/// [`is_byte_transfer_path`].
+/// [`is_byte_transfer_request`].
 const BYTE_TRANSFER_PREFIXES: &[&str] = &["/incus/", "/lxc/", "/lfs/"];
 
 /// Whether `path` is an artifact **byte transfer** — a request whose duration is
@@ -591,6 +592,52 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
     false
 }
 
+/// Classify artifact transfers for the global timeout and upload guards.
+/// Conda exemptions match package PUT and POST requests on all three mounts.
+pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+
+    if is_byte_transfer_path(path) {
+        return true;
+    }
+
+    // Conda package uploads can take longer than the request deadline (#6568).
+    // Strip the upload suffix first so a plain channel named `t` also works.
+    let channel = match *method {
+        Method::PUT => {
+            let Some((subdir_path, filename)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let Some((channel, subdir)) = subdir_path.rsplit_once('/') else {
+                return false;
+            };
+            if subdir.is_empty() || !handlers::conda::is_conda_package(filename) {
+                return false;
+            }
+            channel
+        }
+        Method::POST => {
+            let Some(channel) = path.strip_suffix("/upload") else {
+                return false;
+            };
+            channel
+        }
+        _ => return false,
+    };
+    let Some((prefix, repo)) = channel.rsplit_once('/') else {
+        return false;
+    };
+    if repo.is_empty() {
+        return false;
+    }
+
+    prefix == "/conda"
+        || prefix
+            .strip_prefix("/conda/t/")
+            .or_else(|| prefix.strip_prefix("/t/")?.strip_suffix("/conda"))
+            .is_some_and(|token| !token.is_empty() && !token.contains('/'))
+}
+
 /// The exact 503 body the timeout backstop has always produced. Kept as a
 /// helper so the hand-rolled timeout below is byte-for-byte compatible with
 /// the `HandleErrorLayer` mapping of `tower`'s `Elapsed` error.
@@ -604,13 +651,13 @@ fn request_timed_out_response() -> Response {
 /// Replaces the previous `tower::timeout::TimeoutLayer`: `Timeout` cannot be
 /// made conditional on the request, and applying it to upload/download routes
 /// silently converts the duration cap into a size cap (see
-/// [`is_byte_transfer_path`]).
+/// [`is_byte_transfer_request`]).
 async fn conditional_request_timeout(
     State(timeout): State<Duration>,
     req: Request,
     next: Next,
 ) -> Response {
-    if is_byte_transfer_path(req.uri().path()) {
+    if is_byte_transfer_request(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     // A scan gate has to answer inside what is left of this clock (#5231).
@@ -636,7 +683,7 @@ async fn conditional_request_timeout(
 /// happen before any work), and health and readiness probes bypass it
 /// (GHSA-9f9r-c4w8-rjv9). The request timeout is applied just inside it as an
 /// axum middleware rather than a `TimeoutLayer` so it can skip artifact byte
-/// transfers — see [`is_byte_transfer_path`] and #3263.
+/// transfers — see [`is_byte_transfer_request`] and #3263.
 fn apply_global_backstop(
     router: Router,
     max_concurrency: usize,
@@ -2501,6 +2548,145 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conda_package_puts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/linux-64/package.conda",
+            "/conda/t/linux-64/package.conda",
+            "/conda/t/example/local/noarch/package.tar.bz2",
+            "/t/example/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::DELETE, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/linux-64/repodata.json",
+            "/conda/local/linux-64/package.conda/attestation",
+            "/conda/local/linux-64/package.conda/extra",
+            "/api/v1/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn conda_package_posts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/upload",
+            "/conda/t/upload",
+            "/conda/t/example/local/upload",
+            "/t/example/conda/local/upload",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/warm",
+            "/conda/local/notices.json",
+            "/conda/local/upload/extra",
+            "/conda/local/noarch/upload",
+            "/conda//upload",
+            "/conda/t//local/upload",
+            "/t/example/other/local/upload",
+            "/api/v1/conda/local/upload",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conda_uploads_bypass_the_global_request_timeout() {
+        use axum::http::{Method, StatusCode};
+        use axum::routing::{post, put};
+        use tower::ServiceExt;
+
+        async fn delayed_response() -> StatusCode {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            StatusCode::OK
+        }
+
+        let rattler = axum::Router::new()
+            .route(
+                "/:token/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/:token/conda/:repo/upload", post(delayed_response));
+        let router = axum::Router::new()
+            .route(
+                "/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/conda/:repo/upload", post(delayed_response))
+            .nest("/t", rattler);
+        let app = super::apply_global_backstop(router, 0, 1);
+        for (method, path, expected) in [
+            (
+                Method::PUT,
+                "/conda/local/linux-64/package.conda",
+                StatusCode::OK,
+            ),
+            (Method::POST, "/conda/local/upload", StatusCode::OK),
+            (
+                Method::GET,
+                "/conda/local/linux-64/repodata.json",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::PUT,
+                "/t/example/conda/local/noarch/package.tar.bz2",
+                StatusCode::OK,
+            ),
+            (
+                Method::POST,
+                "/t/example/conda/local/upload",
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/t/example/conda/local/noarch/package.tar.bz2",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
+    }
+
     /// The exemption is a scalpel, not a switch: everything that is *not* an
     /// artifact byte transfer keeps the defense-in-depth timeout, so a handler
     /// running unbounded server-side work (bcrypt, decompression, a wedged
@@ -2861,7 +3047,7 @@ mod tests {
             // Split so this needle does not match its own source line.
             !ROUTES_RS_SRC.contains(concat!("Timeout", "Layer::new")),
             "the router-wide timeout must stay conditional \
-             (see is_byte_transfer_path / #3263); a blanket TimeoutLayer \
+             (see is_byte_transfer_request / #3263); a blanket TimeoutLayer \
              re-imposes a wall-clock cap on artifact uploads and downloads"
         );
         assert!(
