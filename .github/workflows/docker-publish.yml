@@ -213,6 +213,9 @@ jobs:
       # lets the merge jobs resolve their digest from that tag when the exact
       # tag is absent (#3772).
       promote_source_tag: ${{ steps.promote.outputs.source_tag }}
+      # 'false' when the promoted commit has no scanner stage (#5971). Empty
+      # outside promote mode, where this workflow's own Dockerfile has it.
+      promote_backend_scanner: ${{ steps.promote.outputs.backend_scanner }}
       # The `X.Y-dev` floating alias for a maintenance branch push -- `1.1-dev`
       # for release/1.1.x, `1.7-dev` for release/1.7.x -- and empty for every
       # other ref. Computed once here rather than hardcoded per image, which
@@ -469,6 +472,23 @@ jobs:
               echo "commit=${commit}"
               echo "source_tag="
             } >> "$GITHUB_OUTPUT"
+          fi
+
+          # The -scanner variant (#5971) exists only where the promoted
+          # commit's Dockerfile has the stage, as release-candidate.yml
+          # decides. A release/1.12.x commit has none, and merge-backend-scanner
+          # then skips.
+          PROMOTED="${SRC:-${commit:-}}"
+          if ! dockerfile="$(gh api -H 'Accept: application/vnd.github.raw' \
+                "repos/${GITHUB_REPOSITORY}/contents/docker/Dockerfile.backend?ref=${PROMOTED}")"; then
+            echo "::error::Could not read docker/Dockerfile.backend at ${PROMOTED}; cannot tell whether it publishes a -scanner variant."
+            exit 2
+          fi
+          if grep -qx 'FROM runtime AS scanner' <<<"$dockerfile"; then
+            echo "backend_scanner=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No -scanner variant::${PROMOTED} has no scanner stage; ${V}-scanner is not promoted."
+            echo "backend_scanner=false" >> "$GITHUB_OUTPUT"
           fi
 
           # Floating advance is opt-in and stable-only. A prerelease has never
@@ -2025,9 +2045,12 @@ jobs:
   merge-backend-scanner:
     name: Backend Scanner Variant Multi-Arch Manifest
     runs-on: ubuntu-latest
-    needs: [publish-preflight, build-backend, scan-containers]
+    # After merge-backend, so the two variants publish in step.
+    needs: [publish-preflight, build-backend, scan-containers, merge-backend]
     if: >-
       ${{ !cancelled() && needs.publish-preflight.result == 'success'
+          && needs.merge-backend.result == 'success'
+          && needs.publish-preflight.outputs.promote_backend_scanner != 'false'
           && (needs.publish-preflight.outputs.promote_version != ''
               || (needs.build-backend.result == 'success' && needs.scan-containers.result == 'success')) }}
     outputs:
@@ -3196,7 +3219,9 @@ jobs:
       ${{ !cancelled()
           && needs.publish-preflight.result == 'success'
           && needs.merge-backend.result == 'success'
-          && needs.merge-backend-scanner.result == 'success'
+          && (needs.merge-backend-scanner.result == 'success'
+              || (needs.merge-backend-scanner.result == 'skipped'
+                  && needs.publish-preflight.outputs.promote_backend_scanner == 'false'))
           && needs.merge-openscap.result == 'success'
           && needs.merge-scanner-adapter.result == 'success' }}
     needs: [publish-preflight, merge-backend, merge-backend-scanner, merge-openscap, merge-scanner-adapter]
@@ -3299,7 +3324,9 @@ jobs:
             # tag names -- that equality is the whole "bytes tested == bytes
             # published" claim, so it is checked rather than assumed. The merge
             # jobs report the version they guarded; it has to be this one.
-            for pair in "backend:${BACKEND_VERSION}" "backend-scanner:${BACKEND_SCANNER_VERSION}" "openscap:${OPENSCAP_VERSION}"; do
+            pairs=("backend:${BACKEND_VERSION}" "openscap:${OPENSCAP_VERSION}")
+            [[ -z "${BACKEND_SCANNER_DIGEST}" ]] || pairs+=("backend-scanner:${BACKEND_SCANNER_VERSION}")
+            for pair in "${pairs[@]}"; do
               if [[ "${pair#*:}" != "${PROMOTE_VERSION}" ]]; then
                 echo "::error title=Promote version mismatch::${pair%%:*} published '${pair#*:}' but this run is promoting '${PROMOTE_VERSION}'. Refusing to alias a floating tag onto a digest that is not the promoted version's."
                 exit 1
@@ -3325,7 +3352,7 @@ jobs:
                 echo "::notice title=No floating tag advances::${PROMOTE_VERSION} is newest in neither its series nor overall; :latest and :X.Y stay where they are."
               fi
               plan "$GB" "$HB" "${BACKEND_DIGEST}"  advance ${FT[@]+"${FT[@]}"}
-              plan "$GB" "$HB" "${BACKEND_SCANNER_DIGEST}" advance ${FT[@]+"${FT[@]/%/-scanner}"}
+              [[ -z "${BACKEND_SCANNER_DIGEST}" ]] || plan "$GB" "$HB" "${BACKEND_SCANNER_DIGEST}" advance ${FT[@]+"${FT[@]/%/-scanner}"}
               plan "$GO" "$HO" "${OPENSCAP_DIGEST}" advance ${FT[@]+"${FT[@]}"}
             else
               refused+=("backend/openscap ${PROMOTE_VERSION}")
@@ -3373,7 +3400,7 @@ jobs:
               echo "  prerelease ${PROMOTE_VERSION}: no AK floating tags exist to mirror."
             else
               plan "$GB" "$HB" "${BACKEND_DIGEST}"  mirror "${PROMOTE_VERSION%.*}" latest
-              plan "$GB" "$HB" "${BACKEND_SCANNER_DIGEST}" mirror "${PROMOTE_VERSION%.*}-scanner" latest-scanner
+              [[ -z "${BACKEND_SCANNER_DIGEST}" ]] || plan "$GB" "$HB" "${BACKEND_SCANNER_DIGEST}" mirror "${PROMOTE_VERSION%.*}-scanner" latest-scanner
               plan "$GO" "$HO" "${OPENSCAP_DIGEST}" mirror "${PROMOTE_VERSION%.*}" latest
             fi
             plan "$GS" "$HS" "${ADAPTER_DIGEST}" mirror \
