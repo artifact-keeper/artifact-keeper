@@ -347,25 +347,32 @@ mod tests {
     }
 
     /// Structural guard (#5288): each job in [`PAUSABLE_JOBS`] builds its
-    /// gate in the loop that does its upstream work, and the gate is asked
-    /// before that work. A new scheduled upstream job adds a row here and to
-    /// [`PAUSABLE_JOBS`]. Needles are assembled at runtime so this test's own
-    /// source cannot satisfy them.
+    /// gate, and the gate is asked before its upstream work. A loop that
+    /// builds the gate and does the work in one place is searched from the
+    /// gate's construction; a scheduler job (one `tick` per run, built in
+    /// `spawn_all`) is searched from its `tick`, and must also build the gate.
+    /// A new scheduled upstream job adds a row here and to [`PAUSABLE_JOBS`].
+    /// Needles are assembled at runtime so this test's own source cannot
+    /// satisfy them.
     #[test]
     fn every_pausable_job_consults_the_gate() {
-        // (job, source, gate constant, how the loop asks, its upstream work)
-        let sources: &[(&str, &str, &str, &str, &str)] = &[
+        // (job, source, gate constant, the scheduler job type if any, how the
+        // loop asks, its upstream work)
+        type Row<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, &'a str, &'a str);
+        let sources: &[Row] = &[
             (
                 CURATION_SYNC_JOB,
                 include_str!("scheduler_service.rs"),
                 "CURATION_SYNC_JOB",
+                Some("CurationSyncJob"),
                 ".skip_tick(",
-                "run_curation_sync_cycle(&db, None",
+                "run_curation_sync_cycle(db, None",
             ),
             (
                 ENVIRONMENT_REEVAL_JOB,
                 include_str!("scheduler_service.rs"),
                 "ENVIRONMENT_REEVAL_JOB",
+                Some("EnvironmentReevalJob"),
                 ".skip_tick(",
                 "process_pending_deltas(100)",
             ),
@@ -373,6 +380,7 @@ mod tests {
                 NPM_UPSTREAM_FEED_JOB,
                 include_str!("upstream_feed.rs"),
                 "NPM_UPSTREAM_FEED_JOB",
+                None,
                 "self.paused(",
                 "self.adapter.poll(",
             ),
@@ -380,6 +388,7 @@ mod tests {
                 PEER_SYNC_JOB,
                 include_str!("sync_worker.rs"),
                 "PEER_SYNC_JOB",
+                None,
                 ".skip_tick(",
                 "process_pending_tasks(&db",
             ),
@@ -387,6 +396,7 @@ mod tests {
                 MCP_REMOTE_SYNC_JOB,
                 include_str!("mcp_remote.rs"),
                 "MCP_REMOTE_SYNC_JOB",
+                None,
                 ".skip_tick(",
                 "run_due(state, interval_secs",
             ),
@@ -396,16 +406,24 @@ mod tests {
             let rows: Vec<_> = sources.iter().filter(|r| r.0 == *job).collect();
             assert_eq!(rows.len(), 1, "{job} must have exactly one structural row");
         }
-        for (job, src, const_name, ask, work) in sources {
+        for (job, src, const_name, job_type, ask, work) in sources {
             let ctor = format!("{gate_ctor}upstream_pause::{const_name})");
             let ctor_at = src
                 .find(&ctor)
                 .unwrap_or_else(|| panic!("{job}: its loop must build `{ctor}`"));
-            let work_at = src[ctor_at..]
+            let from = match job_type {
+                Some(job_type) => {
+                    let tick = format!("impl ScheduledJob for {job_type} {{");
+                    src.find(&tick)
+                        .unwrap_or_else(|| panic!("{job}: `{tick}` must exist"))
+                }
+                None => ctor_at,
+            };
+            let work_at = src[from..]
                 .find(work)
                 .unwrap_or_else(|| panic!("{job}: upstream work `{work}` must follow its gate"));
             assert!(
-                src[ctor_at..ctor_at + work_at].contains(ask),
+                src[from..from + work_at].contains(ask),
                 "{job}: the gate must be asked (`{ask}`) before `{work}`"
             );
         }
