@@ -367,20 +367,41 @@ pub struct ListBuildsQuery {
     pub search: Option<String>,
     pub sort_by: Option<String>,
     pub sort_order: Option<String>,
-    /// Exact build name
+    /// Exact build name. An empty value (`?name=`) is no filter, as for the
+    /// other filters below
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub name: Option<String>,
     /// Exact VCS branch, matched on the caller's own builds unless the caller
-    /// is an administrator with an unrestricted credential
+    /// is an administrator with an unrestricted credential. A repository-scoped
+    /// administrator token can read every build's branch but this filter
+    /// matches only its own builds
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub branch: Option<String>,
     /// Exact agent
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub agent: Option<String>,
     /// Builds created at or after this time (RFC 3339). Send a `+hh:mm`
     /// offset percent-encoded (`%2B02:00`) or use `Z`: a bare `+` in a query
     /// string decodes to a space and the value is refused with 400
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub created_after: Option<chrono::DateTime<chrono::Utc>>,
     /// Builds created before this time (RFC 3339, `+` percent-encoded as for
     /// `created_after`)
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A cleared form field arrives as `?name=`, read it as no filter
+fn empty_as_none<'de, D, T>(de: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match Option::<String>::deserialize(de)? {
+        Some(s) if !s.is_empty() => s.parse().map(Some).map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
 }
 
 /// The list's `WHERE`, shared by the page and the count: `$1` status, `$2`
@@ -388,7 +409,7 @@ pub struct ListBuildsQuery {
 /// filter is limited to (NULL for an administrator). `vcs_branch` is owner or
 /// admin only on read (#6240), so filtering another user's builds by it would
 /// let a caller guess a hidden branch. The exact `name` match is served by
-/// `idx_builds_name_owner_created` (#6099), whose leading column is `name`;
+/// `idx_builds_name_owner_created` (#6132), whose leading column is `name`;
 /// none of the list's orders can be read off an index once the rows are
 /// filtered, so a `(name, created_at)` index would add nothing
 const LIST_FILTER: &str = r#"
@@ -3020,6 +3041,10 @@ mod tests {
             [3]
         );
         assert!(numbers("name=nope".to_string()).await.is_empty());
+        assert_eq!(
+            numbers("name=&branch=&agent=&created_after=&created_before=".to_string()).await,
+            [1, 2, 3, 4]
+        );
 
         // A build exactly at the cutoff is in created_after and not in
         // created_before, and a percent-encoded offset names the same instant
