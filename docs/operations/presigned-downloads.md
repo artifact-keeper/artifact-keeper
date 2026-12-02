@@ -101,11 +101,43 @@ Use it when something between clients and S3 can only match on hostname, for
 example a TLS-inspecting corporate proxy whose bypass list cannot single out
 one bucket on the shared regional host. Bucket names containing dots do not
 fit AWS's wildcard certificate under virtual-hosted style, so leave it off for
-those. Default: `false`.
+those. Default: `false`, except on Alibaba Cloud OSS (below).
 
 With a custom `S3_ENDPOINT` the backend uses that host as is, so
 `BACKUP_S3_BUCKET` is not honoured: backup requests keep the primary bucket's
-endpoint host and land in the primary bucket.
+endpoint host and land in the primary bucket. Regional OSS endpoints are the
+exception, see below.
+
+### Alibaba Cloud OSS
+
+OSS rejects path-style requests with `403 SecondLevelDomainForbidden`, so with
+an `*.aliyuncs.com` `S3_ENDPOINT` virtual-hosted style is on unless
+`S3_VIRTUAL_HOSTED_STYLE` says otherwise (#6644). `S3_PROVIDER=oss` on its own
+does not change addressing, so an OSS-compatible gateway on another hostname
+keeps path-style. Point `S3_ENDPOINT` at the regional endpoint from the OSS
+console; the backend addresses the bucket's own host from it:
+
+```bash
+S3_BUCKET=artifacts
+S3_REGION=cn-zhangjiakou
+S3_ENDPOINT=https://oss-cn-zhangjiakou-internal.aliyuncs.com
+# requests and presigned URLs go to
+# https://artifacts.oss-cn-zhangjiakou-internal.aliyuncs.com/<key>
+```
+
+The bucket host itself (`https://artifacts.oss-cn-zhangjiakou-internal.aliyuncs.com`)
+and a custom domain bound to the bucket are used as is. A regional
+`S3_PUBLIC_ENDPOINT` (for example the public `oss-cn-zhangjiakou.aliyuncs.com`
+next to an `-internal` `S3_ENDPOINT`) gets the bucket host the same way, and so
+does `BACKUP_S3_BUCKET`.
+
+Upgrading a deployment that worked around the old behaviour by setting
+`S3_ENDPOINT` to the bucket host: path-style requests stored every object under
+a `<bucket>/` key prefix, and virtual-hosted style reads from the bucket root.
+Move the objects to the bucket root (for example with `ossutil`), or set
+`S3_VIRTUAL_HOSTED_STYLE=false` to keep the old layout. The backend logs a
+warning at startup for this configuration until `S3_VIRTUAL_HOSTED_STYLE` is
+set either way.
 
 ## Azure: `AZURE_STORAGE_PUBLIC_ENDPOINT`
 
