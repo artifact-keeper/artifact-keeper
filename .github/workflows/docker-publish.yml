@@ -2050,7 +2050,6 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.publish-preflight.result == 'success'
           && needs.merge-backend.result == 'success'
-          && needs.publish-preflight.outputs.promote_backend_scanner != 'false'
           && (needs.publish-preflight.outputs.promote_version != ''
               || (needs.build-backend.result == 'success' && needs.scan-containers.result == 'success')) }}
     outputs:
@@ -2064,9 +2063,14 @@ jobs:
     env:
       PROMOTE_VERSION: ${{ needs.publish-preflight.outputs.promote_version }}
       PROMOTE_SOURCE_TAG: ${{ needs.publish-preflight.outputs.promote_source_tag }}
+      # 'true' when the promoted commit has no scanner stage: every step skips
+      # and the job succeeds with an empty digest, so apply-floating-tags still
+      # waits on success here and plans no -scanner tags.
+      NO_SCANNER: ${{ needs.publish-preflight.outputs.promote_backend_scanner == 'false' }}
 
     steps:
       - name: Checkout (scripts and VEX files)
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
@@ -2075,7 +2079,7 @@ jobs:
             scripts/ci
 
       - name: Download digests
-        if: ${{ env.PROMOTE_VERSION == '' }}
+        if: ${{ env.NO_SCANNER != 'true' && env.PROMOTE_VERSION == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
@@ -2083,12 +2087,15 @@ jobs:
           merge-multiple: true
 
       - name: Set up Docker Buildx
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Install cosign
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Log in to GitHub Container Registry
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -2096,6 +2103,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Docker Hub
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -2103,7 +2111,7 @@ jobs:
 
       - name: Extract metadata (ghcr.io)
         id: meta
-        if: ${{ env.PROMOTE_VERSION == '' }}
+        if: ${{ env.NO_SCANNER != 'true' && env.PROMOTE_VERSION == '' }}
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
@@ -2120,7 +2128,7 @@ jobs:
 
       - name: Extract metadata (Docker Hub)
         id: meta-dockerhub
-        if: ${{ env.PROMOTE_VERSION == '' }}
+        if: ${{ env.NO_SCANNER != 'true' && env.PROMOTE_VERSION == '' }}
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: docker.io/${{ env.DOCKERHUB_BACKEND }}
@@ -2136,6 +2144,7 @@ jobs:
             type=raw,value=${{ needs.publish-preflight.outputs.dispatch_tag }},enable=${{ github.event_name == 'workflow_dispatch' && needs.publish-preflight.outputs.dispatch_tag != '' }}
 
       - name: Resolve publish plan
+        if: ${{ env.NO_SCANNER != 'true' }}
         id: plan
         env:
           META_JSON: ${{ steps.meta.outputs.json }}
@@ -2178,6 +2187,7 @@ jobs:
           echo "hub tags:";  cat /tmp/hub-tags.json;  echo
 
       - name: Resolve incoming digest
+        if: ${{ env.NO_SCANNER != 'true' }}
         id: incoming
         env:
           PROMOTE_REF: ${{ steps.plan.outputs.promote_ref }}
@@ -2206,7 +2216,7 @@ jobs:
           echo "Incoming manifest-list digest: ${DIGEST} (from ${REF})"
 
       - name: Refuse to overwrite a published backend scanner variant version
-        if: ${{ steps.plan.outputs.exact != '' }}
+        if: ${{ env.NO_SCANNER != 'true' && steps.plan.outputs.exact != '' }}
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -2220,6 +2230,7 @@ jobs:
             "docker.io|${DOCKERHUB_BACKEND}"
 
       - name: Apply ghcr tags
+        if: ${{ env.NO_SCANNER != 'true' }}
         run: |
           set -euo pipefail
           mapfile -t TAGS < <(jq -r '.[]' /tmp/ghcr-tags.json)
@@ -2229,6 +2240,7 @@ jobs:
           docker buildx imagetools inspect "${REGISTRY}/${BACKEND_IMAGE}@${{ steps.incoming.outputs.digest }}" >/dev/null
 
       - name: Copy to Docker Hub
+        if: ${{ env.NO_SCANNER != 'true' }}
         run: |
           set -euo pipefail
           mapfile -t TAGS < <(jq -r '.[]' /tmp/hub-tags.json)
@@ -2246,6 +2258,7 @@ jobs:
           done
 
       - name: Sign image with cosign (keyless)
+        if: ${{ env.NO_SCANNER != 'true' }}
         run: |
           set -euo pipefail
           cosign sign --yes \
@@ -2254,6 +2267,7 @@ jobs:
             docker.io/${{ env.DOCKERHUB_BACKEND }}@${{ steps.incoming.outputs.digest }}
 
       - name: Generate artifact attestation
+        if: ${{ env.NO_SCANNER != 'true' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
@@ -2261,6 +2275,7 @@ jobs:
           push-to-registry: true
 
       - name: Verify the published tags resolve to signed bytes
+        if: ${{ env.NO_SCANNER != 'true' }}
         env:
           PUBLISHED_SIG_IDENTITY_REGEXP: ^https://github\.com/artifact-keeper/artifact-keeper/\.github/workflows/docker-publish\.yml@refs/(heads|tags)/.+$
           PUBLISHED_SIG_BASIC_AUTH: ${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}
@@ -2271,6 +2286,7 @@ jobs:
           scripts/ci/check-published-image-signature.sh "${REFS[@]}"
 
       - name: Attach VEX attestations
+        if: ${{ env.NO_SCANNER != 'true' }}
         run: |
           set -uo pipefail
           failed=()
@@ -3219,9 +3235,7 @@ jobs:
       ${{ !cancelled()
           && needs.publish-preflight.result == 'success'
           && needs.merge-backend.result == 'success'
-          && (needs.merge-backend-scanner.result == 'success'
-              || (needs.merge-backend-scanner.result == 'skipped'
-                  && needs.publish-preflight.outputs.promote_backend_scanner == 'false'))
+          && needs.merge-backend-scanner.result == 'success'
           && needs.merge-openscap.result == 'success'
           && needs.merge-scanner-adapter.result == 'success' }}
     needs: [publish-preflight, merge-backend, merge-backend-scanner, merge-openscap, merge-scanner-adapter]
