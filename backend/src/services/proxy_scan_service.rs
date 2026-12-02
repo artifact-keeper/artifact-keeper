@@ -4041,6 +4041,8 @@ mod tests {
             max_severity: None,
             scanner_version: Some(version.to_string()),
             scanned_at: scanned,
+            max_cvss_score: None,
+            max_unscored_severity: None,
         };
         let clean = row(VERDICT_CLEAN, PREVIOUS);
         assert_eq!(

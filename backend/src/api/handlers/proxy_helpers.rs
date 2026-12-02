@@ -13681,16 +13681,18 @@ pub(crate) fn verdict_from_stored_row(
     if row.verdict == VERDICT_VULNERABLE && !graded {
         return Err(ProxyScanInconclusive::ScanFailed);
     }
+    // The stored CVSS summary (#5263) travels with the verdict, so a numeric
+    // threshold grades a worker's verdict exactly as an inline scan's.
+    let grade = row.grade();
     Ok(crate::services::scanner_service::ProxyScanVerdict {
         findings_count: row.findings_count,
         critical_count: row.critical_count,
         high_count: row.high_count,
         medium_count: row.medium_count,
         low_count: row.low_count,
-        max_severity: row
-            .max_severity
-            .as_deref()
-            .and_then(crate::models::security::Severity::from_str_loose),
+        max_severity: grade.max_severity,
+        max_cvss_score: grade.max_cvss_score,
+        max_unscored_severity: grade.max_unscored_severity,
         scanner_version: row.scanner_version.clone(),
         packages: Vec::new(),
         scan_completeness: None,
@@ -17441,6 +17443,8 @@ mod tests {
             max_severity: max_severity.map(str::to_string),
             scanner_version: Some("grype-0.117.0+db-2026-09-01".to_string()),
             scanned_at: Utc::now(),
+            max_cvss_score: None,
+            max_unscored_severity: None,
         }
     }
 
@@ -17513,6 +17517,41 @@ mod tests {
             assert!(verdict.is_vulnerable());
             assert_eq!(verdict.max_severity, None, "stored severity {stored:?}");
         }
+    }
+
+    /// A worker's verdict keeps the CVSS summary stored with it (#5263), so a
+    /// repository with a numeric threshold grades it as it would an inline
+    /// scan. Dropped, every queued verdict would read as unscored and a
+    /// `cvss_threshold` repository would block one scored below its number. A
+    /// damaged stored value keeps reading as the worst case.
+    #[test]
+    fn stored_cvss_summary_converts_with_the_verdict() {
+        use crate::models::security::{CvssScore, Severity};
+        let mut row = verdict_row(
+            crate::services::proxy_scan_service::VERDICT_VULNERABLE,
+            1,
+            Some("critical"),
+        );
+        row.max_cvss_score = Some(5.3);
+        row.max_unscored_severity = Some("medium".to_string());
+        let verdict = verdict_from_stored_row(&row).expect("converts");
+        assert_eq!(verdict.max_cvss_score, CvssScore::from_f64(5.3));
+        assert_eq!(verdict.max_unscored_severity, Some(Severity::Medium));
+        assert_eq!(verdict.grade(), row.grade());
+
+        row.max_cvss_score = Some(42.0);
+        row.max_unscored_severity = Some("junk".to_string());
+        let verdict = verdict_from_stored_row(&row).expect("converts");
+        assert_eq!(verdict.max_cvss_score, Some(CvssScore::MAX));
+        assert_eq!(verdict.max_unscored_severity, Some(Severity::Critical));
+
+        let legacy = verdict_row(
+            crate::services::proxy_scan_service::VERDICT_VULNERABLE,
+            1,
+            Some("critical"),
+        );
+        let verdict = verdict_from_stored_row(&legacy).expect("converts");
+        assert!(!verdict.grade().has_cvss_summary());
     }
 
     /// Scanner applicability and archive extraction are driven by the
