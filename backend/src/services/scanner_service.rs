@@ -31937,6 +31937,7 @@ tonic-build = "0.12"
                         source: None,
                         source_url: None,
                         finding_class: Default::default(),
+                        cvss: None,
                     }],
                     packages: vec![RawPackage {
                         name: "libretry".to_string(),
