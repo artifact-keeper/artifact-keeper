@@ -180,18 +180,12 @@ impl AuthExtension {
     /// A download ticket carries `Some(["read:artifacts"])`, so it denies
     /// every other scope.
     pub fn has_scope(&self, scope: &str) -> bool {
-        // #5516: a peer-bound `replicate` credential satisfies only the two
-        // artifact-mutation scopes, and only on a request carrying the
-        // replication marker. Repository scoping stays with `can_access_repo`;
-        // the replication-specific exemptions stay with
-        // `trusted_peer_replication`. A JWT exchanged from this token has no
-        // peer id, so it never takes this branch.
-        if self.replication_marked
-            && self.is_peer_replication_credential()
-            && matches!(scope, "write:artifacts" | "delete:artifacts")
-        {
-            return true;
-        }
+        // #5516: peer replication credentials are narrow. The token carries
+        // only `replicate`; it never satisfies generic artifact write/delete
+        // scopes outside the pinned replication receive paths. Those paths use
+        // `trusted_peer_replication_marked` + explicit replication exemptions.
+        // Keeping scope checks strict prevents a marked peer token from acting
+        // as a generic write/delete credential on unrelated endpoints.
         match &self.scopes {
             None => true,
             // Delegate the wildcard-aware scope decision to the single
@@ -225,6 +219,18 @@ impl AuthExtension {
                 .scopes
                 .as_ref()
                 .is_some_and(|scopes| crate::services::token_service::has_replicate_scope(scopes))
+    }
+
+    /// Peer replication credentials are receive-only (#5516). They must not mint
+    /// any other credential, even when marked, because a leaked token could
+    /// otherwise bootstrap an unbound token outside the peer revocation path.
+    pub(crate) fn refuse_peer_replication_credential_mint(&self) -> crate::error::Result<()> {
+        if self.is_peer_replication_credential() {
+            return Err(AppError::Authorization(
+                "Peer replication credentials cannot mint tokens".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Stamp the request's replication marker onto the authenticated principal.
@@ -469,8 +475,11 @@ impl From<Claims> for AuthExtension {
             // exchanged from an API token — enforced by `has_scope`.
             scopes: claims.scopes,
             allowed_repo_ids: AccessScope::from(claims.allowed_repo_ids),
-            // A JWT never carries peer identity (#5516).
-            replication_peer_id: None,
+            // #5516: peer-bound replication credentials exchanged through
+            // `/v2/token` carry their peer binding so OCI replication clients
+            // can complete the exchange-and-push flow. The marker is still
+            // request-owned and must be set by middleware.
+            replication_peer_id: claims.replication_peer_id,
             replication_marked: false,
             iat_ms,
         }
@@ -5105,6 +5114,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let effective = claims.effective_iat_ms();
@@ -5276,6 +5286,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let ext = AuthExtension::from(claims);
@@ -5330,6 +5341,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes,
+            replication_peer_id: None,
         }
     }
 
@@ -5654,8 +5666,11 @@ mod tests {
     fn peer_replication_scope_is_limited_to_marked_artifact_writes() {
         let marked = peer_replication_ext(true);
         assert!(marked.is_peer_replication_credential());
-        assert!(marked.has_scope("write:artifacts"));
-        assert!(marked.has_scope("delete:artifacts"));
+        // #5516 review: a peer-bound credential never satisfies generic
+        // write/delete scope checks. Pinned replication receive paths opt in
+        // through trusted_peer_replication_marked + replication exemptions.
+        assert!(!marked.has_scope("write:artifacts"));
+        assert!(!marked.has_scope("delete:artifacts"));
         assert!(!marked.has_scope("read:artifacts"));
         assert!(!marked.has_scope("write:repositories"));
         assert!(!marked.has_scope("admin"));
@@ -5684,7 +5699,8 @@ mod tests {
         assert!(!ext.has_scope("write:artifacts"));
         let marked = ext.clone().with_replication_marker(&headers);
         assert!(marked.replication_marked);
-        assert!(marked.has_scope("write:artifacts"));
+        // Marker is recorded, but generic scope checks remain narrow.
+        assert!(!marked.has_scope("write:artifacts"));
         let unmarked = ext.with_replication_marker(&HeaderMap::new());
         assert!(!unmarked.replication_marked);
         assert!(!unmarked.has_scope("write:artifacts"));
@@ -5768,6 +5784,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: Some(vec!["read:artifacts".to_string()]),
+            replication_peer_id: None,
         };
         let ext = AuthExtension::from(claims);
         // is_api_token stays false (this is a JWT session), but the ceiling
@@ -8969,6 +8986,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),
@@ -10533,6 +10551,7 @@ mod tests {
                 family_id: None,
                 scan_pull_repo: None,
                 scopes: None,
+                replication_peer_id: None,
             };
             expired_claims.iat_ms = Some(expired_claims.iat * 1000);
             let expired_jwt = encode(
@@ -12142,6 +12161,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),

@@ -281,6 +281,11 @@ pub struct Claims {
     /// deserialize unchanged (and remain full, matching prior behaviour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    /// Peer instance a receiver-side replication credential was minted for
+    /// (#5516). Set only for exchanges of a bound `replicate` API token so OCI
+    /// `/v2/token` clients can complete replication. Absent on every other JWT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_peer_id: Option<Uuid>,
 }
 
 impl Claims {
@@ -2413,6 +2418,23 @@ impl AuthService {
         allowed_repo_ids: Option<Vec<Uuid>>,
         credential_exp: Option<DateTime<Utc>>,
     ) -> Result<TokenPair> {
+        self.generate_tokens_with_scope_capped_with_peer(
+            user,
+            scopes,
+            allowed_repo_ids,
+            credential_exp,
+            None,
+        )
+    }
+
+    pub fn generate_tokens_with_scope_capped_with_peer(
+        &self,
+        user: &User,
+        scopes: Option<Vec<String>>,
+        allowed_repo_ids: Option<Vec<Uuid>>,
+        credential_exp: Option<DateTime<Utc>>,
+        replication_peer_id: Option<Uuid>,
+    ) -> Result<TokenPair> {
         self.generate_token_pair_capped(
             user,
             Uuid::new_v4(),
@@ -2421,6 +2443,7 @@ impl AuthService {
             "refresh",
             credential_exp,
             None,
+            replication_peer_id,
         )
     }
 
@@ -2445,6 +2468,7 @@ impl AuthService {
             "refresh",
             None,
             Some(access_ttl),
+            None,
         )
     }
 
@@ -2495,6 +2519,7 @@ impl AuthService {
             refresh_token_type,
             None,
             None,
+            None,
         )
     }
 
@@ -2513,6 +2538,7 @@ impl AuthService {
         refresh_token_type: &str,
         credential_exp: Option<DateTime<Utc>>,
         access_ttl: Option<Duration>,
+        replication_peer_id: Option<Uuid>,
     ) -> Result<TokenPair> {
         // The refresh claims carry the same repository allow-list and
         // action-scope ceiling as the access token: `refresh_tokens` and
@@ -2528,6 +2554,7 @@ impl AuthService {
             credential_exp,
             access_ttl,
             Some(family_id),
+            replication_peer_id,
         )?;
         let refresh_exp = access.now + Duration::days(self.config.jwt_refresh_token_expiry_days);
 
@@ -2547,6 +2574,7 @@ impl AuthService {
             family_id: Some(family_id),
             scan_pull_repo: None,
             scopes,
+            replication_peer_id: None,
         };
 
         let refresh_token = encode(&Header::default(), &refresh_claims, &self.encoding_key)
@@ -2575,7 +2603,15 @@ impl AuthService {
         credential_exp: Option<DateTime<Utc>>,
     ) -> Result<AccessToken> {
         Ok(self
-            .mint_access_token(user, allowed_repo_ids, scopes, credential_exp, None, None)?
+            .mint_access_token(
+                user,
+                allowed_repo_ids,
+                scopes,
+                credential_exp,
+                None,
+                None,
+                None,
+            )?
             .token)
     }
 
@@ -2585,6 +2621,7 @@ impl AuthService {
     /// `family_id` is the paired refresh token's family (`None` for an
     /// access-only mint), so logout can revoke the session from the access
     /// token alone (#4831).
+    #[allow(clippy::too_many_arguments)]
     fn mint_access_token(
         &self,
         user: &User,
@@ -2593,6 +2630,7 @@ impl AuthService {
         credential_exp: Option<DateTime<Utc>>,
         access_ttl: Option<Duration>,
         family_id: Option<Uuid>,
+        replication_peer_id: Option<Uuid>,
     ) -> Result<MintedAccess> {
         let now = Utc::now();
         // Capture the millisecond instant once so access and refresh tokens
@@ -2635,6 +2673,7 @@ impl AuthService {
             family_id,
             scan_pull_repo: None,
             scopes,
+            replication_peer_id,
         };
 
         let access_token = encode(&Header::default(), &access_claims, &self.encoding_key)
@@ -2694,6 +2733,7 @@ impl AuthService {
             family_id: None,
             scan_pull_repo: Some(repo_key.to_string()),
             scopes: None,
+            replication_peer_id: None,
         };
 
         encode(&Header::default(), &claims, &self.encoding_key)
@@ -4032,19 +4072,132 @@ impl AuthService {
             .await
     }
 
+    /// Ensure a dedicated service principal exists for a peer replication
+    /// credential (#5516). Replicated writes are attributed to this principal
+    /// instead of the minting admin, deactivating the admin does not break the
+    /// peer link, and the principal carries no admin/group grants of its own.
+    async fn ensure_peer_replication_principal(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        peer_instance_id: Uuid,
+    ) -> Result<Uuid> {
+        let username = format!("_ak_peer_{}", peer_instance_id.simple());
+        let email = format!("{username}@peer.artifact-keeper.internal");
+        let id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO users (
+                username, email, password_hash, auth_provider,
+                is_active, is_admin, is_service_account, must_change_password
+            )
+            VALUES ($1, $2, NULL, 'local', true, false, true, false)
+            ON CONFLICT (username) DO UPDATE
+                SET is_active = true,
+                    is_admin = false,
+                    is_service_account = true,
+                    must_change_password = false,
+                    password_hash = NULL,
+                    auth_provider = 'local',
+                    updated_at = NOW()
+            RETURNING id
+            "#,
+        )
+        .bind(&username)
+        .bind(&email)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(id)
+    }
+
     /// Mint the receiver-side peer credential (#5516). The peer binding is
     /// mandatory here and nowhere else: a `replicate` token minted by any other
     /// path has no peer identity and is refused at validation.
+    ///
+    /// The token is owned by a dedicated per-peer service principal, not the
+    /// minting admin: replicated writes are attributed to the peer, the admin's
+    /// deactivation does not break the link, and the admin's explicit grants do
+    /// not leak into the credential.
     pub async fn generate_peer_replication_token(
         &self,
-        user_id: Uuid,
+        created_by_user_id: Uuid,
         peer_instance_id: Uuid,
         name: &str,
         scopes: Vec<String>,
         expires_in_days: Option<i64>,
     ) -> Result<MintedApiToken> {
-        self.generate_api_token_with_peer(
-            user_id,
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let principal_id = self
+            .ensure_peer_replication_principal(&mut tx, peer_instance_id)
+            .await?;
+        let minted = self
+            .generate_api_token_with_peer_in_tx(
+                &mut tx,
+                principal_id,
+                Some(created_by_user_id),
+                name,
+                scopes,
+                expires_in_days,
+                None,
+                Some(peer_instance_id),
+            )
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(minted)
+    }
+
+    async fn generate_api_token_with_peer(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_in_days: Option<i64>,
+        value: Option<String>,
+        peer_instance_id: Option<Uuid>,
+    ) -> Result<MintedApiToken> {
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let minted = self
+            .generate_api_token_with_peer_in_tx(
+                &mut tx,
+                user_id,
+                None,
+                name,
+                scopes,
+                expires_in_days,
+                value,
+                peer_instance_id,
+            )
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(minted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_peer_replication_token_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        created_by_user_id: Uuid,
+        principal_id: Uuid,
+        peer_instance_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_in_days: Option<i64>,
+    ) -> Result<MintedApiToken> {
+        self.generate_api_token_with_peer_in_tx(
+            tx,
+            principal_id,
+            Some(created_by_user_id),
             name,
             scopes,
             expires_in_days,
@@ -4054,9 +4207,12 @@ impl AuthService {
         .await
     }
 
-    async fn generate_api_token_with_peer(
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_api_token_with_peer_in_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: Uuid,
+        created_by_user_id: Option<Uuid>,
         name: &str,
         scopes: Vec<String>,
         expires_in_days: Option<i64>,
@@ -4105,7 +4261,7 @@ impl AuthService {
                     "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE token_prefix = $1 AND revoked_at IS NULL)",
                 )
                 .bind(&value[..8])
-                .fetch_one(&self.db)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
                 if taken {
@@ -4137,7 +4293,7 @@ impl AuthService {
             let is_service_account: bool =
                 sqlx::query_scalar("SELECT is_service_account FROM users WHERE id = $1")
                     .bind(user_id)
-                    .fetch_optional(&self.db)
+                    .fetch_optional(&mut **tx)
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?
                     .unwrap_or(false);
@@ -4159,27 +4315,43 @@ impl AuthService {
             Utc::now() + Duration::days(clamped)
         });
 
-        let record = sqlx::query!(
+        if let Some(peer_id) = peer_instance_id {
+            let peer_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peer_instances WHERE id = $1)")
+                    .bind(peer_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            if !peer_exists {
+                return Err(AppError::NotFound("Peer instance not found".to_string()));
+            }
+        }
+
+        let token_id: Uuid = sqlx::query_scalar(
             r#"
-            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at, peer_instance_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO api_tokens (
+                user_id, name, token_hash, token_prefix, scopes, expires_at,
+                peer_instance_id, created_by_user_id
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING id
             "#,
-            user_id,
-            name,
-            token_hash,
-            prefix,
-            &scopes,
-            expires_at,
-            peer_instance_id
         )
-        .fetch_one(&self.db)
+        .bind(user_id)
+        .bind(name)
+        .bind(&token_hash)
+        .bind(prefix)
+        .bind(&scopes)
+        .bind(expires_at)
+        .bind(peer_instance_id)
+        .bind(created_by_user_id)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(MintedApiToken {
             token,
-            id: record.id,
+            id: token_id,
             expires_at,
             policy_applied: resolved.policy_applied,
         })
@@ -4850,6 +5022,7 @@ impl AuthService {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(&Header::default(), &claims, &self.encoding_key)
             .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
@@ -4891,6 +5064,7 @@ impl AuthService {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(&Header::default(), &claims, &self.encoding_key)
             .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
@@ -5332,7 +5506,31 @@ mod tests {
             .validate_api_token(&minted.token)
             .await
             .expect("the pinned peer token validates");
-        assert_eq!(validation.user.id, user_id);
+        // #5516 review: the credential is owned by a dedicated per-peer service
+        // principal, not the minting admin. Replicated writes are attributed to
+        // the peer principal, and the minting admin's deactivation/grants do not
+        // control the credential.
+        let expected_principal: Uuid =
+            sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+                .bind(format!("_ak_peer_{}", peer_id.simple()))
+                .fetch_one(&pool)
+                .await
+                .expect("peer principal exists");
+        assert_eq!(validation.user.id, expected_principal);
+        assert!(!validation.user.is_admin);
+        let token_owner: Uuid = sqlx::query_scalar("SELECT user_id FROM api_tokens WHERE id = $1")
+            .bind(minted.id)
+            .fetch_one(&pool)
+            .await
+            .expect("token owner");
+        let created_by: Option<Uuid> =
+            sqlx::query_scalar("SELECT created_by_user_id FROM api_tokens WHERE id = $1")
+                .bind(minted.id)
+                .fetch_one(&pool)
+                .await
+                .expect("token creator");
+        assert_eq!(token_owner, expected_principal);
+        assert_eq!(created_by, Some(user_id));
         assert_eq!(validation.scopes, vec!["replicate".to_string()]);
         assert_eq!(validation.replication_peer_id, Some(peer_id));
         assert_eq!(
@@ -5345,6 +5543,8 @@ mod tests {
             .execute(&pool)
             .await
             .expect("delete the peer");
+        // The FK uses ON DELETE SET NULL, so the peer binding column alone is not
+        // proof of revocation; the service checks revoked_at / DB state.
         let revoked_at: Option<chrono::DateTime<Utc>> =
             sqlx::query_scalar("SELECT revoked_at FROM api_tokens WHERE id = $1")
                 .bind(minted.id)
@@ -6639,6 +6839,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let refresh_claims = Claims {
@@ -6656,6 +6857,7 @@ mod tests {
             family_id: Some(Uuid::new_v4()),
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let access_token = encode(&Header::default(), &access_claims, &encoding_key).unwrap();
@@ -6829,6 +7031,7 @@ mod tests {
             family_id: Some(Uuid::new_v4()),
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let token = encode(&Header::default(), &refresh_claims, &encoding_key).unwrap();
@@ -6863,6 +7066,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let token = encode(&Header::default(), &claims, &encoding_key).unwrap();
@@ -6898,6 +7102,7 @@ mod tests {
                 family_id: None,
                 scan_pull_repo: None,
                 scopes: None,
+                replication_peer_id: None,
             };
             encode(&Header::default(), &claims, &encoding_key).unwrap()
         };
@@ -6933,6 +7138,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let token = encode(&Header::default(), &claims, &encoding_key).unwrap();
@@ -6962,6 +7168,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
 
         let json = serde_json::to_string(&claims).unwrap();
@@ -6993,6 +7200,7 @@ mod tests {
             family_id: Some(family),
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         let json = serde_json::to_string(&claims).unwrap();
         assert!(json.contains("jti"));
@@ -8043,6 +8251,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),
@@ -8345,6 +8554,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         // The fallback is exactly `iat * 1000`.
         assert_eq!(legacy.effective_iat_ms(), iat_sec.saturating_mul(1000));
@@ -8840,6 +9050,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         let payload_json = serde_json::to_vec(&claims).unwrap();
         let payload_b64 = {
@@ -10121,6 +10332,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),
