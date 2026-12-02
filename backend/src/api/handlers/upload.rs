@@ -175,11 +175,13 @@ async fn create_session(
     // Token action-scope ceiling (GHSA-5f2q). Opening a chunked-upload session is
     // an artifact write, so it must require `write:artifacts` BEFORE the repo-RBAC
     // gate below — matching the direct-write path (`repositories::upload_artifact`).
-    // Bare `write` still satisfies via the parent rule (#2989).
-    // Defense-in-depth: this is IN ADDITION to `require_repo_write_access`; a
-    // read-scoped token whose owner holds repo write must still be rejected here.
-    auth.require_scope("write:artifacts")
-        .map_err(IntoResponse::into_response)?;
+    // Bare `write` still satisfies via the parent rule (#2989). A trusted peer
+    // replication credential is authorized by the pinned replication gates instead (#5516).
+    let replication = super::trusted_peer_replication(&auth, &headers);
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(IntoResponse::into_response)?;
+    }
 
     let user_id = auth.user_id;
 
@@ -398,9 +400,7 @@ async fn upload_chunk(
 ) -> Result<Response, Response> {
     // Token action-scope ceiling (GHSA-5f2q). Appending a chunk is an artifact
     // write and must require `write:artifacts`, matching the direct-write path.
-    auth.require_scope("write:artifacts")
-        .map_err(IntoResponse::into_response)?;
-
+    // A trusted peer replication credential is authorized by pinned replication gates (#5516).
     let user_id = auth.user_id;
 
     // Parse Content-Range header
@@ -421,16 +421,25 @@ async fn upload_chunk(
         .await
         .map_err(map_upload_err)?;
 
+    // Token action-scope ceiling (GHSA-5f2q). Appending a chunk is an artifact
+    // write and must require `write:artifacts`, matching the direct-write path.
+    // A trusted peer replication credential is authorized by pinned replication gates (#5516).
+    if !super::trusted_peer_replication_marked(&auth, session.is_replication) {
+        auth.require_scope("write:artifacts")
+            .map_err(IntoResponse::into_response)?;
+    }
+
     // #2603 G1: re-check repository write authorization on every chunk. Session
     // creation authorized the caller, but a role revocation (or a repo turning
     // private) between `create_session` and the last chunk must stop further
     // writes — the session owner cannot keep appending data it may no longer
     // publish. Routed through the same canonical choke-point.
-    require_repo_action(
+    crate::api::handlers::repositories::require_repo_action_with_replication(
         &auth,
         session.repository_id,
         "write",
         &state.permission_service,
+        super::trusted_peer_replication_marked(&auth, session.is_replication),
     )
     .await
     .map_err(IntoResponse::into_response)?;
@@ -620,9 +629,18 @@ async fn complete(
 ) -> Result<Response, Response> {
     // Token action-scope ceiling (GHSA-5f2q). Finalizing a session commits the
     // artifact (an artifact write) and must require `write:artifacts`, matching
-    // the direct-write path.
-    auth.require_scope("write:artifacts")
-        .map_err(IntoResponse::into_response)?;
+    // the direct-write path. A trusted peer replication credential is authorized
+    // by pinned replication gates (#5516).
+    let pre_session = UploadService::get_session(&state.db, session_id, Some(auth.user_id))
+        .await
+        .ok();
+    let replication = pre_session
+        .as_ref()
+        .is_some_and(|s| super::trusted_peer_replication_marked(&auth, s.is_replication));
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(IntoResponse::into_response)?;
+    }
 
     // C3: Verify user owns this session.
     //
@@ -740,11 +758,16 @@ async fn complete_session_commit(
     // other failure path below. Returning while the session is still
     // `committing` would wedge it for the full lease TTL: retries get "already
     // in progress" and cancel refuses to touch a live committer.
-    if let Err(e) = require_repo_action(
+    let replication_trusted_commit = super::trusted_peer_replication_marked(
+        auth,
+        is_replication_request || session.is_replication,
+    );
+    if let Err(e) = crate::api::handlers::repositories::require_repo_action_with_replication(
         auth,
         session.repository_id,
         "write",
         &state.permission_service,
+        replication_trusted_commit,
     )
     .await
     {
@@ -851,10 +874,7 @@ async fn complete_session_commit(
     // bring its own metadata instead of the server deriving it from the
     // bytes: the replication header is client-set. Re-decided here for the
     // committing principal, not inherited from the session alone.
-    let replication_trusted = super::trusted_peer_replication_marked(
-        auth,
-        is_replication_request || session.is_replication,
-    );
+    let replication_trusted = replication_trusted_commit;
     // #5455: the create-time MCP refusal, re-applied to the committing
     // principal with the same decision, so no session (whoever opened it)
     // commits a server.json into an MCP registry outside the publish route
