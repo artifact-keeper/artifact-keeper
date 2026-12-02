@@ -10584,6 +10584,8 @@ mod tests {
                 scopes: None,
                 allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
                 iat_ms: None,
+                replication_marked: false,
+                replication_peer_id: None,
             }),
             Json(TriggerScanRequest {
                 artifact_id: None,
