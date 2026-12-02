@@ -590,23 +590,34 @@ async fn run_peer_heartbeat_probes(
     };
 
     for peer in peers {
-        match probe_peer(client, &peer, request_timeout).await {
-            Ok(()) => {
-                if let Err(e) = mark_peer_online(db, peer.id).await {
-                    tracing::warn!(
-                        "Peer heartbeat probe succeeded for '{}', but status update failed: {e}",
-                        peer.name
-                    );
-                }
+        probe_and_record_peer(db, client, &peer, request_timeout).await;
+    }
+}
+
+/// Probe one peer and record the outcome: online with its failure count
+/// reset, or one more consecutive failure (and a demotion at the threshold).
+async fn probe_and_record_peer(
+    db: &PgPool,
+    client: &reqwest::Client,
+    peer: &PeerHeartbeatRow,
+    request_timeout: Duration,
+) {
+    match probe_peer(client, peer, request_timeout).await {
+        Ok(()) => {
+            if let Err(e) = mark_peer_online(db, peer.id).await {
+                tracing::warn!(
+                    "Peer heartbeat probe succeeded for '{}', but status update failed: {e}",
+                    peer.name
+                );
             }
-            Err(e) => {
-                tracing::warn!("Peer heartbeat probe failed for '{}': {e}", peer.name);
-                if let Err(update_err) = mark_peer_probe_failed(db, peer.id).await {
-                    tracing::warn!(
-                        "Failed to record heartbeat probe failure for '{}': {update_err}",
-                        peer.name
-                    );
-                }
+        }
+        Err(e) => {
+            tracing::warn!("Peer heartbeat probe failed for '{}': {e}", peer.name);
+            if let Err(update_err) = mark_peer_probe_failed(db, peer.id).await {
+                tracing::warn!(
+                    "Failed to record heartbeat probe failure for '{}': {update_err}",
+                    peer.name
+                );
             }
         }
     }
@@ -1288,6 +1299,24 @@ async fn process_pending_tasks(
         Err(e) => tracing::warn!("{e}"),
     }
 
+    // The worker does not wait for the transfers it spawns.
+    dispatch_pending_tasks(db, client, storage_registry, retry_policy, None)
+        .await
+        .map(|_transfers| ())
+}
+
+/// Claim and spawn the due transfers of every eligible peer. `only_peer`
+/// limits the pass to one peer (tests on the shared database). Returns the
+/// handles of the spawned transfers.
+async fn dispatch_pending_tasks(
+    db: &PgPool,
+    client: &reqwest::Client,
+    storage_registry: Arc<StorageRegistry>,
+    retry_policy: SyncRetryPolicy,
+    only_peer: Option<Uuid>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    let mut transfers = Vec::new();
+
     // Fetch non-local peers that are online or syncing and not in backoff.
     let peers: Vec<PeerRow> = sqlx::query_as(
         r#"
@@ -1299,14 +1328,16 @@ async fn process_pending_tasks(
         WHERE is_local = false
           AND status IN ('online', 'syncing')
           AND (backoff_until IS NULL OR backoff_until <= NOW())
+          AND ($1::UUID IS NULL OR id = $1)
         "#,
     )
+    .bind(only_peer)
     .fetch_all(db)
     .await
     .map_err(|e| format!("Failed to fetch peers: {e}"))?;
 
     if peers.is_empty() {
-        return Ok(());
+        return Ok(transfers);
     }
 
     // Resolve the local peer instance ID once per tick. This is used for scored
@@ -1315,7 +1346,7 @@ async fn process_pending_tasks(
 
     // Reset retriable failed tasks for peers that have recovered (backoff expired).
     // This runs once per tick for all recovered peers in a single query.
-    let retried = rearm_retriable_failed_tasks(db, retry_policy.max_retries, None).await?;
+    let retried = rearm_retriable_failed_tasks(db, retry_policy.max_retries, only_peer).await?;
     if retried > 0 {
         tracing::info!(
             "Reset {} failed sync task(s) for retry after peer recovery",
@@ -1434,7 +1465,7 @@ async fn process_pending_tasks(
             let peer_name = peer.name.clone();
             let storage_registry = storage_registry.clone();
 
-            tokio::spawn(async move {
+            transfers.push(tokio::spawn(async move {
                 if let Err(e) = execute_transfer(
                     &db,
                     &client,
@@ -1452,11 +1483,11 @@ async fn process_pending_tasks(
                         peer_name
                     );
                 }
-            });
+            }));
         }
     }
 
-    Ok(())
+    Ok(transfers)
 }
 
 /// Flip `failed` tasks that still have attempts left back to `pending` for
@@ -8431,5 +8462,1011 @@ mod tests {
             "the purged X1's delete goes out first, then X2's push"
         );
         assert_eq!(push_state.0, "completed");
+    }
+
+    // ── Dispatch, failure and retry paths against a wiremock peer ─────────
+
+    fn fs_registry() -> Arc<StorageRegistry> {
+        Arc::new(StorageRegistry::new(
+            HashMap::new(),
+            "filesystem".to_string(),
+        ))
+    }
+
+    /// `claimed` with its row edited and the same claim.
+    fn with_row(claimed: &Claimed<TaskRow>, edit: impl FnOnce(&mut TaskRow)) -> Claimed<TaskRow> {
+        let mut row = (**claimed).clone();
+        edit(&mut row);
+        Claimed::from_claim_row(
+            row,
+            claimed.claim_token(),
+            claimed.claimed_by().to_string(),
+            claimed.claim_expires_at(),
+        )
+    }
+
+    async fn claim_one(f: &ClaimFixture) -> Claimed<TaskRow> {
+        let mut claimed = claim_all(f, 5, 5, "worker-cov", 60.0).await;
+        assert_eq!(claimed.len(), 1, "exactly one claimable task");
+        claimed.remove(0)
+    }
+
+    async fn transfer_with(
+        f: &ClaimFixture,
+        client: &reqwest::Client,
+        task: &Claimed<TaskRow>,
+        endpoint: &str,
+    ) -> Result<(), String> {
+        execute_transfer(
+            &f.pool,
+            client,
+            fs_registry(),
+            task,
+            endpoint,
+            "peer-key",
+            fast_retry_policy(),
+        )
+        .await
+    }
+
+    /// `(status, retry_count, error_message, unreachable_since is set)`.
+    async fn task_state(f: &ClaimFixture, task_id: Uuid) -> (String, i32, String, bool) {
+        let (status, retries, error, unreachable): (String, i32, Option<String>, bool) =
+            sqlx::query_as(
+                "SELECT status::TEXT, retry_count, error_message, unreachable_since IS NOT NULL \
+                 FROM sync_tasks WHERE id = $1",
+            )
+            .bind(task_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("task state");
+        (status, retries, error.unwrap_or_default(), unreachable)
+    }
+
+    async fn methods_received(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .map(|r| r.method.to_string())
+            .collect()
+    }
+
+    /// Point the fixture peer at `endpoint`, online and out of backoff.
+    async fn point_peer_at(f: &ClaimFixture, endpoint: &str) {
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'online', last_heartbeat_at = NOW(), \
+                 backoff_until = NULL, endpoint_url = $2 WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .bind(endpoint)
+        .execute(&f.pool)
+        .await
+        .expect("point peer");
+    }
+
+    /// One dispatch pass for the fixture peer; waits for every transfer it
+    /// spawned and returns how many there were.
+    async fn dispatch_fixture_peer(f: &ClaimFixture) -> usize {
+        let transfers = dispatch_pending_tasks(
+            &f.pool,
+            &reqwest::Client::new(),
+            fs_registry(),
+            fast_retry_policy(),
+            Some(f.peer_id),
+        )
+        .await
+        .expect("dispatch");
+        let spawned = transfers.len();
+        for transfer in transfers {
+            transfer.await.expect("transfer task");
+        }
+        spawned
+    }
+
+    async fn accepting_peer(verb: &str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A dispatch pass re-arms the peer's retriable failed push, delivers it
+    /// inside an open sync window, and completes a task the subscription's
+    /// replication filter excludes without contacting the peer for it.
+    #[tokio::test]
+    async fn dispatch_delivers_due_pushes_and_completes_filtered_ones() {
+        let Some(f) = setup_claim_fixture(2).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, false).await;
+        sqlx::query("UPDATE sync_tasks SET status = 'failed', retry_count = 1 WHERE id = $1")
+            .bind(f.task_ids[0])
+            .execute(&f.pool)
+            .await
+            .expect("fail the first push");
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions \
+                 (peer_instance_id, repository_id, sync_enabled, replication_mode, \
+                  replication_filter) \
+             VALUES ($1, $2, true, 'push', $3)",
+        )
+        .bind(f.peer_id)
+        .bind(f.repo_id)
+        .bind(serde_json::json!({ "exclude_patterns": ["-1:1\\.0\\.0$"] }))
+        .execute(&f.pool)
+        .await
+        .expect("subscribe with a filter");
+        let server = accepting_peer("PUT").await;
+        point_peer_at(&f, &server.uri()).await;
+        let now = Utc::now().time();
+        sqlx::query(
+            "UPDATE peer_instances SET sync_window_start = $2, sync_window_end = $3, \
+                 sync_window_timezone = '+00:00' WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .bind(now - chrono::Duration::hours(1))
+        .bind(now + chrono::Duration::hours(1))
+        .execute(&f.pool)
+        .await
+        .expect("open window");
+
+        let spawned = dispatch_fixture_peer(&f).await;
+        let delivered = task_state(&f, f.task_ids[0]).await;
+        let filtered = task_state(&f, f.task_ids[1]).await;
+        let puts = methods_received(&server).await;
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(spawned, 1, "only the unfiltered push is spawned");
+        assert_eq!(delivered.0, "completed", "{delivered:?}");
+        assert_eq!(filtered.0, "completed", "{filtered:?}");
+        assert_eq!(puts, ["PUT"]);
+    }
+
+    /// A peer outside its sync window, at its concurrency limit, or not
+    /// online gets nothing claimed: its task stays queued.
+    #[tokio::test]
+    async fn dispatch_leaves_tasks_of_an_ineligible_peer_queued() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let now = Utc::now().time();
+        let closed = Some((
+            now + chrono::Duration::hours(2),
+            now + chrono::Duration::hours(3),
+        ));
+        // (case, sync window, transfer limit, active transfers, status)
+        let cases = [
+            ("closed window", closed, None, 0, "online"),
+            ("full peer", None, Some(1), 1, "online"),
+            ("offline peer", None, None, 0, "offline"),
+        ];
+        let mut outcomes = Vec::new();
+        for (case, window, limit, active, status) in cases {
+            sqlx::query(
+                "UPDATE peer_instances SET sync_window_start = $2, sync_window_end = $3, \
+                     concurrent_transfers_limit = $4, active_transfers = $5, \
+                     status = $6::instance_status, backoff_until = NULL WHERE id = $1",
+            )
+            .bind(f.peer_id)
+            .bind(window.map(|w| w.0))
+            .bind(window.map(|w| w.1))
+            .bind(limit)
+            .bind(active)
+            .bind(status)
+            .execute(&f.pool)
+            .await
+            .expect(case);
+            let spawned = dispatch_fixture_peer(&f).await;
+            outcomes.push((case, spawned, task_state(&f, f.task_ids[0]).await.0));
+        }
+        teardown_claim_fixture(&f).await;
+
+        for (case, spawned, status) in outcomes {
+            assert_eq!((spawned, status.as_str()), (0, "pending"), "{case}");
+        }
+    }
+
+    /// A push whose bytes are missing from storage fails before any request
+    /// and is charged as an attempt.
+    #[tokio::test]
+    async fn push_with_unreadable_bytes_fails_without_contacting_the_peer() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let server = wiremock::MockServer::start().await;
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        let requests = methods_received(&server).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("storage read must fail");
+        assert!(err.starts_with("Storage read error"), "{err}");
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    /// #6527: a push of a never-listed package is dated on the source first
+    /// and then sent; one the source still refuses is handed back to the
+    /// queue without a request and without spending a retry.
+    #[tokio::test]
+    async fn unlisted_push_is_dated_before_it_goes_out_or_deferred_6527() {
+        for refused in [false, true] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let _ = store_fixture_artifact_5627(&f, false).await;
+            let claimed = claim_one(&f).await;
+            sqlx::query(
+                "UPDATE artifacts SET index_pending = true, indexed_at = NULL, \
+                     quarantine_status = CASE WHEN $2 THEN 'rejected' END, \
+                     quarantine_until = NULL WHERE id = $1",
+            )
+            .bind(claimed.artifact_id)
+            .bind(refused)
+            .execute(&f.pool)
+            .await
+            .expect("unlisted artifact");
+            let task = with_row(&claimed, |row| row.artifact_index_pending = true);
+            let server = accepting_peer("PUT").await;
+            let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+            let state = task_state(&f, f.task_ids[0]).await;
+            let (index_pending, indexed): (bool, bool) = sqlx::query_as(
+                "SELECT index_pending, indexed_at IS NOT NULL FROM artifacts WHERE id = $1",
+            )
+            .bind(claimed.artifact_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("artifact");
+            let requests = methods_received(&server).await;
+            teardown_claim_fixture(&f).await;
+
+            assert!(result.is_ok(), "refused={refused}: {result:?}");
+            if refused {
+                assert_eq!((state.0.as_str(), state.1), ("pending", 0), "{state:?}");
+                assert!(requests.is_empty(), "{requests:?}");
+                assert!(index_pending && !indexed);
+            } else {
+                assert_eq!(state.0, "completed", "{state:?}");
+                assert_eq!(requests, ["PUT"]);
+                assert!(!index_pending && indexed);
+            }
+        }
+    }
+
+    struct OciImage {
+        top: String,
+        child: String,
+        blob: String,
+    }
+
+    fn sha256_digest(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    /// Turn the fixture's artifact into an OCI index `v1` with one child
+    /// manifest and one layer blob, recorded and stored as a native push
+    /// would. `store_blob = false` leaves the layer's bytes out of storage.
+    async fn oci_fixture(f: &ClaimFixture, store_blob: bool) -> OciImage {
+        let tag = Uuid::new_v4();
+        let blob_bytes = format!("layer {tag}").into_bytes();
+        let child_bytes = format!("{{\"child\":\"{tag}\"}}").into_bytes();
+        let top_bytes = format!("{{\"index\":\"{tag}\"}}").into_bytes();
+        let image = OciImage {
+            top: sha256_digest(&top_bytes),
+            child: sha256_digest(&child_bytes),
+            blob: sha256_digest(&blob_bytes),
+        };
+        let storage_path: String =
+            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(f.repo_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("repo storage");
+        let fs = crate::storage::filesystem::FilesystemStorage::new(&storage_path);
+        let mut objects = vec![
+            (format!("{OCI_MANIFEST_KEY_PREFIX}{}", image.top), top_bytes),
+            (
+                format!("{OCI_MANIFEST_KEY_PREFIX}{}", image.child),
+                child_bytes,
+            ),
+        ];
+        if store_blob {
+            objects.push((format!("{OCI_BLOB_KEY_PREFIX}{}", image.blob), blob_bytes));
+        }
+        for (key, bytes) in objects {
+            crate::storage::StorageBackend::put(&fs, &key, Bytes::from(bytes))
+                .await
+                .expect("store oci object");
+        }
+        sqlx::query(
+            "UPDATE artifacts SET path = $2, storage_key = $3, checksum_sha256 = $4, \
+                 content_type = 'application/vnd.oci.image.index.v1+json' \
+             WHERE id = (SELECT artifact_id FROM sync_tasks WHERE id = $1)",
+        )
+        .bind(f.task_ids[0])
+        .bind(format!("v2/img-{tag}/manifests/v1"))
+        .bind(format!("{OCI_MANIFEST_KEY_PREFIX}{}", image.top))
+        .bind(image.top.trim_start_matches("sha256:"))
+        .execute(&f.pool)
+        .await
+        .expect("manifest artifact");
+        for (sql, a, b) in [
+            (
+                "INSERT INTO manifest_blob_refs (repository_id, manifest_digest, blob_digest, kind) \
+                 VALUES ($1, $2, $3, 'layer')",
+                &image.child,
+                &image.blob,
+            ),
+            (
+                "INSERT INTO oci_manifest_refs (repository_id, parent_digest, child_digest) \
+                 VALUES ($1, $2, $3)",
+                &image.top,
+                &image.child,
+            ),
+            (
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
+                     manifest_content_type) \
+                 VALUES ($1, 'img', $2, $3, 'application/vnd.docker.distribution.manifest.v2+json')",
+                &image.child,
+                &image.child,
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(f.repo_id)
+                .bind(a)
+                .bind(b)
+                .execute(&f.pool)
+                .await
+                .expect("oci refs");
+        }
+        image
+    }
+
+    /// #4790: an OCI index goes out blob first, then its child manifest (by
+    /// digest, with the media type recorded for it), then the index itself
+    /// under its tag.
+    #[tokio::test]
+    async fn oci_index_is_replicated_blobs_then_children_then_the_index() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let image = oci_fixture(&f, true).await;
+        let server = accepting_peer("PUT").await;
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        let requests = server.received_requests().await.expect("requests");
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.0, "completed", "{state:?}");
+        let sent: Vec<(String, Option<String>, Option<String>)> = requests
+            .iter()
+            .map(|r| {
+                let header = |name: &str| {
+                    r.headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                (
+                    r.url
+                        .path()
+                        .rsplit('/')
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string(),
+                    header("x-oci-reference"),
+                    header("content-type"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "blobs".to_string(),
+                    None,
+                    Some("application/octet-stream".to_string())
+                ),
+                (
+                    "manifests".to_string(),
+                    Some(image.child.clone()),
+                    Some("application/vnd.docker.distribution.manifest.v2+json".to_string())
+                ),
+                (
+                    "manifests".to_string(),
+                    Some("v1".to_string()),
+                    Some("application/vnd.oci.image.index.v1+json".to_string())
+                ),
+            ]
+        );
+        assert!(
+            requests[2]
+                .url
+                .path()
+                .ends_with(image.top.trim_start_matches("sha256:")),
+            "{:?}",
+            requests[2].url
+        );
+    }
+
+    /// #4790 failure paths: a refused blob, a blob missing from storage, and
+    /// an unreachable peer each fail the task; only the unreachable one is
+    /// not charged as an attempt (#6134).
+    #[tokio::test]
+    async fn oci_transfer_failures_fail_the_task() {
+        for (case, store_blob, answer) in [
+            ("refused blob", true, Some(500)),
+            ("missing blob", false, Some(201)),
+            ("unreachable", true, None),
+        ] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let _ = oci_fixture(&f, store_blob).await;
+            let server = wiremock::MockServer::start().await;
+            let endpoint = match answer {
+                Some(status) => {
+                    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                        .respond_with(wiremock::ResponseTemplate::new(status))
+                        .mount(&server)
+                        .await;
+                    server.uri()
+                }
+                None => refusing_endpoint_6134(),
+            };
+            let task = claim_one(&f).await;
+            let err = transfer_with(&f, &reqwest::Client::new(), &task, &endpoint)
+                .await
+                .expect_err(case);
+            let state = task_state(&f, f.task_ids[0]).await;
+            teardown_claim_fixture(&f).await;
+
+            let (prefix, retries) = match case {
+                "refused blob" => ("Remote peer returned 500", 1),
+                "missing blob" => ("Storage read error for sha256:", 1),
+                _ => ("HTTP request failed", 0),
+            };
+            assert!(err.starts_with(prefix), "{case}: {err}");
+            assert_eq!(
+                (state.0.as_str(), state.1),
+                ("failed", retries),
+                "{case}: {state:?}"
+            );
+        }
+    }
+
+    /// An OCI task whose path does not parse, or whose storage backend does
+    /// not resolve, fails before any request. The second failure finds the
+    /// claim already released by the first and leaves the task alone.
+    #[tokio::test]
+    async fn oci_transfer_rejects_unparseable_paths_and_unknown_storage() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = oci_fixture(&f, true).await;
+        let claimed = claim_one(&f).await;
+        let unparseable = with_row(&claimed, |row| row.artifact_path = "v2//manifests/".into());
+        let no_storage = with_row(&claimed, |row| {
+            row.repository_storage_backend = "no-such-backend".into()
+        });
+        let registry = fs_registry();
+        let client = reqwest::Client::new();
+        let mut errors = Vec::new();
+        for task in [&unparseable, &no_storage] {
+            errors.push(
+                execute_oci_transfer(
+                    &f.pool,
+                    &client,
+                    &registry,
+                    task,
+                    "http://peer.invalid",
+                    "peer-key",
+                    fast_retry_policy(),
+                )
+                .await
+                .expect_err("must fail"),
+            );
+        }
+        let state = task_state(&f, f.task_ids[0]).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(errors[0].contains("unparseable path"), "{errors:?}");
+        assert!(errors[1].contains("no-such-backend"), "{errors:?}");
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        assert!(state.2.contains("unparseable path"), "{state:?}");
+    }
+
+    /// An upload-session peer whose init, chunk and complete routes answer
+    /// as given.
+    async fn session_peer(
+        init: wiremock::ResponseTemplate,
+        chunk: wiremock::ResponseTemplate,
+        complete: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::Mock;
+        let server = wiremock::MockServer::start().await;
+        for (verb, route, answer) in [
+            ("POST", None, init),
+            ("PATCH", Some(r"^/api/v1/uploads/[^/]+$"), chunk),
+            ("PUT", Some(r"^/api/v1/uploads/[^/]+/complete$"), complete),
+            ("DELETE", None, wiremock::ResponseTemplate::new(204)),
+        ] {
+            match route {
+                Some(route) => Mock::given(method(verb)).and(path_regex(route)),
+                None if verb == "POST" => Mock::given(method(verb)).and(path("/api/v1/uploads")),
+                None => Mock::given(method(verb)),
+            }
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        }
+        server
+    }
+
+    /// Chunked transfer failures at each step: what the task records, and
+    /// whether the worker cancelled the peer's upload session. Timeouts are
+    /// `Peer` failures (an attempt); a refused connection is not (#6134).
+    #[tokio::test]
+    async fn chunked_transfer_failures_record_the_step_and_cancel_the_session() {
+        use wiremock::ResponseTemplate;
+        let session = || {
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({ "session_id": Uuid::new_v4() }))
+        };
+        let ok = || ResponseTemplate::new(200);
+        let stall = || ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30));
+        struct Case {
+            name: &'static str,
+            peer: Option<(ResponseTemplate, ResponseTemplate, ResponseTemplate)>,
+            drop_bytes: bool,
+            error: &'static str,
+            retries: i32,
+            cancelled: bool,
+        }
+        let cases = [
+            Case {
+                name: "init refused",
+                peer: Some((
+                    ResponseTemplate::new(503).set_body_string("busy"),
+                    ok(),
+                    ok(),
+                )),
+                drop_bytes: false,
+                error: "Chunked upload init returned 503",
+                retries: 1,
+                cancelled: false,
+            },
+            Case {
+                name: "init not json",
+                peer: Some((
+                    ResponseTemplate::new(201).set_body_string("nope"),
+                    ok(),
+                    ok(),
+                )),
+                drop_bytes: false,
+                error: "Failed to parse upload session response",
+                retries: 1,
+                cancelled: false,
+            },
+            Case {
+                name: "init without session",
+                peer: Some((
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({})),
+                    ok(),
+                    ok(),
+                )),
+                drop_bytes: false,
+                error: "Missing session_id",
+                retries: 1,
+                cancelled: false,
+            },
+            Case {
+                name: "init unreachable",
+                peer: None,
+                drop_bytes: false,
+                error: "Failed to init chunked upload",
+                retries: 0,
+                cancelled: false,
+            },
+            Case {
+                name: "chunk unreadable",
+                peer: Some((session(), ok(), ok())),
+                drop_bytes: true,
+                error: "Failed to read chunk 0",
+                retries: 1,
+                cancelled: true,
+            },
+            Case {
+                name: "chunk refused",
+                peer: Some((session(), ResponseTemplate::new(500), ok())),
+                drop_bytes: false,
+                error: "Chunk 0 upload returned 500",
+                retries: 1,
+                cancelled: true,
+            },
+            Case {
+                name: "chunk timed out",
+                peer: Some((session(), stall(), ok())),
+                drop_bytes: false,
+                error: "Chunk 0 upload failed",
+                retries: 1,
+                cancelled: true,
+            },
+            Case {
+                name: "complete refused",
+                peer: Some((
+                    session(),
+                    ok(),
+                    ResponseTemplate::new(500).set_body_string("boom"),
+                )),
+                drop_bytes: false,
+                error: "Chunked upload session complete returned 500",
+                retries: 1,
+                cancelled: true,
+            },
+            Case {
+                name: "complete timed out",
+                peer: Some((session(), ok(), stall())),
+                drop_bytes: false,
+                error: "Chunked upload session complete failed",
+                retries: 1,
+                cancelled: true,
+            },
+        ];
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for case in cases {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let _ = store_fixture_artifact_5627(&f, true).await;
+            let task = claim_one(&f).await;
+            if case.drop_bytes {
+                let storage = storage_for_task(&fs_registry(), &task).expect("storage");
+                storage.delete(&task.storage_key).await.expect("drop bytes");
+            }
+            let server = match case.peer {
+                Some((init, chunk, complete)) => Some(session_peer(init, chunk, complete).await),
+                None => None,
+            };
+            let endpoint = server
+                .as_ref()
+                .map_or_else(refusing_endpoint_6134, wiremock::MockServer::uri);
+            let result = transfer_with(&f, &client, &task, &endpoint).await;
+            let state = task_state(&f, f.task_ids[0]).await;
+            let methods = match &server {
+                Some(server) => methods_received(server).await,
+                None => Vec::new(),
+            };
+            teardown_claim_fixture(&f).await;
+
+            let err = result.expect_err(case.name);
+            assert!(err.starts_with(case.error), "{}: {err}", case.name);
+            assert_eq!(
+                (state.0.as_str(), state.1),
+                ("failed", case.retries),
+                "{}: {state:?}",
+                case.name
+            );
+            assert_eq!(
+                methods.iter().any(|m| m == "DELETE"),
+                case.cancelled,
+                "{}: {methods:?}",
+                case.name
+            );
+        }
+    }
+
+    /// A delete the peer refuses is charged as an attempt; one that cannot
+    /// reach the peer is not (#6134).
+    #[tokio::test]
+    async fn delete_failures_fail_the_task() {
+        for (case, answer, retries, unreachable) in [
+            ("refused", Some(500), 1, false),
+            ("unreachable", None, 0, true),
+        ] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            sqlx::query("UPDATE sync_tasks SET task_type = 'delete' WHERE id = $1")
+                .bind(f.task_ids[0])
+                .execute(&f.pool)
+                .await
+                .expect("delete task");
+            let server = wiremock::MockServer::start().await;
+            let endpoint = match answer {
+                Some(status) => {
+                    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                        .respond_with(
+                            wiremock::ResponseTemplate::new(status).set_body_string("nope"),
+                        )
+                        .mount(&server)
+                        .await;
+                    server.uri()
+                }
+                None => refusing_endpoint_6134(),
+            };
+            let task = claim_one(&f).await;
+            let err = transfer_with(&f, &reqwest::Client::new(), &task, &endpoint)
+                .await
+                .expect_err(case);
+            let state = task_state(&f, f.task_ids[0]).await;
+            teardown_claim_fixture(&f).await;
+
+            let expected = match answer {
+                Some(_) => "Remote peer returned 500 Internal Server Error for delete: nope",
+                None => "HTTP delete request failed",
+            };
+            assert!(err.starts_with(expected), "{case}: {err}");
+            assert_eq!(
+                (state.0.as_str(), state.1, state.3),
+                ("failed", retries, unreachable),
+                "{case}: {state:?}"
+            );
+        }
+    }
+
+    /// A heartbeat probe that succeeds brings the peer online and resets
+    /// its failure count; a refused or unanswered probe adds one failure.
+    #[tokio::test]
+    async fn heartbeat_probe_records_the_outcome_per_peer() {
+        for (case, answer, expected) in [
+            ("answered", Some(200), ("online", 0)),
+            ("refused", Some(503), ("offline", 3)),
+            ("unreachable", None, ("offline", 3)),
+        ] {
+            let Some((pool, peer_id)) = demotion_peer("offline").await else {
+                return;
+            };
+            sqlx::query("UPDATE peer_instances SET consecutive_failures = 2 WHERE id = $1")
+                .bind(peer_id)
+                .execute(&pool)
+                .await
+                .expect("failures");
+            let server = wiremock::MockServer::start().await;
+            let endpoint = match answer {
+                Some(status) => {
+                    wiremock::Mock::given(wiremock::matchers::method("GET"))
+                        .and(wiremock::matchers::path("/api/v1/peers"))
+                        .and(wiremock::matchers::header(
+                            "authorization",
+                            "Bearer probe-key",
+                        ))
+                        .respond_with(wiremock::ResponseTemplate::new(status))
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    format!("{}/", server.uri())
+                }
+                None => refusing_endpoint_6134(),
+            };
+            let peer = PeerHeartbeatRow {
+                id: peer_id,
+                name: format!("probe-{case}"),
+                endpoint_url: endpoint,
+                api_key: "probe-key".to_string(),
+            };
+            probe_and_record_peer(
+                &pool,
+                &reqwest::Client::new(),
+                &peer,
+                Duration::from_secs(5),
+            )
+            .await;
+            let (status, failures) = peer_state(&pool, peer_id).await;
+            drop_peer(&pool, peer_id).await;
+
+            assert_eq!((status.as_str(), failures), expected, "{case}");
+            server.verify().await;
+        }
+    }
+
+    /// Scored selection picks the connected peer that holds chunks of the
+    /// artifact, and falls back (`None`) without a local peer or without
+    /// any scored candidate.
+    #[tokio::test]
+    async fn scored_peer_is_the_connected_peer_holding_chunks() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(f) = setup_claim_fixture(2).await else {
+            return;
+        };
+        let target = tdh::register_test_peer(&f.pool, "scored-target", "t").await;
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'online', endpoint_url = 'http://scored.test' \
+             WHERE id = $1",
+        )
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .expect("target online");
+        sqlx::query(
+            "INSERT INTO peer_connections (source_peer_id, target_peer_id, status, latency_ms, \
+                 bandwidth_estimate_bps) VALUES ($1, $2, 'active', 10, 1000000)",
+        )
+        .bind(f.peer_id)
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .expect("connection");
+        let artifact_of = |task: Uuid| {
+            sqlx::query_scalar::<_, Uuid>("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(task)
+                .fetch_one(&f.pool)
+        };
+        let (held, not_held) = (
+            artifact_of(f.task_ids[0]).await.unwrap(),
+            artifact_of(f.task_ids[1]).await.unwrap(),
+        );
+        sqlx::query(
+            "INSERT INTO chunk_availability (peer_instance_id, artifact_id, chunk_bitmap, \
+                 total_chunks, available_chunks) VALUES ($1, $2, '\\x01'::BYTEA, 1, 1)",
+        )
+        .bind(target)
+        .bind(held)
+        .execute(&f.pool)
+        .await
+        .expect("chunks");
+        let key: String = sqlx::query_scalar("SELECT api_key FROM peer_instances WHERE id = $1")
+            .bind(target)
+            .fetch_one(&f.pool)
+            .await
+            .expect("key");
+
+        let chosen = resolve_scored_peer(&f.pool, Some(f.peer_id), held, "default").await;
+        let without_chunks =
+            resolve_scored_peer(&f.pool, Some(f.peer_id), not_held, "default").await;
+        let without_local = resolve_scored_peer(&f.pool, None, held, "default").await;
+        sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(target)
+            .execute(&f.pool)
+            .await
+            .expect("drop target");
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(chosen, Some(("http://scored.test".to_string(), key)));
+        assert_eq!(without_chunks, None);
+        assert_eq!(without_local, None);
+    }
+
+    /// A finalizer whose claim token no longer matches leaves the task to
+    /// the current owner, for success and failure alike.
+    #[tokio::test]
+    async fn finalizers_with_a_lost_claim_leave_the_task_alone() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let claimed = claim_one(&f).await;
+        let stale = Claimed::from_claim_row(
+            (*claimed).clone(),
+            Uuid::new_v4(),
+            "stale-worker".to_string(),
+            claimed.claim_expires_at(),
+        );
+        handle_transfer_success(&f.pool, &stale, 3).await;
+        handle_transfer_failure(&f.pool, &stale, "stale", fast_retry_policy()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!((state.0.as_str(), state.1), ("in_progress", 0), "{state:?}");
+    }
+
+    /// A pool that never connects: every query fails after a short wait.
+    fn unreachable_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy(&format!(
+                "postgres://ak@{}/ak",
+                &refusing_endpoint_6134()[7..]
+            ))
+            .expect("lazy pool")
+    }
+
+    /// Database errors in the finalizers and the pending-push dating are
+    /// logged and swallowed; the transfer path decides what happens next.
+    #[tokio::test]
+    async fn finalizers_survive_database_errors() {
+        let db = unreachable_pool();
+        let mut row = test_task("filesystem");
+        row.artifact_index_pending = true;
+        let task = Claimed::from_claim_row(row, Uuid::new_v4(), "w".to_string(), Utc::now());
+        handle_transfer_success(&db, &task, 1).await;
+        handle_transfer_failure(&db, &task, "boom", fast_retry_policy()).await;
+        defer_pending_push(&db, &task).await;
+        assert_eq!(date_pending_for_push(&db, &task).await, None);
+        let err = execute_transfer(
+            &db,
+            &reqwest::Client::new(),
+            fs_registry(),
+            &with_row(&task, |row| row.artifact_index_pending = false),
+            "http://peer.invalid",
+            "k",
+            fast_retry_policy(),
+        )
+        .await
+        .expect_err("no database");
+        assert!(
+            err.starts_with("Failed to increment active_transfers"),
+            "{err}"
+        );
+    }
+
+    /// The legacy protobuf repairs give up (and the transfer runs unchanged)
+    /// when the row cannot be rebuilt: no label map, no storage backend, no
+    /// database, or commit bytes that cannot be read.
+    #[tokio::test]
+    async fn legacy_protobuf_repairs_give_up_when_the_row_cannot_be_rebuilt() {
+        let db = unreachable_pool();
+        let label_row = |backend: &str, metadata: serde_json::Value| TaskRow {
+            artifact_metadata_format: Some("protobuf".to_string()),
+            artifact_path: "buf/mod/_labels".to_string(),
+            artifact_size: 0,
+            artifact_metadata: Some(metadata),
+            ..test_task(backend)
+        };
+        let failing = registry_with("failing", Arc::new(FailingReadBackend));
+        let labels = serde_json::json!({ "labels": { "main": "abc" } });
+        for (case, task) in [
+            (
+                "no label map",
+                label_row("failing", serde_json::json!({ "x": 1 })),
+            ),
+            ("no backend", label_row("missing", labels.clone())),
+            ("no database", label_row("failing", labels)),
+        ] {
+            assert!(is_legacy_protobuf_label_index(&task), "{case}");
+            assert!(
+                repair_legacy_protobuf_label_index(&db, &failing, &task)
+                    .await
+                    .is_none(),
+                "{case}"
+            );
+        }
+        let commit = TaskRow {
+            artifact_metadata_format: Some("protobuf".to_string()),
+            artifact_path: "buf/mod/commits/abc".to_string(),
+            artifact_version: Some("abc".to_string()),
+            checksum_sha256: "abc".to_string(),
+            ..test_task("failing")
+        };
+        assert!(is_legacy_protobuf_commit_checksum(&commit));
+        assert_eq!(
+            repair_legacy_protobuf_commit_checksum(&db, &failing, &commit).await,
+            None
+        );
+    }
+
+    #[test]
+    fn replication_filter_edge_cases() {
+        let id = "pkg:1.0.0";
+        for (filter, expected) in [
+            (serde_json::json!({ "include_patterns": [42] }), false),
+            (serde_json::json!({ "exclude_patterns": ["(", 7] }), true),
+            (serde_json::json!({ "exclude_patterns": ["^pkg:"] }), false),
+            (serde_json::json!({ "include_patterns": [] }), true),
+        ] {
+            assert_eq!(
+                matches_replication_filter(id, Some(&filter)),
+                expected,
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_fixed_offsets_fall_back_to_utc() {
+        for tz in ["+01:02:03", "+123", "-12345", "GMT", "+aa:bb"] {
+            assert_eq!(parse_utc_offset_secs(tz), 0, "{tz}");
+        }
     }
 }
