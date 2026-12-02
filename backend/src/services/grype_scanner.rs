@@ -230,8 +230,9 @@ fn classify_grype_spawn_error(err: &std::io::Error) -> AppError {
     if err.kind() == std::io::ErrorKind::NotFound {
         AppError::Internal(
             "Grype binary not available (the `grype` executable was not \
-             found on PATH; install it or use the prebuilt artifact-keeper \
-             backend image which bundles grype at /usr/local/bin/grype)"
+             found on PATH; the plain artifact-keeper-backend image has no \
+             grype: run artifact-keeper-backend:<tag>-scanner, or a scan \
+             worker on that image, or install grype)"
                 .to_string(),
         )
     } else {
@@ -4461,6 +4462,11 @@ mod tests {
         assert!(
             msg.contains("PATH") || msg.contains("install"),
             "binary-missing message should hint at remediation; got {:?}",
+            msg
+        );
+        assert!(
+            msg.contains("artifact-keeper-backend:<tag>-scanner") && msg.contains("scan worker"),
+            "binary-missing message should name the -scanner image and the scan worker (#5971); got {:?}",
             msg
         );
     }
