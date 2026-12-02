@@ -657,6 +657,43 @@ impl ScheduledJob for HealthMonitorJob {
     }
 }
 
+/// Expired SSO session cleanup (#6657): deletes the login state of SSO flows
+/// that were started but never completed. Every unauthenticated visit to an
+/// enabled provider's login URL writes one `sso_sessions` row, and only a
+/// completed callback used to remove it. One replica at a time; the lease is
+/// renewed for the whole pass and a lost lease stops it between batches.
+struct SsoSessionCleanupJob {
+    db: PgPool,
+    lease_name: &'static str,
+}
+
+impl ScheduledJob for SsoSessionCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_config_service::{self as auth_config, AuthConfigService};
+        let db = &self.db;
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            auth_config::SSO_SESSION_CLEANUP_LEASE_TTL_SECS,
+            "Another replica owns the SSO session cleanup lease",
+            |lost| async move {
+                match AuthConfigService::cleanup_expired_sessions(
+                    db,
+                    auth_config::SSO_SESSION_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO login sessions"),
+                    Err(e) => tracing::warn!("Expired SSO session cleanup failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Lifecycle policy execution.
 ///
 /// Singleton lease (cluster_work): every replica evaluates the same due
@@ -1554,6 +1591,20 @@ pub fn spawn_all(
             storage: primary_storage.clone(),
         },
     ));
+    // `SSO_SESSION_CLEANUP_INTERVAL_SECS` (default 600; `0` turns it off).
+    if let Some(every) =
+        crate::services::auth_config_service::sso_session_cleanup_interval_from_env()
+    {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(60),
+            secs(every),
+            Delay,
+            SsoSessionCleanupJob {
+                db: db.clone(),
+                lease_name: crate::services::auth_config_service::SSO_SESSION_CLEANUP_LEASE_NAME,
+            },
+        ));
+    }
     tokio::spawn(run_on_interval(
         jittered_startup_delay(60),
         secs(config.lifecycle_check_interval_secs),
@@ -6991,6 +7042,111 @@ mod tests {
         );
         settle().await;
         assert_eq!(metrics.num_alive_tasks() - before, started_without);
+    }
+
+    /// How many tasks one `spawn_all` call starts while `env` is applied
+    /// (`Some` sets the variable, `None` removes it); the variables are
+    /// restored afterwards.
+    async fn tasks_started_by_spawn_all(env: &[(&str, Option<&str>)]) -> usize {
+        let saved: Vec<_> = env
+            .iter()
+            .map(|(name, _)| (*name, std::env::var(name).ok()))
+            .collect();
+        let apply = |name: &str, value: Option<&str>| match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        };
+        for (name, value) in env {
+            apply(name, *value);
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        spawn_all(
+            closed_pool().await,
+            Config::test_config(),
+            filesystem_backend(dir.path()),
+            empty_registry(),
+            None,
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+            None,
+            None,
+            crate::services::lifecycle_service::SweepDerivedState::default(),
+        );
+        settle().await;
+        let started = metrics.num_alive_tasks() - before;
+        for (name, value) in saved {
+            apply(name, value.as_deref());
+        }
+        started
+    }
+
+    /// The expired SSO session cleanup runs by default and not when its
+    /// interval is set to `0` (#6657).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_sso_session_cleanup_unless_it_is_off() {
+        use crate::services::auth_config_service::SSO_SESSION_CLEANUP_INTERVAL_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes expired sessions, keeps live ones, and
+    /// releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn sso_session_cleanup_job_deletes_expired_sessions_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        SsoSessionCleanupJob {
+            db: closed_pool().await,
+            lease_name: "test-sso-session-unused",
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let prefix = format!("job-{}-", uuid::Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_sessions (provider_type, provider_id, state, expires_at) \
+                 VALUES ('oidc', gen_random_uuid(), $1, NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed session");
+        }
+        let lease = unique_lease("sso-session");
+        SsoSessionCleanupJob {
+            db: pool.clone(),
+            lease_name: lease,
+        }
+        .tick()
+        .await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM sso_sessions WHERE state LIKE $1")
+                .bind(format!("{prefix}%"))
+                .fetch_all(&pool)
+                .await
+                .expect("read sessions");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM sso_sessions WHERE state LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(
+            left,
+            vec![format!("{prefix}1")],
+            "only the live session stays"
+        );
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
     }
 
     // -----------------------------------------------------------------------
