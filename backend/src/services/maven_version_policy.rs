@@ -35,7 +35,7 @@ const IVY_TYPE_DIRS: [&str; 6] = ["jars", "ivys", "poms", "srcs", "docs", "bundl
 /// to neither, and so does a path too short to carry a
 /// `group/artifact/version/file` coordinate.
 pub fn path_version_kind(path: &str) -> Option<bool> {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let (leaf, dirs) = segments.split_last()?;
     let version_dir = match dirs {
         [.., version, kind] if IVY_TYPE_DIRS.contains(kind) => *version,
@@ -66,6 +66,18 @@ pub fn refusal(policy: MavenVersionPolicy, repo_key: &str, path: &str) -> Option
             "Repository '{repo_key}' accepts snapshot versions only"
         )),
         _ => None,
+    }
+}
+
+/// The `code` of every version policy refusal, so a client or a replicating
+/// peer can tell it from other 400s without reading the message
+pub const REFUSED_CODE: &str = "VERSION_POLICY_REFUSED";
+
+/// The 400 for a write the version policy refuses, `reason` from [`refusal`]
+pub fn refused(reason: String) -> AppError {
+    AppError::CodedValidation {
+        code: REFUSED_CODE,
+        message: reason,
     }
 }
 
@@ -145,7 +157,7 @@ pub async fn check_write(
     }
     let policy = load(db, repo_id).await?;
     match refusal(policy, repo_key, path) {
-        Some(reason) => Err(AppError::Validation(reason)),
+        Some(reason) => Err(refused(reason)),
         None => Ok(()),
     }
 }
@@ -187,30 +199,6 @@ pub fn not_applicable() -> AppError {
     AppError::Validation(
         "version_policy applies to local and staging Maven or Gradle repositories only".to_string(),
     )
-}
-
-/// Store a repository's version policy. Anything but `mixed` is refused with
-/// 400 on a repository that is not a hosted (local or staging) Maven or
-/// Gradle repository
-pub async fn store(db: &PgPool, repo_id: Uuid, policy: MavenVersionPolicy) -> Result<()> {
-    let shape: Option<(String, String)> =
-        sqlx::query_as("SELECT format::text, repo_type::text FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_optional(db)
-            .await?;
-    let Some((format, repo_type)) = shape else {
-        return Err(AppError::NotFound("Repository not found".to_string()));
-    };
-    let hosted = repo_type == "local" || repo_type == "staging";
-    if !accepts_policy(policy, &format, hosted) {
-        return Err(not_applicable());
-    }
-    sqlx::query("UPDATE repositories SET version_policy = $1 WHERE id = $2")
-        .bind(policy.as_str())
-        .bind(repo_id)
-        .execute(db)
-        .await?;
-    Ok(())
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -256,6 +244,9 @@ mod tests {
             ("com/example/maven-metadata.xml.sha1", None),
             ("archetype-catalog.xml", None),
             ("lib/1.0/lib.jar", None),
+            ("com/example/lib/1.0-SNAPSHOT//lib.jar", Some(true)),
+            ("com/example/lib/1.0-SNAPSHOT/jars//mod.jar", Some(true)),
+            ("com//lib/1.0-SNAPSHOT/lib.jar", Some(true)),
         ];
         for (path, kind) in cases {
             assert_eq!(path_version_kind(path), kind, "{path}");
@@ -304,7 +295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_and_check_write_5872() {
+    async fn load_and_check_write_5872() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
             return;
@@ -316,7 +307,11 @@ mod tests {
         let release = "com/example/lib/1.0/lib-1.0.jar";
 
         let default = load(&pool, hosted).await;
-        let stored = store(&pool, hosted, MavenVersionPolicy::Release).await;
+        let stored =
+            sqlx::query("UPDATE repositories SET version_policy = 'release' WHERE id = $1")
+                .bind(hosted)
+                .execute(&pool)
+                .await;
         let loaded = load(&pool, hosted).await;
         let snap_write = check_write(&pool, hosted, &hosted_key, "maven", snap).await;
         let release_write = check_write(&pool, hosted, &hosted_key, "maven", release).await;
@@ -324,10 +319,6 @@ mod tests {
         let by_key = refusal_by_key(&pool, &hosted_key, snap).await;
         let by_key_release = refusal_by_key(&pool, &hosted_key, release).await;
         let unknown_key = refusal_by_key(&pool, "no-such-repo-5872", snap).await;
-        let on_remote = store(&pool, remote, MavenVersionPolicy::Release).await;
-        let on_npm = store(&pool, npm, MavenVersionPolicy::Snapshot).await;
-        let mixed_on_npm = store(&pool, npm, MavenVersionPolicy::Mixed).await;
-        let missing = store(&pool, Uuid::new_v4(), MavenVersionPolicy::Release).await;
         let many = load_many(&pool, &[hosted, remote, npm]).await;
         let for_npm = load_for_format(&pool, npm, "npm").await;
         let for_hosted = load_for_format(&pool, hosted, "maven").await;
@@ -340,7 +331,13 @@ mod tests {
         assert!(stored.is_ok(), "{stored:?}");
         assert_eq!(loaded.ok(), Some(MavenVersionPolicy::Release));
         assert!(
-            matches!(snap_write, Err(AppError::Validation(_))),
+            matches!(
+                snap_write,
+                Err(AppError::CodedValidation {
+                    code: REFUSED_CODE,
+                    ..
+                })
+            ),
             "{snap_write:?}"
         );
         assert!(release_write.is_ok(), "{release_write:?}");
@@ -351,13 +348,6 @@ mod tests {
         );
         assert_eq!(by_key_release.ok(), Some(None));
         assert_eq!(unknown_key.ok(), Some(None));
-        assert!(
-            matches!(on_remote, Err(AppError::Validation(_))),
-            "{on_remote:?}"
-        );
-        assert!(matches!(on_npm, Err(AppError::Validation(_))), "{on_npm:?}");
-        assert!(mixed_on_npm.is_ok(), "{mixed_on_npm:?}");
-        assert!(matches!(missing, Err(AppError::NotFound(_))), "{missing:?}");
         let many = many.expect("load_many");
         assert_eq!(many.get(&hosted), Some(&MavenVersionPolicy::Release));
         assert_eq!(many.get(&remote), Some(&MavenVersionPolicy::Mixed));

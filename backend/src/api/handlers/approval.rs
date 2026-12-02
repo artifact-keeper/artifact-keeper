@@ -3386,7 +3386,7 @@ mod tests {
             cleanup_user(&pool, requester).await;
 
             assert!(
-                matches!(&res, Err(AppError::Validation(m)) if m.contains("accepts release versions only")),
+                matches!(&res, Err(AppError::CodedValidation { code, message }) if *code == crate::services::maven_version_policy::REFUSED_CODE && message.contains("accepts release versions only")),
                 "expected the version policy 400, got ok={:?}",
                 res.is_ok()
             );
