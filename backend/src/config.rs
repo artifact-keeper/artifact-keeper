@@ -160,6 +160,107 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// Default lifetime of a presigned download URL, in seconds.
+const DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS: u64 = 300;
+
+/// Lifetime of presigned download URLs (#6633). `PRESIGNED_DOWNLOAD_EXPIRY_SECS`
+/// wins; when it is unset, the deprecated `S3_PRESIGN_EXPIRY_SECS` is used, so
+/// an operator who only set the older name gets the TTL they asked for.
+fn presigned_download_expiry_from_env() -> u64 {
+    let parse = |key: &str| env::var(key).ok().and_then(|v| v.parse::<u64>().ok());
+    parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS")
+        .or_else(|| parse("S3_PRESIGN_EXPIRY_SECS"))
+        .unwrap_or(DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS)
+}
+
+/// Startup warning for the deprecated `S3_PRESIGN_EXPIRY_SECS` (#6633), or
+/// `None` when it is unset. Takes the raw values of
+/// `PRESIGNED_DOWNLOAD_EXPIRY_SECS` and `S3_PRESIGN_EXPIRY_SECS`.
+fn s3_presign_expiry_deprecation(current: Option<&str>, legacy: Option<&str>) -> Option<String> {
+    let legacy = legacy?;
+    Some(if current.is_some() {
+        format!(
+            "S3_PRESIGN_EXPIRY_SECS={legacy} is deprecated and ignored because \
+             PRESIGNED_DOWNLOAD_EXPIRY_SECS is set; remove it"
+        )
+    } else {
+        format!(
+            "S3_PRESIGN_EXPIRY_SECS is deprecated; rename it to \
+             PRESIGNED_DOWNLOAD_EXPIRY_SECS={legacy} (#6633)"
+        )
+    })
+}
+
+/// The one startup line that says whether downloads from the primary storage
+/// backend are redirected, and if not, why (#6633). A redirect needs both
+/// `PRESIGNED_DOWNLOADS_ENABLED=true` and a backend that signs URLs
+/// (`S3_REDIRECT_DOWNLOADS=true`, `GCS_REDIRECT_DOWNLOADS=true` with a key,
+/// `AZURE_REDIRECT_DOWNLOADS=true` with Shared Key auth). Returns whether the
+/// line is a warning (exactly one of the two halves is on) and its text.
+fn presigned_redirect_startup_message(
+    presigned_enabled: bool,
+    storage_backend: &str,
+    backend_signs: bool,
+    expiry_secs: u64,
+) -> (bool, String) {
+    let backend_setting = match storage_backend {
+        "s3" => "S3_REDIRECT_DOWNLOADS=true",
+        "gcs" => "GCS_REDIRECT_DOWNLOADS=true with a service account key",
+        "azure" => "AZURE_REDIRECT_DOWNLOADS=true with Shared Key auth",
+        _ => "a storage backend that signs URLs (S3, GCS or Azure)",
+    };
+    match (presigned_enabled, backend_signs) {
+        (true, true) => (
+            false,
+            format!(
+                "Presigned download redirects on: {storage_backend} downloads redirect to \
+                 URLs valid for {expiry_secs}s (PRESIGNED_DOWNLOAD_EXPIRY_SECS)"
+            ),
+        ),
+        (true, false) => (
+            true,
+            format!(
+                "Presigned download redirects off: PRESIGNED_DOWNLOADS_ENABLED=true, but \
+                 redirects also need {backend_setting}; downloads stream through the backend"
+            ),
+        ),
+        (false, true) => (
+            true,
+            format!(
+                "Presigned download redirects off: {backend_setting} is set, but redirects \
+                 also need PRESIGNED_DOWNLOADS_ENABLED=true; downloads stream through the backend"
+            ),
+        ),
+        (false, false) => (
+            false,
+            "Presigned download redirects off: PRESIGNED_DOWNLOADS_ENABLED is not set".to_string(),
+        ),
+    }
+}
+
+/// Log the effective presigned-redirect state and TTL once at startup, and
+/// warn about the deprecated `S3_PRESIGN_EXPIRY_SECS` (#6633).
+/// `backend_signs` is the primary storage backend's `supports_redirect()`.
+pub fn log_presigned_redirect_state(config: &Config, backend_signs: bool) {
+    if let Some(msg) = s3_presign_expiry_deprecation(
+        env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref(),
+        env::var("S3_PRESIGN_EXPIRY_SECS").ok().as_deref(),
+    ) {
+        tracing::warn!("{msg}");
+    }
+    let (warn, msg) = presigned_redirect_startup_message(
+        config.presigned_downloads_enabled,
+        &config.storage_backend,
+        backend_signs,
+        config.presigned_download_expiry_secs,
+    );
+    if warn {
+        tracing::warn!("{msg}");
+    } else {
+        tracing::info!("{msg}");
+    }
+}
+
 /// The `DATABASE_URL` value backend images up to 1.11.x baked into their
 /// environment (`ENV DATABASE_URL=set-database-url-at-runtime`). The
 /// Dockerfiles no longer set it (#4819); an environment copied from an older
@@ -1810,6 +1911,8 @@ pub struct Config {
 
     /// Expiry in seconds for presigned download URLs. Only used when
     /// `presigned_downloads_enabled` is true. Default: 300 (5 minutes).
+    /// Read from `PRESIGNED_DOWNLOAD_EXPIRY_SECS`, else the deprecated
+    /// `S3_PRESIGN_EXPIRY_SECS` (#6633).
     pub presigned_download_expiry_secs: u64,
 
     /// Verify a stored artifact's bytes against its recorded SHA-256 while
@@ -2853,7 +2956,7 @@ impl Config {
                 env::var("PRESIGNED_DOWNLOADS_ENABLED").as_deref(),
                 Ok("true" | "1")
             ),
-            presigned_download_expiry_secs: env_parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS", 300),
+            presigned_download_expiry_secs: presigned_download_expiry_from_env(),
             download_verify_checksums: !matches!(
                 env::var("DOWNLOAD_VERIFY_CHECKSUMS").as_deref(),
                 Ok("false" | "0")
@@ -6494,6 +6597,76 @@ mod tests {
         let expiry: u64 = env_parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS", 300);
         assert_eq!(expiry, 600);
         env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+    }
+
+    /// #6633: `S3_PRESIGN_EXPIRY_SECS` was parsed and logged but never used;
+    /// every URL was signed for `PRESIGNED_DOWNLOAD_EXPIRY_SECS` (default 300).
+    #[test]
+    fn test_s3_presign_expiry_secs_sets_presigned_ttl_6633() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+        env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+        env::set_var("S3_PRESIGN_EXPIRY_SECS", "900");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 900);
+
+        // The current name wins over the deprecated one.
+        env::set_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS", "120");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 120);
+
+        env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+        env::remove_var("S3_PRESIGN_EXPIRY_SECS");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 300);
+    }
+
+    #[test]
+    fn test_s3_presign_expiry_deprecation_message_6633() {
+        assert_eq!(s3_presign_expiry_deprecation(None, None), None);
+        assert_eq!(s3_presign_expiry_deprecation(Some("60"), None), None);
+        let renamed = s3_presign_expiry_deprecation(None, Some("900")).unwrap();
+        assert!(
+            renamed.contains("PRESIGNED_DOWNLOAD_EXPIRY_SECS=900"),
+            "{renamed}"
+        );
+        let ignored = s3_presign_expiry_deprecation(Some("60"), Some("900")).unwrap();
+        assert!(ignored.contains("ignored"), "{ignored}");
+    }
+
+    /// #6633: setting only one of the two redirect switches leaves redirects
+    /// off, and the startup line has to say so and name the missing one.
+    #[test]
+    fn test_presigned_redirect_startup_message_6633() {
+        let (warn, msg) = presigned_redirect_startup_message(true, "s3", true, 900);
+        assert!(!warn);
+        assert!(
+            msg.contains("redirects on") && msg.contains("900s"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(false, "s3", true, 900);
+        assert!(warn);
+        assert!(
+            msg.contains("redirects off") && msg.contains("PRESIGNED_DOWNLOADS_ENABLED=true"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(true, "s3", false, 900);
+        assert!(warn);
+        assert!(
+            msg.contains("redirects off") && msg.contains("S3_REDIRECT_DOWNLOADS=true"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(true, "azure", false, 300);
+        assert!(warn);
+        assert!(msg.contains("AZURE_REDIRECT_DOWNLOADS=true"), "{msg}");
+
+        let (warn, msg) = presigned_redirect_startup_message(false, "filesystem", false, 300);
+        assert!(!warn);
+        assert!(msg.contains("redirects off"), "{msg}");
     }
 
     // -----------------------------------------------------------------------

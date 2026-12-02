@@ -46,8 +46,11 @@
 //!   [5 MiB, 5 GiB]. Lever for S3-compatible stores with lower copy limits.
 //!
 //! For redirect downloads (302 to presigned URLs):
-//! - S3_REDIRECT_DOWNLOADS: Enable 302 redirects (default: false)
-//! - S3_PRESIGN_EXPIRY_SECS: URL expiry in seconds (default: 3600)
+//! - S3_REDIRECT_DOWNLOADS: Let this backend sign redirect URLs (default:
+//!   false). Downloads redirect only when PRESIGNED_DOWNLOADS_ENABLED=true is
+//!   set as well; the URL lifetime is PRESIGNED_DOWNLOAD_EXPIRY_SECS (#6633).
+//! - S3_PRESIGN_EXPIRY_SECS: Deprecated alias for PRESIGNED_DOWNLOAD_EXPIRY_SECS,
+//!   read by `Config` only when that is unset (#6633).
 //! - S3_PUBLIC_ENDPOINT: Origin (`scheme://host[:port]`) that clients use to
 //!   reach the object store, when it differs from S3_ENDPOINT (e.g. an
 //!   in-cluster MinIO service name). Presigned URLs are signed for and point
@@ -845,7 +848,8 @@ pub struct S3Config {
     pub prefix: Option<String>,
     /// Enable redirect downloads via presigned URLs
     pub redirect_downloads: bool,
-    /// Presigned URL expiry duration
+    /// Value of the deprecated `S3_PRESIGN_EXPIRY_SECS`. Not used for signing:
+    /// callers pass the TTL (`PRESIGNED_DOWNLOAD_EXPIRY_SECS`, #6633).
     pub presign_expiry: Duration,
     /// CloudFront configuration (optional)
     pub cloudfront: Option<CloudFrontConfig>,
@@ -2251,7 +2255,6 @@ impl S3Backend {
             tracing::info!(
                 bucket = %config.bucket,
                 cloudfront = config.cloudfront.is_some(),
-                expiry_secs = config.presign_expiry.as_secs(),
                 dedicated_signing_creds = config.presign_access_key.is_some()
                     && config.presign_secret_key.is_some(),
                 public_endpoint = config.public_endpoint.as_deref().unwrap_or("-"),
