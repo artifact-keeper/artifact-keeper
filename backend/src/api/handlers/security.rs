@@ -11779,6 +11779,8 @@ mod tests {
             scopes: None,
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             iat_ms: None,
+            replication_marked: false,
+            replication_peer_id: None,
         };
         let response = trigger_scan(
             State(state.clone()),
