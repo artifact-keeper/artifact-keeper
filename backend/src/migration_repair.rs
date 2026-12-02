@@ -607,6 +607,7 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (428, "idx_artifacts_index_pending"),
     (447, "idx_builds_name_owner_created"),
     (457, "idx_sso_sessions_expires_at"),
+    (450, "idx_build_artifacts_artifact_id"),
     (467, "idx_artifacts_repo_size_id"),
     (468, "idx_artifacts_repo_created_id"),
     (478, "idx_proxy_cache_placeholders"),

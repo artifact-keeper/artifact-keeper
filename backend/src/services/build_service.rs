@@ -99,6 +99,20 @@ pub struct BuildArtifactInput {
     pub artifact_id: Option<Uuid>,
 }
 
+/// A linked artifact purged between the link check and the insert fails the
+/// `artifact_id` foreign key: the same 404 as one that was never there
+fn link_insert_error(e: sqlx::Error) -> AppError {
+    match &e {
+        sqlx::Error::Database(db)
+            if db.code().as_deref() == Some("23503")
+                && db.constraint() == Some("build_artifacts_artifact_id_fkey") =>
+        {
+            AppError::NotFound("Artifact not found".to_string())
+        }
+        _ => AppError::Database(e.to_string()),
+    }
+}
+
 impl BuildService {
     /// Create a new build service.
     pub fn new(db: PgPool) -> Self {
@@ -268,6 +282,55 @@ impl BuildService {
         Ok(rows)
     }
 
+    /// The first `per_build` artifacts of each of `build_ids` in attach order
+    /// (`created_at`, `id`), and whether a build has more. Unlike
+    /// [`Self::list_artifacts`] it sorts each build's rows, so two calls on the
+    /// same builds compare the same entries (`GET /api/v1/builds/diff`)
+    pub async fn list_artifacts_ordered(
+        &self,
+        build_ids: &[Uuid],
+        per_build: i64,
+    ) -> Result<(Vec<BuildArtifact>, bool)> {
+        if build_ids.is_empty() || per_build <= 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut rows: Vec<BuildArtifact> = sqlx::query_as(
+            r#"
+            SELECT a.id, a.build_id, a.module_name, a.name, a.path,
+                   a.checksum_sha256, a.size_bytes, a.artifact_id, a.created_at
+            FROM unnest($1::uuid[]) AS b(id)
+            CROSS JOIN LATERAL (
+                SELECT ba.id, ba.build_id, ba.module_name, ba.name, ba.path,
+                       ba.checksum_sha256, ba.size_bytes, ba.artifact_id, ba.created_at
+                FROM build_artifacts ba
+                WHERE ba.build_id = b.id
+                ORDER BY ba.created_at, ba.id
+                LIMIT $2 + 1
+            ) a
+            "#,
+        )
+        .bind(build_ids)
+        .bind(per_build)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        rows.sort_by_key(|x| (x.build_id, x.created_at, x.id));
+        let mut kept = 0i64;
+        let mut current = None;
+        let mut truncated = false;
+        rows.retain(|x| {
+            if current != Some(x.build_id) {
+                current = Some(x.build_id);
+                kept = 0;
+            }
+            kept += 1;
+            truncated |= kept > per_build;
+            kept <= per_build
+        });
+        rows.sort_by_key(|x| (x.created_at, x.id));
+        Ok((rows, truncated))
+    }
+
     /// Bulk insert artifacts for a build and update the artifact_count.
     pub async fn add_artifacts(
         &self,
@@ -280,10 +343,27 @@ impl BuildService {
             ));
         }
 
-        // Verify build exists
+        if artifacts.iter().any(|a| a.name.is_empty()) {
+            return Err(AppError::Validation(
+                "Artifact name is required".to_string(),
+            ));
+        }
+        if artifacts.iter().any(|a| a.path.is_empty()) {
+            return Err(AppError::Validation(
+                "Artifact path is required".to_string(),
+            ));
+        }
+
+        // One transaction, so a failed row stores none of the others
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM builds WHERE id = $1)")
             .bind(build_id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -294,17 +374,6 @@ impl BuildService {
         let mut inserted = Vec::with_capacity(artifacts.len());
 
         for artifact in &artifacts {
-            if artifact.name.is_empty() {
-                return Err(AppError::Validation(
-                    "Artifact name is required".to_string(),
-                ));
-            }
-            if artifact.path.is_empty() {
-                return Err(AppError::Validation(
-                    "Artifact path is required".to_string(),
-                ));
-            }
-
             let row: BuildArtifact = sqlx::query_as(
                 r#"
                 INSERT INTO build_artifacts (build_id, module_name, name, path, checksum_sha256,
@@ -321,9 +390,9 @@ impl BuildService {
             .bind(&artifact.checksum_sha256)
             .bind(artifact.size_bytes)
             .bind(artifact.artifact_id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+            .map_err(link_insert_error)?;
 
             inserted.push(row);
         }
@@ -338,10 +407,13 @@ impl BuildService {
             "#,
         )
         .bind(build_id)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(inserted)
     }
 }
