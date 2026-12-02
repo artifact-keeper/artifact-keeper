@@ -1188,7 +1188,7 @@ jobs:
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
     # sha is on artifact-keeper-test main.
-    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@1c4552bd7ef12cbc05541f18dbba5868c4444b5b # artifact-keeper-test main as of 2026-11-19
+    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@ce537a3b8876e520bd89f464dd9eb067c7894344 # artifact-keeper-test main as of 2026-12-02
     with:
       backend_tag: sha-${{ needs.resolve.outputs.short }}
       # The chart ref the gate deploys. `bookkeeping` renders the chart at this
