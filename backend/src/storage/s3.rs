@@ -54,8 +54,11 @@
 //!   at this host; the backend's own S3 calls keep S3_ENDPOINT (#4417).
 //! - S3_VIRTUAL_HOSTED_STYLE: Address the bucket in the hostname
 //!   (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) instead of the path
-//!   (default: false). Lets a TLS-inspecting proxy exempt one bucket by host.
-//!   With S3_ENDPOINT/S3_PUBLIC_ENDPOINT set, the endpoint must include the bucket.
+//!   (default: false, except for an `*.aliyuncs.com` endpoint where it is
+//!   true because Alibaba Cloud OSS rejects path-style requests, #6644). Lets
+//!   a TLS-inspecting proxy exempt one bucket by host. With
+//!   S3_ENDPOINT/S3_PUBLIC_ENDPOINT set, the endpoint must include the bucket;
+//!   a regional `*.aliyuncs.com` endpoint gets `<bucket>.` prepended.
 //!
 //! For CloudFront CDN:
 //! - CLOUDFRONT_DISTRIBUTION_URL: CloudFront distribution URL (optional)
@@ -567,6 +570,53 @@ fn endpoint_host_lacks_bucket(endpoint: &str, bucket: &str) -> bool {
         .is_some_and(|host| host.starts_with(&format!("{}.", bucket)))
 }
 
+/// Whether to address the bucket in the hostname. An explicit
+/// `S3_VIRTUAL_HOSTED_STYLE` wins in both directions; unset (or empty) it is
+/// on for an Alibaba Cloud OSS endpoint (`*.aliyuncs.com`), which rejects
+/// every path-style object and bucket request with `403
+/// SecondLevelDomainForbidden` (#6644), and off for everything else.
+///
+/// Keyed on the endpoint host rather than [`S3Provider`]: `S3_PROVIDER=oss`
+/// also selects the OSS dialect for gateways on other hostnames, which may
+/// well be path-style, and `S3_PROVIDER=aws` on a real OSS endpoint does not
+/// make OSS accept path-style requests.
+fn resolve_virtual_hosted_style(explicit: Option<&str>, endpoint: Option<&str>) -> bool {
+    match explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.eq_ignore_ascii_case("true") || v == "1",
+        None => endpoint.is_some_and(endpoint_is_aliyun_oss),
+    }
+}
+
+/// The endpoint handed to `object_store`.
+///
+/// Under virtual-hosted style `object_store` uses a custom endpoint as is, so
+/// it must already name the bucket. A regional Alibaba Cloud OSS endpoint
+/// (`https://oss-<region>[-internal].aliyuncs.com`) is turned into the
+/// bucket's own host (`https://<bucket>.oss-<region>[-internal].aliyuncs.com`),
+/// the form OSS documents for every bucket, so the endpoint operators copy
+/// from the OSS console works unchanged (#6644). Per bucket, so a
+/// `BACKUP_S3_BUCKET` on the same endpoint gets its own host. Every other
+/// endpoint is returned unchanged: a non-OSS host has no fixed bucket-host
+/// rule, and an OSS custom domain or bucket host already names its bucket.
+fn request_endpoint(endpoint: &str, bucket: &str, virtual_hosted_style: bool) -> String {
+    if !virtual_hosted_style
+        || !endpoint_is_aliyun_oss(endpoint)
+        || !endpoint_host_lacks_bucket(endpoint, bucket)
+    {
+        return endpoint.to_string();
+    }
+    let Ok(mut url) = url::Url::parse(endpoint) else {
+        return endpoint.to_string();
+    };
+    let Some(bucket_host) = url.host_str().map(|host| format!("{bucket}.{host}")) else {
+        return endpoint.to_string();
+    };
+    if url.set_host(Some(&bucket_host)).is_err() {
+        return endpoint.to_string();
+    }
+    url.as_str().trim_end_matches('/').to_string()
+}
+
 /// Resolve the provider dialect from the explicit `S3_PROVIDER` setting,
 /// falling back to inferring it from the endpoint host.
 ///
@@ -914,7 +964,9 @@ pub struct S3Config {
     pub timeouts: crate::storage::StorageTimeouts,
     /// Virtual-hosted-style addressing (`S3_VIRTUAL_HOSTED_STYLE`): bucket in
     /// the hostname rather than the path, for the backend's own requests and
-    /// presigned URLs alike. Default: false (path-style).
+    /// presigned URLs alike. Default: true for an `*.aliyuncs.com` endpoint,
+    /// since OSS rejects path-style requests (#6644), false (path-style)
+    /// otherwise.
     pub virtual_hosted_style: bool,
 }
 
@@ -983,13 +1035,34 @@ impl S3Config {
         let disable_multi_delete = std::env::var("S3_DISABLE_MULTI_DELETE")
             .map(|v| v.to_lowercase() == "true" || v == "1")
             .unwrap_or(false);
-        let virtual_hosted_style = std::env::var("S3_VIRTUAL_HOSTED_STYLE")
-            .map(|v| v.to_lowercase() == "true" || v == "1")
-            .unwrap_or(false);
         let provider = detect_s3_provider(
             std::env::var("S3_PROVIDER").ok().as_deref(),
             endpoint.as_deref(),
         );
+        let explicit_virtual_hosted = std::env::var("S3_VIRTUAL_HOSTED_STYLE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let virtual_hosted_style =
+            resolve_virtual_hosted_style(explicit_virtual_hosted.as_deref(), endpoint.as_deref());
+        if explicit_virtual_hosted.is_none()
+            && virtual_hosted_style
+            && endpoint.as_deref().is_some_and(|e| {
+                endpoint_is_aliyun_oss(e) && !endpoint_host_lacks_bucket(e, &bucket)
+            })
+        {
+            // Before #6644 the only working OSS setup was the bucket host as
+            // S3_ENDPOINT with path-style requests, which stored every object
+            // under a `<bucket>/` key prefix. Virtual-hosted style reads keys
+            // from the bucket root, so such a deployment must say which it wants.
+            tracing::warn!(
+                bucket = %bucket,
+                "Alibaba Cloud OSS now defaults to virtual-hosted-style requests (#6644). \
+                 If this deployment previously ran with S3_ENDPOINT set to the bucket host, \
+                 its objects were stored under a '<bucket>/' key prefix and are no longer \
+                 found: move them to the bucket root, or set S3_VIRTUAL_HOSTED_STYLE=false to \
+                 keep the old layout. Set S3_VIRTUAL_HOSTED_STYLE=true to silence this warning."
+            );
+        }
         let pool_max_idle_per_host: usize = std::env::var("S3_POOL_MAX_IDLE_PER_HOST")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1092,6 +1165,7 @@ impl S3Config {
         prefix: Option<String>,
     ) -> Self {
         let provider = detect_s3_provider(None, endpoint.as_deref());
+        let virtual_hosted_style = resolve_virtual_hosted_style(None, endpoint.as_deref());
         Self {
             bucket,
             region,
@@ -1116,7 +1190,7 @@ impl S3Config {
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
             timeouts: crate::storage::StorageTimeouts::default(),
-            virtual_hosted_style: false,
+            virtual_hosted_style,
         }
     }
 
@@ -1948,7 +2022,11 @@ impl S3Backend {
             .with_retry(s3_retry_config(&config.timeouts, plane));
 
         if let Some(endpoint) = &config.endpoint {
-            builder = builder.with_endpoint(endpoint);
+            builder = builder.with_endpoint(request_endpoint(
+                endpoint,
+                &config.bucket,
+                config.virtual_hosted_style,
+            ));
         }
         if config.virtual_hosted_style {
             builder = builder.with_virtual_hosted_style_request(true);
@@ -2234,12 +2312,22 @@ impl S3Backend {
                 ("S3_PUBLIC_ENDPOINT", &config.public_endpoint),
             ] {
                 if let Some(e) = endpoint {
-                    if endpoint_host_lacks_bucket(e, &config.bucket) {
+                    let effective = request_endpoint(e, &config.bucket, true);
+                    if endpoint_host_lacks_bucket(&effective, &config.bucket) {
                         tracing::warn!(
                             bucket = %config.bucket,
                             endpoint = %e,
                             "S3_VIRTUAL_HOSTED_STYLE is on but {} does not start with \
                              '<bucket>.', requests go to that host as is (#6288)",
+                            var
+                        );
+                    } else if effective != *e {
+                        tracing::info!(
+                            bucket = %config.bucket,
+                            endpoint = %e,
+                            bucket_endpoint = %effective,
+                            "{} is a regional Alibaba Cloud OSS endpoint; addressing the \
+                             bucket's own host (#6644)",
                             var
                         );
                     }
@@ -8862,6 +8950,142 @@ mod tests {
             S3Provider::Generic,
             "with_provider must override detection"
         );
+    }
+
+    #[test]
+    fn test_resolve_virtual_hosted_style_defaults_on_for_oss_6644() {
+        let oss = Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com");
+        // Unset: on for an OSS endpoint only. A gateway on another host
+        // (S3_PROVIDER=oss) keeps path-style, as before.
+        assert!(resolve_virtual_hosted_style(None, oss));
+        assert!(resolve_virtual_hosted_style(Some(" "), oss));
+        assert!(!resolve_virtual_hosted_style(
+            None,
+            Some("https://gateway.internal")
+        ));
+        assert!(!resolve_virtual_hosted_style(None, None));
+        // Explicit wins both ways.
+        for off in ["false", "FALSE", "0", "no"] {
+            assert!(
+                !resolve_virtual_hosted_style(Some(off), oss),
+                "S3_VIRTUAL_HOSTED_STYLE={off} must turn it off on OSS"
+            );
+        }
+        for on in ["true", "True", "1"] {
+            assert!(
+                resolve_virtual_hosted_style(Some(on), None),
+                "S3_VIRTUAL_HOSTED_STYLE={on} must turn it on"
+            );
+        }
+    }
+
+    #[test]
+    fn test_request_endpoint_derives_the_oss_bucket_host_6644() {
+        for (regional, bucket_host) in [
+            (
+                "https://oss-cn-zhangjiakou-internal.aliyuncs.com",
+                "https://ak.oss-cn-zhangjiakou-internal.aliyuncs.com",
+            ),
+            (
+                "https://oss-cn-hangzhou.aliyuncs.com/",
+                "https://ak.oss-cn-hangzhou.aliyuncs.com",
+            ),
+            (
+                "http://oss-cn-hangzhou.aliyuncs.com:8080",
+                "http://ak.oss-cn-hangzhou.aliyuncs.com:8080",
+            ),
+        ] {
+            assert_eq!(request_endpoint(regional, "ak", true), bucket_host);
+        }
+        // Already the bucket host, a non-OSS host, or path-style: unchanged.
+        for (endpoint, vhost) in [
+            ("https://ak.oss-cn-hangzhou.aliyuncs.com", true),
+            ("https://s3.example.com", true),
+            ("https://dl.example.com", true),
+            ("https://oss-cn-hangzhou.aliyuncs.com", false),
+        ] {
+            assert_eq!(request_endpoint(endpoint, "ak", vhost), endpoint);
+        }
+    }
+
+    #[test]
+    fn test_s3_config_new_oss_endpoint_defaults_to_virtual_hosted_6644() {
+        let oss = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com".into()),
+            None,
+        );
+        assert!(oss.virtual_hosted_style);
+        let minio = S3Config::new(
+            "ak".into(),
+            "us-east-1".into(),
+            Some("http://localhost:9000".into()),
+            None,
+        );
+        assert!(!minio.virtual_hosted_style);
+    }
+
+    #[test]
+    fn test_s3_config_from_env_reads_explicit_virtual_hosted_style_6644() {
+        // Explicit values only: S3_ENDPOINT is shared with unlocked tests, and
+        // the endpoint-based default is covered by the resolver test above.
+        let _env = CredEnvTestEnv::enter();
+        let saved: Vec<(&str, Option<String>)> = ["S3_BUCKET", "S3_VIRTUAL_HOSTED_STYLE"]
+            .into_iter()
+            .map(|k| (k, std::env::var(k).ok()))
+            .collect();
+        std::env::set_var("S3_BUCKET", "ak");
+        std::env::set_var("S3_VIRTUAL_HOSTED_STYLE", "1");
+        let on = S3Config::from_env().expect("config");
+        std::env::set_var("S3_VIRTUAL_HOSTED_STYLE", "false");
+        let off = S3Config::from_env().expect("config");
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert!(on.virtual_hosted_style);
+        assert!(!off.virtual_hosted_style);
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_oss_regional_endpoint_uses_bucket_host_6644() {
+        let _env = AnonymousS3TestEnv::enter();
+        // The endpoint as copied from the OSS console, nothing else set.
+        let config = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com".into()),
+            None,
+        );
+        let url = presign_with(config, "maven/a.jar").await;
+        let host = "ak.oss-cn-zhangjiakou-internal.aliyuncs.com";
+        assert_eq!(url.host_str(), Some(host));
+        // Path-style would be `/ak/maven/a.jar`, which OSS rejects with
+        // 403 SecondLevelDomainForbidden.
+        assert_eq!(url.path(), "/maven/a.jar");
+        assert!(presigned_signature_valid_for_host(
+            &url,
+            host,
+            PUBLIC_TEST_SK
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_oss_explicit_path_style_wins_6644() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou.aliyuncs.com".into()),
+            None,
+        )
+        .with_virtual_hosted_style(false);
+        let url = presign_with(config, "maven/a.jar").await;
+        assert_eq!(url.host_str(), Some("oss-cn-zhangjiakou.aliyuncs.com"));
+        assert_eq!(url.path(), "/ak/maven/a.jar");
     }
 
     #[test]

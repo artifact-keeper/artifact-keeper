@@ -1,0 +1,5 @@
+---
+section: Fixed
+issues: [#6644]
+---
+- **Alibaba Cloud OSS works as the S3 backend: requests use virtual-hosted style and the bucket's own host** (#6644). The S3 client addressed the bucket in the request path, which OSS rejects for every object and bucket request with `403 SecondLevelDomainForbidden`, so health was red and every upload failed with `STORAGE_ERROR`. The only workaround, the bucket host as `S3_ENDPOINT`, stored objects under a `<bucket>/` key prefix and broke listing, so garbage collection and reconcile left orphan blobs behind. With an `*.aliyuncs.com` `S3_ENDPOINT`, `S3_VIRTUAL_HOSTED_STYLE` (#6290) now defaults to true, and a regional endpoint such as `https://oss-cn-zhangjiakou-internal.aliyuncs.com` is turned into `https://<bucket>.oss-cn-zhangjiakou-internal.aliyuncs.com` for the backend's requests, presigned URLs and `BACKUP_S3_BUCKET`. `S3_VIRTUAL_HOSTED_STYLE=false` keeps path-style. Deployments that used the bucket-host workaround must move their objects to the bucket root or set `S3_VIRTUAL_HOSTED_STYLE=false`; startup logs a warning for that configuration.
