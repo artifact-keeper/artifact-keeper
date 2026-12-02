@@ -93,23 +93,27 @@ Notes:
 - The low side sends `api_key` to the high side as a bearer token on every
   transfer. The recommended credential is minted on the high side with
   `POST /api/v1/peers/{id}/replication-token`: it is bound to one registered
-  peer, carries only the `replicate` scope, and is pinned to the listed
-  repositories. It takes the replication exemptions (quota, the source's
-  metadata, mirrored deletes of released artifacts, MCP registries) only when
-  the transfer sends the replication header. An empty repository list is
-  refused, and deleting the peer revokes its tokens immediately.
+  peer, carries only the `replicate` scope, and is pinned to repositories that
+  are assigned to that peer for `push` or `mirror` replication. The token is
+  owned by a dedicated per-peer service principal, not the minting admin, and
+  it takes replication exemptions (quota, the source's metadata, mirrored
+  deletes of released artifacts, MCP registries) only on pinned replication
+  receive paths when the transfer sends the replication header. An empty or
+  out-of-scope repository list is refused, and deleting the peer revokes its
+  tokens immediately.
 - An instance administrator's token with the `admin` (or `*`) scope remains a
-  deprecated fallback for the exemptions and logs a warning when it is used
-  with the replication header. A service-account token, or a generic token
-  without `replicate`, replicates as an ordinary writer: its mirrored deletes
+  deprecated fallback for the exemptions. A service-account token, or a generic
+  token without a bound `replicate` peer credential, replicates as an ordinary
+  writer: its mirrored deletes
   of released artifacts and its writes over a quota are refused and fail those
   tasks, and the high side logs `replication header from non-admin principal
   ignored` (at most once a minute).
 - Protect the low side's database: `peer_instances.api_key` stores the
   replication bearer there. With a peer-bound token, a reader of that database
   gains write access to the pinned repositories on the high side, not instance
-  administrator access. An exchanged `/v2/token` bearer never inherits the
-  replication identity.
+  administrator access. An exchanged `/v2/token` bearer can carry the same
+  peer binding as the validated peer replication credential; treat it with the
+  same care and short expiry.
 - Each artifact is written to the high side at the same repository key and
   path, with `PUT /api/v1/repositories/{key}/artifacts/{path}`. Create the
   matching repositories on the high side first. The usual pattern is to
