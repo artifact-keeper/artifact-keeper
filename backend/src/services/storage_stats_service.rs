@@ -64,7 +64,8 @@ pub const OCI_BLOB_DEDUP_PREFIX: &str = "oci-blobs/";
 /// * `oci_blobs` — keyed by `'oci-blobs/' || digest`; `size_bytes` is the true
 ///   layer size. **This is the OCI accounting gap #2056 closes.**
 /// * `proxy_cache_artifacts` — path-keyed per repo, never cross-repo shared and
-///   effectively never duplicated (logical == physical == unique).
+///   effectively never duplicated (logical == physical == unique). Placeholder
+///   rows name no stored object and are left out (#6580).
 ///
 /// # Why `oci-manifests/%` rows are excluded (#3286)
 ///
@@ -90,7 +91,8 @@ pub const OCI_BLOB_DEDUP_PREFIX: &str = "oci-blobs/";
 /// relation drives the *logical* per-path tree, where an image node is expected
 /// to weigh the image, and layer blobs are excluded from it entirely (they
 /// carry no path), so no double count arises there.
-const REPO_OBJECT_UNION_SQL: &str = r#"
+const REPO_OBJECT_UNION_SQL: &str = concat!(
+    r#"
     SELECT repository_id, storage_key AS dedup_key, size_bytes
       FROM artifacts
      WHERE is_deleted = false
@@ -102,7 +104,10 @@ const REPO_OBJECT_UNION_SQL: &str = r#"
     UNION ALL
     SELECT repository_id, storage_key AS dedup_key, size_bytes
       FROM proxy_cache_artifacts
-"#;
+     WHERE "#,
+    crate::services::proxy_catalog::not_placeholder_sql!(),
+    "\n"
+);
 
 /// Whether a `dedup_key` counts toward the *physical* footprint computed from
 /// [`REPO_OBJECT_UNION_SQL`].
@@ -141,7 +146,8 @@ const _: () = assert!(crate::storage::keys::prefix_matches("oci-manifests/"));
 /// unattributed_bytes` still reconciles with the repo-level logical total.
 /// OCI *manifests* do have paths (`v2/<image>/manifests/<ref>` artifact rows),
 /// so the tree still groups per image name at `v2/<image>/`.
-const PATH_REF_UNION_SQL: &str = r#"
+const PATH_REF_UNION_SQL: &str = concat!(
+    r#"
     SELECT repository_id, path, storage_key AS dedup_key, size_bytes
       FROM artifacts
      WHERE is_deleted = false
@@ -149,7 +155,10 @@ const PATH_REF_UNION_SQL: &str = r#"
     UNION ALL
     SELECT repository_id, path, storage_key AS dedup_key, size_bytes
       FROM proxy_cache_artifacts
-"#;
+     WHERE "#,
+    crate::services::proxy_catalog::not_placeholder_sql!(),
+    "\n"
+);
 
 /// Maximum directory depth materialized into `repository_path_storage_stats`.
 ///
@@ -1514,6 +1523,49 @@ mod db_tests {
             .expect("package node");
         assert_eq!(pkg.logical, 300);
         assert_eq!(pkg.files, 1);
+
+        cleanup(&pool, repo).await;
+    }
+
+    /// #6580: the placeholder a proxied serve records, left behind by a fill
+    /// that never committed, names no stored object. The repository's storage
+    /// figures and its path tree count only the cached object next to it.
+    #[tokio::test]
+    async fn unfilled_proxy_placeholder_is_not_counted_6580_db() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let _guard = tdh::path_stats_serial_lock().await;
+        let repo = insert_repo(&pool, "filesystem").await;
+        insert_proxy_cache(&pool, repo, "simple/click/click-8.0.0.whl", 300).await;
+        crate::services::proxy_catalog::record_proxy_download(
+            &pool,
+            repo,
+            "simple/click/click-8.1.0.whl",
+            "proxy-cache/k/__content__",
+            "proxy-cache/k/__cache_meta__.json",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("serve records its placeholder");
+
+        tdh::recompute_storage_stats_with_retry(&pool, true).await;
+
+        let (logical, blobs): (i64, i64) = sqlx::query_as(
+            "SELECT logical_bytes, blob_count FROM repository_storage_stats \
+              WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .expect("repository stats row");
+        assert_eq!((logical, blobs), (300, 1));
+        let pkg = read_node(&pool, repo, "simple/click")
+            .await
+            .expect("package node");
+        assert_eq!((pkg.logical, pkg.files, pkg.blobs), (300, 1, 1));
 
         cleanup(&pool, repo).await;
     }
