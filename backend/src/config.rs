@@ -167,27 +167,44 @@ const DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS: u64 = 300;
 /// wins; when it is unset, the deprecated `S3_PRESIGN_EXPIRY_SECS` is used, so
 /// an operator who only set the older name gets the TTL they asked for.
 fn presigned_download_expiry_from_env() -> u64 {
-    let parse = |key: &str| env::var(key).ok().and_then(|v| v.parse::<u64>().ok());
-    parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS")
-        .or_else(|| parse("S3_PRESIGN_EXPIRY_SECS"))
+    resolve_presigned_download_expiry(
+        parse_expiry_secs(env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref()),
+        parse_expiry_secs(env::var("S3_PRESIGN_EXPIRY_SECS").ok().as_deref()),
+    )
+}
+
+/// Parse a TTL variable; a value that is not a number of seconds counts as unset.
+fn parse_expiry_secs(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Precedence for the presigned TTL, on already-parsed values (#6633).
+fn resolve_presigned_download_expiry(current: Option<u64>, legacy: Option<u64>) -> u64 {
+    current
+        .or(legacy)
         .unwrap_or(DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS)
 }
 
 /// Startup warning for the deprecated `S3_PRESIGN_EXPIRY_SECS` (#6633), or
-/// `None` when it is unset. Takes the raw values of
-/// `PRESIGNED_DOWNLOAD_EXPIRY_SECS` and `S3_PRESIGN_EXPIRY_SECS`.
-fn s3_presign_expiry_deprecation(current: Option<&str>, legacy: Option<&str>) -> Option<String> {
-    let legacy = legacy?;
-    Some(if current.is_some() {
-        format!(
-            "S3_PRESIGN_EXPIRY_SECS={legacy} is deprecated and ignored because \
-             PRESIGNED_DOWNLOAD_EXPIRY_SECS is set; remove it"
-        )
-    } else {
-        format!(
+/// `None` when it is unset. `current` is the parsed
+/// `PRESIGNED_DOWNLOAD_EXPIRY_SECS`, `legacy_raw` the raw
+/// `S3_PRESIGN_EXPIRY_SECS`; the verdict follows
+/// [`resolve_presigned_download_expiry`] on the same parsed values.
+fn s3_presign_expiry_deprecation(current: Option<u64>, legacy_raw: Option<&str>) -> Option<String> {
+    let raw = legacy_raw?;
+    Some(match (parse_expiry_secs(Some(raw)), current) {
+        (None, _) => format!(
+            "S3_PRESIGN_EXPIRY_SECS={raw} is deprecated and is not a number of seconds, \
+             so it is ignored; set PRESIGNED_DOWNLOAD_EXPIRY_SECS instead (#6633)"
+        ),
+        (Some(_), Some(_)) => format!(
+            "S3_PRESIGN_EXPIRY_SECS={raw} is deprecated and ignored because \
+             PRESIGNED_DOWNLOAD_EXPIRY_SECS is set; remove it (#6633)"
+        ),
+        (Some(legacy), None) => format!(
             "S3_PRESIGN_EXPIRY_SECS is deprecated; rename it to \
              PRESIGNED_DOWNLOAD_EXPIRY_SECS={legacy} (#6633)"
-        )
+        ),
     })
 }
 
@@ -210,13 +227,23 @@ fn presigned_redirect_startup_message(
         _ => "a storage backend that signs URLs (S3, GCS or Azure)",
     };
     match (presigned_enabled, backend_signs) {
-        (true, true) => (
-            false,
-            format!(
-                "Presigned download redirects on: {storage_backend} downloads redirect to \
-                 URLs valid for {expiry_secs}s (PRESIGNED_DOWNLOAD_EXPIRY_SECS)"
-            ),
-        ),
+        (true, true) => {
+            // S3 and GCS signers cap a URL at 7 days; log what they sign.
+            const SIGNER_MAX_SECS: u64 = 7 * 24 * 60 * 60;
+            let capped = matches!(storage_backend, "s3" | "gcs") && expiry_secs > SIGNER_MAX_SECS;
+            let (ttl, note) = if capped {
+                (SIGNER_MAX_SECS, ", capped at 7 days")
+            } else {
+                (expiry_secs, "")
+            };
+            (
+                false,
+                format!(
+                    "Presigned download redirects on: {storage_backend} downloads redirect to \
+                     URLs valid for {ttl}s (PRESIGNED_DOWNLOAD_EXPIRY_SECS{note})"
+                ),
+            )
+        }
         (true, false) => (
             true,
             format!(
@@ -243,7 +270,7 @@ fn presigned_redirect_startup_message(
 /// `backend_signs` is the primary storage backend's `supports_redirect()`.
 pub fn log_presigned_redirect_state(config: &Config, backend_signs: bool) {
     if let Some(msg) = s3_presign_expiry_deprecation(
-        env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref(),
+        parse_expiry_secs(env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref()),
         env::var("S3_PRESIGN_EXPIRY_SECS").ok().as_deref(),
     ) {
         tracing::warn!("{msg}");
@@ -6625,14 +6652,46 @@ mod tests {
     #[test]
     fn test_s3_presign_expiry_deprecation_message_6633() {
         assert_eq!(s3_presign_expiry_deprecation(None, None), None);
-        assert_eq!(s3_presign_expiry_deprecation(Some("60"), None), None);
+        assert_eq!(s3_presign_expiry_deprecation(Some(60), None), None);
         let renamed = s3_presign_expiry_deprecation(None, Some("900")).unwrap();
         assert!(
             renamed.contains("PRESIGNED_DOWNLOAD_EXPIRY_SECS=900"),
             "{renamed}"
         );
-        let ignored = s3_presign_expiry_deprecation(Some("60"), Some("900")).unwrap();
-        assert!(ignored.contains("ignored"), "{ignored}");
+        let ignored = s3_presign_expiry_deprecation(Some(60), Some("900")).unwrap();
+        assert!(ignored.contains("ignored because"), "{ignored}");
+        let bad = s3_presign_expiry_deprecation(None, Some("1h")).unwrap();
+        assert!(bad.contains("not a number"), "{bad}");
+        assert!(!bad.contains("PRESIGNED_DOWNLOAD_EXPIRY_SECS=1h"), "{bad}");
+    }
+
+    /// Review of #6653: the TTL and the warning must agree when a value does
+    /// not parse. An unparseable current name falls back to the legacy value,
+    /// and the warning then says to rename, not "ignored".
+    #[test]
+    fn test_presigned_expiry_precedence_matches_warning_6633() {
+        let cases: [(Option<&str>, Option<&str>, u64); 6] = [
+            (None, None, 300),
+            (Some("120"), None, 120),
+            (None, Some("900"), 900),
+            (Some("120"), Some("900"), 120),
+            (Some("5m"), Some("900"), 900),
+            (None, Some("1h"), 300),
+        ];
+        for (current_raw, legacy_raw, want) in cases {
+            let current = parse_expiry_secs(current_raw);
+            let ttl = resolve_presigned_download_expiry(current, parse_expiry_secs(legacy_raw));
+            assert_eq!(ttl, want, "{current_raw:?} {legacy_raw:?}");
+            if let Some(msg) = s3_presign_expiry_deprecation(current, legacy_raw) {
+                let legacy_used =
+                    ttl != DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS && current.is_none();
+                assert_eq!(
+                    msg.contains("rename it to"),
+                    legacy_used,
+                    "{current_raw:?} {legacy_raw:?}: {msg}"
+                );
+            }
+        }
     }
 
     /// #6633: setting only one of the two redirect switches leaves redirects
@@ -6643,6 +6702,12 @@ mod tests {
         assert!(!warn);
         assert!(
             msg.contains("redirects on") && msg.contains("900s"),
+            "{msg}"
+        );
+
+        let (_, msg) = presigned_redirect_startup_message(true, "s3", true, 1_000_000);
+        assert!(
+            msg.contains("604800s") && msg.contains("capped at 7 days"),
             "{msg}"
         );
 

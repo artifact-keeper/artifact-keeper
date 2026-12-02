@@ -40,7 +40,7 @@ Presigned download redirects off: S3_REDIRECT_DOWNLOADS=true is set, but redirec
 The second form is a warning. The line describes the primary storage backend
 (`STORAGE_BACKEND`).
 
-That URL is only useful if the **client** can reach the host in it.
+The signed URL is only useful if the **client** can reach the host in it.
 
 ## The problem: an internal storage endpoint
 
