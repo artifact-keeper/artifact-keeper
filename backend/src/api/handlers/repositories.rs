@@ -194,6 +194,15 @@ async fn tenant_write_gate(
     repo: &crate::models::repository::Repository,
     repo_service: &RepositoryService,
 ) -> Result<()> {
+    tenant_write_gate_with_replication(auth, repo, repo_service, false).await
+}
+
+async fn tenant_write_gate_with_replication(
+    auth: &AuthExtension,
+    repo: &crate::models::repository::Repository,
+    repo_service: &RepositoryService,
+    replication_exempt: bool,
+) -> Result<()> {
     require_repo_access(auth, repo.id)?;
     // `internal` behaves EXACTLY as `private` here -- this is the one place the
     // shorthand `visibility != Private` would be actively wrong, and the reason
@@ -207,11 +216,12 @@ async fn tenant_write_gate(
     // `internal` would therefore switch the tenant pre-gate off across most of
     // the instance, leaving `require_repo_action` as the only remaining check
     // on every path that pairs the two.
-    // #5516: a marked peer credential is the receiver-side replica identity.
-    // Its repository allow-list was checked by `require_repo_access` above, so
-    // it takes the tenant gate without needing an unrelated repo role; an
-    // ordinary service account with a forged header does not.
-    let trusted_peer = auth.replication_marked
+    // #5516: a marked peer credential is the receiver-side replica identity on
+    // a pinned replication receive path. Its repository allow-list was checked
+    // by `require_repo_access` above; it does not bypass tenant gates on
+    // unrelated endpoints.
+    let trusted_peer = replication_exempt
+        && auth.replication_marked
         && super::trusted_peer_replication_marked(auth, auth.replication_marked);
     if repo.visibility.allows_anonymous_read() || auth.is_admin || trusted_peer {
         return Ok(());
@@ -270,13 +280,30 @@ pub(crate) async fn require_repo_action(
     action: &str,
     permission_service: &crate::services::permission_service::PermissionService,
 ) -> Result<()> {
+    require_repo_action_with_replication(auth, repo_id, action, permission_service, false).await
+}
+
+/// [`require_repo_action`] with an explicit replication-exemption opt-in.
+///
+/// Only pinned replication receive paths may pass `replication_exempt=true`;
+/// every other call site must keep it false so a marked peer credential cannot
+/// bypass ordinary repo-role checks on unrelated write/delete endpoints (#5516).
+pub(crate) async fn require_repo_action_with_replication(
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    action: &str,
+    permission_service: &crate::services::permission_service::PermissionService,
+    replication_exempt: bool,
+) -> Result<()> {
     // Repository-scoped API tokens must still allow this repo (#504) — enforced
     // even for admins, matching `require_repo_write_access`.
     require_repo_access(auth, repo_id)?;
     // #5516: the peer credential carries replication authority instead of a
-    // repo role. The allow-list check above confines it to this repository;
-    // the shared decision refuses a header-only caller.
-    let trusted_peer = auth.replication_marked
+    // repo role only on pinned replication receive paths. The allow-list check
+    // above confines it to this repository; the shared decision refuses a
+    // header-only caller.
+    let trusted_peer = replication_exempt
+        && auth.replication_marked
         && super::trusted_peer_replication_marked(auth, auth.replication_marked);
     if trusted_peer && matches!(action, "write" | "delete") {
         return Ok(());
@@ -12167,11 +12194,15 @@ pub async fn upload_artifact(
     body: Body,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
     // Artifact write: the resource-specific `write:artifacts` (repo-scoped
     // token vocabulary, #2989); bare `write` still satisfies via the
-    // parent rule in `scopes_grant_access`.
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
+    // parent rule in `scopes_grant_access`. A trusted peer replication
+    // credential is authorized by the pinned replication gates instead (#5516).
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
 
     // Validate the composed artifact path against traversal, null bytes,
     // backslashes, percent-encoded traversal, absolute paths, etc. This
@@ -12182,7 +12213,11 @@ pub async fn upload_artifact(
     upload_service::validate_artifact_path(&path)
         .map_err(|e| AppError::Validation(e.to_string()).into_response())?;
 
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // #4186: refuse a conditional PUT whose precondition already fails
@@ -12998,14 +13033,43 @@ pub(crate) async fn authorize_generic_upload(
     auth: &AuthExtension,
     key: &str,
 ) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
+    authorize_generic_upload_with_replication(state, auth, key, false).await
+}
+
+pub(crate) async fn authorize_generic_upload_for_replication(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
+    authorize_generic_upload_with_replication(
+        state,
+        auth,
+        key,
+        super::trusted_peer_replication_marked(auth, auth.replication_marked),
+    )
+    .await
+}
+
+async fn authorize_generic_upload_with_replication(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+    replication_exempt: bool,
+) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service
         .get_by_key(key)
         .await
         .map_err(|e| e.into_response())?;
-    require_repo_write_access(auth, &repo, &repo_service)
-        .await
-        .map_err(|e| e.into_response())?;
+    if replication_exempt {
+        tenant_write_gate_with_replication(auth, &repo, &repo_service, true)
+            .await
+            .map_err(|e| e.into_response())?;
+    } else {
+        require_repo_write_access(auth, &repo, &repo_service)
+            .await
+            .map_err(|e| e.into_response())?;
+    }
     // Action gate (#2603 G1): the tenant gate above admits any grantee (incl. a
     // read-only one) and any authed caller on a public repo, collapsing
     // read/write. Route the `write` decision through the canonical
@@ -13013,7 +13077,14 @@ pub(crate) async fn authorize_generic_upload(
     // visibility and rules-less repositories never confer write.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let write = require_repo_action(auth, repo.id, "write", &state.permission_service).await;
+    let write = require_repo_action_with_replication(
+        auth,
+        repo.id,
+        "write",
+        &state.permission_service,
+        replication_exempt,
+    )
+    .await;
     hide_write_denial_from_non_readers(write, auth, &repo, &repo_service)
         .await
         .map_err(|e| e.into_response())?;
@@ -13604,9 +13675,16 @@ async fn upload_artifact_multipart_with_path(
     multipart: Multipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // The URL path is the artifact path unless empty, when the uploaded file
@@ -13654,9 +13732,16 @@ async fn upload_artifact_multipart(
     multipart: Multipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // The artifact path may arrive in a `path` field after the file, so the
@@ -15260,7 +15345,14 @@ pub async fn delete_artifact(
     // rules-less/public repo confers no delete. Mirrors the upload `write` gate.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let delete = require_repo_action(&auth, repo.id, "delete", &state.permission_service).await;
+    let delete = require_repo_action_with_replication(
+        &auth,
+        repo.id,
+        "delete",
+        &state.permission_service,
+        super::trusted_peer_replication_marked(&auth, auth.replication_marked),
+    )
+    .await;
     hide_write_denial_from_non_readers(delete, &auth, &repo, &repo_service).await?;
     // After the access gates (nothing is said about a repository the caller
     // cannot delete from): MCP versions are deleted through the namespace-

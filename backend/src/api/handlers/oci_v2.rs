@@ -6499,14 +6499,15 @@ fn api_token_exchange_response(
         scopes,
         allowed_repo_ids,
         expires_at,
-        ..
+        replication_peer_id,
     } = validation;
     let allowed_repo_ids: Option<Vec<Uuid>> = allowed_repo_ids.into();
-    let tokens = match auth_service.generate_tokens_with_scope_capped(
+    let tokens = match auth_service.generate_tokens_with_scope_capped_with_peer(
         &user,
         Some(scopes),
         allowed_repo_ids,
         expires_at,
+        replication_peer_id,
     ) {
         Ok(t) => t,
         Err(_) => {
@@ -6799,11 +6800,12 @@ async fn token(
                         // must never EXTEND lifetime, or chaining swaps would
                         // renew access forever without re-presenting a real
                         // credential.
-                        match auth_service.generate_tokens_with_scope_capped(
+                        match auth_service.generate_tokens_with_scope_capped_with_peer(
                             &user,
                             claims.scopes.clone(),
                             claims.allowed_repo_ids.clone(),
                             chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
+                            claims.replication_peer_id,
                         ) {
                             Ok(t) => (t.access_token, t.expires_in),
                             Err(_) => {
@@ -14437,17 +14439,20 @@ async fn authorize_oci_replication_write(
     let auth = auth.ok_or_else(|| {
         AppError::Authentication("Authentication required".to_string()).into_response()
     })?;
-    if !crate::api::handlers::is_replication_request(headers) {
+    if !crate::api::handlers::trusted_peer_replication_marked(
+        &auth,
+        crate::api::handlers::is_replication_request(headers),
+    ) {
         return Err(oci_error(
             StatusCode::FORBIDDEN,
             "DENIED",
-            "these routes accept peer replication requests only",
+            "these routes accept authenticated peer replication requests only",
         ));
     }
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
-    let (_, repo) =
-        crate::api::handlers::repositories::authorize_generic_upload(state, &auth, key).await?;
+    let (_, repo) = crate::api::handlers::repositories::authorize_generic_upload_for_replication(
+        state, &auth, key,
+    )
+    .await?;
     // The generic upload gate admits a repository of any format. Only one
     // the OCI handler serves may receive `oci_blobs` / `oci_tags` rows, the
     // same rule `resolve_repo_for_write` applies to a `/v2` push (#3150).
@@ -17883,6 +17888,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: scope.map(|s| s.to_string()),
             scopes: None,
+            replication_peer_id: None,
         }
     }
 
@@ -17932,6 +17938,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         }
     }
 
@@ -20097,6 +20104,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),
@@ -43623,6 +43631,7 @@ mod proxy_scan_block_tests {
             family_id: None,
             scan_pull_repo: Some(repo_key.to_string()),
             scopes: None,
+            replication_peer_id: None,
         }
     }
 
@@ -56561,6 +56570,235 @@ mod token_exchange_bearer_api_token_4903 {
         tdh::cleanup_user(&pool, user_id).await;
         let _ = std::fs::remove_dir_all(&storage);
     }
+
+    /// #5516: a peer-bound replication token exchanged through `/v2/token`
+    /// keeps its replication binding, so OCI clients that exchange credentials
+    /// can still push through pinned replication receive paths.
+    #[tokio::test]
+    async fn peer_replication_token_exchanges_with_replication_binding_5516() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("promote admin");
+        let (repo_id, _, repo_dir) = tdh::create_repo(&pool, "local", "docker").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "oci-v2-exchange").await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions (peer_instance_id, repository_id, sync_enabled, replication_mode)
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("assign repo to peer");
+
+        let storage = std::env::temp_dir().join(format!("oci-5516-exch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage).unwrap();
+        let state = tdh::build_state(pool.clone(), storage.to_str().unwrap());
+        let auth = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+
+        let mut tx = pool.begin().await.expect("begin");
+        let principal_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (username, email, password_hash, auth_provider, is_active, is_admin, is_service_account, must_change_password)
+             VALUES ($1, $2, NULL, 'local', true, false, true, false) RETURNING id",
+        )
+        .bind(format!("_ak_peer_{}", peer_id.simple()))
+        .bind(format!("_ak_peer_{}@peer.artifact-keeper.internal", peer_id.simple()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("create peer principal");
+        let minted = auth
+            .generate_peer_replication_token_in_tx(
+                &mut tx,
+                admin_id,
+                principal_id,
+                peer_id,
+                "5516-oci-exchange",
+                vec!["replicate".to_string()],
+                Some(30),
+            )
+            .await
+            .expect("mint peer replication token");
+        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+            .bind(minted.id)
+            .execute(&mut *tx)
+            .await
+            .expect("mark restricted");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(minted.id)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await
+            .expect("pin repo");
+        tx.commit().await.expect("commit");
+
+        let resp = call_token_endpoint(state.clone(), bearer_headers(&minted.token)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "peer token must exchange");
+        let body = to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("token response JSON");
+        let bearer = json["token"].as_str().expect("token field");
+        let (claims, scopes) =
+            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(bearer))
+                .await
+                .expect("exchanged bearer validates");
+        assert_eq!(claims.replication_peer_id, Some(peer_id));
+        assert_eq!(scopes, Some(vec!["replicate".to_string()]));
+
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+            .bind(admin_id)
+            .bind(principal_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&storage);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    /// #5516: the bearer minted by `/v2/token` for a peer replication token
+    /// can authenticate a replication-marked OCI receive route.
+    #[tokio::test]
+    async fn peer_replication_exchanged_bearer_can_push_oci_replication_receive_5516() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("promote admin");
+        let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "local", "docker").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "oci-v2-recv").await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions (peer_instance_id, repository_id, sync_enabled, replication_mode)
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("assign repo to peer");
+
+        let storage = std::env::temp_dir().join(format!("oci-5516-recv-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage).unwrap();
+        let state = tdh::build_state(pool.clone(), storage.to_str().unwrap());
+        let auth = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+
+        let mut tx = pool.begin().await.expect("begin");
+        let principal_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (username, email, password_hash, auth_provider, is_active, is_admin, is_service_account, must_change_password)
+             VALUES ($1, $2, NULL, 'local', true, false, true, false) RETURNING id",
+        )
+        .bind(format!("_ak_peer_{}", peer_id.simple()))
+        .bind(format!("_ak_peer_{}@peer.artifact-keeper.internal", peer_id.simple()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("create peer principal");
+        let minted = auth
+            .generate_peer_replication_token_in_tx(
+                &mut tx,
+                admin_id,
+                principal_id,
+                peer_id,
+                "5516-oci-recv",
+                vec!["replicate".to_string()],
+                Some(30),
+            )
+            .await
+            .expect("mint peer replication token");
+        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+            .bind(minted.id)
+            .execute(&mut *tx)
+            .await
+            .expect("mark restricted");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(minted.id)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await
+            .expect("pin repo");
+        tx.commit().await.expect("commit");
+
+        let resp = call_token_endpoint(state.clone(), bearer_headers(&minted.token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.expect("body"))
+                .expect("json");
+        let bearer = json["token"].as_str().expect("token");
+
+        let (claims, _scopes) =
+            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(bearer))
+                .await
+                .expect("exchanged bearer validates");
+        let mut repl_headers = HeaderMap::new();
+        repl_headers.insert("x-artifact-keeper-replication", "true".parse().unwrap());
+        let exchanged_auth = crate::api::middleware::auth::AuthExtension::from(claims)
+            .with_replication_marker(&repl_headers);
+
+        let body = b"replicated-via-v2-token-5516";
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&bytes::Bytes::from_static(body))
+        );
+        let status = replicate_oci_blob(
+            State(state.clone()),
+            Extension(Some(exchanged_auth)),
+            Path((repo_key.clone(), digest.clone())),
+            repl_headers,
+            Body::from(body.to_vec()),
+        )
+        .await
+        .status();
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "exchanged bearer should replicate"
+        );
+
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(&digest)
+        .fetch_one(&pool)
+        .await
+        .expect("count blobs");
+        assert_eq!(held, 1);
+
+        let _ = sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+            .bind(admin_id)
+            .bind(principal_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&storage);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
 }
 
 #[cfg(ak_test_shard = "handlers-3")]
@@ -56896,7 +57134,10 @@ mod oci_push_replication_4790_tests {
     }
 
     async fn push_blob_v2(state: &SharedState, repo_key: &str, auth: &str, body: &[u8]) -> String {
-        let digest = format!("sha256:{}", sha256_hex(body));
+        let digest = format!(
+            "sha256:{:x}",
+            sha2::Digest::finalize(sha2::Sha256::new().chain_update(body))
+        );
         let req = Request::builder()
             .method("POST")
             .uri(format!(
@@ -57056,6 +57297,24 @@ mod oci_push_replication_4790_tests {
         headers
     }
 
+    fn peer_replication_auth(fx: &tdh::Fixture) -> crate::api::middleware::auth::AuthExtension {
+        crate::api::middleware::auth::AuthExtension {
+            user_id: fx.user_id,
+            username: fx.username.clone(),
+            email: format!("{}@example.com", fx.username),
+            is_admin: false,
+            is_api_token: true,
+            is_service_account: false,
+            scopes: Some(vec!["replicate".to_string()]),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                fx.repo_id,
+            ]),
+            iat_ms: None,
+            replication_peer_id: Some(Uuid::new_v4()),
+            replication_marked: true,
+        }
+    }
+
     async fn replicate_blob_as(
         fx: &tdh::Fixture,
         auth: crate::api::middleware::auth::AuthExtension,
@@ -57125,7 +57384,7 @@ mod oci_push_replication_4790_tests {
             return;
         };
         // The fixture user is a `developer` (read, write) on the repository.
-        let writer = || tdh::make_auth(fx.user_id, &fx.username);
+        let writer = || peer_replication_auth(&fx);
         let peer_id = tdh::subscribe_push_peer(&fx.pool, fx.repo_id, "oci-recv").await;
 
         let config_body = b"replicated-config-4790";
@@ -57335,7 +57594,7 @@ mod oci_push_replication_4790_tests {
         let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
             return;
         };
-        let writer = || tdh::make_auth(fx.user_id, &fx.username);
+        let writer = || peer_replication_auth(&fx);
         let body = b"replicated-into-npm";
         let digest = format!("sha256:{}", sha256_hex(body));
         let blob_status =
@@ -57416,6 +57675,22 @@ mod oci_push_replication_4790_tests {
         };
         let read_scope_status =
             replicate_blob_as(&fx, read_scoped, replication_headers(&[]), &digest, body).await;
+        // #5516: the replication header is not a credential. A marked request
+        // without a bound peer replication credential is refused.
+        let marked_non_peer = crate::api::middleware::auth::AuthExtension {
+            replication_marked: true,
+            is_api_token: true,
+            scopes: Some(vec!["write:artifacts".to_string()]),
+            ..tdh::make_auth(fx.user_id, &fx.username)
+        };
+        let fake_peer_status = replicate_blob_as(
+            &fx,
+            marked_non_peer,
+            replication_headers(&[]),
+            &digest,
+            body,
+        )
+        .await;
         fx.set_promotion_only(true).await;
         let promotion_status = replicate_blob_as(
             &fx,
@@ -57443,12 +57718,14 @@ mod oci_push_replication_4790_tests {
         tdh::cleanup_user(&fx.pool, reader_id).await;
         fx.teardown().await;
 
-        // #5458: the service account holds no grant and cannot read this
-        // private repository, so its refusal is the unknown-key 404.
+        // #5516: replication receive routes require an authenticated,
+        // peer-bound replication credential on a marked request. A service
+        // account without that credential is refused before repo read/write
+        // authorization to keep the replication bypass narrow.
         assert_eq!(
             sa_status,
-            StatusCode::NOT_FOUND,
-            "a service account without write on the repository"
+            StatusCode::FORBIDDEN,
+            "a service account without a bound replication credential"
         );
         assert_eq!(reader_status, StatusCode::FORBIDDEN, "a reader");
         assert_eq!(
@@ -57460,6 +57737,11 @@ mod oci_push_replication_4790_tests {
             read_scope_status,
             StatusCode::FORBIDDEN,
             "a read-only token"
+        );
+        assert_eq!(
+            fake_peer_status,
+            StatusCode::FORBIDDEN,
+            "a marked request with no bound peer credential"
         );
         assert_eq!(promotion_status, StatusCode::FORBIDDEN, "promotion-only");
         assert_eq!(held_blobs, 0, "a refused write stores nothing");
