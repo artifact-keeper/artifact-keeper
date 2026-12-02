@@ -96,6 +96,8 @@ async fn create_access_token(
     // Other admin-only scopes (`delete:artifacts`, `delete:repositories`,
     // `write:users`) cover destructive/admin-class operations — see
     // `token_service::ADMIN_ONLY_SCOPES`.
+    auth.refuse_peer_replication_credential_mint()?;
+
     crate::services::token_service::enforce_admin_only_scopes(&scopes, auth.is_admin)
         .map_err(crate::error::AppError::Authorization)?;
 
