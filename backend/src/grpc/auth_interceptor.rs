@@ -249,6 +249,7 @@ mod tests {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         }
     }
 
