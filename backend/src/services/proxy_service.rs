@@ -1377,6 +1377,42 @@ fn map_transport_error(
     }
 }
 
+/// The redacted URL a failed upstream send was for, for its log line.
+fn send_error_url(err: &reqwest::Error) -> String {
+    err.url()
+        .map(|url| redact_url_for_diagnostics(url.as_str()))
+        .unwrap_or_default()
+}
+
+/// Whether a request with `method` may be sent again after a transport
+/// failure without changing anything on the upstream.
+fn is_idempotent_upstream_method(method: &reqwest::Method) -> bool {
+    matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD)
+}
+
+/// Whether an upstream send that failed before any response is worth one
+/// more attempt (#6602): a connect error or a request the connection dropped,
+/// such as a pooled keep-alive connection the upstream closed while idle.
+/// Timeouts are not retried, they would double an already long wait, and
+/// neither is an SSRF refusal, which answers the same again.
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && (err.is_connect() || err.is_request()) && !is_ssrf_block_error(err)
+}
+
+/// The `source()` chain of `err`, each cause prefixed with `: `, so a reset,
+/// an idle close, a TLS failure and a refused connect read differently in
+/// the logs (#6602).
+fn transport_error_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = String::new();
+    let mut cur = err.source();
+    while let Some(e) = cur {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        cur = e.source();
+    }
+    out
+}
+
 /// Shared classifier for a `reqwest` transport error from an upstream
 /// `send()`, reused by the buffered / streaming / token-exchange fetch paths
 /// so the mapping (and the #2570 proxy-egress diagnostic) lives in exactly
@@ -5086,6 +5122,7 @@ impl UpstreamClient {
             let env_proxy_recheck = self.uses_env_proxy(repo_id).await;
             let (client, built) = request.build_split();
             let built = built.map_err(UpstreamSendError::Transport)?;
+            let method = built.method().clone();
             let call = match repo_id {
                 Some(repo_id) => Some(
                     self.circuits
@@ -5095,7 +5132,34 @@ impl UpstreamClient {
                 None => None,
             };
             let request = reqwest::RequestBuilder::from_parts(client, built);
-            let result = send_upstream_audited(request, audit, env_proxy_recheck).await;
+            let retry = request
+                .try_clone()
+                .filter(|_| is_idempotent_upstream_method(&method));
+            let mut result = send_upstream_audited(request, audit.clone(), env_proxy_recheck).await;
+            let mut retried = false;
+            if let (Err(err), Some(retry)) = (&result, retry) {
+                if is_retryable_send_error(err) {
+                    tracing::debug!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        "upstream send failed before a response, retrying once"
+                    );
+                    retried = true;
+                    result = send_upstream_audited(retry, audit, env_proxy_recheck).await;
+                }
+            }
+            if let Err(err) = &result {
+                if !is_ssrf_block_error(err) {
+                    tracing::warn!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        retried,
+                        "upstream send failed"
+                    );
+                }
+            }
             if let Some(call) = call {
                 call.finish(match &result {
                     Ok(response) => CallOutcome::of_status(response.status()),
@@ -20708,6 +20772,74 @@ mod tests {
     // extracted from read_upstream_response_streaming so the truth
     // table is testable without a real reqwest::Response. #895.
     // -----------------------------------------------------------------------
+
+    /// #6602: only GET and HEAD are sent again after a transport failure
+    #[test]
+    fn only_get_and_head_are_retried_6602() {
+        assert!(is_idempotent_upstream_method(&reqwest::Method::GET));
+        assert!(is_idempotent_upstream_method(&reqwest::Method::HEAD));
+        assert!(!is_idempotent_upstream_method(&reqwest::Method::POST));
+        assert!(!is_idempotent_upstream_method(&reqwest::Method::PUT));
+    }
+
+    /// #6602: the cause chain of a transport error, each cause after `: `
+    #[test]
+    fn transport_error_causes_walks_the_source_chain_6602() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|e| e as _)
+            }
+        }
+        let err = Layer(
+            "send",
+            Some(Box::new(Layer(
+                "hyper",
+                Some(Box::new(Layer("reset", None))),
+            ))),
+        );
+        assert_eq!(transport_error_causes(&err), ": hyper: reset");
+        assert_eq!(transport_error_causes(&Layer("alone", None)), "");
+    }
+
+    /// #6602: a refused connect is retried and names its URL without the
+    /// query; a timeout is not retried
+    #[tokio::test]
+    async fn a_refused_connect_is_retryable_and_a_timeout_is_not_6602() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let refused = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/pkg?token=secret"))
+            .send()
+            .await
+            .expect_err("nothing listens");
+        assert!(is_retryable_send_error(&refused));
+        let url = send_error_url(&refused);
+        assert!(url.contains("/pkg") && !url.contains("secret"), "{url}");
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = silent.local_addr().expect("addr");
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = silent.accept().await.expect("accept");
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let timed_out = reqwest::Client::new()
+            .get(format!("http://{addr}/slow"))
+            .timeout(std::time::Duration::from_millis(100))
+            .send()
+            .await
+            .expect_err("never answers");
+        assert!(!is_retryable_send_error(&timed_out));
+    }
 
     #[test]
     fn test_redact_url_for_diagnostics_strips_query_and_fragment() {
