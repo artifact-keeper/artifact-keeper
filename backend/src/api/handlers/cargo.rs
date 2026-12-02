@@ -246,12 +246,48 @@ fn cksum_for_version(index_ndjson: &[u8], version: &str) -> Option<String> {
 /// at the large-metadata ceiling the npm packument and PyPI simple index use.
 const CARGO_INDEX_MAX_BYTES: usize = proxy_helpers::LARGE_METADATA_MAX_BYTES;
 
-/// A buffered upstream sparse-index file. `budget_permit` is the reservation
-/// on the shared buffered-metadata budget that a file over the default
-/// ceiling holds while it is resident.
+#[cfg(test)]
+tokio::task_local! {
+    /// A budget a test runs a request under in place of the process-wide one.
+    static TEST_INDEX_BUDGET: &'static proxy_helpers::ProxyMetadataBudget;
+}
+
+/// The buffered-metadata budget sparse-index files reserve on.
+fn index_budget() -> &'static proxy_helpers::ProxyMetadataBudget {
+    #[cfg(test)]
+    if let Ok(budget) = TEST_INDEX_BUDGET.try_with(|budget| *budget) {
+        return budget;
+    }
+    proxy_helpers::proxy_metadata_budget()
+}
+
+/// The hold a buffered sparse-index file (or a Virtual merge of several) has
+/// on the shared buffered-metadata budget. `over_default_cap` stays set when
+/// the reservation could not be topped up, so such a body still keeps out of
+/// the in-process index cache, which sits outside the budget.
+#[derive(Default)]
+struct IndexBudget {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    over_default_cap: bool,
+}
+
+impl IndexBudget {
+    /// Add a member file's hold to the one the Virtual merge keeps until the
+    /// merged body has been written.
+    fn absorb(&mut self, other: IndexBudget) {
+        self.over_default_cap |= other.over_default_cap;
+        match (&mut self.permit, other.permit) {
+            (Some(held), Some(permit)) => held.merge(permit),
+            (held @ None, permit) => *held = permit,
+            (Some(_), None) => {}
+        }
+    }
+}
+
+/// A buffered upstream sparse-index file and its hold on the budget.
 struct CargoIndexFile {
     body: proxy_helpers::CachedBody,
-    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    budget: IndexBudget,
 }
 
 /// Fetch the sparse-index file at `index_path` through the proxy cache, for
@@ -262,21 +298,29 @@ struct CargoIndexFile {
 /// outside the shared budget as before, so the many small files a resolve
 /// fetches in parallel never queue on it. Only a file past that ceiling (or
 /// one already cached that large) is read at [`CARGO_INDEX_MAX_BYTES`] under
-/// a reservation of that size on [`proxy_helpers::proxy_metadata_budget`],
-/// which bounds how many large files are resident at once.
+/// a reservation on [`proxy_helpers::proxy_metadata_budget`], which bounds how
+/// many large files are resident at once. The reservation is the cached size
+/// when one is known, else the ceiling, and is cut to the body once read.
+///
+/// `may_wait` is false for a caller that already holds a reservation (a
+/// Virtual merge past its first large member): waiting while holding one can
+/// wait on itself, so such a fetch only takes a reservation that is free now
+/// and otherwise answers as an unavailable member.
 async fn fetch_cargo_index_file(
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: uuid::Uuid,
     repo_key: &str,
     base_url: &str,
     index_path: &str,
+    may_wait: bool,
 ) -> Result<CargoIndexFile, Response> {
+    let budget = index_budget();
     let default_max = proxy_helpers::DEFAULT_METADATA_MAX_BYTES;
-    let cached_large = proxy
+    let cached_size = proxy
         .fresh_cached_size(repo_key, index_path)
         .await
-        .is_some_and(|size| size > default_max as u64);
-    if !cached_large {
+        .filter(|size| *size > default_max as u64);
+    if cached_size.is_none() {
         if let proxy_helpers::CappedMetadataGet::Buffered {
             content,
             content_type,
@@ -296,12 +340,11 @@ async fn fetch_cargo_index_file(
         .await?
         {
             // A revalidated cache entry is served whole, whatever its size.
-            let budget_permit = if content.len() > default_max {
-                Some(
-                    proxy_helpers::proxy_metadata_budget()
-                        .reserve(content.len())
-                        .await,
-                )
+            // Its bytes are already resident, so the reservation never waits
+            // and the body is served even when it does not fit.
+            let over_default_cap = content.len() > default_max;
+            let permit = if over_default_cap {
+                budget.try_reserve(content.len())
             } else {
                 None
             };
@@ -313,13 +356,22 @@ async fn fetch_cargo_index_file(
                     upstream_etag,
                     stale_since,
                 },
-                budget_permit,
+                budget: IndexBudget {
+                    permit,
+                    over_default_cap,
+                },
             });
         }
     }
-    let permit = proxy_helpers::proxy_metadata_budget()
-        .reserve(CARGO_INDEX_MAX_BYTES)
-        .await;
+    let reserved =
+        proxy_helpers::family_fetch_reservation_bytes(cached_size, CARGO_INDEX_MAX_BYTES);
+    let mut permit = if may_wait {
+        budget.reserve(reserved).await
+    } else {
+        budget
+            .try_reserve(reserved)
+            .ok_or_else(proxy_helpers::member_unavailable_response)?
+    };
     let body = proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_encoded(
         proxy,
         repo_id,
@@ -331,9 +383,21 @@ async fn fetch_cargo_index_file(
         CARGO_INDEX_MAX_BYTES,
     )
     .await?;
+    let len = body.content.len();
+    if len > reserved {
+        // The cached entry grew between the size lookup and the read.
+        if let Some(top_up) = budget.try_reserve(len - reserved) {
+            permit.merge(top_up);
+        }
+    } else {
+        budget.shrink_to(&mut permit, len);
+    }
     Ok(CargoIndexFile {
         body,
-        budget_permit: Some(permit),
+        budget: IndexBudget {
+            permit: Some(permit),
+            over_default_cap: len > default_max,
+        },
     })
 }
 
@@ -381,7 +445,7 @@ async fn index_cksum_at(
     }
     let proxy = state.proxy_service.as_ref()?;
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path)
+    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
         .await
         .ok()?;
     cksum_for_version(&file.body.content, version)
@@ -1021,8 +1085,8 @@ async fn resolve_gated_index_entry(
                 content_encoding,
                 ..
             },
-        budget_permit: _budget_permit,
-    } = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path)
+        budget: _budget,
+    } = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
         .await
         .map_err(|e| {
             // An upstream 404 is a definitive negative and is forwarded as such.
@@ -1219,7 +1283,8 @@ async fn fetch_index_upstream_overrides(
 /// propagates as `Err`: it means the policy could not be applied at all, which
 /// the shared 503 reports for the whole response (npm and
 /// `goproxy::filter_go_version_list` both propagate it the same way).
-#[allow(clippy::result_large_err)]
+/// `may_wait` is as for [`fetch_cargo_index_file`].
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn gated_member_index_contribution(
     state: &SharedState,
     params: &crate::services::age_gate_service::AgeGateRepoParams,
@@ -1228,7 +1293,8 @@ async fn gated_member_index_contribution(
     index_path: &str,
     name_lower: &str,
     unavailable: &mut bool,
-) -> Result<Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)>, Response> {
+    may_wait: bool,
+) -> Result<Option<(Bytes, IndexBudget)>, Response> {
     let Some(proxy) = state.proxy_service.as_ref() else {
         return Ok(None);
     };
@@ -1239,8 +1305,17 @@ async fn gated_member_index_contribution(
                 content_encoding,
                 ..
             },
-        budget_permit,
-    } = match fetch_cargo_index_file(proxy, member.id, &member.key, base_url, index_path).await {
+        budget,
+    } = match fetch_cargo_index_file(
+        proxy,
+        member.id,
+        &member.key,
+        base_url,
+        index_path,
+        may_wait,
+    )
+    .await
+    {
         Ok(file) => file,
         Err(e) => {
             *unavailable |= proxy_helpers::is_member_unavailable_response(&e);
@@ -1258,7 +1333,7 @@ async fn gated_member_index_contribution(
     };
     filter_cargo_index_for_age_gate(state, params, name_lower, &decoded)
         .await
-        .map(|filtered| Some((filtered, budget_permit)))
+        .map(|filtered| Some((filtered, budget)))
 }
 
 /// Whether a gated Remote member may serve `{name_lower}/{version}` on the
@@ -3272,8 +3347,8 @@ async fn try_remote_index(
                 content_encoding,
                 ..
             },
-        budget_permit,
-    } = match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path).await {
+        budget,
+    } = match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path, true).await {
         Ok(fetched) => fetched,
         Err(e) => return Some(Err(e)),
     };
@@ -3287,7 +3362,7 @@ async fn try_remote_index(
                 &content,
                 content_encoding.as_deref(),
                 content_type,
-                budget_permit,
+                budget.permit,
             )
             .await,
         );
@@ -3301,14 +3376,14 @@ async fn try_remote_index(
     // serves them warm through this same arm, which re-declares it. A file
     // that needed a budget reservation is not memoized either, since the
     // in-process cache sits outside the budget (#6621).
-    if content_encoding.is_none() && budget_permit.is_none() {
+    if content_encoding.is_none() && !budget.over_default_cap {
         index_cache_set(index_cache, cache_key.to_string(), content.clone()).await;
     }
     Some(Ok(index_response_budgeted(
         content,
         content_type,
         content_encoding,
-        budget_permit,
+        budget.permit,
     )))
 }
 
@@ -3415,7 +3490,7 @@ async fn try_virtual_index(
     let mut member_unavailable = false;
     // Reservations of member files over the default ceiling (#6621), held
     // until the merged body has been written.
-    let mut merged_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut merged_budget = IndexBudget::default();
 
     // Visit non-Remote (Local/Staging) members before Remote members so a
     // locally-published crate version cannot be shadowed by an upstream
@@ -3456,11 +3531,12 @@ async fn try_virtual_index(
                         &index_path,
                         name_lower,
                         &mut member_unavailable,
+                        merged_budget.permit.is_none(),
                     )
                     .await
                     {
-                        Ok(Some((filtered, permit))) => {
-                            hold_index_permit(&mut merged_permit, permit);
+                        Ok(Some((filtered, budget))) => {
+                            merged_budget.absorb(budget);
                             merge_index_lines(&filtered, &mut aggregated, &mut seen_versions);
                         }
                         // Member-scoped fail-closed: the member withheld its
@@ -3490,9 +3566,15 @@ async fn try_virtual_index(
                 // (matching `gated_member_index_contribution` and npm's
                 // `remote_member_packument_value`) rather than failing the
                 // whole aggregate.
-                let fetched =
-                    fetch_cargo_index_file(proxy, member.id, &member.key, &base_url, &index_path)
-                        .await;
+                let fetched = fetch_cargo_index_file(
+                    proxy,
+                    member.id,
+                    &member.key,
+                    &base_url,
+                    &index_path,
+                    merged_budget.permit.is_none(),
+                )
+                .await;
                 // #5620: a member that could not answer (as opposed to one
                 // that does not have the crate) is remembered, so an empty
                 // aggregate answers 503 + Retry-After instead of a 404.
@@ -3506,10 +3588,10 @@ async fn try_virtual_index(
                             content_encoding,
                             ..
                         },
-                    budget_permit,
+                    budget,
                 }) = fetched
                 {
-                    hold_index_permit(&mut merged_permit, budget_permit);
+                    merged_budget.absorb(budget);
                     match decode_cargo_index_body(&content, content_encoding.as_deref()) {
                         Ok(decoded) => {
                             merge_index_lines(&decoded, &mut aggregated, &mut seen_versions);
@@ -3580,32 +3662,18 @@ async fn try_virtual_index(
             // A merge that included a member file over the default ceiling
             // stays out of the in-process cache, which sits outside the
             // budget (#6621).
-            if index_cache_usable && merged_permit.is_none() {
+            if index_cache_usable && !merged_budget.over_default_cap {
                 index_cache_set(index_cache, cache_key.to_string(), body.clone()).await;
             }
             Some(Ok(index_response_budgeted(
                 body,
                 Some("application/json".to_string()),
                 None,
-                merged_permit,
+                merged_budget.permit,
             )))
         }
         Some(Err(resp)) => Some(Err(resp)),
         None => None,
-    }
-}
-
-/// Add a member file's reservation to the one the Virtual merge holds.
-fn hold_index_permit(
-    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) {
-    let Some(permit) = permit else {
-        return;
-    };
-    match held {
-        Some(held) => held.merge(permit),
-        None => *held = Some(permit),
     }
 }
 
@@ -9593,6 +9661,53 @@ mod age_gate_tests {
         assert_eq!(
             tdh::header_str(&headers, CONTENT_LENGTH),
             Some(served.len().to_string())
+        );
+
+        rig.teardown().await;
+    }
+
+    /// #6621: a Virtual never waits on the metadata budget while it holds an
+    /// earlier member's reservation. With a budget of one large-file
+    /// reservation and two Remote members serving files over the default
+    /// cap, the second member used to wait on the first for good.
+    #[tokio::test]
+    async fn test_virtual_index_over_the_default_cap_never_waits_on_its_own_reservation_6621() {
+        let name = "long-history-small-budget";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        for (member, major) in [(1, 0), (2, 1)] {
+            let remote = rig.add_remote(member, false, true).await;
+            rig.mount_index(
+                remote,
+                name,
+                ResponseTemplate::new(200)
+                    .set_body_string(index_over_default_cap(name, major, &cksum)),
+            )
+            .await;
+        }
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(CARGO_INDEX_MAX_BYTES),
+        ));
+        let (status, served, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            TEST_INDEX_BUDGET.scope(budget, rig.get(rig.index_uri(name))),
+        )
+        .await
+        .expect("the merge finishes instead of waiting on its own reservation");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        assert!(String::from_utf8_lossy(&served).contains("\"vers\":\"0.1.0\""));
+        assert_eq!(
+            budget.available_bytes(),
+            budget.total_bytes(),
+            "every reservation is given back"
         );
 
         rig.teardown().await;
