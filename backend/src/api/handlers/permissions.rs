@@ -170,11 +170,19 @@ fn hydrate_select(from_clause: &str) -> String {
 /// resolve to `principal_name: null` and clutter the admin listing.
 /// `anonymous` names no table row by design and is always live. Kept as one
 /// predicate so the page and its total cannot disagree about which rows exist.
-const LIVE_PRINCIPAL_PREDICATE: &str = "(p.principal_type = 'anonymous'
-    OR (p.principal_type IN ('user', 'service_account')
-        AND EXISTS (SELECT 1 FROM users live_user WHERE live_user.id = p.principal_id))
-    OR (p.principal_type = 'group'
-        AND EXISTS (SELECT 1 FROM groups live_group WHERE live_group.id = p.principal_id)))";
+///
+/// It reads the `u` and `g` principal joins of [`hydrate_select`] (and of the
+/// count) instead of correlated `EXISTS` subqueries: under a generic plan the
+/// subqueries ran once per row, about 100x slower on a few thousand rules
+/// (#6564).
+const LIVE_PRINCIPAL_PREDICATE: &str =
+    "(p.principal_type = 'anonymous' OR u.id IS NOT NULL OR g.id IS NOT NULL)";
+
+/// The principal joins [`LIVE_PRINCIPAL_PREDICATE`] reads, for the count
+const LIVE_PRINCIPAL_JOINS: &str =
+    "LEFT JOIN users u ON p.principal_type IN ('user', 'service_account')
+                         AND p.principal_id = u.id
+        LEFT JOIN groups g ON p.principal_type = 'group' AND p.principal_id = g.id";
 
 /// Map an error from the create/update write statements.
 ///
@@ -332,13 +340,14 @@ pub async fn list_permissions(
         r#"
         SELECT COUNT(*)
         FROM permissions p
+        {}
         WHERE ($1::text IS NULL OR p.principal_type = $1)
           AND ($2::uuid IS NULL OR p.principal_id = $2)
           AND ($3::text IS NULL OR p.target_type = $3)
           AND ($4::uuid IS NULL OR p.target_id = $4)
           AND {}
         "#,
-        LIVE_PRINCIPAL_PREDICATE
+        LIVE_PRINCIPAL_JOINS, LIVE_PRINCIPAL_PREDICATE
     )))
     .bind(&query.principal_type)
     .bind(query.principal_id)
