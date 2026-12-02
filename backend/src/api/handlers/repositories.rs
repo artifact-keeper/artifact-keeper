@@ -14028,6 +14028,50 @@ fn generic_route_scan_refusal(repo_key: &str, path: &str, format: &RepositoryFor
     proxy_helpers::scan_on_proxy_route_required_response(download_filename(path), handler)
 }
 
+/// The client query a Generic Remote forwards to its upstream (#6563), or
+/// `None` when nothing is left to forward.
+///
+/// A Generic upstream can be anything, and some answer different content on
+/// one path by query (`go.dev/dl/` is HTML, `go.dev/dl/?mode=json` the JSON
+/// release index). Every parameter is forwarded in the client's order except
+/// `version`, which this route consumes itself (#2367). Each key and value is
+/// decoded and form-encoded again, so the forwarded query has one spelling
+/// and no `/`, `#` or stray `%` that [`check_upstream_fetch_path`] refuses;
+/// a bare `flag` stays a bare `flag`.
+///
+/// [`check_upstream_fetch_path`]: crate::services::proxy_service::check_upstream_fetch_path
+fn generic_remote_forwarded_query(raw: Option<&str>) -> Option<String> {
+    let encode = |bytes: &[u8]| url::form_urlencoded::byte_serialize(bytes).collect::<String>();
+    let pairs: Vec<String> = raw?
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (key, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+            if key == "version" {
+                return None;
+            }
+            Some(if pair.contains('=') {
+                format!("{}={}", encode(key.as_bytes()), encode(value.as_bytes()))
+            } else {
+                encode(key.as_bytes())
+            })
+        })
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("&"))
+}
+
+/// `fetch_path` with the forwarded `query` appended (#6563). The query is part
+/// of the path the proxy fetches and keys its cache on, so each query variant
+/// is its own cache entry. A routing rule may rewrite to a target that already
+/// carries a query; the forwarded one is then added to it.
+fn with_forwarded_query(fetch_path: String, query: Option<&str>) -> String {
+    match query {
+        None => fetch_path,
+        Some(query) if fetch_path.contains('?') => format!("{fetch_path}&{query}"),
+        Some(query) => format!("{fetch_path}?{query}"),
+    }
+}
+
 /// The path the generic download route fetches a Remote's `path` under (and
 /// keys the proxy cache on), with the format the entry is classified under.
 /// Shared by the route's Remote miss and the cache seed (#5284), so a seeded
@@ -14615,6 +14659,16 @@ pub async fn download_artifact(
                 }
                 let (fetch_path, cache_format) =
                     generic_remote_fetch_target(&state.db, &repo, &path).await?;
+                // #6563: a Generic upstream may answer by query, so the
+                // client's query is forwarded and keys its own cache entry.
+                let fetch_path = if repo.format == RepositoryFormat::Generic {
+                    with_forwarded_query(
+                        fetch_path,
+                        generic_remote_forwarded_query(request.uri().query()).as_deref(),
+                    )
+                } else {
+                    fetch_path
+                };
 
                 match proxy_helpers::proxy_fetch_streaming_with_format(
                     proxy,
@@ -33590,6 +33644,110 @@ mod tests {
             .expect("body");
         assert_eq!(&body_bytes[..], b"ctype-pinned");
 
+        fx.teardown().await;
+    }
+
+    /// #6563: the query a Generic Remote's client sends is forwarded (less
+    /// `version`, the route's own), canonically re-encoded.
+    #[test]
+    fn generic_remote_forwarded_query_drops_version_and_reencodes_6563() {
+        assert_eq!(generic_remote_forwarded_query(None), None);
+        assert_eq!(generic_remote_forwarded_query(Some("")), None);
+        assert_eq!(generic_remote_forwarded_query(Some("version=3")), None);
+        assert_eq!(
+            generic_remote_forwarded_query(Some("mode=json&include=all")).as_deref(),
+            Some("mode=json&include=all")
+        );
+        assert_eq!(
+            generic_remote_forwarded_query(Some("mode=json&version=latest&&flag")).as_deref(),
+            Some("mode=json&flag")
+        );
+        // A `/` or `#` in a value never leaves the query.
+        assert_eq!(
+            generic_remote_forwarded_query(Some("p=a/b%23c")).as_deref(),
+            Some("p=a%2Fb%23c")
+        );
+        assert_eq!(
+            with_forwarded_query("dl/".to_string(), Some("mode=json")),
+            "dl/?mode=json"
+        );
+        assert_eq!(
+            with_forwarded_query("x?a=1".to_string(), Some("b=2")),
+            "x?a=1&b=2"
+        );
+        assert_eq!(with_forwarded_query("x".to_string(), None), "x");
+    }
+
+    /// #6563: `dl/?mode=json` through a Generic Remote is fetched with its
+    /// query and cached apart from `dl/`, whichever is warmed first, and
+    /// `version` is not forwarded. Before the fix the query was dropped and
+    /// every variant was served the bare path's HTML.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_forwards_query_6563() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl/"))
+            .and(query_param("version", "3"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl/"))
+            .and(query_param("mode", "json"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(b"[{\"version\":\"go1.23.3\"}]".as_ref())
+                    .insert_header("content-type", "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl/"))
+            .and(query_param_is_missing("mode"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(b"<html>downloads</html>".as_ref())
+                    .insert_header("content-type", "text/html"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        point_repo_at_upstream(&fx.pool, fx.repo_id, &server.uri()).await;
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        let router = tdh::router_anon(download_router(), state);
+        let key = &fx.repo_key;
+
+        // HTML warmed first, then JSON, then each again from the cache.
+        for (uri, want) in [
+            (format!("/{key}/download/dl/"), "<html>downloads</html>"),
+            (
+                format!("/{key}/download/dl/?mode=json"),
+                "[{\"version\":\"go1.23.3\"}]",
+            ),
+            (
+                format!("/{key}/download/dl/?mode=json&version=3"),
+                "[{\"version\":\"go1.23.3\"}]",
+            ),
+            (format!("/{key}/download/dl/"), "<html>downloads</html>"),
+        ] {
+            let (status, body) = tdh::send(router.clone(), tdh::get(uri.clone())).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+            assert_eq!(std::str::from_utf8(&body).unwrap(), want, "{uri}");
+        }
+
+        server.verify().await;
         fx.teardown().await;
     }
 
