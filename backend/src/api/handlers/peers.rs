@@ -919,6 +919,7 @@ pub async fn create_replication_token(
     Json(payload): Json<CreateReplicationTokenRequest>,
 ) -> Result<Json<CreateReplicationTokenResponse>> {
     auth.require_admin()?;
+    auth.refuse_peer_replication_credential_mint()?;
 
     let peer = PeerInstanceService::new(state.db.clone())
         .get_by_id(id)
@@ -940,24 +941,84 @@ pub async fn create_replication_token(
             "repository_ids must name at least one repository".to_string(),
         ));
     }
-    let found = sqlx::query_scalar::<_, Uuid>("SELECT id FROM repositories WHERE id = ANY($1)")
-        .bind(&repository_ids)
-        .fetch_all(&state.db)
+    // A repo-restricted admin token must not mint beyond its own repository
+    // reach. Intersect before validating peer assignment so the error is clear.
+    if let crate::models::access_scope::AccessScope::Restricted(allowed) = auth.access_scope() {
+        let allowed: HashSet<Uuid> = allowed.into_iter().collect();
+        if let Some(forbidden) = repository_ids
+            .iter()
+            .find(|repo_id| !allowed.contains(repo_id))
+        {
+            return Err(crate::error::AppError::Authorization(format!(
+                "Repository {forbidden} exceeds the presenting credential's repository scope"
+            )));
+        }
+    }
+
+    // The allow-list is authoritative: a peer credential bypasses replication
+    // exemptions only on marked requests, and those exemptions include deletion.
+    // Restrict minting to repositories this peer is currently assigned to
+    // replicate by push or mirror, so a leaked token cannot be pointed at an
+    // unrelated release repo.
+    let assigned = sqlx::query_scalar::<_, Uuid>(
+        "SELECT repository_id FROM peer_repo_subscriptions          WHERE peer_instance_id = $1 AND sync_enabled = true            AND replication_mode::text IN ('push', 'mirror') AND repository_id = ANY($2)",
+    )
+    .bind(id)
+    .bind(&repository_ids)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    let assigned: HashSet<Uuid> = assigned.into_iter().collect();
+    if let Some(missing) = repository_ids
+        .iter()
+        .find(|repo_id| !assigned.contains(repo_id))
+    {
+        return Err(crate::error::AppError::Validation(format!(
+            "Repository {missing} is not assigned to this peer for push or mirror replication"
+        )));
+    }
+
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-    if found.len() != repository_ids.len() {
-        return Err(crate::error::AppError::Validation(
-            "repository_ids names an unknown repository".to_string(),
-        ));
-    }
+    let principal_id = sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO users (
+            username, email, password_hash, auth_provider,
+            is_active, is_admin, is_service_account, must_change_password
+        )
+        VALUES ($1, $2, NULL, 'local', true, false, true, false)
+        ON CONFLICT (username) DO UPDATE
+            SET is_active = true,
+                is_admin = false,
+                is_service_account = true,
+                must_change_password = false,
+                password_hash = NULL,
+                auth_provider = 'local',
+                updated_at = NOW()
+        RETURNING id
+        "#,
+    )
+    .bind(format!("_ak_peer_{}", id.simple()))
+    .bind(format!(
+        "_ak_peer_{}@peer.artifact-keeper.internal",
+        id.simple()
+    ))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
 
     let auth_service = crate::services::auth_service::AuthService::new(
         state.db.clone(),
         std::sync::Arc::new(state.config.clone()),
     );
     let minted = auth_service
-        .generate_peer_replication_token(
+        .generate_peer_replication_token_in_tx(
+            &mut tx,
             auth.user_id,
+            principal_id,
             id,
             &payload.name,
             vec!["replicate".to_string()],
@@ -965,18 +1026,11 @@ pub async fn create_replication_token(
         )
         .await?;
 
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
     sqlx::query(
-        "UPDATE api_tokens SET repository_restricted = true, created_by_user_id = $1, \
-         description = $2 WHERE id = $3",
+        "UPDATE api_tokens SET repository_restricted = true, description = $2 WHERE id = $1",
     )
-    .bind(auth.user_id)
-    .bind(&payload.description)
     .bind(minted.id)
+    .bind(&payload.description)
     .execute(&mut *tx)
     .await
     .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
@@ -2131,8 +2185,11 @@ mod tests {
             }
             let mut listings = Vec::new();
             for caller in [&user, &service_account, &admin] {
-                let (s, b) =
-                    tdh::send(app(state.clone(), caller.clone()), tdh::get("/".into())).await;
+                let (s, b) = tdh::send(
+                    app(state.clone(), caller.clone()),
+                    tdh::get("/?per_page=100".into()),
+                )
+                .await;
                 let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
                 let named = v["items"]
                     .as_array()
@@ -2208,6 +2265,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "only an admin may mint");
 
+        let (unassigned_repo, _, unassigned_dir) =
+            tdh::create_repo(&pool, "local", "generic").await;
         for (label, body) in [
             (
                 "empty allow-list",
@@ -2216,6 +2275,10 @@ mod tests {
             (
                 "unknown repository",
                 json!({"name": "5516-unknown", "repository_ids": [Uuid::new_v4()]}),
+            ),
+            (
+                "repository not assigned to peer replication",
+                json!({"name": "5516-unassigned", "repository_ids": [unassigned_repo]}),
             ),
         ] {
             let (status, response) = tdh::send(
@@ -2234,6 +2297,8 @@ mod tests {
                 String::from_utf8_lossy(&response)
             );
         }
+        tdh::cleanup(&pool, unassigned_repo, Uuid::nil()).await;
+        let _ = std::fs::remove_dir_all(&unassigned_dir);
 
         sqlx::query("UPDATE peer_instances SET is_local = true WHERE id = $1")
             .bind(peer_id)
@@ -2273,6 +2338,15 @@ mod tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
         let peer_id = tdh::register_test_peer(&pool, "5516", "mint-success").await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions (peer_instance_id, repository_id, sync_enabled, replication_mode)
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("assign repo to peer for replication");
         let state = tdh::build_state(pool.clone(), "/tmp");
         let body = json!({
             "name": "5516-peer",
@@ -2348,5 +2422,196 @@ mod tests {
             .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn replication_token_confinement_and_revocation_5516() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_service::AuthService;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("promote admin");
+        let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (other_repo_id, other_repo_key, other_repo_dir) =
+            tdh::create_repo(&pool, "local", "generic").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "confine").await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions (peer_instance_id, repository_id, sync_enabled, replication_mode)
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("assign repo to peer");
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let (status, response) = tdh::send(
+            tdh::router_with_auth_ext(router(), state.clone(), peer_mint_admin_auth(admin_id, &admin_name)),
+            mint_request(
+                format!("/{peer_id}/replication-token"),
+                json!({"name":"5516-confine","repository_ids":[repo_id],"expires_in_days":null,"description":null}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "mint: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&response).expect("json");
+        let token = value["token"].as_str().expect("token").to_string();
+
+        let auth_svc = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        let validated = auth_svc
+            .validate_api_token(&token)
+            .await
+            .expect("validate peer token");
+        let base_auth = crate::api::middleware::auth::AuthExtension {
+            user_id: validated.user.id,
+            username: validated.user.username.clone(),
+            email: validated.user.email.clone(),
+            is_admin: validated.user.is_admin,
+            is_api_token: true,
+            is_service_account: validated.user.is_service_account,
+            scopes: Some(validated.scopes.clone()),
+            allowed_repo_ids: validated.allowed_repo_ids.clone(),
+            replication_peer_id: validated.replication_peer_id,
+            replication_marked: false,
+            iat_ms: None,
+        };
+
+        let put_with_auth =
+            |state: crate::api::SharedState,
+             key: String,
+             path: String,
+             marked: bool,
+             auth: crate::api::middleware::auth::AuthExtension| async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if marked {
+                    headers.insert("x-artifact-keeper-replication", "true".parse().unwrap());
+                }
+                let auth = auth.with_replication_marker(&headers);
+                let app = tdh::router_with_auth_ext(
+                    crate::api::handlers::repositories::router(),
+                    state,
+                    auth,
+                );
+                let mut req = Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{key}/artifacts/{path}"))
+                    .header("content-type", "application/octet-stream");
+                if marked {
+                    req = req.header("x-artifact-keeper-replication", "true");
+                }
+                app.oneshot(req.body(Body::from("payload")).unwrap())
+                    .await
+                    .unwrap()
+            };
+
+        let marked_resp = put_with_auth(
+            state.clone(),
+            repo_key.clone(),
+            "ok.bin".to_string(),
+            true,
+            base_auth.clone(),
+        )
+        .await;
+        let marked_status = marked_resp.status();
+        assert_eq!(
+            marked_status,
+            StatusCode::CREATED,
+            "marked push to listed repo"
+        );
+
+        let unmarked_status = put_with_auth(
+            state.clone(),
+            repo_key.clone(),
+            "nope.bin".to_string(),
+            false,
+            base_auth.clone(),
+        )
+        .await
+        .status();
+        assert_eq!(
+            unmarked_status,
+            StatusCode::FORBIDDEN,
+            "unmarked push refused"
+        );
+
+        let out_of_list_status = put_with_auth(
+            state.clone(),
+            other_repo_key.clone(),
+            "nope.bin".to_string(),
+            true,
+            base_auth.clone(),
+        )
+        .await
+        .status();
+        assert_eq!(
+            out_of_list_status,
+            StatusCode::FORBIDDEN,
+            "out-of-list repo refused"
+        );
+
+        let mint_app = tdh::router_with_auth_ext(
+            crate::api::handlers::auth::protected_router(),
+            state.clone(),
+            {
+                let mut a = tdh::make_auth(admin_id, &admin_name);
+                a.is_api_token = true;
+                a.scopes = Some(vec!["replicate".to_string()]);
+                a.replication_peer_id = Some(peer_id);
+                a.replication_marked = true;
+                a
+            },
+        );
+        let (mint_status, _) = tdh::send(
+            mint_app,
+            Request::builder()
+                .method("POST")
+                .uri("/tokens")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"escape","scopes":["write:artifacts"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            mint_status,
+            StatusCode::FORBIDDEN,
+            "peer token must not mint"
+        );
+
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        let validation =
+            AuthService::new(pool.clone(), Arc::new(crate::config::Config::test_config()))
+                .validate_api_token(&token)
+                .await;
+        assert!(validation.is_err(), "peer delete must revoke bound token");
+
+        tdh::cleanup(&pool, repo_id, admin_id).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other_repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&other_repo_dir);
     }
 }

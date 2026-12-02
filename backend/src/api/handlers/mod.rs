@@ -3376,6 +3376,7 @@ mod replication_peer_identity_gate_5455 {
             "mcp_generic_mutation_refusal",
         ),
         ("api/handlers/repositories.rs", "delete_artifact"),
+        ("api/handlers/oci_v2.rs", "authorize_oci_replication_write"),
         ("api/middleware/auth.rs", "repo_visibility_middleware"),
     ];
 
