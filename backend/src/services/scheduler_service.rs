@@ -731,6 +731,46 @@ impl ScheduledJob for SsoExchangeCodeCleanupJob {
     }
 }
 
+/// Health log retention (#6656): deletes `service_health_log` rows older than
+/// `HEALTH_LOG_RETENTION_DAYS` (default 30). The health monitor writes one row
+/// per probed service every minute, so without this the table grows for as
+/// long as the instance runs. One replica at a time; the lease is renewed for
+/// the whole pass and a lost lease stops it between batches (#3502).
+struct HealthLogRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    monitor: HealthMonitorService,
+    days: i32,
+}
+
+impl ScheduledJob for HealthLogRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::health_monitor_service as health;
+        let (monitor, days) = (&self.monitor, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            health::HEALTH_LOG_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the health log retention lease",
+            |lost| async move {
+                match monitor
+                    .cleanup_health_log(days, health::HEALTH_LOG_RETENTION_BATCH_SIZE, Some(&lost))
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        rows_deleted = n,
+                        "Health log retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Health log retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Lifecycle policy execution.
 ///
 /// Singleton lease (cluster_work): every replica evaluates the same due
@@ -1660,6 +1700,23 @@ pub fn spawn_all(
         tracing::warn!(
             "SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS=0: expired SSO exchange codes are not deleted"
         );
+    }
+    // `HEALTH_LOG_RETENTION_DAYS` (default 30; zero or negative keeps every row).
+    if let Some(days) =
+        crate::services::health_monitor_service::health_log_retention_days_from_env()
+    {
+        use crate::services::health_monitor_service as health;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(300),
+            secs(health::HEALTH_LOG_RETENTION_INTERVAL_SECS),
+            Delay,
+            HealthLogRetentionJob {
+                db: db.clone(),
+                lease_name: health::HEALTH_LOG_RETENTION_LEASE_NAME,
+                monitor: HealthMonitorService::new(db.clone(), MonitorConfig::default()),
+                days,
+            },
+        ));
     }
     tokio::spawn(run_on_interval(
         jittered_startup_delay(60),
@@ -7056,7 +7113,7 @@ mod tests {
 
         // 26 unconditional jobs, plus scrub, password expiry and (unless the
         // environment turns them off) LDAP sync, the proxy re-catalog and the
-        // SSO session and exchange-code cleanups.
+        // SSO session and exchange-code cleanups and the health log retention.
         let started = metrics.num_alive_tasks() - before;
         assert!(started >= 28, "only {started} background jobs are running");
 
@@ -7262,6 +7319,74 @@ mod tests {
             .await;
         delete_lease(&pool, lease).await;
         assert_eq!(left, vec![format!("{prefix}1")], "only the live code stays");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The health log retention job runs by default and not when retention
+    /// is turned off (#6656).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_health_log_retention_job_unless_it_is_off() {
+        use crate::services::health_monitor_service::HEALTH_LOG_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes rows older than the period, keeps the
+    /// rest, and releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn health_log_retention_job_deletes_expired_rows_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        HealthLogRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-health-log-unused",
+            monitor: HealthMonitorService::new(closed_pool().await, MonitorConfig::default()),
+            days: 30,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // Ages far beyond any other test's rows, so the pass deletes only ours.
+        let service = format!("retention-job-{}", uuid::Uuid::new_v4().simple());
+        for days_ago in [4000, 1] {
+            sqlx::query(
+                "INSERT INTO service_health_log (service_name, status, checked_at) \
+                 VALUES ($1, 'healthy', NOW() - make_interval(days => $2))",
+            )
+            .bind(&service)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed health log");
+        }
+        let lease = unique_lease("health-log");
+        HealthLogRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            monitor: HealthMonitorService::new(pool.clone(), MonitorConfig::default()),
+            days: 3650,
+        }
+        .tick()
+        .await;
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM service_health_log WHERE service_name = $1")
+                .bind(&service)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM service_health_log WHERE service_name = $1")
+            .bind(&service)
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, 1, "only the recent row is kept");
         assert_eq!(
             lease_live,
             Some(false),
