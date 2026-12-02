@@ -604,12 +604,17 @@ jobs:
 
           # The -scanner variant (#5971), which the gate's backends run. Docker
           # Publish built it in the same job as the backend above.
-          BACKEND_SCANNER_DIGEST="$(resolve_ghcr_digest "artifact-keeper/artifact-keeper-backend" "${VERSION}-scanner" || true)"
-          if [ -z "${BACKEND_SCANNER_DIGEST}" ]; then
-            echo "::error title=Candidate not resolvable::backend:${VERSION} resolves but backend:${VERSION}-scanner does not. Release blocked."
-            exit 1
+          # Only where the commit's Dockerfile has the stage, as in
+          # release-candidate.yml.
+          BACKEND_SCANNER_DIGEST=""
+          if git show "${GITHUB_SHA}:docker/Dockerfile.backend" | grep -qx 'FROM runtime AS scanner'; then
+            BACKEND_SCANNER_DIGEST="$(resolve_ghcr_digest "artifact-keeper/artifact-keeper-backend" "${VERSION}-scanner" || true)"
+            if [ -z "${BACKEND_SCANNER_DIGEST}" ]; then
+              echo "::error title=Candidate not resolvable::backend:${VERSION} resolves but backend:${VERSION}-scanner does not. Release blocked."
+              exit 1
+            fi
+            echo "  ✓ backend:${VERSION}-scanner -> ${BACKEND_SCANNER_DIGEST}"
           fi
-          echo "  ✓ backend:${VERSION}-scanner -> ${BACKEND_SCANNER_DIGEST}"
 
           echo ""
           {
@@ -1170,12 +1175,17 @@ jobs:
           # entries when that variant is published again.
           IMAGES=(
             "ghcr.io|artifact-keeper/artifact-keeper-backend:${VERSION}"
-            "ghcr.io|artifact-keeper/artifact-keeper-backend:${VERSION}-scanner"
             "ghcr.io|artifact-keeper/artifact-keeper-openscap:${VERSION}"
             "docker.io|artifactkeeper/backend:${VERSION}"
-            "docker.io|artifactkeeper/backend:${VERSION}-scanner"
             "docker.io|artifactkeeper/openscap:${VERSION}"
           )
+          # The -scanner variant (#5971), where the tag's Dockerfile has the stage.
+          if grep -qx 'FROM runtime AS scanner' docker/Dockerfile.backend; then
+            IMAGES+=(
+              "ghcr.io|artifact-keeper/artifact-keeper-backend:${VERSION}-scanner"
+              "docker.io|artifactkeeper/backend:${VERSION}-scanner"
+            )
+          fi
           # scanner-adapter has its own independent semver (see
           # docker/scanner-adapter/VERSION), so it is verified at ITS exact
           # version, which no AK release tag would match. This used to probe
@@ -1889,8 +1899,10 @@ jobs:
           for tag in "latest" "${SERIES}"; do
             assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
             assert "hub  backend:${tag}"   "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
-            assert "ghcr backend:${tag}-scanner" "${EXPECTED_BACKEND_SCANNER}" "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}-scanner")"
-            assert "hub  backend:${tag}-scanner" "${EXPECTED_BACKEND_SCANNER}" "$(hub_digest artifactkeeper/backend "${tag}-scanner")"
+            if [ -n "${EXPECTED_BACKEND_SCANNER}" ]; then
+              assert "ghcr backend:${tag}-scanner" "${EXPECTED_BACKEND_SCANNER}" "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}-scanner")"
+              assert "hub  backend:${tag}-scanner" "${EXPECTED_BACKEND_SCANNER}" "$(hub_digest artifactkeeper/backend "${tag}-scanner")"
+            fi
             assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
             assert "hub  openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
           done
@@ -1926,7 +1938,7 @@ jobs:
             echo "\`:latest\` and \`:${SERIES}\` now resolve to the digest the release gate tested:"
             echo ""
             echo "- backend \`${EXPECTED_BACKEND}\`"
-            echo "- backend -scanner \`${EXPECTED_BACKEND_SCANNER}\`"
+            [ -z "${EXPECTED_BACKEND_SCANNER}" ] || echo "- backend -scanner \`${EXPECTED_BACKEND_SCANNER}\`"
             echo "- openscap \`${EXPECTED_OPENSCAP}\`"
             echo "- scanner-adapter ${ADAPTER_VERSION} (owns: $(tr '\n' ' ' < /tmp/adapter-owned.txt)) \`${EXPECTED_ADAPTER}\`"
           } >> "$GITHUB_STEP_SUMMARY"
