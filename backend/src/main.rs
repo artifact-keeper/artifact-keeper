@@ -491,6 +491,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     };
 
+    artifact_keeper_backend::config::log_presigned_redirect_state(
+        &config,
+        primary_storage.supports_redirect(),
+    );
+
     // Build the storage registry for per-repo backend routing.
     // The registry maps backend names to initialized StorageBackend instances.
     // "filesystem" is always available (handled dynamically by the registry).
