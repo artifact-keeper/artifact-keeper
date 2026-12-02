@@ -1271,7 +1271,7 @@ pub struct CreateRepositoryRequest {
     /// Which Maven versions a local or staging Maven or Gradle repository
     /// accepts (#5872): `mixed` (both, the default), `release` or `snapshot`.
     /// A deploy, upload, promotion, replication or migration import of the
-    /// other kind is refused with 400
+    /// other kind is refused with 400 `VERSION_POLICY_REFUSED`
     pub version_policy: Option<crate::models::repository::MavenVersionPolicy>,
     /// Override the default storage backend for this repository.
     /// When omitted, the server's configured default is used.
@@ -1674,8 +1674,10 @@ pub struct UpdateRepositoryRequest {
     /// Which Maven versions a local or staging Maven or Gradle repository
     /// accepts (#5872): `mixed` (both), `release` or `snapshot`.
     /// A deploy, upload, promotion, replication or migration import of the
-    /// other kind is refused with 400
-    /// When omitted, unchanged
+    /// other kind is refused with 400 `VERSION_POLICY_REFUSED`.
+    /// Only new writes are checked: a `mixed` repository switched to `release`
+    /// keeps the SNAPSHOTs it already holds (and the other way round), and a
+    /// trash restore is not checked. When omitted, unchanged
     pub version_policy: Option<crate::models::repository::MavenVersionPolicy>,
     /// Update the Cargo index upstream URL (stored in `repository_config`).
     /// When provided, upserts the `index_upstream_url` key for this repository.
@@ -5651,6 +5653,8 @@ pub async fn create_repository(
                 // Keyless-sync unverified-ingest opt-in (#2569). Fail-closed by
                 // default; only an explicit `true` opts into unverified ingest.
                 curation_allow_unverified: payload.curation_allow_unverified,
+                // #5872: checked above, written in the create tx
+                version_policy: payload.version_policy,
                 // Always record the creator. The owner role auto-grant is
                 // applied only for provisioners (see `provisioner` above).
                 created_by: Some(auth.user_id),
@@ -5712,10 +5716,6 @@ pub async fn create_repository(
         if !ua.is_empty() {
             upsert_repo_config(&state.db, repo.id, CUSTOM_USER_AGENT_KEY, ua).await?;
         }
-    }
-
-    if let Some(policy) = payload.version_policy {
-        crate::services::maven_version_policy::store(&state.db, repo.id, policy).await?;
     }
 
     // Persist npm scope policy (#2424). Validation already ran up-front; the
@@ -7383,6 +7383,8 @@ pub async fn update_repository(
                 // Curation-rule enforcement (#2912): omit = unchanged.
                 curation_enabled: payload.curation_enabled,
                 curation_default_action: payload.curation_default_action,
+                // #5872: checked above, written in the update tx
+                version_policy: payload.version_policy,
             },
             payload.repodata_depth,
             payload.repodata_mode,
@@ -7411,10 +7413,6 @@ pub async fn update_repository(
 
     if let Some(ref index_path) = payload.pypi_upstream_index_path {
         upsert_repo_config(&state.db, repo.id, "pypi_upstream_index_path", index_path).await?;
-    }
-
-    if let Some(policy) = payload.version_policy {
-        crate::services::maven_version_policy::store(&state.db, repo.id, policy).await?;
     }
 
     // npm scope policy (#2424): validate the target is an npm Remote repo, then
@@ -25679,6 +25677,121 @@ mod tests {
             "a policy on an npm repository is a 400"
         );
         assert_eq!(npm_rows, 0, "the refused create leaves no row behind");
+    }
+
+    /// #5872: the policy is written in the create and update transactions, so
+    /// a failing policy write leaves no repository behind on create and the
+    /// rest of the update unwritten. A trigger scoped to this test's keys
+    /// makes the policy write fail
+    #[tokio::test]
+    async fn version_policy_write_is_atomic_with_create_and_update_5872_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::extract::{Extension, Path, State};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let storage_dir = std::env::temp_dir().join(format!("ak-5872-tx-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let admin = admin_auth(user_id, &username);
+        let tag = Uuid::new_v4().simple().to_string();
+        let new_key = format!("maven-5872-tx-new-{tag}");
+        let old_key = format!("maven-5872-tx-old-{tag}");
+        let func = format!("fail_policy_5872_{tag}");
+        let trigger = format!("fail_policy_5872_{tag}");
+
+        let existing = create_repository(
+            State(state.clone()),
+            Extension(Some(admin.clone())),
+            make_create_request(
+                &old_key,
+                "before",
+                "maven",
+                serde_json::json!({"repo_type": "local"}),
+            ),
+        )
+        .await;
+        for ddl in [
+            format!(
+                "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'policy write refused by the 5872 test'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER {trigger} BEFORE UPDATE OF version_policy ON repositories \
+                 FOR EACH ROW WHEN (NEW.key IN ('{new_key}', '{old_key}') \
+                 AND NEW.version_policy <> 'mixed') EXECUTE FUNCTION {func}()"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(&*ddl))
+                .execute(&pool)
+                .await
+                .expect("install the failing trigger");
+        }
+
+        let created = create_repository(
+            State(state.clone()),
+            Extension(Some(admin.clone())),
+            make_create_request(
+                &new_key,
+                "new",
+                "maven",
+                serde_json::json!({"repo_type": "local", "version_policy": "release"}),
+            ),
+        )
+        .await;
+        let update: UpdateRepositoryRequest = serde_json::from_value(
+            serde_json::json!({"name": "after", "version_policy": "release"}),
+        )
+        .expect("update request");
+        let updated = update_repository(
+            State(state.clone()),
+            Extension(Some(admin.clone())),
+            Path(old_key.clone()),
+            Json(update),
+        )
+        .await;
+        let new_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repositories WHERE key = $1")
+            .bind(&new_key)
+            .fetch_one(&pool)
+            .await
+            .expect("count new rows");
+        let old_row: Option<(String, String)> =
+            sqlx::query_as("SELECT name, version_policy FROM repositories WHERE key = $1")
+                .bind(&old_key)
+                .fetch_optional(&pool)
+                .await
+                .expect("read the updated row");
+
+        for ddl in [
+            format!("DROP TRIGGER IF EXISTS {trigger} ON repositories"),
+            format!("DROP FUNCTION IF EXISTS {func}()"),
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(&*ddl)).execute(&pool).await;
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE key = ANY($1)")
+            .bind(vec![new_key.clone(), old_key.clone()])
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
+
+        assert!(existing.is_ok(), "{:?}", existing.err());
+        assert!(
+            created.is_err(),
+            "the create must fail with its policy write"
+        );
+        assert_eq!(new_rows, 0, "a failed create leaves no repository behind");
+        assert!(
+            updated.is_err(),
+            "the update must fail with its policy write"
+        );
+        assert_eq!(
+            old_row,
+            Some(("before".to_string(), "mixed".to_string())),
+            "a failed update leaves the name unwritten too"
+        );
     }
 
     /// #5872: the generic artifact upload, which peer replication pushes

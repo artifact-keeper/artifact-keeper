@@ -345,7 +345,9 @@ macro_rules! impl_repo_type_eq {
 impl_repo_type_eq!(str, &str, String);
 
 /// Which Maven versions a hosted Maven or Gradle repository accepts (#5872),
-/// Nexus' version policy. `Mixed` is the behaviour before the policy existed
+/// Nexus' version policy. `Mixed` is the behaviour before the policy existed.
+/// It holds on new writes only: switching a `mixed` repository to `release`
+/// keeps the SNAPSHOTs it already holds, and a trash restore is not checked
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MavenVersionPolicy {
