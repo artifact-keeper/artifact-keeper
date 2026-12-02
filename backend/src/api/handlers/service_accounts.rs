@@ -674,6 +674,7 @@ pub async fn create_token(
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
     auth.require_admin()?;
+    auth.refuse_peer_replication_credential_mint()?;
 
     // Validate mutual exclusivity
     validate_create_token_exclusivity(&payload.repo_selector, &payload.repository_ids)?;
