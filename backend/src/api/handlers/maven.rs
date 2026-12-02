@@ -224,7 +224,7 @@ async fn delete_stored_metadata_document(
 /// line, not the body, like the quota refusals' reason phrase
 fn version_policy_refusal(reason: String) -> Response {
     let phrase = hyper::ext::ReasonPhrase::try_from(reason.clone().into_bytes()).ok();
-    let mut response = AppError::Validation(reason).into_response();
+    let mut response = crate::services::maven_version_policy::refused(reason).into_response();
     if let Some(phrase) = phrase {
         response.extensions_mut().insert(phrase);
     }

@@ -1486,7 +1486,10 @@ pub async fn promote_artifact(
     )
     .await
     {
-        if let AppError::Validation(reason) = &e {
+        if let AppError::CodedValidation {
+            message: reason, ..
+        } = &e
+        {
             let refusal = PromotionResponse {
                 promoted: false,
                 source: build_promotion_source_display(&repo_key, &artifact.path),
@@ -1974,7 +1977,7 @@ pub async fn promote_artifacts_bulk(
             let resp = failed_response(
                 source_display,
                 target_display,
-                AppError::Validation(reason).to_string(),
+                crate::services::maven_version_policy::refused(reason).to_string(),
             );
             audit.record(*artifact_id, &artifact.path, &resp).await;
             results.push(resp);
@@ -6578,7 +6581,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tdir);
 
             assert!(
-                matches!(&single, Err(AppError::Validation(m)) if m.contains("accepts release versions only")),
+                matches!(&single, Err(AppError::CodedValidation { code, message }) if *code == crate::services::maven_version_policy::REFUSED_CODE && message.contains("accepts release versions only")),
                 "{single:?}"
             );
             assert_eq!(refused_row.details["bulk"], false);

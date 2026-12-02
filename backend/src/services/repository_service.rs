@@ -291,6 +291,10 @@ pub struct CreateRepositoryRequest {
     /// default (a keyless sync refuses to ingest); `Some(true)` reverts to the
     /// legacy unverified-ingest behavior. Persisted in the create tx.
     pub curation_allow_unverified: Option<bool>,
+    /// Maven version policy (#5872). `None` keeps the column default `mixed`.
+    /// Checked against the format and type by the handler before it reaches
+    /// the service
+    pub version_policy: Option<crate::models::repository::MavenVersionPolicy>,
     /// User who is creating this repository. When set, the repository records
     /// this user as `created_by` and the creator is auto-granted the durable
     /// `repository-owner` role scoped to the new repository. The legacy
@@ -351,6 +355,9 @@ pub struct UpdateRepositoryRequest {
     /// as a default action). `None` leaves it unchanged. Validated by the
     /// handler before it reaches the service.
     pub curation_default_action: Option<String>,
+    /// When `Some`, sets the Maven version policy (#5872); `None` leaves it
+    /// unchanged. Checked by the handler before it reaches the service
+    pub version_policy: Option<crate::models::repository::MavenVersionPolicy>,
 }
 
 /// Controls which repositories a caller can see in listing results.
@@ -1487,6 +1494,16 @@ impl RepositoryService {
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
                 }
+                // #5872: in the create tx, so a failed write leaves no repository
+                // without its policy
+                if let Some(policy) = req.version_policy {
+                    sqlx::query("UPDATE repositories SET version_policy = $1 WHERE id = $2")
+                        .bind(policy.as_str())
+                        .bind(repo.id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+                }
                 // Owner auto-grant: dual-write the durable repository-owner
                 // and legacy developer roles during the staged rollout. Both
                 // grants land in the same transaction as the repository.
@@ -2070,6 +2087,18 @@ impl RepositoryService {
                 "UPDATE repositories SET curation_allow_unverified = $1, updated_at = NOW() WHERE id = $2",
             )
             .bind(allow_unverified)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        // #5872: in the same tx as the rest of the update
+        if let Some(policy) = req.version_policy {
+            sqlx::query(
+                "UPDATE repositories SET version_policy = $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(policy.as_str())
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -4019,6 +4048,7 @@ mod tests {
     #[test]
     fn test_create_repository_request_construction() {
         let req = CreateRepositoryRequest {
+            version_policy: None,
             versioning_enabled: false,
             key: "my-repo".to_string(),
             name: "My Repository".to_string(),
@@ -4047,6 +4077,7 @@ mod tests {
     #[test]
     fn test_create_repository_request_remote_with_upstream() {
         let req = CreateRepositoryRequest {
+            version_policy: None,
             versioning_enabled: false,
             key: "npm-remote".to_string(),
             name: "NPM Remote".to_string(),
@@ -4106,6 +4137,7 @@ mod tests {
                 .update(
                     repo_id,
                     UpdateRepositoryRequest {
+                        version_policy: None,
                         name: Some("managed by terraform".to_string()),
                         description: Some(Some("tf".to_string())),
                         visibility: None,
@@ -4230,6 +4262,7 @@ mod tests {
     #[test]
     fn test_update_repository_request_all_none() {
         let req = UpdateRepositoryRequest {
+            version_policy: None,
             visibility: None,
             versioning_enabled: None,
             key: None,
@@ -4256,6 +4289,7 @@ mod tests {
     #[test]
     fn test_update_repository_request_partial() {
         let req = UpdateRepositoryRequest {
+            version_policy: None,
             visibility: None,
             versioning_enabled: None,
             key: None,
@@ -4280,6 +4314,7 @@ mod tests {
     fn test_update_repository_request_clear_quota() {
         // quota_bytes: Some(None) should clear the quota
         let req = UpdateRepositoryRequest {
+            version_policy: None,
             visibility: None,
             versioning_enabled: None,
             key: None,
@@ -5691,6 +5726,7 @@ mod tests {
 
         fn make_create_req(suffix: &str, format: RepositoryFormat) -> CreateRepositoryRequest {
             CreateRepositoryRequest {
+                version_policy: None,
                 versioning_enabled: false,
                 key: format!("acs-repo-{suffix}"),
                 name: format!("acs repo {suffix}"),
@@ -5806,6 +5842,7 @@ mod tests {
 
             // update-clear (Some(None)) -> column nulled.
             let clear_req = UpdateRepositoryRequest {
+                version_policy: None,
                 visibility: None,
                 key: None,
                 name: None,
@@ -5829,6 +5866,7 @@ mod tests {
 
             // update-set (Some(Some(key))) -> column set again.
             let set_req = UpdateRepositoryRequest {
+                version_policy: None,
                 visibility: None,
                 key: None,
                 name: None,
@@ -5853,6 +5891,7 @@ mod tests {
 
             // update with trusted_gpg_key: None -> column left unchanged.
             let noop_req = UpdateRepositoryRequest {
+                version_policy: None,
                 visibility: None,
                 key: None,
                 name: Some("renamed".to_string()),
@@ -5914,6 +5953,7 @@ mod tests {
             // A builder for an all-omitted update carrying only the opt-in flag,
             // so each call gets its own owned request (update takes ownership).
             let allow_update = |flag: Option<bool>| UpdateRepositoryRequest {
+                version_policy: None,
                 visibility: None,
                 key: None,
                 name: None,
@@ -8612,6 +8652,7 @@ mod tests {
                 .update(
                     repo.id,
                     UpdateRepositoryRequest {
+                        version_policy: None,
                         visibility: None,
                         key: None,
                         name: None,
