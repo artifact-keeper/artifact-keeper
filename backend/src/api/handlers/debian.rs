@@ -1923,8 +1923,12 @@ async fn pool_entry_in_indexes(
                 .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
                 .await
         } else {
+            // #6650: every pool download checks the same cached indexes, and
+            // with apt fetching indexes by hash they are mostly expired. Read
+            // through the metadata LRU, or each `.deb` waits on one sidecar
+            // read per index before its first byte.
             proxy
-                .get_cached_artifact_by_path(repo_key, &cache_path)
+                .get_cached_artifact_by_path_memoised(repo_key, &cache_path)
                 .await
         };
         let Ok(Some(proxy_helpers::CachedBody { content: bytes, .. })) = cached else {
@@ -8872,6 +8876,73 @@ mod virtual_dists_cap_tests {
         assert_eq!(unlisted, None);
         assert_eq!(not_in_catalog, None);
         assert_eq!(pre_catalog, Some(sha));
+    }
+
+    /// #6650: the lookup runs on every pool download over the same cached
+    /// indexes, so it reads their sidecars through the metadata LRU instead of
+    /// storage. With the sidecar removed behind the service's back, a second
+    /// lookup inside the LRU window still finds the index: it did not go back
+    /// to storage for the sidecar.
+    #[tokio::test]
+    async fn tier_b_reads_index_sidecars_through_the_metadata_lru() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index_path = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/h/hello/hello_1.0_amd64.deb";
+        let sha = "b".repeat(64);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{index_path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "Package: hello\nFilename: {deb}\nSize: 4\nSHA256: {sha}\n"
+            )))
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("dbg-tierb-lru-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let repo_id = insert_remote_debian_member(&pool, root, &server.uri()).await;
+        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("repo key");
+        let repo = proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            &server.uri(),
+            RepositoryFormat::Debian,
+        );
+        proxy
+            .fetch_artifact(&repo, index_path)
+            .await
+            .expect("cache index");
+
+        let first = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("first lookup");
+        let sidecar = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            &repo_key,
+            index_path,
+        )
+        .expect("sidecar key");
+        std::fs::remove_file(tmp.join(&sidecar)).expect("remove sidecar");
+        let second = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("second lookup");
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(first, Some(sha.clone()));
+        assert_eq!(second, Some(sha), "the second lookup re-read the sidecar");
     }
 }
 
