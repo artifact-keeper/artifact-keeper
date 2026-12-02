@@ -986,13 +986,24 @@ impl ArtifactSort {
         }
     }
 
-    /// Whether `value` is a sort value this order can bind, so a forged cursor
-    /// is a 400 rather than a cast error.
-    pub fn accepts_cursor_value(self, value: &str) -> bool {
+    /// The cursor's sort value as text [`Self::sql`] can cast, `None` when the
+    /// order cannot bind it, so a forged cursor is a 400 rather than a cast
+    /// error. A time is normalised to UTC with a year from 1 to 9999: chrono
+    /// reads `0000` and offsets that cross a year boundary, Postgres' text
+    /// input rejects year 0.
+    pub fn cursor_bind_value(self, value: &str) -> Option<String> {
         match self.key {
-            ArtifactSortKey::Path => true,
-            ArtifactSortKey::Size => value.parse::<i64>().is_ok(),
-            ArtifactSortKey::CreatedAt => chrono::DateTime::parse_from_rfc3339(value).is_ok(),
+            ArtifactSortKey::Path => Some(value.to_string()),
+            ArtifactSortKey::Size => value.parse::<i64>().ok().map(|v| v.to_string()),
+            ArtifactSortKey::CreatedAt => {
+                use chrono::Datelike;
+                let at = chrono::DateTime::parse_from_rfc3339(value)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                (1..=9999)
+                    .contains(&at.year())
+                    .then(|| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+            }
         }
     }
 }

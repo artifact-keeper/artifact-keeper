@@ -8028,14 +8028,40 @@ pub struct ListArtifactsQuery {
     /// pages until it is false rather than up to a lower-bound `total_pages`.
     pub count: Option<String>,
     /// Order of the flat listing of a hosted repository or a Virtual with one
-    /// member (#5040): `path` (the default), `size` or `created_at`, ties
-    /// broken by row id, applied before paging. A `next_cursor` is only valid
-    /// for the order that produced it. Any other order answers 400 with
-    /// `group_by`, on Remote repositories and on a Virtual with more than one
-    /// member, which list by path only.
+    /// member the caller can see (#5040): `path` (the default), `size` or
+    /// `created_at`, ties broken by row id, applied before paging. A
+    /// `next_cursor` is only valid for the order that produced it. Any other
+    /// order answers 400 with `group_by`, on Remote repositories, on a
+    /// Virtual with more than one visible member and on an MCP registry for
+    /// a caller who cannot read all of it, which list by path only. A cursor
+    /// walk is not a snapshot: a row whose size changes mid-walk can repeat
+    /// or be skipped.
+    #[param(value_type = Option<ArtifactSortBy>)]
+    #[schema(value_type = Option<ArtifactSortBy>)]
     pub sort_by: Option<String>,
     /// `asc` (the default) or `desc`.
+    #[param(value_type = Option<ArtifactSortOrder>)]
+    #[schema(value_type = Option<ArtifactSortOrder>)]
     pub sort_order: Option<String>,
+}
+
+/// `sort_by` of the flat artifact listing (#5040), the closed set the
+/// OpenAPI schema advertises. The handler parses the raw string so an
+/// unknown value is the listing's own 400.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortBy {
+    Path,
+    Size,
+    CreatedAt,
+}
+
+/// `sort_order` of the flat artifact listing (#5040).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortOrder {
+    Asc,
+    Desc,
 }
 
 /// `?version=` selector accepted by the artifact metadata/download routes on
@@ -8397,7 +8423,7 @@ async fn list_artifacts_with_notice(
     ),
     responses(
         (status = 200, description = "List of artifacts. For a virtual repository whose members the caller cannot read although it holds read on the virtual, the `X-AK-Virtual-Members-Notice` header says why (#4690)", body = ArtifactListResponse),
-        (status = 400, description = "Invalid `cursor`, `sort_by` or `sort_order`, a cursor replayed under another order, or a sort other than `path` ascending on a listing that lists by path only (`group_by`, Remote, a Virtual with more than one member)"),
+        (status = 400, description = "Invalid `cursor`, `sort_by` or `sort_order`, a cursor replayed under another order, or a sort other than `path` ascending on a listing that lists by path only (`group_by`, Remote, a Virtual with more than one visible member, an MCP registry for a caller who cannot read all of it)"),
         (status = 404, description = "Repository not found"),
     )
 )]
@@ -8576,11 +8602,6 @@ pub async fn list_artifacts(
         let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id)
             .await
             .map_err(|resp| proxy_helpers::member_walk_app_error(&resp))?;
-        // Sorting the de-duplicated union of several members reads every
-        // member's rows on every page, no index can serve it.
-        if members.len() > 1 {
-            path_order_only("A Virtual repository with more than one member")?;
-        }
 
         // #3163: `fetch_virtual_members` applies NO access predicate — only
         // the virtual PARENT was `require_visible`d above. Aggregating over
@@ -8601,6 +8622,13 @@ pub async fn list_artifacts(
             })
             .map(|m| m.id)
             .collect();
+        // Sorting the de-duplicated union of several members reads every
+        // member's rows on every page, no index can serve it. Counted after
+        // the visibility filter so the refusal does not reveal a hidden
+        // member.
+        if member_ids.len() > 1 {
+            path_order_only("A Virtual repository with more than one member")?;
+        }
 
         member_ids
     } else {
@@ -10417,10 +10445,10 @@ fn sorted_cursor_position(sort: ArtifactSort, cursor: &(String, String)) -> Resu
         .0
         .strip_prefix(sort.tag())
         .and_then(|rest| rest.strip_prefix(':'))
-        .filter(|value| sort.accepts_cursor_value(value))
+        .and_then(|value| sort.cursor_bind_value(value))
         .zip(Uuid::parse_str(&cursor.1).ok());
     match position {
-        Some((value, id)) => Ok((value.to_string(), id)),
+        Some((value, id)) => Ok((value, id)),
         None => Err(AppError::Validation(
             "invalid `cursor` parameter for this `sort_by` / `sort_order`: pass the `next_cursor` \
              of a previous response with the same order"
@@ -16991,6 +17019,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         PypiTrackResponse,
         PypiTracksListResponse,
         ListArtifactsQuery,
+        ArtifactSortBy,
+        ArtifactSortOrder,
         ArtifactResponse,
         ArtifactListResponse,
         ArtifactVersionQuery,
@@ -43479,6 +43509,37 @@ mod virtual_member_visibility_tests {
         );
     }
 
+    /// A sorted listing of a virtual whose second member the caller cannot
+    /// see sorts the one visible member, a 400 would reveal the hidden one.
+    #[tokio::test]
+    async fn sorted_virtual_listing_counts_only_visible_members_5040() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        seed_artifact_row(&pool, fx.private_id, "priv/secret.bin", "secret", "1.0.0").await;
+        seed_artifact_row(&pool, fx.public_id, "pub/open.bin", "open", "1.0.0").await;
+
+        let uri = format!("/{}/artifacts?sort_by=size&sort_order=desc", fx.virt_key);
+        let (viewer_status, viewer_body) = fx.get_as(uri.clone(), fx.session(&fx.viewer)).await;
+        let (insider_status, _) = fx.get_as(uri, fx.session(&fx.insider)).await;
+        fx.cleanup().await;
+
+        assert_eq!(viewer_status, StatusCode::OK, "{viewer_body}");
+        let names: Vec<&str> = viewer_body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(names, ["open"]);
+        assert_eq!(
+            insider_status,
+            StatusCode::BAD_REQUEST,
+            "a caller who sees both members is still refused"
+        );
+    }
+
     /// #3163 site 2 (Maven-grouped): the `group_by=maven_component` variant
     /// resolves member ids through the same unfiltered `fetch_virtual_members`
     /// call and feeds them to the package-catalog keyset query, leaking the
@@ -46037,6 +46098,77 @@ mod artifact_sort_5040_tests {
         }
         fx.teardown().await;
     }
+
+    /// A forged `created_at` cursor chrono reads but Postgres cannot cast
+    /// (year 0) is a 400, not a 500, and the earliest year it can is served.
+    #[tokio::test]
+    async fn forged_created_at_cursor_is_a_400_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        seed(&fx.pool, fx.repo_id, "a.bin", 1, 1).await;
+        let key = fx.repo_key.clone();
+        let id = Uuid::new_v4().to_string();
+        let cursor = |at: &str| super::encode_keyset_cursor(&format!("created_at:asc:{at}"), &id);
+
+        for at in ["0000-01-01T00:00:00Z", "0001-01-01T00:30:00+01:00"] {
+            let (status, body) = list(
+                &fx,
+                &key,
+                &format!("sort_by=created_at&cursor={}", cursor(at)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{at}: {body}");
+        }
+        let (status, body) = list(
+            &fx,
+            &key,
+            &format!(
+                "sort_by=created_at&cursor={}",
+                cursor("0001-01-01T00:00:00Z")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["path"], "a.bin");
+        fx.teardown().await;
+    }
+
+    /// Rows sharing one `created_at` across a page boundary: the
+    /// timestamptz cursor round-trips to the microsecond and the id breaks
+    /// the tie, in both directions.
+    #[tokio::test]
+    async fn created_at_tie_across_a_page_boundary_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        for path in ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin"] {
+            seed(&fx.pool, fx.repo_id, path, 1, 1).await;
+        }
+        sqlx::query(
+            "UPDATE artifacts SET created_at = '2026-01-02 03:04:05.123456+00' \
+             WHERE repository_id = $1 AND path IN ('b.bin', 'c.bin', 'd.bin')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("tie created_at");
+        let key = fx.repo_key.clone();
+        for (sort, descending) in [
+            ("sort_by=created_at", false),
+            ("sort_by=created_at&sort_order=desc", true),
+        ] {
+            let walked = walk(&fx, &key, sort).await;
+            assert_eq!(walked.len(), 5, "{sort}: {walked:?}");
+            assert_eq!(
+                walked,
+                expected(&fx.pool, fx.repo_id, false, descending).await,
+                "{sort}"
+            );
+        }
+        fx.teardown().await;
+    }
+
     fn statuses_400(results: &[(String, StatusCode, serde_json::Value)]) {
         for (query, status, body) in results {
             assert_eq!(*status, StatusCode::BAD_REQUEST, "{query}: {body}");
