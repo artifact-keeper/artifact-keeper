@@ -7,7 +7,8 @@
 -- writes artifact_id), and Postgres doesn't validate it since every row
 -- starts NULL. Adding it still takes SHARE ROW EXCLUSIVE on `artifacts`, so
 -- each attempt waits at most 5s for the locks and backs off, up to five
--- attempts, like 340.
+-- attempts, like 340. The index the SET NULL needs comes in 450, built
+-- concurrently.
 DO $$
 DECLARE
     attempt INT := 0;
@@ -28,6 +29,3 @@ BEGIN
         END;
     END LOOP;
 END $$;
-
-CREATE INDEX IF NOT EXISTS idx_build_artifacts_artifact_id
-    ON build_artifacts (artifact_id) WHERE artifact_id IS NOT NULL;

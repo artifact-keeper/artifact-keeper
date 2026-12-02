@@ -14,7 +14,7 @@ use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
 
 use crate::api::dto::Pagination;
-use crate::api::handlers::artifacts::{check_artifact_visibility, check_repo_visibility};
+use crate::api::handlers::artifacts::check_repo_visibility;
 use crate::api::handlers::last_promotion::readable_repo_ids;
 // #3713: the crate's `Json` rather than `axum::Json`, so a body this module
 // refuses (a NUL in a bound field included) is the 400 VALIDATION_ERROR
@@ -435,6 +435,10 @@ pub struct BuildArtifact {
     /// The linked artifact is in the trash
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub artifact_deleted: bool,
+    /// The entry's module, set on `GET /api/v1/builds/diff` entries (a
+    /// build's own `modules` already group them)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_name: Option<String>,
 }
 
 /// A linked artifact as the caller may see it
@@ -467,28 +471,10 @@ async fn readable_links(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let caller = Some(auth.clone());
     let mut readable: HashMap<Uuid, bool> = HashMap::new();
     let mut links = HashMap::new();
     for (artifact_id, deleted, repo_id, key, visibility) in rows {
-        if crate::models::repository::is_deleting_key(&key) {
-            continue;
-        }
-        let can_read = match readable.get(&repo_id) {
-            Some(can_read) => *can_read,
-            None => {
-                let can_read =
-                    match check_repo_visibility(&caller, repo_id, visibility, &state.db, "read")
-                        .await
-                    {
-                        Ok(()) => true,
-                        Err(AppError::NotFound(_)) | Err(AppError::Authorization(_)) => false,
-                        Err(e) => return Err(e),
-                    };
-                readable.insert(repo_id, can_read);
-                can_read
-            }
-        };
+        let can_read = repo_readable(state, auth, &mut readable, repo_id, &key, visibility).await?;
         if can_read {
             links.insert(
                 artifact_id,
@@ -794,6 +780,7 @@ fn to_build_artifact(a: StoredBuildArtifact, links: &HashMap<Uuid, ArtifactLink>
         artifact_id: link.map(|(id, _)| id),
         repository_key: link.map(|(_, l)| l.repository_key.clone()),
         artifact_deleted: link.is_some_and(|(_, l)| l.deleted),
+        module_name: None,
     }
 }
 
@@ -805,6 +792,8 @@ pub struct BuildDiffQuery {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BuildArtifactDiff {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_name: Option<String>,
     pub name: String,
     pub path: String,
     pub old_checksum: String,
@@ -820,6 +809,9 @@ pub struct BuildDiffResponse {
     pub added: Vec<BuildArtifact>,
     pub removed: Vec<BuildArtifact>,
     pub modified: Vec<BuildArtifactDiff>,
+    /// A build has more than 1000 artifacts and only its first 1000, in
+    /// attach order, were compared
+    pub truncated: bool,
 }
 
 /// Get diff between two builds
@@ -831,7 +823,7 @@ pub struct BuildDiffResponse {
     params(BuildDiffQuery),
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Diff between two builds", body = BuildDiffResponse),
+        (status = 200, description = "Diff between two builds, empty when build_a and build_b are the same build", body = BuildDiffResponse),
         (status = 400, description = "build_a or build_b is missing or not a UUID"),
         (status = 401, description = "Authentication required"),
         (status = 404, description = "Build not found"),
@@ -846,33 +838,43 @@ pub async fn get_build_diff(
 
     let ids = [query.build_a, query.build_b];
     let service = BuildService::new(state.db.clone());
+    let owners = service.owners(&ids).await?;
     let mut details_visible = HashSet::new();
     for id in ids {
-        if build_details_visible(&auth, service.created_by(id).await?) {
+        let owner = owners
+            .get(&id)
+            .ok_or_else(|| AppError::NotFound(format!("Build {} not found", id)))?;
+        if build_details_visible(&auth, *owner) {
             details_visible.insert(id);
         }
     }
-    let artifacts = service
-        .list_artifacts(&ids, MAX_ARTIFACTS_PER_BUILD)
+    let mut response = BuildDiffResponse {
+        build_a: query.build_a,
+        build_b: query.build_b,
+        added: Vec::new(),
+        removed: Vec::new(),
+        modified: Vec::new(),
+        truncated: false,
+    };
+    if query.build_a == query.build_b {
+        return Ok(Json(response));
+    }
+
+    let (artifacts, truncated) = service
+        .list_artifacts_ordered(&ids, MAX_ARTIFACTS_PER_BUILD)
         .await?;
     let links = readable_links(&state, &auth, &artifacts).await?;
     let artifacts = readable_artifacts(&state, &auth, artifacts, &details_visible, &links).await?;
     let (a, b): (Vec<_>, Vec<_>) = artifacts
         .into_iter()
         .partition(|x| x.build_id == query.build_a);
-    let (added, removed, modified) = diff_artifacts(a, b, &links);
-
-    Ok(Json(BuildDiffResponse {
-        build_a: query.build_a,
-        build_b: query.build_b,
-        added,
-        removed,
-        modified,
-    }))
+    (response.added, response.removed, response.modified) = diff_artifacts(a, b, &links);
+    response.truncated = truncated;
+    Ok(Json(response))
 }
 
-/// Compare two builds' artifacts by path: in `b` only is added, in `a` only
-/// is removed, on both with another checksum is modified
+/// Compare two builds' artifacts by module and path: in `b` only is added, in
+/// `a` only is removed, on both with another checksum is modified
 fn diff_artifacts(
     a: Vec<StoredBuildArtifact>,
     b: Vec<StoredBuildArtifact>,
@@ -882,15 +884,25 @@ fn diff_artifacts(
     Vec<BuildArtifact>,
     Vec<BuildArtifactDiff>,
 ) {
-    let mut old: HashMap<String, StoredBuildArtifact> =
-        a.into_iter().map(|x| (x.path.clone(), x)).collect();
+    let with_module = |x: StoredBuildArtifact| {
+        let module_name = x.module_name.clone();
+        BuildArtifact {
+            module_name,
+            ..to_build_artifact(x, links)
+        }
+    };
+    let mut old: HashMap<(Option<String>, String), StoredBuildArtifact> = a
+        .into_iter()
+        .map(|x| ((x.module_name.clone(), x.path.clone()), x))
+        .collect();
     let mut added = Vec::new();
     let mut modified = Vec::new();
     for new in b {
-        match old.remove(&new.path) {
-            None => added.push(to_build_artifact(new, links)),
+        match old.remove(&(new.module_name.clone(), new.path.clone())) {
+            None => added.push(with_module(new)),
             Some(prev) if prev.checksum_sha256 != new.checksum_sha256 => {
                 modified.push(BuildArtifactDiff {
+                    module_name: new.module_name,
                     name: new.name,
                     path: new.path,
                     old_checksum: prev.checksum_sha256,
@@ -902,11 +914,8 @@ fn diff_artifacts(
             Some(_) => {}
         }
     }
-    let mut removed: Vec<BuildArtifact> = old
-        .into_values()
-        .map(|x| to_build_artifact(x, links))
-        .collect();
-    removed.sort_by(|x, y| x.path.cmp(&y.path));
+    let mut removed: Vec<BuildArtifact> = old.into_values().map(with_module).collect();
+    removed.sort_by(|x, y| (&x.module_name, &x.path).cmp(&(&y.module_name, &y.path)));
     (added, removed, modified)
 }
 
@@ -1093,7 +1102,7 @@ pub struct BuildArtifactInputPayload {
 }
 
 /// A stored artifact a build entry links to
-#[derive(Debug, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 struct LinkTarget {
     id: Uuid,
     name: String,
@@ -1101,59 +1110,179 @@ struct LinkTarget {
     checksum_sha256: String,
     size_bytes: i64,
     repository_key: String,
+    repository_id: Uuid,
+    visibility: RepositoryVisibility,
 }
 
-/// Find the artifact an entry links to, `None` for a free-form entry. An
-/// artifact that doesn't exist, is in the trash or sits in a repository the
-/// caller can't read is the same 404, so the answer doesn't tell them apart
-async fn resolve_link(
+/// A [`LinkTarget`] found by repository key and path, with the pair asked for
+#[derive(Debug, FromRow)]
+struct KeyPathTarget {
+    asked_key: String,
+    asked_path: String,
+    #[sqlx(flatten)]
+    target: LinkTarget,
+}
+
+/// What an attach entry names
+#[derive(Debug, PartialEq)]
+enum EntryLink {
+    FreeForm,
+    Id(Uuid),
+    KeyPath(String, String),
+}
+
+/// How `entry` names its artifact. A link takes its path, checksum and size
+/// from the stored artifact, so an entry that also sends them, or names the
+/// artifact both by id and by repository, is refused rather than silently
+/// stored with other values. `name` and `module_name` are labels and may come
+/// with a link
+fn entry_link(entry: &BuildArtifactInputPayload) -> Result<EntryLink> {
+    let provenance = entry.checksum_sha256.is_some() || entry.size_bytes.is_some();
+    match (&entry.artifact_id, &entry.repository_key) {
+        (Some(id), None) if entry.path.is_none() && !provenance => Ok(EntryLink::Id(*id)),
+        (Some(_), _) => Err(AppError::Validation(
+            "artifact_id takes no repository_key, path, checksum_sha256 or size_bytes".to_string(),
+        )),
+        (None, Some(_)) if provenance => Err(AppError::Validation(
+            "repository_key and path take no checksum_sha256 or size_bytes".to_string(),
+        )),
+        (None, Some(key)) => entry
+            .path
+            .as_deref()
+            .map(|p| p.trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+            .map(|p| EntryLink::KeyPath(key.clone(), p.to_string()))
+            .ok_or_else(|| {
+                AppError::Validation("repository_key needs the artifact path".to_string())
+            }),
+        (None, None) => Ok(EntryLink::FreeForm),
+    }
+}
+
+/// Whether `auth` reads the repository, asking each repository once. A
+/// repository whose delete is queued (#5694) reads as missing
+async fn repo_readable(
     state: &SharedState,
     auth: &AuthExtension,
-    entry: &BuildArtifactInputPayload,
-) -> Result<Option<LinkTarget>> {
-    let target: Option<LinkTarget> = match (&entry.artifact_id, &entry.repository_key) {
-        (Some(id), _) => sqlx::query_as(
-            "SELECT a.id, a.name, a.path, a.checksum_sha256, a.size_bytes, \
-                    r.key AS repository_key \
-             FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
-             WHERE a.is_deleted = false AND a.id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?,
-        (None, Some(key)) => {
-            let path = entry
-                .path
-                .as_deref()
-                .map(|p| p.trim_start_matches('/'))
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| {
-                    AppError::Validation("repository_key needs the artifact path".to_string())
-                })?;
-            sqlx::query_as(
-                "SELECT a.id, a.name, a.path, a.checksum_sha256, a.size_bytes, \
-                        r.key AS repository_key \
-                 FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
-                 WHERE a.is_deleted = false AND r.key = $1 \
-                   AND a.path IN ($2::text, '/' || $2::text) \
-                 ORDER BY a.created_at DESC LIMIT 1",
-            )
-            .bind(key)
-            .bind(path)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-        }
-        (None, None) => return Ok(None),
-    };
-    let not_found = || AppError::NotFound("Artifact not found".to_string());
-    let target = target.ok_or_else(not_found)?;
-    match check_artifact_visibility(&Some(auth.clone()), target.id, &state.db, "read").await {
-        Ok(()) => Ok(Some(target)),
-        Err(AppError::NotFound(_)) | Err(AppError::Authorization(_)) => Err(not_found()),
-        Err(e) => Err(e),
+    cache: &mut HashMap<Uuid, bool>,
+    repo_id: Uuid,
+    key: &str,
+    visibility: RepositoryVisibility,
+) -> Result<bool> {
+    if let Some(can_read) = cache.get(&repo_id) {
+        return Ok(*can_read);
     }
+    let can_read = if crate::models::repository::is_deleting_key(key) {
+        false
+    } else {
+        match check_repo_visibility(&Some(auth.clone()), repo_id, visibility, &state.db, "read")
+            .await
+        {
+            Ok(()) => true,
+            Err(AppError::NotFound(_)) | Err(AppError::Authorization(_)) => false,
+            Err(e) => return Err(e),
+        }
+    };
+    cache.insert(repo_id, can_read);
+    Ok(can_read)
+}
+
+/// The artifact each entry links to, `None` for a free-form entry, in two
+/// queries whatever the number of links (one by id, one by repository key and
+/// path) plus one read check per repository. An artifact that doesn't exist,
+/// is in the trash or sits in a repository the caller can't read is the same
+/// 404, so the answer doesn't tell them apart
+async fn resolve_links(
+    state: &SharedState,
+    auth: &AuthExtension,
+    entries: &[EntryLink],
+) -> Result<Vec<Option<LinkTarget>>> {
+    let ids: Vec<Uuid> = entries
+        .iter()
+        .filter_map(|e| match e {
+            EntryLink::Id(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let (keys, paths): (Vec<String>, Vec<String>) = entries
+        .iter()
+        .filter_map(|e| match e {
+            EntryLink::KeyPath(k, p) => Some((k.clone(), p.clone())),
+            _ => None,
+        })
+        .unzip();
+
+    let by_id: HashMap<Uuid, LinkTarget> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, LinkTarget>(
+            "SELECT a.id, a.name, a.path, a.checksum_sha256, a.size_bytes, \
+                    r.key AS repository_key, r.id AS repository_id, r.visibility \
+             FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+             WHERE a.is_deleted = false AND a.id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect()
+    };
+    // `artifacts.path` is stored without a leading `/`; the second form
+    // tolerates rows written with one. A live row is unique per repository and
+    // path, the DISTINCT ON only picks between the two spellings
+    let by_key_path: HashMap<(String, String), LinkTarget> = if keys.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, KeyPathTarget>(
+            "SELECT DISTINCT ON (c.key, c.path) c.key AS asked_key, c.path AS asked_path, \
+                    a.id, a.name, a.path, a.checksum_sha256, a.size_bytes, \
+                    r.key AS repository_key, r.id AS repository_id, r.visibility \
+             FROM unnest($1::text[], $2::text[]) AS c(key, path) \
+             JOIN repositories r ON r.key = c.key \
+             JOIN artifacts a ON a.repository_id = r.id \
+                 AND a.path IN (c.path, '/' || c.path) AND a.is_deleted = false \
+             ORDER BY c.key, c.path, (a.path = c.path) DESC",
+        )
+        .bind(&keys)
+        .bind(&paths)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .into_iter()
+        .map(|t| ((t.asked_key, t.asked_path), t.target))
+        .collect()
+    };
+
+    let not_found = || AppError::NotFound("Artifact not found".to_string());
+    let mut readable = HashMap::new();
+    let mut resolved = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let target = match entry {
+            EntryLink::FreeForm => {
+                resolved.push(None);
+                continue;
+            }
+            EntryLink::Id(id) => by_id.get(id),
+            EntryLink::KeyPath(k, p) => by_key_path.get(&(k.clone(), p.clone())),
+        }
+        .ok_or_else(not_found)?;
+        let can_read = repo_readable(
+            state,
+            auth,
+            &mut readable,
+            target.repository_id,
+            &target.repository_key,
+            target.visibility,
+        )
+        .await?;
+        if !can_read {
+            return Err(not_found());
+        }
+        resolved.push(Some(target.clone()));
+    }
+    Ok(resolved)
 }
 
 /// The row to store for `entry`, with its link's repository key
@@ -1250,7 +1379,7 @@ pub async fn add_build_artifacts(
     let auth = require_auth(auth)?;
     require_build_owner(&state, &auth, id, "write:artifacts", mutate_as_admin(&auth)).await?;
 
-    // Each link costs a lookup and a read check before anything is stored
+    // Links are looked up and read-checked before anything is stored
     let links = payload
         .artifacts
         .iter()
@@ -1262,11 +1391,17 @@ pub async fn add_build_artifacts(
         )));
     }
 
-    // Resolve every entry before inserting any, so one bad link stores nothing
+    // Check and resolve every entry before inserting any, so one bad entry
+    // stores nothing
+    let kinds = payload
+        .artifacts
+        .iter()
+        .map(entry_link)
+        .collect::<Result<Vec<_>>>()?;
+    let targets = resolve_links(&state, &auth, &kinds).await?;
     let mut inputs = Vec::with_capacity(payload.artifacts.len());
     let mut keys = Vec::with_capacity(payload.artifacts.len());
-    for entry in payload.artifacts {
-        let link = resolve_link(&state, &auth, &entry).await?;
+    for (entry, link) in payload.artifacts.into_iter().zip(targets) {
         let (input, key) = artifact_input(entry, link)?;
         inputs.push(input);
         keys.push(key);
@@ -2445,6 +2580,7 @@ mod tests {
     #[test]
     fn test_build_artifact_diff_serialize() {
         let diff = BuildArtifactDiff {
+            module_name: None,
             name: "app.jar".to_string(),
             path: "/com/example/app.jar".to_string(),
             old_checksum: "aaa".to_string(),
@@ -2474,6 +2610,7 @@ mod tests {
             added: vec![],
             removed: vec![],
             modified: vec![],
+            truncated: false,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["build_a"], id_a.to_string());
@@ -3534,6 +3671,49 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = attach(json!({ "repository_key": readable_key })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A link takes path, checksum and size from the artifact, so an entry
+        // that sends them too, or names the artifact twice, is refused
+        for body in [
+            json!({ "artifact_id": art, "path": "libs/other.jar" }),
+            json!({ "artifact_id": art, "checksum_sha256": "e".repeat(64) }),
+            json!({ "artifact_id": art, "size_bytes": 7 }),
+            json!({ "artifact_id": art, "repository_key": readable_key,
+                    "path": "libs/app-1.0.jar" }),
+            json!({ "repository_key": readable_key, "path": "libs/app-1.0.jar",
+                    "checksum_sha256": "e".repeat(64) }),
+            json!({ "repository_key": readable_key, "path": "libs/app-1.0.jar",
+                    "size_bytes": 7 }),
+        ] {
+            let (status, bytes) = attach(body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{body} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        // One bad link in a batch stores none of the good entries
+        let (status, _) = tdh::send(
+            app.clone(),
+            post_json(
+                &format!("/{id}/artifacts"),
+                json!({ "artifacts": [
+                    { "artifact_id": art },
+                    { "name": "ok.txt", "path": "dist/ok.txt",
+                      "checksum_sha256": "f".repeat(64), "size_bytes": 3 },
+                    { "artifact_id": hidden },
+                ] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let stored_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM build_artifacts WHERE build_id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(stored_rows, 0);
 
         let got = send_json(
             app.clone(),
@@ -3802,7 +3982,7 @@ mod tests {
         }
 
         let (status, _) = tdh::send(
-            app,
+            app.clone(),
             tdh::get(format!(
                 "/diff?build_a={}&build_b={}",
                 ids[0],
@@ -3812,12 +3992,172 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
+        let diff_of = |a: &str, b: &str| {
+            let app = app.clone();
+            let uri = format!("/diff?build_a={a}&build_b={b}");
+            async move { send_json(app, tdh::get(uri)).await }
+        };
+        let empty = |d: &serde_json::Value| {
+            ["added", "removed", "modified"]
+                .iter()
+                .all(|f| d[*f] == json!([]))
+        };
+
+        // A build against itself has no difference
+        let same = diff_of(&ids[0], &ids[0]).await;
+        assert!(empty(&same), "{same}");
+        assert_eq!(same["truncated"], false, "{same}");
+
+        let new_build = |number: i32| {
+            let app = app.clone();
+            let name = name.clone();
+            async move {
+                let b = send_json(
+                    app,
+                    post_json("/", json!({ "name": name, "build_number": number })),
+                )
+                .await;
+                b["id"].as_str().expect("id").to_string()
+            }
+        };
+        let seed = |id: String, sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sql)
+                    .bind(Uuid::parse_str(&id).expect("uuid"))
+                    .execute(&pool)
+                    .await
+                    .expect("seed build artifacts");
+            }
+        };
+
+        // The same path in two modules is two entries
+        let (m1, m2) = (new_build(3).await, new_build(4).await);
+        seed(
+            m1.clone(),
+            "INSERT INTO build_artifacts (build_id, module_name, name, path, checksum_sha256) \
+             SELECT $1, m, 'm.jar', 'dist/m.jar', repeat('1', 64) FROM unnest(ARRAY['a', 'b']) m",
+        )
+        .await;
+        seed(
+            m2.clone(),
+            "INSERT INTO build_artifacts (build_id, module_name, name, path, checksum_sha256) \
+             VALUES ($1, 'a', 'm.jar', 'dist/m.jar', repeat('1', 64))",
+        )
+        .await;
+        let modules = diff_of(&m1, &m2).await;
+        assert_eq!(modules["added"], json!([]), "{modules}");
+        assert_eq!(modules["modified"], json!([]), "{modules}");
+        assert_eq!(
+            modules["removed"].as_array().map(Vec::len),
+            Some(1),
+            "{modules}"
+        );
+        assert_eq!(modules["removed"][0]["module_name"], "b", "{modules}");
+
+        // Over the cap, the first 1000 entries in attach order are compared
+        // on every call and the answer says it is truncated
+        let (big, cut) = (new_build(5).await, new_build(6).await);
+        seed(
+            big.clone(),
+            "INSERT INTO build_artifacts (build_id, name, path, checksum_sha256, created_at) \
+             SELECT $1, 'f' || g, 'dist/f' || g, repeat('a', 64), \
+                    NOW() - make_interval(secs => 2000 - g) \
+             FROM generate_series(1, 1001) g",
+        )
+        .await;
+        seed(
+            cut.clone(),
+            "INSERT INTO build_artifacts (build_id, name, path, checksum_sha256, created_at) \
+             SELECT $1, 'f' || g, 'dist/f' || g, repeat('a', 64), \
+                    NOW() - make_interval(secs => 2000 - g) \
+             FROM generate_series(1, 1000) g",
+        )
+        .await;
+        for _ in 0..3 {
+            let capped = diff_of(&big, &cut).await;
+            assert!(empty(&capped), "{capped}");
+            assert_eq!(capped["truncated"], true);
+        }
+        let whole = diff_of(&ids[0], &ids[1]).await;
+        assert_eq!(whole["truncated"], false, "{whole}");
+
         let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
             .bind(&name)
             .execute(&pool)
             .await;
         tdh::cleanup_user(&pool, user_id).await;
         tdh::cleanup_user(&pool, other_id).await;
+    }
+
+    /// The diff keys entries by module and path and reports modified
+    /// checksums, without a database
+    #[test]
+    fn diff_artifacts_keys_by_module_and_path() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut changed = stored_artifact(b, Some("app"), "dist/x.jar");
+        changed.checksum_sha256 = "1".repeat(64);
+        let (added, removed, modified) = diff_artifacts(
+            vec![
+                stored_artifact(a, Some("app"), "dist/x.jar"),
+                stored_artifact(a, Some("lib"), "dist/x.jar"),
+                stored_artifact(a, None, "dist/gone.txt"),
+            ],
+            vec![changed, stored_artifact(b, Some("cli"), "dist/x.jar")],
+            &HashMap::new(),
+        );
+        let key = |x: &BuildArtifact| (x.module_name.clone(), x.path.clone());
+        assert_eq!(
+            added.iter().map(key).collect::<Vec<_>>(),
+            [(Some("cli".to_string()), "dist/x.jar".to_string())]
+        );
+        assert_eq!(
+            removed.iter().map(key).collect::<Vec<_>>(),
+            [
+                (None, "dist/gone.txt".to_string()),
+                (Some("lib".to_string()), "dist/x.jar".to_string()),
+            ]
+        );
+        assert_eq!(modified.len(), 1);
+        assert_eq!(modified[0].module_name.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn entry_link_refuses_mixed_entries() {
+        let entry = |v: serde_json::Value| -> BuildArtifactInputPayload {
+            serde_json::from_value(v).expect("payload")
+        };
+        let id = Uuid::new_v4();
+        assert_eq!(
+            entry_link(&entry(json!({ "artifact_id": id, "name": "n" }))).unwrap(),
+            EntryLink::Id(id)
+        );
+        assert_eq!(
+            entry_link(&entry(json!({ "repository_key": "r", "path": "/a/b" }))).unwrap(),
+            EntryLink::KeyPath("r".to_string(), "a/b".to_string())
+        );
+        assert_eq!(
+            entry_link(&entry(json!({ "name": "n", "path": "p",
+                "checksum_sha256": "c", "size_bytes": 1 })))
+            .unwrap(),
+            EntryLink::FreeForm
+        );
+        for bad in [
+            json!({ "artifact_id": id, "path": "p" }),
+            json!({ "artifact_id": id, "repository_key": "r" }),
+            json!({ "artifact_id": id, "checksum_sha256": "c" }),
+            json!({ "artifact_id": id, "size_bytes": 1 }),
+            json!({ "repository_key": "r", "path": "p", "size_bytes": 1 }),
+            json!({ "repository_key": "r" }),
+        ] {
+            assert!(
+                matches!(
+                    entry_link(&entry(bad.clone())),
+                    Err(AppError::Validation(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     /// #6046: the list parsed `sort_by` and always ordered by build number.
