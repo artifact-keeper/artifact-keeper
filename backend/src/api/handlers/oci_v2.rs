@@ -102,6 +102,7 @@ fn oci_error_detail(
     detail: Option<serde_json::Value>,
 ) -> Response {
     let (status, code, message) = oci_storage_envelope(status, code, message);
+    let (status, message) = oci_database_envelope(status, &message);
     let message: &str = &message;
     // The database sites pass `db_status(&e)` with `INTERNAL_ERROR`; when
     // that status is a 503 (saturated pool, unreachable database) the error is
@@ -191,6 +192,62 @@ fn oci_storage_envelope<'a>(
     }
 }
 
+/// The status and message a `/v2` 5xx answers with once database error text
+/// is taken out of it (#5901), the backstop for any site that still hands
+/// [`oci_error`] a database error's own `Display` (sites should call
+/// [`oci_db_error`]). That text names tables, columns, constraints and the
+/// rejected values, so a 5xx whose message renders a database error answers
+/// the sanitised [`crate::api::handlers::db_err_message`] instead, which also
+/// logs the original. A plain 500 becomes `db_status`'s 503 when the error is
+/// an unavailable database. Client errors are left alone.
+fn oci_database_envelope(
+    status: StatusCode,
+    message: &str,
+) -> (StatusCode, std::borrow::Cow<'_, str>) {
+    if !status.is_server_error() || !carries_database_error_text(message) {
+        return (status, message.into());
+    }
+    let status = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        crate::api::handlers::db_status(message)
+    } else {
+        status
+    };
+    (status, crate::api::handlers::db_err_message(message).into())
+}
+
+/// Whether a message renders a database error: `AppError::Database` /
+/// `AppError::Sqlx` (`Database error: …`) or one of `sqlx::Error`'s own
+/// renderings.
+fn carries_database_error_text(message: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "Database error: ",
+        "error returned from database",
+        "error communicating with database",
+        "error with configuration",
+        "error occurred while attempting to establish a TLS connection",
+        "encountered unexpected or invalid data",
+        "no rows returned by a query",
+        "no column found for name",
+        "column index out of bounds",
+        "error occurred while decoding",
+        "error occurred while encoding",
+        "pool timed out while waiting for an open connection",
+        "attempted to acquire a connection on a closed pool",
+        "attempted to communicate with a crashed background worker",
+        "error in Any driver mapping",
+        "attempted to call begin_with at non-zero transaction depth",
+        "got unexpected connection status after attempting to begin transaction",
+    ];
+    MARKERS.iter().any(|m| message.contains(m)) || renders_type_not_found(message)
+}
+
+/// `sqlx::Error::TypeNotFound`'s rendering, `type named <name> not found`.
+fn renders_type_not_found(message: &str) -> bool {
+    message
+        .split_once("type named ")
+        .is_some_and(|(_, rest)| rest.contains(" not found"))
+}
+
 /// Whether an OCI error message carries an object store's own error text:
 /// its XML error document, or the raw error the S3 backend appends after
 /// `caused by:` (which names the endpoint's answer verbatim). Messages
@@ -200,8 +257,108 @@ fn carries_storage_backend_text(message: &str) -> bool {
     message.contains("<?xml") || message.contains("<Error>") || message.contains("caused by:")
 }
 
+/// The `503 UNAVAILABLE` (with `Retry-After`) a strict virtual's tag pull
+/// answers when a higher-priority member could not answer (#5810).
+fn oci_member_unavailable() -> Response {
+    oci_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "UNAVAILABLE",
+        "A repository member is temporarily unavailable, retry shortly",
+    )
+}
+
+/// The `/v2` answer for a Remote's refusal by its own upstream limits
+/// (#6400, #6589): a spent `bytes_per_day` is `429 TOOMANYREQUESTS` with
+/// `Retry-After` (the quota envelope renders the refusal's OCI body), an
+/// object over `max_object_bytes` is `502 UPSTREAM_OBJECT_TOO_LARGE`. Either
+/// way the client is told what it can do, which the generic
+/// `503 UNAVAILABLE` did not: retry after the budget resets, or not at all.
+fn oci_limit_refusal(refusal: proxy_helpers::UpstreamLimitRefusal) -> Response {
+    match refusal {
+        proxy_helpers::UpstreamLimitRefusal::Budget(_) => refusal.into_response(),
+        proxy_helpers::UpstreamLimitRefusal::TooLarge(ref message) => {
+            let mut response = oci_error(
+                StatusCode::BAD_GATEWAY,
+                crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                message,
+            );
+            response
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            response.extensions_mut().insert(refusal);
+            response
+        }
+    }
+}
+
+/// The `/v2` answer of a walk, or a direct Remote fetch, that ended because a
+/// member could not answer: its limit refusal when it met one (#6589), else
+/// the generic `503 UNAVAILABLE`.
+fn oci_unavailable_answer(refusal: Option<proxy_helpers::UpstreamLimitRefusal>) -> Response {
+    refusal
+        .map(oci_limit_refusal)
+        .unwrap_or_else(oci_member_unavailable)
+}
+
 fn oci_internal_error(message: &str) -> Response {
     oci_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", message)
+}
+
+/// The `503 UNAVAILABLE` (with `Retry-After`) a pull answers when the stored
+/// object it already knows about cannot be read because the storage backend
+/// is unreachable (#5894), or `None` for any other storage error.
+///
+/// The blob and manifest pulls look the object up in the database first and
+/// read it from storage second. A read error used to send them down the
+/// "not stored here" path, which ends in `404 BLOB_UNKNOWN` /
+/// `MANIFEST_UNKNOWN` on a hosted repository: a client reads that as "this
+/// content does not exist" and fails the pull or re-pushes instead of
+/// retrying. Only an outage short-circuits here; a missing object
+/// (`NotFound`) keeps falling through, so a Remote still refetches it from
+/// upstream. The `/v2` envelope ([`oci_storage_envelope`]) turns the tagged
+/// error into the fixed message.
+fn oci_storage_unavailable(err: &crate::error::AppError) -> Option<Response> {
+    (err.storage_failure() == Some(crate::storage::StorageFailure::Unavailable))
+        .then(|| oci_internal_error(&err.to_string()))
+}
+
+/// The `/v2` answer to a database error on a pull's lookup (#5894): `503
+/// UNAVAILABLE` + `Retry-After` when the database could not be reached or
+/// answer in time (the classification `db_status` shares with
+/// `AppError::is_db_unavailable`, #4750/#4765), otherwise a 500. Never the
+/// `404` a swallowed error used to end in: "no row" is a definitive answer
+/// a client acts on, a lookup that did not run is not. The message is the
+/// sanitised one, never the sqlx text.
+///
+/// Several call sites hand over an `AppError` that may instead carry a
+/// classified storage failure (#5649/#5650); that one keeps its marker so
+/// [`oci_storage_envelope`] still answers its own 503/507 with the fixed
+/// storage message (#5901).
+fn oci_db_error<E: std::fmt::Display + ?Sized>(e: &E) -> Response {
+    let raw = e.to_string();
+    if crate::storage::StorageFailure::from_message(&raw).is_some() {
+        return oci_internal_error(&raw);
+    }
+    oci_error(
+        crate::api::handlers::db_status(&raw),
+        "INTERNAL_ERROR",
+        crate::api::handlers::db_err_message(&raw),
+    )
+}
+
+/// [`oci_db_error`] for a shared helper that already answered in the generic
+/// JSON envelope (the virtual-member walk): keep its status, answer in the
+/// `/v2` envelope.
+fn oci_db_error_from(resp: &Response) -> Response {
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        oci_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "Database is temporarily unavailable, retry shortly",
+        )
+    } else {
+        oci_internal_error("database error")
+    }
 }
 
 fn unauthorized_challenge(base_url: &str) -> Response {
@@ -560,6 +717,113 @@ async fn caller_may_push(
             .is_ok()
 }
 
+/// The outcome of one `/v2` credential verification.
+type OciAuthResult =
+    Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError>;
+
+/// A credential the quota pre-check already verified for this request, with
+/// the `Authorization` value it verified.
+#[derive(Clone)]
+struct PreverifiedOci {
+    authorization: axum::http::HeaderValue,
+    result: OciAuthResult,
+}
+
+tokio::task_local! {
+    /// Set by [`run_with_preverified`] around the handler of a `/v2` write the
+    /// quota pre-check let through, so the handler's
+    /// [`authenticate_oci_with_scopes`] reuses that verification instead of
+    /// checking the credential again.
+    static PREVERIFIED_OCI: PreverifiedOci;
+}
+
+/// What [`check_write_repository`] found: whether the caller may write, and
+/// the credential verification it made on the way, for the handler to reuse.
+pub(crate) struct OciWriteCheck {
+    pub(crate) may_write: bool,
+    preverified: Option<PreverifiedOci>,
+}
+
+/// Whether the caller of a `/v2` write to `image_name` passes the push gate
+/// the write handlers apply: an authenticating credential that is not the
+/// anonymous pull token, `write:artifacts` among its action scopes, a hosted
+/// repository, and the repository `write` decision
+/// ([`require_oci_repo_write_access`]).
+///
+/// The quota pre-check (`services::quota::http::upload_admission`) asks this
+/// before it answers a quota refusal, so a caller the handler would refuse
+/// gets the handler's answer (401, 403 `DENIED`, 404 `NAME_UNKNOWN`) and never
+/// the repository's quota or usage. Any doubt answers `false`: the handler
+/// then decides, and the publish admission after the body still enforces the
+/// quota for a caller it lets through.
+///
+/// The credential is verified once per request: the result is handed to the
+/// handler through [`run_with_preverified`]. Verifying a Basic password twice
+/// would cost a second bcrypt and, for a wrong password, charge the
+/// Basic-password login budget (#5485) and the account's failed-login count
+/// twice for one request.
+pub(crate) async fn check_write_repository(
+    state: &SharedState,
+    headers: &HeaderMap,
+    image_name: &str,
+) -> OciWriteCheck {
+    let refused = |preverified| OciWriteCheck {
+        may_write: false,
+        preverified,
+    };
+    if is_anonymous_token(headers) {
+        return refused(None);
+    }
+    let Some(authorization) = headers.get(AUTHORIZATION).cloned() else {
+        return refused(None);
+    };
+    let result = verify_oci_credential(&state.db, &state.config, headers).await;
+    let preverified = Some(PreverifiedOci {
+        authorization,
+        result: result.clone(),
+    });
+    let Ok((claims, token_scopes)) = result else {
+        return refused(preverified);
+    };
+    if !oci_scopes_grant(&token_scopes, OCI_SCOPE_WRITE) {
+        return refused(preverified);
+    }
+    let Ok((repo, format)) = resolve_repo_for_write(&state.db, image_name).await else {
+        return refused(preverified);
+    };
+    let may_write = stores_own_manifests(&repo.repo_type)
+        && require_oci_repo_write_access(state, &claims, &repo, &format, image_name, "write")
+            .await
+            .is_ok();
+    OciWriteCheck {
+        may_write,
+        preverified,
+    }
+}
+
+/// Run `handler` (the rest of a `/v2` request) with the credential
+/// verification `check` made, so the handler does not verify it again.
+pub(crate) async fn run_with_preverified<F: std::future::Future>(
+    check: OciWriteCheck,
+    handler: F,
+) -> F::Output {
+    match check.preverified {
+        Some(preverified) => PREVERIFIED_OCI.scope(preverified, handler).await,
+        None => handler.await,
+    }
+}
+
+/// The verification [`check_write_repository`] made for this request, when
+/// it verified the same `Authorization` value.
+fn preverified_result(headers: &HeaderMap) -> Option<OciAuthResult> {
+    PREVERIFIED_OCI
+        .try_with(|p| {
+            (headers.get(AUTHORIZATION) == Some(&p.authorization)).then(|| p.result.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 /// Authenticate an OCI request and also return the API-token scopes if the
 /// caller presented one. Returns `(claims, None)` when the caller authenticated
 /// via JWT or password (no scope restriction), and `(claims, Some(scopes))`
@@ -571,7 +835,10 @@ async fn authenticate_oci_with_scopes(
     config: &crate::config::Config,
     headers: &HeaderMap,
 ) -> Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError> {
-    let result = verify_oci_credential(db, config, headers).await;
+    let result = match preverified_result(headers) {
+        Some(result) => result,
+        None => verify_oci_credential(db, config, headers).await,
+    };
     // The OCI surface authenticates in the handler rather than through the
     // auth middleware; note the principal for the `Request completed` log
     // line's `user` field all the same (#4674).
@@ -1341,6 +1608,29 @@ fn manifest_digest_reference_matches(reference: &str, computed_digest: &str) -> 
     !reference.starts_with("sha256:") || reference.eq_ignore_ascii_case(computed_digest)
 }
 
+/// An OCI tag, per the distribution spec: `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`.
+///
+/// Checked against the raw reference text, so a percent-escape (`a%20b`) is
+/// not a tag: this registry does not percent-decode references, so accepting
+/// one would store a name no conforming client can address (#5869).
+fn is_valid_oci_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether a manifest PUT reference may be stored: a `sha256:` digest (whose
+/// hash [`manifest_digest_reference_matches`] verifies against the body) or a
+/// valid tag. Anything else, such as `bad!tag`, `-lead`, a 129-character name
+/// or a non-sha256 digest, answers `400 TAG_INVALID` instead of `201` (#5869).
+fn manifest_put_reference_is_valid(reference: &str) -> bool {
+    reference.starts_with("sha256:") || is_valid_oci_tag(reference)
+}
+
 fn upload_storage_key(uuid: &Uuid) -> String {
     format!("oci-uploads/{}", uuid)
 }
@@ -1445,11 +1735,9 @@ async fn put_request_body_stream(
         // The streamed body exceeded the configured max upload size: this is a
         // payload-size rejection, so surface 413 Payload Too Large (not 400) so
         // clients and proxies can distinguish "too big" from a malformed body.
-        Err(e) if limit_exceeded.load(Ordering::Relaxed) => Err(oci_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "BLOB_UPLOAD_INVALID",
-            &e.to_string(),
-        )),
+        Err(_) if limit_exceeded.load(Ordering::Relaxed) => {
+            Err(upload_session_size_error(max_upload_size_bytes))
+        }
         Err(e) if matches!(&e, AppError::Validation(_)) => Err(oci_error(
             StatusCode::BAD_REQUEST,
             "BLOB_UPLOAD_INVALID",
@@ -1512,14 +1800,8 @@ fn upload_session_size_error(max_upload_size_bytes: u64) -> Response {
     // cumulative session size exceeds the configured cap. Rejecting on the
     // declared size lets us refuse an oversized chunk before streaming a single
     // byte, which is the cheap DoS guard for the /v2 blob upload routes.
-    oci_error(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "BLOB_UPLOAD_INVALID",
-        &format!(
-            "upload session exceeds configured max upload size of {} bytes",
-            max_upload_size_bytes
-        ),
-    )
+    crate::services::quota::QuotaRefusal::upload_size(max_upload_size_bytes, None)
+        .into_oci_response()
 }
 
 fn upload_session_body_limit(existing_bytes: i64, max_upload_size_bytes: u64) -> usize {
@@ -1734,7 +2016,7 @@ async fn register_oci_upload_cleanup_key(
         Ok::<_, sqlx::Error>(Some(id))
     }
     .await
-    .map_err(|e| oci_internal_error(&e.to_string()))?;
+    .map_err(|e| oci_db_error(&e))?;
 
     registered.ok_or_else(|| {
         warn!(
@@ -1767,7 +2049,7 @@ async fn mark_oci_upload_cleanup_key_committed(
     .bind(storage_key)
     .execute(db)
     .await
-    .map_err(|e| oci_internal_error(&e.to_string()))?;
+    .map_err(|e| oci_db_error(&e))?;
 
     // The journal row is always registered before the storage write it tracks,
     // so a 0-row update means the register/mark pairing was broken (row deleted
@@ -2152,13 +2434,7 @@ async fn claim_oci_upload_session_for_completion(
     .bind(OCI_UPLOAD_COMPLETION_LEASE_STALE_SECS as f64)
     .fetch_optional(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })?;
+    .map_err(|e| oci_db_error(&e))?;
 
     row.map(|row| decode_claimed_upload_session_row(row, repository_id))
         .transpose()
@@ -2321,13 +2597,7 @@ async fn fetch_oci_upload_session(
     .bind(repository_id)
     .fetch_optional(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })?;
+    .map_err(|e| oci_db_error(&e))?;
 
     row.map(|row| decode_upload_session_row(row, repository_id))
         .transpose()
@@ -2351,13 +2621,7 @@ async fn fetch_oci_upload_parts(
     .bind(session_id)
     .fetch_all(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })?;
+    .map_err(|e| oci_db_error(&e))?;
 
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2432,7 +2696,7 @@ async fn reset_oci_upload_session_state(
             error = %e,
             "Failed to reset OCI upload session state after completion error"
         );
-        oci_internal_error(&e.to_string())
+        oci_db_error(&e)
     })?;
 
     if result.rows_affected() != 1 {
@@ -2499,30 +2763,16 @@ async fn recover_committed_patch_after_commit_error(
     .bind(UploadSessionState::Open.as_str())
     .fetch_optional(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })?;
+    .map_err(|e| oci_db_error(&e))?;
 
     let Some(row) = row else {
         return Ok(false);
     };
 
-    let bytes_received: i64 = row.try_get("bytes_received").map_err(|e| {
-        oci_internal_error(&format!(
-            "failed to decode recovered upload session bytes_received: {}",
-            e
-        ))
-    })?;
-    let part_size: i64 = row.try_get("size_bytes").map_err(|e| {
-        oci_internal_error(&format!(
-            "failed to decode recovered upload part size: {}",
-            e
-        ))
-    })?;
+    let bytes_received: i64 = row
+        .try_get("bytes_received")
+        .map_err(|e| oci_db_error(&e))?;
+    let part_size: i64 = row.try_get("size_bytes").map_err(|e| oci_db_error(&e))?;
     if bytes_received < 0 || part_size < 0 {
         return Err(oci_internal_error(
             "recovered OCI upload session contains negative byte counts",
@@ -2579,26 +2829,12 @@ async fn recover_committed_completion_after_commit_error(
     .bind(expected_storage_key)
     .fetch_one(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })?;
+    .map_err(|e| oci_db_error(&e))?;
 
-    let session_exists: bool = row.try_get("session_exists").map_err(|e| {
-        oci_internal_error(&format!(
-            "failed to decode recovered completion session state: {}",
-            e
-        ))
-    })?;
-    let blob_exists: bool = row.try_get("blob_exists").map_err(|e| {
-        oci_internal_error(&format!(
-            "failed to decode recovered completion blob state: {}",
-            e
-        ))
-    })?;
+    let session_exists: bool = row
+        .try_get("session_exists")
+        .map_err(|e| oci_db_error(&e))?;
+    let blob_exists: bool = row.try_get("blob_exists").map_err(|e| oci_db_error(&e))?;
 
     if !session_exists && blob_exists {
         return Ok(true);
@@ -3061,6 +3297,16 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    // 0. #6581: the per-(repository, digest) manifest lock on this manifest
+    //    and, for an index, its children, before any index write, so a
+    //    lifecycle unwind of the same digests either sees this push's rows
+    //    (it waits for the commit) or finishes before they are written.
+    let mut locked = vec![manifest_digest.to_string()];
+    if matches!(class, ManifestClass::Index) {
+        locked.extend(extract_child_digests(manifest_body));
+    }
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
+
     // 1. Tag upsert (identical SQL/semantics to the previous standalone form),
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
@@ -3209,6 +3455,14 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
         ),
     )
     .await?;
+
+    // 5. #5793: the image now holds the manifest. The link outlives a tag
+    //    overwrite, so the old digest stays pullable under this image
+    //    (#1681) but under no other name. A repository whose first manifest
+    //    this is has nothing to backfill and is scoped from now on.
+    crate::services::oci_image_scope::link_manifest(&mut **tx, repo_id, name, manifest_digest)
+        .await?;
+    crate::services::oci_image_scope::mark_if_new_in_tx(tx, repo_id, manifest_digest).await?;
 
     Ok(moved_from)
 }
@@ -3559,6 +3813,15 @@ async fn resolve_repo_for_write(
 fn requested_repo_key(image_name: &str) -> &str {
     match image_name.find('/') {
         Some(idx) => &image_name[..idx],
+        None => image_name,
+    }
+}
+
+/// The image part of a `/v2` name: everything after the repository key
+/// ([`requested_repo_key`]), split exactly as [`resolve_repo_inner`] does.
+fn requested_image(image_name: &str) -> &str {
+    match image_name.find('/') {
+        Some(idx) => &image_name[idx + 1..],
         None => image_name,
     }
 }
@@ -4040,19 +4303,23 @@ async fn authorized_virtual_members(
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     repo_id: Uuid,
     cache_key: &VirtualResolveKey,
-) -> Option<(Vec<crate::models::repository::Repository>, bool)> {
+) -> Result<Option<(Vec<crate::models::repository::Repository>, bool)>, Response> {
+    // #5894: a member enumeration or authorization that failed on the
+    // database is answered, not read as "no member has it".
     let all = proxy_helpers::fetch_virtual_members(&state.db, repo_id)
         .await
-        .ok()?;
+        .map_err(|resp| oci_db_error_from(&resp))?;
     let total = all.len();
-    let members = proxy_helpers::authorize_virtual_members(&state.db, auth, repo_id, all).await;
+    let members = proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo_id, all)
+        .await
+        .map_err(|resp| oci_db_error_from(&resp))?;
     let cacheable = members.len() == total;
     let negative_cache_ttl =
         std::time::Duration::from_millis(state.config.oci_virtual_negative_cache_ttl_ms);
     if cacheable && virtual_negative_cache_hit(cache_key, negative_cache_ttl) {
-        return None;
+        return Ok(None);
     }
-    Some((members, cacheable))
+    Ok(Some((members, cacheable)))
 }
 
 /// Walk a virtual OCI repo's members in priority order, returning the
@@ -4081,29 +4348,83 @@ pub async fn resolve_virtual_blob(
     digest: &str,
     is_head: bool,
 ) -> Option<VirtualBlobResolution> {
+    try_resolve_virtual_blob(state, auth, repo_id, image_name, digest, is_head)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// [`resolve_virtual_blob`] that reports a database error instead of reading
+/// it as a miss (#5894). The walk still tries every member, and one that
+/// serves the blob wins; only when none does is a failed member lookup
+/// answered (`Err`: the `/v2` 503, or a 500) rather than `Ok(None)`, and
+/// such a walk is never negative-cached.
+async fn try_resolve_virtual_blob(
+    state: &SharedState,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    repo_id: Uuid,
+    image_name: &str,
+    digest: &str,
+    is_head: bool,
+) -> Result<Option<VirtualBlobResolution>, Response> {
     let cache_key = VirtualResolveKey::new(repo_id, VirtualResolveKind::Blob, image_name, digest);
 
-    let (members, cacheable) = authorized_virtual_members(state, auth, repo_id, &cache_key).await?;
+    let Some((members, cacheable)) =
+        authorized_virtual_members(state, auth, repo_id, &cache_key).await?
+    else {
+        return Ok(None);
+    };
+    let mut lookup_failed: Option<Response> = None;
 
     // #3836: see `resolve_virtual_manifest`. A 429 or 5xx from a member's
     // upstream is not evidence that the blob does not exist, and recording it
     // as a negative makes the next request fail without asking anyone.
     let mut indeterminate = false;
+    // #6417: a member that could not answer at all (an upstream 5xx or 429, a
+    // transport failure, the download deadline, an open circuit). A walk no
+    // member served then answers `503 UNAVAILABLE` + `Retry-After`, not the
+    // `404 BLOB_UNKNOWN` a client reports as a missing layer (#5504).
+    let mut unavailable = false;
+    // #6589: member refusals by their own upstream limits (a spent budget, a
+    // blob over `max_object_bytes`). The walk answers the highest-priority
+    // one in place of that 503 when no member serves and no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
-        let local = sqlx::query!(
+        let local = match sqlx::query!(
             "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             member.id,
             digest
         )
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten()
-        .map(|row| (row.size_bytes, row.storage_key));
+        {
+            Ok(row) => row.map(|row| (row.size_bytes, row.storage_key)),
+            Err(e) => {
+                warn!(member = %member.key, digest = %digest, "virtual blob lookup failed: {}", e);
+                lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                None
+            }
+        };
+        // #5793: a hosted member serves the blob only under an image that
+        // holds it, exactly as a direct pull of the member.
+        let local = match local {
+            Some(row) => {
+                let member_repo = oci_repo_info_from_member(member, image_name);
+                match blob_scope_allows(state, &member_repo, digest).await {
+                    Ok(allowed) => allowed.then_some(row),
+                    Err(e) => {
+                        lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
 
         if let Some(resolution) = local_blob_resolution(local, member) {
-            return Some(resolution);
+            return Ok(Some(resolution));
         }
 
         if should_attempt_remote_member(
@@ -4129,6 +4450,15 @@ pub async fn resolve_virtual_blob(
                 // rejects them — but never poisons the proxy cache. This is
                 // the same serve posture the plain-Remote path already ships.
                 let expected_checksum = digest.strip_prefix("sha256:").map(str::to_string);
+                // #5810: an open download breaker passes the member over
+                // without dialling it.
+                let breaker = proxy.member_breaker();
+                let Some(_admission) = breaker.admit(member.id) else {
+                    indeterminate = true;
+                    unavailable = true;
+                    limit_refusals.mark_outage();
+                    continue;
+                };
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
                     // A member without the blob (404) or any upstream error
@@ -4138,7 +4468,7 @@ pub async fn resolve_virtual_blob(
                     // #2260 rule the direct-Remote blob path documents. A
                     // Docker pull through a virtual parent is counted once at
                     // the manifest, never per layer.
-                    match proxy_helpers::proxy_fetch_streaming_with_cache_key_verified(
+                    let fetch = proxy_helpers::proxy_fetch_streaming_with_cache_key_verified(
                         proxy,
                         member.id,
                         &member.key,
@@ -4148,12 +4478,59 @@ pub async fn resolve_virtual_blob(
                         expected_checksum.clone(),
                         member.format.clone(),
                         is_head,
-                    )
-                    .await
+                    );
+                    // #5810: a member that has not started answering within
+                    // the download deadline is passed over for this request,
+                    // like the two-phase download walk. Any member's bytes
+                    // are as good as another's here: the client verifies them
+                    // against the digest and the cache commit is gated on it.
+                    let fetched = match proxy_helpers::virtual_member_download_deadline(
+                        proxy.upstream_read_timeout(),
+                    ) {
+                        Some(deadline) => {
+                            match crate::services::upstream_circuit::within_own_deadline(
+                                deadline, fetch,
+                            )
+                            .await
+                            {
+                                Ok(fetched) => fetched,
+                                Err(_) => {
+                                    proxy_helpers::record_virtual_member_download_deadline_miss(
+                                        &member.key,
+                                        &upstream_path,
+                                        deadline,
+                                    );
+                                    breaker.record(member.id, &member.key, true);
+                                    // Not evidence the blob is absent (#3836).
+                                    indeterminate = true;
+                                    unavailable = true;
+                                    limit_refusals.mark_outage();
+                                    break;
+                                }
+                            }
+                        }
+                        None => fetch.await,
+                    };
+                    // Only a deadline miss trips the breaker here: the error
+                    // `Response` no longer says whether an unavailable member
+                    // answered `5xx` or `429`, so such an answer leaves the
+                    // count as it is, and any other answer closes it.
+                    if !fetched
+                        .as_ref()
+                        .is_err_and(proxy_helpers::is_member_unavailable_response)
                     {
-                        Ok(result) => return Some(VirtualBlobResolution::RemoteStream { result }),
+                        breaker.record(member.id, &member.key, false);
+                    }
+                    match fetched {
+                        Ok(result) => {
+                            return Ok(Some(VirtualBlobResolution::RemoteStream { result }))
+                        }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
+                            if upstream_error_is_unavailable(&error) {
+                                unavailable = true;
+                                limit_refusals.note(&error);
+                            }
                             continue;
                         }
                     }
@@ -4162,6 +4539,12 @@ pub async fn resolve_virtual_blob(
         }
     }
 
+    if let Some(resp) = lookup_failed {
+        return Err(resp);
+    }
+    if unavailable {
+        return Err(oci_unavailable_answer(limit_refusals.take()));
+    }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
             cache_key,
@@ -4169,7 +4552,7 @@ pub async fn resolve_virtual_blob(
             state.config.oci_virtual_negative_cache_max_entries,
         );
     }
-    None
+    Ok(None)
 }
 
 /// Walk a virtual OCI repo's members in priority order, returning the
@@ -4211,13 +4594,55 @@ pub async fn resolve_virtual_manifest(
     image_name: &str,
     reference: &str,
     accept: Option<&str>,
-) -> Option<(
+) -> Option<VirtualManifestResolution> {
+    try_resolve_virtual_manifest(state, auth, repo_id, image_name, reference, accept)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// What [`resolve_virtual_manifest`] resolves: `(digest, content type,
+/// bytes, resolving member, re-fetched from upstream)`.
+pub type VirtualManifestResolution = (
     String,
     Option<String>,
     Bytes,
     crate::models::repository::Repository,
     bool,
-)> {
+);
+
+/// [`resolve_virtual_manifest`] that reports a database error, or a member
+/// store that cannot be reached, instead of reading it as a miss (#5894). As
+/// in [`try_resolve_virtual_blob`], a member that serves the manifest wins;
+/// only a walk that found nothing answers the failure (`Err`, the `/v2` 503
+/// or a 500), and it is never negative-cached.
+///
+/// Strict member fallback (#5810): when the virtual is
+/// [`proxy_helpers::VirtualMemberFallback::Strict`], a pull by TAG ends at
+/// the first member, in priority order, that could not answer: an upstream
+/// `5xx`, a transport failure or timeout, or a database or storage fault on
+/// the member's own lookup. The pull answers that fault (`503 UNAVAILABLE`
+/// with `Retry-After` for an upstream one) instead of a lower member's tag,
+/// which in a virtual whose members hold different images under one tag is
+/// a different image. A `404`, an upstream refusing the Remote's
+/// credentials, and a permanent 4xx from the token endpoint (the anonymous
+/// `401`/`403` #4527 reads as a miss) are still misses. Anything else the
+/// proxy reports without a permanent upstream status is unavailable, and so
+/// terminal here: a manifest over the buffered size cap, or another
+/// status-less `BadGateway`. A pull by digest is addressed by content, as a
+/// blob pull is, and keeps walking. The setting is read only once a member
+/// is unavailable, so a walk that meets none makes no extra lookup. If that
+/// read fails, the walk goes on as `available` and logs a `WARN`, as every
+/// format's download does: a virtual that never set the option must behave
+/// exactly as before #5810 whatever `repository_config` does.
+async fn try_resolve_virtual_manifest(
+    state: &SharedState,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    repo_id: Uuid,
+    image_name: &str,
+    reference: &str,
+    accept: Option<&str>,
+) -> Result<Option<VirtualManifestResolution>, Response> {
     let is_digest_ref = is_digest_reference(reference);
 
     // #1348 round 1, concern #2: same negative-cache short-circuit as
@@ -4226,12 +4651,29 @@ pub async fn resolve_virtual_manifest(
     let cache_key =
         VirtualResolveKey::new(repo_id, VirtualResolveKind::Manifest, image_name, reference);
 
-    let (members, cacheable) = authorized_virtual_members(state, auth, repo_id, &cache_key).await?;
+    let Some((members, cacheable)) =
+        authorized_virtual_members(state, auth, repo_id, &cache_key).await?
+    else {
+        return Ok(None);
+    };
+    let mut lookup_failed: Option<Response> = None;
+    // #5810: whether the virtual's fallback setting has been read; it is read
+    // at most once, when the first member is unavailable.
+    let mut fallback_checked = false;
 
     // #3836: set when any member left the question unanswered (a throttled or
     // failing upstream, or a digest mismatch we refused to serve). A walk that
     // ends empty is only a NEGATIVE when every member gave a definitive answer.
     let mut indeterminate = false;
+    // #6417: set when a member could not answer at all
+    // ([`UpstreamFetchOutcome::Unavailable`]). A walk no member served then
+    // answers `503 UNAVAILABLE` + `Retry-After` rather than the
+    // `404 MANIFEST_UNKNOWN` docker and containerd report as "not found".
+    let mut any_unavailable = false;
+    // #6589: member refusals by their own upstream limits, the highest
+    // priority one answered in place of that 503 when no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     // The `Accept` a Remote member's upstream is asked with: the client's,
     // supplemented with the canonical manifest media types as on the direct
@@ -4249,6 +4691,10 @@ pub async fn resolve_virtual_manifest(
         // The member in its own context (id/key/upstream/storage) with the
         // pull's image name, for the Remote-path helpers below (#3023).
         let member_repo = oci_repo_info_from_member(member, image_name);
+        // #5810: this member's own lookup failures, kept apart from earlier
+        // members' so a strict walk can tell whether THIS member answered.
+        let earlier_failure = lookup_failed.take();
+        let mut upstream_unavailable = false;
         let (local, refetched) = if is_digest_ref {
             // #1683: a hosted member resolves a digest exactly as a direct
             // pull of the member does ([`resolve_hosted_digest`]: its
@@ -4259,30 +4705,42 @@ pub async fn resolve_virtual_manifest(
             // is the fallback (a Remote member's cache, or a row not yet
             // recorded).
             let recorded = if stores_own_manifests(&member_repo.repo_type) {
-                resolve_hosted_digest(state, &member_repo, reference)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|content_type| (reference.to_string(), Some(content_type)))
+                match resolve_hosted_digest(state, &member_repo, reference).await {
+                    Ok(found) => {
+                        found.map(|content_type| (reference.to_string(), Some(content_type)))
+                    }
+                    Err(e) => {
+                        lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                        None
+                    }
+                }
             } else {
                 None
             };
             let row = match recorded {
                 Some(row) => Some(row),
-                None => sqlx::query!(
+                // #5793: a hosted member answered above, scoped to the
+                // image; its repository-wide tag rows must not resolve the
+                // digest under a name that does not hold it.
+                None if stores_own_manifests(&member_repo.repo_type) => None,
+                None => match sqlx::query!(
                     "SELECT manifest_digest, manifest_content_type FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2 LIMIT 1",
                     member.id,
                     reference
                 )
                 .fetch_optional(&state.db)
                 .await
-                .ok()
-                .flatten()
-                .map(|row| (row.manifest_digest, Some(row.manifest_content_type))),
+                {
+                    Ok(row) => row.map(|row| (row.manifest_digest, Some(row.manifest_content_type))),
+                    Err(e) => {
+                        lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                        None
+                    }
+                },
             };
             (row, false)
         } else {
-            let row = sqlx::query!(
+            let row = match sqlx::query!(
                 "SELECT manifest_digest, manifest_content_type FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3",
                 member.id,
                 image_name,
@@ -4290,9 +4748,13 @@ pub async fn resolve_virtual_manifest(
             )
             .fetch_optional(&state.db)
             .await
-            .ok()
-            .flatten()
-            .map(|row| (row.manifest_digest, row.manifest_content_type));
+            {
+                Ok(row) => row.map(|row| (row.manifest_digest, row.manifest_content_type)),
+                Err(e) => {
+                    lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                    None
+                }
+            };
             // #3725: a Remote member's tag row is trusted only while its
             // proxy-cache entry is within TTL, exactly as the direct Remote
             // path (#3712) — revalidated in the MEMBER's context, so the
@@ -4307,7 +4769,10 @@ pub async fn resolve_virtual_manifest(
                 row,
             )
             .await
-            .unwrap_or((None, false));
+            .unwrap_or_else(|e| {
+                lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                (None, false)
+            });
             (
                 row.map(|(digest, content_type)| (digest, Some(content_type))),
                 refetched,
@@ -4317,14 +4782,22 @@ pub async fn resolve_virtual_manifest(
         if let Some((manifest_digest, content_type)) = local {
             let manifest_key = manifest_storage_key(&manifest_digest);
             if let Ok(storage) = state.storage_for_repo(&member.storage_location()) {
-                if let Ok(data) = storage.get(&manifest_key).await {
-                    return Some((
-                        manifest_digest,
-                        content_type,
-                        data,
-                        member.clone(),
-                        refetched,
-                    ));
+                match storage.get(&manifest_key).await {
+                    Ok(data) => {
+                        return Ok(Some((
+                            manifest_digest,
+                            content_type,
+                            data,
+                            member.clone(),
+                            refetched,
+                        )));
+                    }
+                    // #5894: an unreachable member store is not a miss.
+                    Err(e) => {
+                        if let Some(resp) = oci_storage_unavailable(&e) {
+                            lookup_failed.get_or_insert(resp);
+                        }
+                    }
                 }
             }
         }
@@ -4348,6 +4821,14 @@ pub async fn resolve_virtual_manifest(
             )
             .await;
             indeterminate |= outcome.is_indeterminate();
+            upstream_unavailable = outcome.is_unavailable();
+            any_unavailable |= upstream_unavailable;
+            if upstream_unavailable {
+                limit_refusals.note(&match outcome.limit_refusal() {
+                    Some(refusal) => refusal.into_response(),
+                    None => proxy_helpers::member_unavailable_response(),
+                });
+            }
             if let Some((content, content_type)) = outcome.into_fetched() {
                 // #1348 round 1, concern #3 (CRITICAL):
                 // When the manifest reference is itself a digest
@@ -4370,7 +4851,7 @@ pub async fn resolve_virtual_manifest(
                             ct.as_deref(),
                         )
                         .await;
-                        return Some((digest, ct, body, member.clone(), true));
+                        return Ok(Some((digest, ct, body, member.clone(), true)));
                     }
                     None => {
                         warn!(
@@ -4385,13 +4866,41 @@ pub async fn resolve_virtual_manifest(
                         // not "no member serves this key", so it must not be
                         // recorded as one.
                         indeterminate = true;
-                        continue;
                     }
                 }
             }
         }
+
+        let member_failure = lookup_failed.take();
+        if (member_failure.is_some() || upstream_unavailable) && !is_digest_ref && !fallback_checked
+        {
+            fallback_checked = true;
+            // A failed read is `available` (with a WARN), so a virtual that
+            // never set the option is unchanged by #5810.
+            if proxy_helpers::virtual_member_fallback(&state.db, repo_id)
+                .await
+                .is_strict()
+            {
+                tracing::warn!(
+                    member = %member.key,
+                    image = %image_name,
+                    reference = %reference,
+                    "virtual member could not answer; strict member fallback ends the walk"
+                );
+                return Err(
+                    member_failure.unwrap_or_else(|| oci_unavailable_answer(limit_refusals.take()))
+                );
+            }
+        }
+        lookup_failed = earlier_failure.or(member_failure);
     }
 
+    if let Some(resp) = lookup_failed {
+        return Err(resp);
+    }
+    if any_unavailable {
+        return Err(oci_unavailable_answer(limit_refusals.take()));
+    }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
             cache_key,
@@ -4399,7 +4908,7 @@ pub async fn resolve_virtual_manifest(
             state.config.oci_virtual_negative_cache_max_entries,
         );
     }
-    None
+    Ok(None)
 }
 
 fn cached_manifest_reference_key(repo_type: &str, reference: &str, digest: &str) -> String {
@@ -4417,6 +4926,15 @@ async fn cache_manifest_reference_locally(
     content: &Bytes,
     content_type: Option<&str>,
 ) -> Result<String, String> {
+    // At the instance storage quota a Remote serves the manifest it fetched
+    // without caching it (the caller falls back to the computed digest).
+    if crate::services::quota::storage::at_quota(&state.db).await {
+        return Err("instance storage quota reached; not caching".to_string());
+    }
+    // Likewise at the disk block threshold (#5191).
+    if crate::services::quota::disk::cache_fills_blocked() {
+        return Err("storage volume at its disk threshold; not caching".to_string());
+    }
     let digest = compute_sha256(content);
     let storage = state
         .storage_for_repo(&repo.location)
@@ -5007,12 +5525,22 @@ enum UpstreamFetchOutcome {
     /// of those say anything about whether the object exists, so a walk that
     /// saw one must NEVER be recorded as a negative (#3836).
     Indeterminate,
+    /// [`Self::Indeterminate`] because the member could not answer at all
+    /// (#5504's [`proxy_helpers::MemberUnavailable`]: an upstream 5xx, a
+    /// transport failure or timeout), the case strict member fallback
+    /// (#5810) ends a virtual tag walk on.
+    Unavailable,
     /// The upstream refused the Remote's credentials: its OCI token service
     /// (#4453), or the registry itself on the request when credentials were
     /// sent (#4518). As indeterminate as [`Self::Indeterminate`], but the
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// [`Self::Unavailable`] because the Remote refused the fetch by its own
+    /// upstream limits (#6400): its daily budget is spent, or the manifest is
+    /// over `max_object_bytes`. A walk answers with it when no member serves
+    /// (#6589).
+    LimitRefused(proxy_helpers::UpstreamLimitRefusal),
 }
 
 impl UpstreamFetchOutcome {
@@ -5028,8 +5556,28 @@ impl UpstreamFetchOutcome {
     fn is_indeterminate(&self) -> bool {
         matches!(
             self,
-            UpstreamFetchOutcome::Indeterminate | UpstreamFetchOutcome::UpstreamAuthFailed
+            UpstreamFetchOutcome::Indeterminate
+                | UpstreamFetchOutcome::Unavailable
+                | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::LimitRefused(_)
         )
+    }
+
+    /// Whether the member could not answer at all: [`Self::Unavailable`] or
+    /// [`Self::LimitRefused`].
+    fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            UpstreamFetchOutcome::Unavailable | UpstreamFetchOutcome::LimitRefused(_)
+        )
+    }
+
+    /// The member's limit refusal, if this is one.
+    fn limit_refusal(&self) -> Option<proxy_helpers::UpstreamLimitRefusal> {
+        match self {
+            UpstreamFetchOutcome::LimitRefused(refusal) => Some(refusal.clone()),
+            _ => None,
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -5060,6 +5608,17 @@ impl UpstreamFetchOutcome {
 /// virtual path instead of a second, weaker one.
 fn upstream_error_is_definitive_miss(error: &Response) -> bool {
     error.status() == StatusCode::NOT_FOUND
+}
+
+/// Whether a `proxy_helpers` error [`Response`] says the upstream could not
+/// answer at all (#5504's [`proxy_helpers::MemberUnavailable`]: a 5xx or 429,
+/// a transport failure or timeout), so "not found" is unknowable (#6417). A
+/// permanent refusal from the token endpoint (the anonymous `401`/`403`
+/// #4527 reads as a miss) carries the marker too and is excluded, as in
+/// [`try_upstream_fetch_with_accept`].
+fn upstream_error_is_unavailable(error: &Response) -> bool {
+    proxy_helpers::is_member_unavailable_response(error)
+        && !proxy_helpers::is_token_endpoint_refusal(error)
 }
 
 /// Blob fetches pass `None` and exercise the unchanged code path.
@@ -5105,6 +5664,15 @@ async fn try_upstream_fetch_with_accept(
         Err(error) if proxy_helpers::is_upstream_auth_failure(&error) => {
             UpstreamFetchOutcome::UpstreamAuthFailed
         }
+        // #4527: a permanent refusal from the token endpoint (an anonymous
+        // 401/403) is a miss, though it carries `MemberUnavailable`.
+        // #6589: a refusal by the Remote's own limits is kept.
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
+                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
+                None => UpstreamFetchOutcome::Unavailable,
+            }
+        }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
     }
 }
@@ -5130,10 +5698,15 @@ async fn fetch_remote_manifest(
         Some(accept),
     )
     .await;
-    match outcome.upstream_auth_error() {
-        Some(resp) => Err(resp),
-        None => Ok(outcome.into_fetched()),
+    if let Some(resp) = outcome.upstream_auth_error() {
+        return Err(resp);
     }
+    // #6417: an upstream that could not answer is not a missing manifest;
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    if outcome.is_unavailable() {
+        return Err(oci_unavailable_answer(outcome.limit_refusal()));
+    }
+    Ok(outcome.into_fetched())
 }
 
 /// Canonical set of manifest media types we always advertise to an OCI
@@ -5316,8 +5889,19 @@ async fn try_upstream_fetch_streaming_blob_with_range(
         RepositoryFormat::Docker,
         is_head,
     )
-    .await
-    .ok()?;
+    .await;
+    // #6417: an upstream that could not answer is the retryable 503, not the
+    // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    let result = match result {
+        Ok(result) => result,
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            return Some(oci_unavailable_answer(
+                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
+            ));
+        }
+        Err(_) => return None,
+    };
     Some(build_oci_streaming_proxy_response_with_range(
         result,
         digest,
@@ -6527,6 +7111,111 @@ async fn enforce_blob_scan_reblock(
     Ok(())
 }
 
+/// How many manifests that reference a blob the scope check resolves one by
+/// one under the image when no manifest the image holds directly references
+/// it (an index child, a legacy-marked manifest). A base layer shared by more
+/// manifests than this is found through the direct arm in practice.
+const BLOB_SCOPE_CANDIDATE_MANIFESTS: i64 = 16;
+
+/// #5793: whether `repo.image` holds blob `digest` in a hosted repository:
+/// the blob was uploaded or mounted under it, or a manifest that resolves
+/// under it references it. A blob held through a manifest is linked on
+/// first read so the next one is a single lookup. `true` for a repository
+/// the backfill has not reached yet (the old repository-wide rule) and for a
+/// digest the repository does not hold at all (the read answers 404 itself).
+async fn hosted_blob_in_scope(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<bool, sqlx::Error> {
+    use crate::services::oci_image_scope;
+    if !oci_image_scope::scope_enforced(&state.db, repo.id).await? {
+        return Ok(true);
+    }
+    let link = oci_image_scope::blob_link_state(&state.db, repo.id, &repo.image, digest).await?;
+    if !link.blob_exists || link.linked {
+        return Ok(true);
+    }
+    let mut held = link.referenced;
+    if !held {
+        let candidates = oci_image_scope::blob_candidate_manifests(
+            &state.db,
+            repo.id,
+            digest,
+            BLOB_SCOPE_CANDIDATE_MANIFESTS,
+        )
+        .await?;
+        for manifest in candidates {
+            if resolve_hosted_digest(state, repo, &manifest)
+                .await?
+                .is_some()
+            {
+                held = true;
+                break;
+            }
+        }
+    }
+    if held {
+        if let Err(e) = oci_image_scope::link_blob(&state.db, repo.id, &repo.image, digest).await {
+            tracing::debug!(error = %e, digest = %digest, "derived blob link insert failed");
+        }
+    }
+    Ok(held)
+}
+
+/// #5793: whether a blob read on `repo` may serve `digest`: always on a
+/// Remote or Virtual repository (their own scoping applies), and on a hosted
+/// one when [`hosted_blob_in_scope`] holds, or under
+/// `AK_OCI_BLOB_SCOPE=report`, which serves the miss and counts it.
+async fn blob_scope_allows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<bool, sqlx::Error> {
+    blob_scope_allows_in(
+        state,
+        repo,
+        digest,
+        crate::services::oci_image_scope::blob_scope_mode(),
+    )
+    .await
+}
+
+/// [`blob_scope_allows`] under an explicit `AK_OCI_BLOB_SCOPE` mode.
+async fn blob_scope_allows_in(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+    mode: crate::services::oci_image_scope::BlobScopeMode,
+) -> Result<bool, sqlx::Error> {
+    use crate::services::oci_image_scope::{record_blob_scope_miss, BlobScopeMode};
+    if !stores_own_manifests(&repo.repo_type) || hosted_blob_in_scope(state, repo, digest).await? {
+        return Ok(true);
+    }
+    record_blob_scope_miss(&repo.key, &repo.image, digest, mode);
+    Ok(mode == BlobScopeMode::Report)
+}
+
+/// [`blob_scope_allows`] as the GET/HEAD blob gate: `404 BLOB_UNKNOWN` for a
+/// blob the image does not hold. Runs before the scan re-block, so a name
+/// that does not hold the blob learns nothing about its scan state.
+async fn enforce_hosted_blob_scope(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<(), Response> {
+    match blob_scope_allows(state, repo, digest).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(oci_error(
+            StatusCode::NOT_FOUND,
+            "BLOB_UNKNOWN",
+            "blob not found",
+        )),
+        // #5894: the sanitised message, never the sqlx text.
+        Err(e) => Err(oci_db_error(&e)),
+    }
+}
+
 async fn handle_head_blob(
     state: &SharedState,
     headers: &HeaderMap,
@@ -6588,6 +7277,12 @@ async fn handle_head_blob(
     // Check oci_blobs table. Look up by the canonical digest so an upper-case
     // pull still resolves a blob stored under its canonical lowercase digest.
     let lookup_digest = canonical_blob_lookup_digest(digest);
+
+    // #5793: a hosted repository serves the blob only under an image that
+    // holds it.
+    if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
+        return resp;
+    }
 
     // #3258: HEAD must apply the same scan re-block as GET (including the
     // #3245 `scan_on_proxy` scoping) and answer 403 where GET would; before
@@ -6652,7 +7347,10 @@ async fn handle_head_blob(
             tracing::debug!(repo = %repo.key, digest = %digest, "HEAD blob: no oci_blobs row - will proxy from upstream");
         }
         Err(e) => {
+            // #5894: the lookup did not run; answering the fall-through's
+            // 404 would tell the client the blob does not exist.
             warn!("DB error checking blob: {}", e);
+            return oci_db_error(&e);
         }
     }
 
@@ -6661,9 +7359,13 @@ async fn handle_head_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some(resolution) =
-            resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, true).await
-        {
+        let resolved =
+            try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, true)
+                .await;
+        if let Some(resolution) = match resolved {
+            Ok(resolution) => resolution,
+            Err(resp) => return resp,
+        } {
             return match resolution {
                 VirtualBlobResolution::Local {
                     size_bytes,
@@ -6680,17 +7382,22 @@ async fn handle_head_blob(
                             )
                         }
                     };
-                    if storage.exists(&storage_key).await.unwrap_or(false) {
-                        Response::builder()
+                    match storage.exists(&storage_key).await {
+                        Ok(true) => Response::builder()
                             .status(StatusCode::OK)
                             .header("Docker-Content-Digest", digest)
                             .header(CONTENT_LENGTH, size_bytes.to_string())
                             .header(CONTENT_TYPE, "application/octet-stream")
                             .header("Accept-Ranges", "bytes")
                             .body(Body::empty())
-                            .unwrap()
-                    } else {
-                        oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "blob not found")
+                            .unwrap(),
+                        // #5894: an unreachable store is not an absent blob.
+                        Err(e) => oci_storage_unavailable(&e).unwrap_or_else(|| {
+                            oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "blob not found")
+                        }),
+                        Ok(false) => {
+                            oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "blob not found")
+                        }
                     }
                 }
                 VirtualBlobResolution::Remote {
@@ -6753,7 +7460,9 @@ async fn handle_head_blob(
 /// STORED_OBJECT_INTEGRITY` with no body, a larger one is cut short before
 /// its last chunk, so a client never receives a complete-looking corrupt
 /// layer. A range pull is served unverified (only the whole object can be
-/// checked). `DOWNLOAD_VERIFY_CHECKSUMS=false` turns the check off.
+/// checked). `DOWNLOAD_VERIFY_CHECKSUMS=false` turns the check off, and so
+/// does `DOWNLOAD_VERIFY_SKIP_CLIENT_VERIFIED=oci` for this route only (#6468):
+/// every OCI client checks a blob against the digest it pulled.
 ///
 /// The `502` carries [`crate::storage::verify::IntegrityFailure`];
 /// `on_stream_mismatch` runs when a larger blob is the one found corrupt, after
@@ -6773,7 +7482,7 @@ async fn serve_stored_blob(
         ),
         (CONTENT_TYPE, "application/octet-stream".to_string()),
     ];
-    let verify = crate::storage::verify::serve_verification_enabled()
+    let verify = crate::storage::verify::serve_verification_enabled_for("oci")
         .then(|| crate::storage::verify::advertised_sha256(&base_headers))
         .flatten()
         .map(
@@ -7124,6 +7833,13 @@ async fn handle_get_blob(
     // poison the cache with a partial object.
     let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
 
+    // #5793: a hosted repository serves the blob only under an image that
+    // holds it. Before the scan re-block, so another name answers 404, not
+    // 403.
+    if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
+        return resp;
+    }
+
     // #3003 round 2 (HIGH-3): a blob belonging to an image we already scanned
     // and found VULNERABLE must not serve. Checked before the storage read and
     // before any upstream fetch. Shared with HEAD (#3258) via
@@ -7162,6 +7878,7 @@ async fn handle_get_blob(
                 &b.storage_key,
                 digest,
                 repo.repo_type == RepositoryType::Remote,
+                b.size_bytes,
             )
             .await
             {
@@ -7189,6 +7906,13 @@ async fn handle_get_blob(
                     .await;
                 }
                 Err(e) => {
+                    // #5894: the row says the blob is stored here; a store
+                    // that cannot be reached must answer the retryable 503,
+                    // not the 404 BLOB_UNKNOWN the fall-through ends in.
+                    if let Some(resp) = oci_storage_unavailable(&e) {
+                        warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: storage unavailable: {}", e);
+                        return resp;
+                    }
                     warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: oci_blobs row found but storage.get_stream failed - will proxy from upstream: {}", e);
                 }
             }
@@ -7197,7 +7921,9 @@ async fn handle_get_blob(
             tracing::debug!(repo = %repo.key, digest = %digest, "GET blob: no oci_blobs row - will proxy from upstream");
         }
         Err(e) => {
+            // #5894: see the HEAD path.
             warn!("DB error reading blob: {}", e);
+            return oci_db_error(&e);
         }
     }
 
@@ -7206,9 +7932,13 @@ async fn handle_get_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some(resolution) =
-            resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, false).await
-        {
+        let resolved =
+            try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, false)
+                .await;
+        if let Some(resolution) = match resolved {
+            Ok(resolution) => resolution,
+            Err(resp) => return resp,
+        } {
             return match resolution {
                 VirtualBlobResolution::Local {
                     size_bytes,
@@ -7232,6 +7962,7 @@ async fn handle_get_blob(
                         &storage_key,
                         digest,
                         false,
+                        size_bytes,
                     )
                     .await
                     {
@@ -7254,7 +7985,10 @@ async fn handle_get_blob(
                         }
                         Err(e) => {
                             warn!("Storage error streaming virtual blob {}: {}", digest, e);
-                            oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "blob not found")
+                            // #5894: an unreachable store is not an absent blob.
+                            oci_storage_unavailable(&e).unwrap_or_else(|| {
+                                oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "blob not found")
+                            })
                         }
                     }
                 }
@@ -7332,6 +8066,13 @@ async fn handle_get_blob(
 ///   holds whenever the two repos share a location and correctly declines the
 ///   mount when they do not, rather than registering a row pointing at an
 ///   object the target cannot read.
+///
+/// #5793: the source image must hold the blob (uploaded or mounted under it,
+/// or referenced by a manifest that resolves under it), and a satisfied mount
+/// links the blob to the target image. A mount from another image of the
+/// SAME repository is honoured too: it registers nothing but that link (the
+/// repository already holds the bytes and is charged for them), so a client
+/// can reuse a layer under a new image name without uploading it again.
 #[allow(clippy::too_many_arguments)]
 async fn try_mount_blob(
     state: &SharedState,
@@ -7339,6 +8080,7 @@ async fn try_mount_blob(
     target_repo_id: Uuid,
     target_location: &crate::storage::StorageLocation,
     image_name: &str,
+    target_image: &str,
     mount_digest: &str,
     from_image: &str,
 ) -> Option<Response> {
@@ -7350,10 +8092,6 @@ async fn try_mount_blob(
     // it holds the blob. The repo being WRITTEN is `target_repo_id`, already
     // format-gated by `handle_start_upload`'s `resolve_repo_for_write`.
     let source = resolve_repo(&state.db, from_image).await.ok()?;
-    // Mounting from the target itself is a no-op; let the normal path run.
-    if source.id == target_repo_id {
-        return None;
-    }
 
     // Read authorization on the SOURCE repo, evaluated independently of the
     // target. A public repo confers the read baseline; otherwise the caller
@@ -7386,9 +8124,46 @@ async fn try_mount_blob(
         return None;
     }
 
+    // #5793: the source image must hold the blob, as a pull of it would.
+    if !blob_scope_allows(state, &source, &canonical)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let created = || {
+        Response::builder()
+            .status(StatusCode::CREATED)
+            .header(LOCATION, format!("/v2/{}/blobs/{}", image_name, canonical))
+            .header("Docker-Content-Digest", canonical.as_str())
+            .header(CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .unwrap()
+    };
+    if source.id == target_repo_id {
+        // Same repository: the bytes and their quota charge are already
+        // here; only the target image's claim is new.
+        if let Err(e) = crate::services::oci_image_scope::link_blob(
+            &state.db,
+            target_repo_id,
+            target_image,
+            &canonical,
+        )
+        .await
+        {
+            tracing::warn!(digest = %canonical, "OCI same-repository blob mount link failed: {}", e);
+            return None;
+        }
+        tracing::debug!(
+            repo = %source.key, from = %source.image, to = %target_image, digest = %canonical,
+            "OCI same-repository blob mount satisfied (#5793)"
+        );
+        return Some(created());
+    }
+
     // A mount charges the target repository the blob's bytes, so it is
     // admitted against the target's storage quotas like an upload (#4422).
-    // A denial answers 507; a failed check falls back to a normal upload, as
+    // A denial answers 403; a failed check falls back to a normal upload, as
     // every other unsatisfiable mount does.
     let mut tx = state.db.begin().await.ok()?;
     if let Err(outcome) = mount_quota_refusal(
@@ -7415,6 +8190,17 @@ async fn try_mount_blob(
         tracing::warn!(digest = %canonical, "OCI blob mount row insert failed: {}", e);
         return None;
     }
+    if let Err(e) = crate::services::oci_image_scope::link_blob(
+        &mut *tx,
+        target_repo_id,
+        target_image,
+        &canonical,
+    )
+    .await
+    {
+        tracing::warn!(digest = %canonical, "OCI blob mount link insert failed: {}", e);
+        return None;
+    }
     if let Err(e) = tx.commit().await {
         tracing::warn!(digest = %canonical, "OCI blob mount commit failed: {}", e);
         return None;
@@ -7424,15 +8210,7 @@ async fn try_mount_blob(
         from = %source.key, to = %image_name, digest = %canonical,
         "OCI cross-repo blob mount satisfied"
     );
-    Some(
-        Response::builder()
-            .status(StatusCode::CREATED)
-            .header(LOCATION, format!("/v2/{}/blobs/{}", image_name, canonical))
-            .header("Docker-Content-Digest", canonical.as_str())
-            .header(CONTENT_LENGTH, "0")
-            .body(Body::empty())
-            .unwrap(),
-    )
+    Some(created())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7482,6 +8260,7 @@ async fn handle_start_upload(
         );
     }
     let repo_id = repo.id;
+    let image = repo.image.clone();
     let location = repo.location;
 
     // Cross-repository blob mount (#3109). Attempted before any upload session
@@ -7489,8 +8268,10 @@ async fn handle_start_upload(
     // that cannot be satisfied returns None and falls through to the normal
     // upload path, as the spec requires.
     if let (Some(mount), Some(from)) = (query_mount, query_mount_from) {
-        if let Some(resp) =
-            try_mount_blob(state, &claims, repo_id, &location, image_name, mount, from).await
+        if let Some(resp) = try_mount_blob(
+            state, &claims, repo_id, &location, image_name, &image, mount, from,
+        )
+        .await
         {
             return resp;
         }
@@ -7646,11 +8427,7 @@ async fn handle_start_upload(
                     "monolithic blob commit begin failed",
                 )
                 .await;
-                return oci_error(
-                    crate::api::handlers::db_status(&e.to_string()),
-                    "INTERNAL_ERROR",
-                    &e.to_string(),
-                );
+                return oci_db_error(&e);
             }
         };
 
@@ -7696,11 +8473,7 @@ async fn handle_start_upload(
                     "monolithic blob cleanup-journal guard failed",
                 )
                 .await;
-                return oci_error(
-                    crate::api::handlers::db_status(&e.to_string()),
-                    "INTERNAL_ERROR",
-                    &e.to_string(),
-                );
+                return oci_db_error(&e);
             }
         }
 
@@ -7738,11 +8511,24 @@ async fn handle_start_upload(
             let _ = blob_tx.rollback().await;
             delete_storage_key_best_effort(&storage, &temp_key, "monolithic blob row insert failed")
                 .await;
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
+        }
+
+        // #5793: the blob was uploaded under this image, so it resolves
+        // under it before any manifest references it (a client HEADs it
+        // before the manifest PUT). Same transaction as the row.
+        if let Err(e) = crate::services::oci_image_scope::link_blob(
+            &mut *blob_tx,
+            repo_id,
+            &image,
+            canonical_digest.as_str(),
+        )
+        .await
+        {
+            let _ = blob_tx.rollback().await;
+            delete_storage_key_best_effort(&storage, &temp_key, "monolithic blob link failed")
+                .await;
+            return oci_db_error(&e);
         }
 
         // Commit publishes the `oci_blobs` row and the journal-row removal
@@ -7750,11 +8536,7 @@ async fn handle_start_upload(
         if let Err(e) = blob_tx.commit().await {
             delete_storage_key_best_effort(&storage, &temp_key, "monolithic blob commit failed")
                 .await;
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
 
         delete_storage_key_best_effort(&storage, &temp_key, "monolithic upload completed").await;
@@ -7828,11 +8610,7 @@ async fn handle_start_upload(
         Err(e) => {
             delete_storage_key_best_effort(&storage, &temp_key, "upload session begin failed")
                 .await;
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
     if let Err(e) = sqlx::query(
@@ -7848,7 +8626,7 @@ async fn handle_start_upload(
     .await
     {
         delete_storage_key_best_effort(&storage, &temp_key, "upload session insert failed").await;
-        return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+        return oci_db_error(&e);
     }
     if let Some(part_digest) = computed_digest.as_ref() {
         // `computed_digest` is Some exactly when bytes_received > 0, i.e. a real
@@ -7865,7 +8643,7 @@ async fn handle_start_upload(
         {
             delete_storage_key_best_effort(&storage, &temp_key, "initial upload part insert failed")
                 .await;
-            return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+            return oci_db_error(&e);
         }
     }
     if let Err(e) = tx.commit().await {
@@ -7874,11 +8652,7 @@ async fn handle_start_upload(
             storage_key = %temp_key,
             "OCI upload session commit failed after storage write; leaving temp object for scheduled OCI upload cleanup because COMMIT outcome may be ambiguous"
         );
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_db_error(&e);
     }
 
     info!(
@@ -8039,11 +8813,7 @@ async fn handle_patch_upload(
         Err(e) => {
             delete_storage_key_best_effort(&storage, &part_key, "PATCH transaction begin failed")
                 .await;
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
 
@@ -8062,7 +8832,7 @@ async fn handle_patch_upload(
         {
             delete_storage_key_best_effort(&storage, &part_key, "legacy first part backfill failed")
                 .await;
-            return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+            return oci_db_error(&e);
         }
     }
 
@@ -8081,7 +8851,7 @@ async fn handle_patch_upload(
         if is_pg_unique_violation(&e) {
             return upload_session_conflict("upload session changed while PATCH body was streaming");
         }
-        return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+        return oci_db_error(&e);
     }
 
     let update_result = match sqlx::query(
@@ -8099,7 +8869,7 @@ async fn handle_patch_upload(
         Ok(result) => result,
         Err(e) => {
             delete_storage_key_best_effort(&storage, &part_key, "PATCH session update failed").await;
-            return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+            return oci_db_error(&e);
         }
     };
     if update_result.rows_affected() != 1 {
@@ -8142,11 +8912,7 @@ async fn handle_patch_upload(
             }
             Err(resp) => return resp,
         }
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_db_error(&e);
     }
 
     upload_patch_accepted_response(image_name, session_id, new_bytes)
@@ -8235,19 +9001,11 @@ async fn handle_cancel_upload(
                     "BLOB_UPLOAD_UNKNOWN",
                     "upload session not found",
                 ),
-                Err(e) => oci_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    &e.to_string(),
-                ),
+                Err(e) => oci_db_error(&e),
             };
         }
         Err(e) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
     let storage_temp_key = match session_row.try_get::<String, _>("storage_temp_key") {
@@ -8281,11 +9039,7 @@ async fn handle_cancel_upload(
             {
                 return reset_resp;
             }
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
     let mut cleanup_keys = Vec::with_capacity(part_rows.len() + 1);
@@ -8344,11 +9098,7 @@ async fn handle_cancel_upload(
             {
                 return reset_resp;
             }
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
     if deleted != 1 {
@@ -8740,13 +9490,7 @@ async fn oci_blob_is_published(
     .bind(digest)
     .fetch_one(db)
     .await
-    .map_err(|e| {
-        oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        )
-    })
+    .map_err(|e| oci_db_error(&e))
 }
 
 /// Take the completion lease, or settle a PUT that duplicates a completion
@@ -9706,11 +10450,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
             {
                 return reset_resp;
             }
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     };
     // #3187: take the blob key's cleanup-journal row under `FOR UPDATE` inside
@@ -9782,11 +10522,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
             {
                 return reset_resp;
             }
-            return oci_error(
-                crate::api::handlers::db_status(&e.to_string()),
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            );
+            return oci_db_error(&e);
         }
     }
     // #4422: storage-quota admission in the transaction that commits the row;
@@ -9819,17 +10555,29 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
     }
     // On conflict clear any `pending_delete_at` marker (#1660): finalizing a
     // chunked upload of a blob GC had marked resurrects it, mirroring the
-    // monolithic-upload path above.
-    if let Err(e) = sqlx::query(
-        "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, $4) ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",
-    )
-    .bind(session.repository_id)
-    .bind(&digest)
-    .bind(size_bytes)
-    .bind(&blob_key)
-    .execute(&mut *tx)
-    .await
-    {
+    // monolithic-upload path above. #5793: in the same transaction, the
+    // blob is linked to the image it was uploaded under, so it resolves
+    // under that image before a manifest references it.
+    let committed: Result<(), sqlx::Error> = async {
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, $4) ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",
+        )
+        .bind(session.repository_id)
+        .bind(&digest)
+        .bind(size_bytes)
+        .bind(&blob_key)
+        .execute(&mut *tx)
+        .await?;
+        crate::services::oci_image_scope::link_blob(
+            &mut *tx,
+            session.repository_id,
+            requested_image(image_name),
+            &digest,
+        )
+        .await
+    }
+    .await;
+    if let Err(e) = committed {
         let _ = tx.rollback().await;
         if final_part.is_some() {
             delete_storage_key_best_effort(&storage, &final_part_key, "oci_blobs insert failed")
@@ -9845,7 +10593,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
         {
             return reset_resp;
         }
-        return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+        return oci_db_error(&e);
     }
 
     let deleted = match sqlx::query(
@@ -9879,7 +10627,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
             {
                 return reset_resp;
             }
-            return oci_error(crate::api::handlers::db_status(&e.to_string()), "INTERNAL_ERROR", &e.to_string());
+            return oci_db_error(&e);
         }
     };
     if deleted != 1 {
@@ -9973,11 +10721,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
             }
             Err(resp) => return resp,
         }
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_db_error(&e);
     }
 
     // The `oci_blobs` row committed durably. The blob key's journal row was
@@ -10057,35 +10801,43 @@ pub(crate) fn resolve_manifest_content_type(stored: Option<&str>, body: &[u8]) -
 /// How a digest reference resolves on a repository that stores its own
 /// manifests (#1683): through the repository's `oci_manifests` row, the
 /// first-class record of the manifests it holds, scoped to the requested
-/// image name (#4525). Returns the media type to serve, or `None` (404).
+/// image name (#4525, #5793). Returns the media type to serve, or `None`
+/// (404).
 ///
 /// * A tag of THIS image pointing at the digest always resolves (a digest
-///   push records one too).
-/// * Otherwise the row resolves unless the digest was deleted under this
-///   image ([`digest_deleted_under_image`]): every manifest row of the image
-///   for those bytes is in the trash. A delete by digest under another image
-///   name, or a tag overwrite, leaves the digest addressable here, exactly
-///   as before.
-/// * Exception: a manifest whose image rows went to the trash only through
-///   tag deletes (no by-digest delete marker) still resolves while an index
-///   that references it is live under this image name
-///   ([`live_ancestor_under_image`]). That is the untagged child of a tagged
-///   (or by-digest pullable) index: the index pull fetches it by digest, so
-///   answering 404 would break the pull of a live image.
+///   push records one too), and so does a live manifest row of the image for
+///   those bytes.
+/// * A digest deleted under this image ([`image_rows_all_deleted`]: every
+///   manifest row of the image for those bytes is in the trash) answers 404
+///   when the delete named the digest, and otherwise resolves only while an
+///   index that references it is live under this image name
+///   ([`live_ancestor_under_image`]): the untagged child of a tagged (or
+///   by-digest pullable) index, whose index pull fetches it by digest.
+/// * An image with no row for the digest at all resolves it only when the
+///   image holds it (#5793): through its `oci_image_manifests` link (the old
+///   digest of an overwritten tag, #1681), an index live under the image
+///   that references it, or the backfill's legacy marker for a manifest
+///   overwritten before the upgrade, under an image that already holds
+///   content here ([`oci_image_scope::legacy_applies`]). Any other name, a
+///   never-pushed one included, answers 404. A repository the backfill has
+///   not reached yet keeps the old repository-wide rule
+///   ([`oci_image_scope::scope_enforced`]).
 /// * No row but a tag of this image: a manifest a pre-1.11 replica pushed
 ///   during a rolling upgrade before the reconcile recorded it. Served from
 ///   the tag and counted in `ak_oci_manifest_reads_without_row_total`.
 ///
-/// This replaces the #1681 content-addressable fallback, which inferred
-/// ownership from `manifest_blob_refs`/`oci_manifest_refs` edges: the row is
-/// that proof now. A shared cloud backend does not namespace
-/// `oci-manifests/<digest>` per repository, so the row being per repository
-/// is what stops one repository from serving another's manifest by digest.
+/// A shared cloud backend does not namespace `oci-manifests/<digest>` per
+/// repository, so the row being per repository is what stops one repository
+/// from serving another's manifest by digest.
+///
+/// [`oci_image_scope::legacy_applies`]: crate::services::oci_image_scope::legacy_applies
+/// [`oci_image_scope::scope_enforced`]: crate::services::oci_image_scope::scope_enforced
 async fn resolve_hosted_digest(
     state: &SharedState,
     repo: &OciRepoInfo,
     digest: &str,
 ) -> Result<Option<String>, sqlx::Error> {
+    use crate::services::oci_image_scope;
     let tag_row = sqlx::query_as::<_, (String, String)>(SELECT_IMAGE_DIGEST_TAG_ROW_SQL)
         .bind(repo.id)
         .bind(&repo.image)
@@ -10098,15 +10850,38 @@ async fn resolve_hosted_digest(
         (Some(content_type), Some(_)) => Ok(Some(content_type)),
         (Some(content_type), None) => {
             let rows = digest_manifest_row_states(state, repo, digest).await?;
-            if !image_rows_all_deleted(&rows, &repo.image) {
+            if image_rows_all_deleted(&rows, &repo.image) {
+                if image_rows_deleted_by_digest(&rows, &repo.image, digest) {
+                    return Ok(None);
+                }
+                let scoped = oci_image_scope::scope_enforced(&state.db, repo.id).await?;
+                return Ok(live_ancestor_under_image(state, repo, digest, scoped)
+                    .await?
+                    .then_some(content_type));
+            }
+            if image_has_live_row(&rows, &repo.image) {
                 return Ok(Some(content_type));
             }
-            if image_rows_deleted_by_digest(&rows, &repo.image, digest) {
-                return Ok(None);
+            // #5793: no row of this image names the digest.
+            if !oci_image_scope::scope_enforced(&state.db, repo.id).await? {
+                return Ok(Some(content_type));
             }
-            Ok(live_ancestor_under_image(state, repo, digest)
-                .await?
-                .then_some(content_type))
+            if oci_image_scope::manifest_linked(&state.db, repo.id, &repo.image, digest).await?
+                || live_ancestor_under_image(state, repo, digest, true).await?
+            {
+                return Ok(Some(content_type));
+            }
+            if oci_image_scope::legacy_applies(&state.db, repo.id, &repo.image, digest).await? {
+                // Remember the image's claim, so the manifest's blobs resolve
+                // under it too and a later delete under it can drop it.
+                if let Err(e) =
+                    oci_image_scope::link_manifest(&state.db, repo.id, &repo.image, digest).await
+                {
+                    tracing::debug!(error = %e, "legacy manifest link insert failed");
+                }
+                return Ok(Some(content_type));
+            }
+            Ok(None)
         }
         (None, Some((_, tag_content_type))) => {
             metrics::counter!("ak_oci_manifest_reads_without_row_total").increment(1);
@@ -10117,10 +10892,22 @@ async fn resolve_hosted_digest(
     }
 }
 
+/// Whether one of the repository's manifest rows for these bytes is a live
+/// row of `image` (a tag-path or digest-path row the image still holds).
+fn image_has_live_row(rows: &[(String, bool, String)], image: &str) -> bool {
+    rows.iter().any(|(path, is_deleted, repo_key)| {
+        !*is_deleted
+            && crate::services::oci_migration_reindex::manifest_row_image(path, repo_key).as_deref()
+                == Some(image)
+    })
+}
+
 /// Whether an index that references `digest` (directly or through nested
 /// indexes, at most [`MAX_INDEX_NESTING`] levels up) is live under
-/// `repo.image` (#1683): tagged under that image name, or recorded in
-/// `oci_manifests` with none of the image's manifest rows for it in the trash.
+/// `repo.image` (#1683): tagged under that image name, or held by it
+/// (recorded in `oci_manifests` before the repository is scoped, linked to
+/// the image after, #5793) with none of the image's manifest rows for it in
+/// the trash.
 const LIVE_ANCESTOR_UNDER_IMAGE_SQL: &str = r#"
     WITH RECURSIVE anc(digest, depth) AS (
         SELECT omr.parent_digest, 1
@@ -10141,9 +10928,19 @@ const LIVE_ANCESTOR_UNDER_IMAGE_SQL: &str = r#"
                   AND ot.manifest_digest = anc.digest
               )
            OR (
-                EXISTS (
-                    SELECT 1 FROM oci_manifests pm
-                    WHERE pm.repository_id = $1 AND pm.digest = anc.digest
+                -- #5793: once the repository is scoped ($5) the index must
+                -- be held by this image, not merely recorded in the
+                -- repository.
+                (
+                    (NOT $5 AND EXISTS (
+                        SELECT 1 FROM oci_manifests pm
+                        WHERE pm.repository_id = $1 AND pm.digest = anc.digest
+                    ))
+                    OR ($5 AND EXISTS (
+                        SELECT 1 FROM oci_image_manifests il
+                        WHERE il.repository_id = $1 AND il.image = $3
+                          AND il.digest = anc.digest
+                    ))
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM artifacts a
@@ -10164,12 +10961,14 @@ async fn live_ancestor_under_image(
     state: &SharedState,
     repo: &OciRepoInfo,
     digest: &str,
+    scoped: bool,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(LIVE_ANCESTOR_UNDER_IMAGE_SQL)
         .bind(repo.id)
         .bind(digest)
         .bind(&repo.image)
         .bind(MAX_INDEX_NESTING)
+        .bind(scoped)
         .fetch_one(&state.db)
         .await
 }
@@ -10398,18 +11197,35 @@ async fn revalidate_expired_remote_tag(
 /// that do not hash to it are refused (on a shared cloud backend the object
 /// is not namespaced per repository). Returns `(digest, content_type,
 /// bytes)`, or `None` to fall through to the proxy paths.
+///
+/// `Err` carries the `503` to answer when the storage backend cannot be
+/// reached (#5894): the manifest is recorded here, so falling through would
+/// end in `404 MANIFEST_UNKNOWN` on a hosted repository and tell the client
+/// the image does not exist. Any other read error (a missing object) still
+/// falls through.
 async fn resolve_local_manifest_from_storage(
     storage: &dyn crate::storage::StorageBackend,
     reference: &str,
     tag_row: Option<(String, String)>,
-) -> Option<(String, String, Bytes)> {
-    let (digest, stored_content_type) = tag_row?;
-    let data = storage.get(&manifest_storage_key(&digest)).await.ok()?;
+) -> Result<Option<(String, String, Bytes)>, Response> {
+    let Some((digest, stored_content_type)) = tag_row else {
+        return Ok(None);
+    };
+    let data = match storage.get(&manifest_storage_key(&digest)).await {
+        Ok(data) => data,
+        Err(e) => {
+            if let Some(resp) = oci_storage_unavailable(&e) {
+                warn!(digest = %digest, "manifest read: storage unavailable: {}", e);
+                return Err(resp);
+            }
+            return Ok(None);
+        }
+    };
     if is_digest_reference(reference) && !verify_digest_or_fall_through(&data, reference) {
-        return None;
+        return Ok(None);
     }
     let content_type = resolve_manifest_content_type(Some(&stored_content_type), &data);
-    Some((digest, content_type, data))
+    Ok(Some((digest, content_type, data)))
 }
 
 /// Build the `200 OK` response for a manifest served from local storage. HEAD
@@ -10591,15 +11407,10 @@ async fn handle_head_manifest(
     // gone for as long as the registry records it. The row is per
     // repository, which stops a shared cloud backend from leaking another
     // repo's digest. HEAD mirrors GET headers without a body.
+    // #5894: a database that cannot answer is a retryable 503, not a 500.
     let tag_row = match lookup_manifest_tag_row(state, &repo, reference).await {
         Ok(row) => row,
-        Err(e) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            )
-        }
+        Err(e) => return oci_db_error(&e),
     };
     // Forward the client's `Accept` header so the upstream registry returns
     // the manifest representation the client can actually consume (#586
@@ -10618,13 +11429,7 @@ async fn handle_head_manifest(
             .await
         {
             Ok((row, _)) => row,
-            Err(e) => {
-                return oci_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    &e.to_string(),
-                )
-            }
+            Err(e) => return oci_db_error(&e),
         };
     if tag_row.is_some() {
         let storage = match state.storage_for_repo(&repo.location) {
@@ -10637,9 +11442,12 @@ async fn handle_head_manifest(
                 )
             }
         };
-        if let Some((manifest_digest, content_type, data)) =
-            resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await
-        {
+        let resolved =
+            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await {
+                Ok(resolved) => resolved,
+                Err(resp) => return resp,
+            };
+        if let Some((manifest_digest, content_type, data)) = resolved {
             // #2912: same gate as the GET path, so a HEAD does not report a
             // quarantined image as available and a client cannot use it to
             // confirm the image exists. #5606: except to a caller who may push
@@ -10672,17 +11480,19 @@ async fn handle_head_manifest(
         // as on the direct path, a HEAD indexes nothing (#3611).
         // #3268 review F2: see `authorized_virtual_members`.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some((manifest_digest, content_type, data, member, _refetched)) =
-            resolve_virtual_manifest(
-                state,
-                auth.as_ref(),
-                repo.id,
-                &repo.image,
-                reference,
-                Some(&accept),
-            )
-            .await
-        {
+        let resolved = try_resolve_virtual_manifest(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            reference,
+            Some(&accept),
+        )
+        .await;
+        if let Some((manifest_digest, content_type, data, member, _refetched)) = match resolved {
+            Ok(resolution) => resolution,
+            Err(resp) => return resp,
+        } {
             // #2912 parity with the direct HEAD local arm above, keyed on the
             // resolving MEMBER: a manifest quarantined or rejected in the
             // member must not be reported as available through the Virtual.
@@ -11523,8 +12333,7 @@ pub(crate) fn manifest_gate_serves_referrer(
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     use crate::services::proxy_scan_service::{
-        decide_serve, verdict_is_reusable, ProxyScanAction, ProxyScanRow, ServeDecision,
-        VERDICT_CLEAN,
+        decide_serve, ProxyScanAction, ProxyScanRow, ServeDecision, VERDICT_CLEAN,
     };
     let ttl = crate::services::scanner_service::DEDUP_TTL_DAYS as i64;
     let row = match (&referrer.verdict, referrer.scanned_at) {
@@ -11547,9 +12356,11 @@ pub(crate) fn manifest_gate_serves_referrer(
     };
     match posture {
         ReferrerPosture::Unknown => false,
+        // No DB-update grace (#6300) for hosted content: nothing queues a
+        // re-grade of it, so only a verdict from the live build counts.
         ReferrerPosture::Hosted => row.is_some_and(|r| {
             r.verdict == VERDICT_CLEAN
-                && verdict_is_reusable(
+                && crate::services::proxy_scan_service::verdict_is_reusable_under(
                     &r.verdict,
                     r.scanned_at,
                     r.scanner_version.as_deref(),
@@ -11557,6 +12368,8 @@ pub(crate) fn manifest_gate_serves_referrer(
                     ProxyScanAction::FailClosed,
                     ttl,
                     now,
+                    None,
+                    false,
                 )
         }),
         ReferrerPosture::Proxy(action) => {
@@ -11726,10 +12539,19 @@ fn oci_manifest_synthetic_artifact(
 ///   what `spec.md` provides that member for — parity with the `reason` every
 ///   non-OCI format already reports.
 ///
-/// The status is fixed at 403: the shared seam's only block verdict is
-/// `curation_blocked_response`, which is unconditionally `FORBIDDEN`.
+/// A rule verdict is 403. An unreadable policy is not a verdict: the shared
+/// seam fails closed with `CurationBlock::unavailable`, rendered here as a
+/// retryable 503 so a `docker pull` during a database error is told to retry
+/// instead of reading a permanent denial
 /// Sibling of [`oci_scan_deny_response`].
 fn oci_curation_deny_response(block: &proxy_helpers::CurationBlock) -> Response {
+    if block.unavailable {
+        return oci_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "curation policy temporarily unavailable, retry shortly",
+        );
+    }
     oci_error_detail(
         StatusCode::FORBIDDEN,
         "DENIED",
@@ -12009,6 +12831,9 @@ async fn gate_oci_proxy_manifest_scan(
         repo.id,
         &image_ref,
         &digest_hex,
+        // An image has no single cached object to queue, so it scans on the
+        // serve path.
+        None,
         synthetic,
         manifest_body,
         action,
@@ -12194,15 +13019,10 @@ async fn handle_get_manifest(
     // retrievable by digest after its tags are gone for as long as the
     // registry records it. The row is per repository, which stops a shared
     // cloud backend from leaking another repo's digest.
+    // #5894: a database that cannot answer is a retryable 503, not a 500.
     let tag_row = match lookup_manifest_tag_row(state, &repo, reference).await {
         Ok(row) => row,
-        Err(e) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            )
-        }
+        Err(e) => return oci_db_error(&e),
     };
     // Forward the client's `Accept` header so the upstream registry returns
     // the manifest representation the client can actually consume (#586
@@ -12221,13 +13041,7 @@ async fn handle_get_manifest(
             .await
         {
             Ok(outcome) => outcome,
-            Err(e) => {
-                return oci_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    &e.to_string(),
-                )
-            }
+            Err(e) => return oci_db_error(&e),
         };
     if tag_row.is_some() {
         let storage = match state.storage_for_repo(&repo.location) {
@@ -12241,9 +13055,12 @@ async fn handle_get_manifest(
             }
         };
         let tag_row_digest = tag_row.as_ref().map(|(digest, _)| digest.clone());
-        if let Some((manifest_digest, content_type, data)) =
-            resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await
-        {
+        let resolved =
+            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await {
+                Ok(resolved) => resolved,
+                Err(resp) => return resp,
+            };
+        if let Some((manifest_digest, content_type, data)) = resolved {
             // #2912: a quarantined or rejected image must not be pullable. Checked
             // before the bytes are returned and before the pull is counted.
             if let Some(blocked) =
@@ -12332,17 +13149,19 @@ async fn handle_get_manifest(
     if repo.repo_type == RepositoryType::Virtual {
         // #3268 review F2: see `authorized_virtual_members`.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some((manifest_digest, content_type, data, member, refetched)) =
-            resolve_virtual_manifest(
-                state,
-                auth.as_ref(),
-                repo.id,
-                &repo.image,
-                reference,
-                Some(&accept),
-            )
-            .await
-        {
+        let resolved = try_resolve_virtual_manifest(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            reference,
+            Some(&accept),
+        )
+        .await;
+        if let Some((manifest_digest, content_type, data, member, refetched)) = match resolved {
+            Ok(resolution) => resolution,
+            Err(resp) => return resp,
+        } {
             // The resolving member in its own context (#3023): the scan gate,
             // the catalog write and the download count below all key on it.
             let member_repo = oci_repo_info_from_member(&member, &repo.image);
@@ -12699,18 +13518,15 @@ pub(crate) async fn index_child_artifact_size_sum(
 }
 
 /// #4422: a storage-quota decision as the error an OCI push answers: `None`
-/// when the push fits, `507 DENIED` naming the repository or project quota that
-/// refuses it, or a 500 when the check itself failed.
+/// when the push fits, `403 DENIED` naming the repository, project or
+/// instance quota that refuses it (with its limit and usage in `detail`), or a
+/// 500 when the check itself failed.
 fn oci_quota_refusal(
-    decision: crate::error::Result<Option<crate::services::repository_service::QuotaScope>>,
+    decision: crate::error::Result<Option<crate::services::repository_service::QuotaDenial>>,
 ) -> Option<Response> {
     match decision {
         Ok(None) => None,
-        Ok(Some(scope)) => Some(oci_error(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "DENIED",
-            scope.exceeded_message(),
-        )),
+        Ok(Some(denial)) => Some(denial.refusal().into_oci_response()),
         Err(e) => {
             tracing::error!("storage quota check failed: {e}");
             Some(oci_error(
@@ -12722,15 +13538,23 @@ fn oci_quota_refusal(
     }
 }
 
-/// #4422: a blob mount's quota decision. `Err(Some(507))` refuses the mount;
+/// #4422: a blob mount's quota decision. `Err(Some(403))` refuses the mount;
 /// `Err(None)` (the check itself failed) falls back to a normal upload
 /// session, per [`try_mount_blob`]'s contract that a mount never errors.
 fn mount_quota_refusal(
-    decision: crate::error::Result<Option<crate::services::repository_service::QuotaScope>>,
+    decision: crate::error::Result<Option<crate::services::repository_service::QuotaDenial>>,
 ) -> Result<(), Option<Response>> {
     match decision {
         Ok(None) => Ok(()),
-        Ok(Some(scope)) => Err(oci_quota_refusal(Ok(Some(scope)))),
+        // A mount writes no bytes, so the disk threshold (#5191) does not
+        // refuse it. The disk check runs after every quota, so a disk denial
+        // means the mount fits them all.
+        Ok(Some(denial))
+            if denial.scope == crate::services::repository_service::QuotaScope::Disk =>
+        {
+            Ok(())
+        }
+        Ok(Some(denial)) => Err(oci_quota_refusal(Ok(Some(denial)))),
         Err(e) => {
             tracing::warn!("blob mount quota check failed; falling back to an upload: {e}");
             Err(None)
@@ -12980,16 +13804,7 @@ fn is_valid_replication_image_name(name: &str) -> bool {
 /// own digest (a by-digest child), or an OCI tag
 /// (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
 fn is_valid_replication_reference(reference: &str, digest: &str) -> bool {
-    if reference == digest {
-        return true;
-    }
-    let bytes = reference.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    reference == digest || is_valid_oci_tag(reference)
 }
 
 /// Receive one image blob from a replication peer (#4790).
@@ -13046,11 +13861,7 @@ pub async fn replicate_oci_blob(
     let bytes = match tokio::fs::read(staged.path()).await {
         Ok(b) => b,
         Err(e) => {
-            return oci_error(
-                crate::api::handlers::db_status(&e),
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            )
+            return oci_internal_error(crate::api::handlers::storage_err_message(&e));
         }
     };
     let size_bytes = bytes.len() as i64;
@@ -13068,13 +13879,7 @@ pub async fn replicate_oci_blob(
     // resurrects a blob the GC had marked, mirroring the native upsert.
     let mut tx = match state.db.begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            return oci_error(
-                crate::api::handlers::db_status(&e),
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            )
-        }
+        Err(e) => return oci_db_error(&e),
     };
     if let Some(refusal) =
         oci_blob_quota_refusal(&mut tx, &state.db, repo.id, &digest, size_bytes).await
@@ -13098,18 +13903,10 @@ pub async fn replicate_oci_blob(
     .await
     {
         let _ = tx.rollback().await;
-        return oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_db_error(&e);
     }
     if let Err(e) = tx.commit().await {
-        return oci_error(
-            crate::api::handlers::db_status(&e),
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_db_error(&e);
     }
 
     Response::builder()
@@ -13422,6 +14219,17 @@ async fn handle_put_manifest(
             StatusCode::CONFLICT,
             "DENIED",
             "Direct uploads are disabled for this repository; publish via promotion",
+        );
+    }
+    // #5869: a reference that is neither a digest nor a valid tag is refused
+    // before anything is read or stored, so `tags/list` never advertises a
+    // name no conforming client can pull or delete.
+    if !manifest_put_reference_is_valid(reference) {
+        return oci_error(
+            StatusCode::BAD_REQUEST,
+            "TAG_INVALID",
+            "manifest reference must be a digest or a tag matching \
+             [a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}",
         );
     }
     let repo_id = repo.id;
@@ -14027,6 +14835,17 @@ async fn fetch_upstream_tags_page(
             "NAME_UNKNOWN",
             "repository not found upstream",
         ),
+        // #6417: an upstream that could not answer is the retryable 503,
+        // marked so a virtual's tag walk can tell it from a refusal.
+        _ if upstream_error_is_unavailable(&resp) => {
+            // #6589: a refusal by the Remote's own limits as itself.
+            let mut unavailable =
+                oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&resp));
+            unavailable
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            unavailable
+        }
         _ => oci_error(
             StatusCode::BAD_GATEWAY,
             "UNKNOWN",
@@ -14182,14 +15001,12 @@ async fn tags_list_remote(
 ///
 /// `auth` is the CALLER. Members are narrowed through the same member
 /// visibility filter `resolve_virtual_manifest` and `resolve_virtual_blob`
-/// apply (#3268 review F2): a member contributes its tags when it is public
-/// or the caller holds *any* grant on it (a role assignment or any
-/// fine-grained rule, regardless of the actions it carries), and it passes
-/// the token-scope ceiling. That is deliberately the shared predicate, not a
-/// new one — note it is coarser than the direct read gate, which requires the
-/// `read` action: a principal holding only a write-scoped rule on a private
-/// member is refused a direct tags/list of it but does see its tags here.
-/// Anonymous and ungranted callers see public members only. A denied member
+/// apply (#3268 review F2): a member contributes its tags when it is public,
+/// or when the caller may READ it (the same `check_repository_action` `read`
+/// decision the direct `/v2` read gate makes, #3325) and it passes the
+/// token-scope ceiling. A principal holding only a write-scoped rule on a
+/// private member sees none of its tags here, exactly as a direct tags/list
+/// of it is refused. Anonymous and ungranted callers see public members only. A denied member
 /// contributes nothing, which reads as "no tags there" and leaks neither tag
 /// names nor member existence. Tag pages are computed per request and never
 /// enter the shared negative cache, so there is no principal-independence
@@ -14241,25 +15058,50 @@ async fn tags_list_virtual(
                     )
                     .await
                 } else {
+                    // #6417: a member whose own lookup failed could not
+                    // answer; it is not a member without the image.
                     tags_list_local(&state.db, member_id, &image, member_cursor, member_limit)
                         .await
-                        .ok()
                         .map(|page| page.tags)
+                        .map_err(|_| true)
                 }
             }
         })
         .collect();
 
-    let tag_sets: Vec<Vec<String>> = futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut tag_sets: Vec<Vec<String>> = Vec::new();
+    let mut unavailable = false;
+    for contribution in futures::future::join_all(handles).await {
+        match contribution {
+            Ok(tags) => tag_sets.push(tags),
+            Err(member_unavailable) => unavailable |= member_unavailable,
+        }
+    }
+    let merged = merge_and_dedup_tags(tag_sets);
+    virtual_tags_walk_result(merged, unavailable)
+}
 
-    Ok(merge_and_dedup_tags(tag_sets))
+/// The tag list of a virtual walk (#6417): the merged tags, or, when no
+/// member contributed one and a member could not answer, the retryable
+/// `503 UNAVAILABLE` + `Retry-After` instead of the empty page the caller
+/// answers `404 NAME_UNKNOWN` (#5504). A member that answered keeps the
+/// merge: its tags are served.
+#[allow(clippy::result_large_err)]
+fn virtual_tags_walk_result(
+    merged: Vec<String>,
+    unavailable: bool,
+) -> Result<Vec<String>, Response> {
+    if merged.is_empty() && unavailable {
+        return Err(oci_member_unavailable());
+    }
+    Ok(merged)
 }
 
 /// Fetch tags from a single remote virtual member via upstream proxy.
+///
+/// `Err(true)` when the member could not answer (#6417: an upstream 5xx or
+/// 429, a transport failure), `Err(false)` for any other failure (a 404, a
+/// refusal, an unparseable page), which reads as "no tags there".
 async fn fetch_tags_from_remote_member(
     state: &SharedState,
     member_id: Uuid,
@@ -14268,8 +15110,8 @@ async fn fetch_tags_from_remote_member(
     image_name: &str,
     n_limit: usize,
     last: Option<&str>,
-) -> Option<Vec<String>> {
-    let upstream_url = upstream_url?;
+) -> Result<Vec<String>, bool> {
+    let upstream_url = upstream_url.ok_or(false)?;
     let image = normalize_docker_image(image_name, upstream_url);
     let ctx = TagsFetchCtx {
         state,
@@ -14278,15 +15120,16 @@ async fn fetch_tags_from_remote_member(
         upstream_url,
         image: &image,
     };
-    let (tags, upstream_has_more) = collect_upstream_tags(&ctx, n_limit, last)
-        .await
-        .map_err(|_| {
-            tracing::debug!(
-                "Virtual member '{}': upstream tags/list failed, skipping",
-                member_key
-            );
-        })
-        .ok()?;
+    let (tags, upstream_has_more) =
+        collect_upstream_tags(&ctx, n_limit, last)
+            .await
+            .map_err(|resp| {
+                tracing::debug!(
+                    "Virtual member '{}': upstream tags/list failed, skipping",
+                    member_key
+                );
+                proxy_helpers::is_member_unavailable_response(&resp)
+            })?;
 
     tracing::debug!(
         "Virtual member '{}': fetched {} tags from upstream (has_more={})",
@@ -14294,7 +15137,7 @@ async fn fetch_tags_from_remote_member(
         tags.len(),
         upstream_has_more
     );
-    Some(tags)
+    Ok(tags)
 }
 
 // ---------------------------------------------------------------------------
@@ -14402,6 +15245,77 @@ const REFERRERS_SQL: &str = r#"
     ORDER BY s.created_at, s.manifest_digest
 "#;
 
+/// The referrers of `digest` in one non-virtual repository, as a direct
+/// `referrers` request on it lists them.
+async fn repo_referrer_rows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, ReferrerRow>(REFERRERS_SQL)
+        .bind(repo.id)
+        .bind(digest)
+        .fetch_all(&state.db)
+        .await?;
+    // #5793: on a hosted repository a referrer is listed under `<name>` only
+    // when it resolves under that image, as a pull of it by digest would.
+    if !stores_own_manifests(&repo.repo_type) {
+        return Ok(rows);
+    }
+    let mut scoped = Vec::with_capacity(rows.len());
+    for row in rows {
+        if resolve_hosted_digest(state, repo, &row.manifest_digest)
+            .await?
+            .is_some()
+        {
+            scoped.push(row);
+        }
+    }
+    Ok(scoped)
+}
+
+/// The referrers of `digest` through a Virtual repository (#5792): the
+/// referrers of every member the CALLER may read, in member priority order,
+/// each descriptor listed once (the first member that lists a digest wins).
+///
+/// `auth` is the CALLER. Members are narrowed through the same
+/// [`proxy_helpers::try_authorize_virtual_members`] filter the manifest, blob
+/// and tags walks apply (#3268 review F2), so a member the caller may not read
+/// contributes nothing and its existence is not leaked. The fallible form is
+/// used because the result is aggregated: a failed member query is answered
+/// as a server error, not as an empty index. Each member is read exactly as a
+/// direct `referrers` request on it would be ([`repo_referrer_rows`]); the
+/// expansion already flattens nested Virtual members into their leaves.
+async fn virtual_referrer_rows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, Response> {
+    let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id)
+        .await
+        .map_err(|resp| oci_db_error_from(&resp))?;
+    let members = proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
+        .await
+        .map_err(|resp| oci_db_error_from(&resp))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for member in &members {
+        if member.repo_type == RepositoryType::Virtual {
+            continue;
+        }
+        let member_repo = oci_repo_info_from_member(member, &repo.image);
+        let rows = repo_referrer_rows(state, &member_repo, digest)
+            .await
+            .map_err(|e| oci_db_error(&e))?;
+        merged.extend(
+            rows.into_iter()
+                .filter(|row| seen.insert(row.manifest_digest.clone())),
+        );
+    }
+    Ok(merged)
+}
+
 /// `GET /v2/<name>/referrers/<digest>` (distribution-spec 1.1, #3108).
 ///
 /// Returns an image index whose `manifests` are descriptors of every manifest
@@ -14412,8 +15326,10 @@ const REFERRERS_SQL: &str = r#"
 /// principals.
 ///
 /// Subject edges are recorded at manifest-PUT time (hosted repos, the only
-/// ones that accept pushes), so Remote/Virtual repositories answer from the
-/// same local table — typically the empty index.
+/// ones that accept pushes), so a Remote repository answers from the same
+/// local table — typically the empty index. A Virtual repository owns no
+/// rows: it answers the merged referrers of its members (#5792), see
+/// [`virtual_referrer_rows`].
 async fn handle_referrers(
     state: &SharedState,
     headers: &HeaderMap,
@@ -14422,8 +15338,7 @@ async fn handle_referrers(
     digest: &str,
     query: &std::collections::HashMap<String, String>,
 ) -> Response {
-    let (repo, _claims) = match authorize_oci_repo_read(state, headers, base_url, image_name).await
-    {
+    let (repo, claims) = match authorize_oci_repo_read(state, headers, base_url, image_name).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -14436,19 +15351,18 @@ async fn handle_referrers(
         );
     }
 
-    let rows = match sqlx::query_as::<_, ReferrerRow>(REFERRERS_SQL)
-        .bind(repo.id)
-        .bind(digest)
-        .fetch_all(&state.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                &e.to_string(),
-            )
+    let rows = if repo.repo_type == RepositoryType::Virtual {
+        // The read gate above authorizes the Virtual PARENT only; the member
+        // set is narrowed to what this caller may read (#3268 review F2).
+        let auth = virtual_caller_auth(claims.as_ref());
+        match virtual_referrer_rows(state, &repo, auth.as_ref(), digest).await {
+            Ok(rows) => rows,
+            Err(resp) => return resp,
+        }
+    } else {
+        match repo_referrer_rows(state, &repo, digest).await {
+            Ok(rows) => rows,
+            Err(e) => return oci_db_error(&e),
         }
     };
 
@@ -15169,6 +16083,9 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     digest: &str,
     scope: OciIndexDeleteScope,
 ) -> Result<(), sqlx::Error> {
+    // #6581: the per-(repository, digest) manifest lock a push and the
+    // lifecycle unwind take, before any index row.
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &[digest.to_string()]).await?;
     // Remove tag rows for this delete. A content-addressed delete (the OCI
     // `DELETE .../manifests/<digest>` contract) removes every tag OF THIS IMAGE
     // NAME pointing at that digest: `<name>` in the distribution spec is
@@ -15215,6 +16132,17 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     // Without the lock a push committing between the reads and the delete
     // left a tagged manifest with no record.
     crate::services::oci_manifests::lock_in_tx(tx, repo_id, digest).await?;
+    // #5793: this image stops holding the manifest once it is deleted by
+    // digest under it, or its last tag naming it is gone. Other images'
+    // links are untouched (#4466).
+    crate::services::oci_image_scope::unlink_manifest_in_tx(
+        tx,
+        repo_id,
+        image,
+        digest,
+        scope == OciIndexDeleteScope::ContentAddressed,
+    )
+    .await?;
     let digest_still_tagged = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2)",
         repo_id,
@@ -15225,24 +16153,7 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     .unwrap_or(false);
 
     if !digest_still_tagged {
-        // Drop stale index relationships for this digest. Live child edges are
-        // preserved so a still-tagged parent index keeps the child relationship
-        // live and the child's blobs protected.
-        clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
-
-        // #1409: drop the manifest's blob refs so its config + layer blobs
-        // become reclaimable once nothing else references them.
-        delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
-
-        // #3108: drop this manifest's referrers subject edge so a deleted
-        // referrer stops appearing in `GET /v2/<name>/referrers/<digest>`.
-        sqlx::query(
-            "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
-        )
-        .bind(repo_id)
-        .bind(digest)
-        .execute(&mut **tx)
-        .await?;
+        clear_untagged_manifest_edges_in_tx(tx, repo_id, digest).await?;
 
         // #1683 / #4433: a delete that names the manifest by digest deletes
         // the manifest itself, so forget its existence record (kept while a
@@ -15274,6 +16185,285 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     }
 
     Ok(())
+}
+
+/// The index edges of a manifest that no tag in the repository names any
+/// more: its `oci_manifest_refs` edges (a child edge stays while its parent is
+/// live, so a still-tagged index keeps its child and the child's blobs), its
+/// `manifest_blob_refs` (#1409, so its config and layer blobs become
+/// reclaimable once nothing else references them) and its referrers subject
+/// edge (#3108). Used by [`delete_oci_manifest_content_in_tx`]; the lifecycle
+/// sweep's unwind ([`unwind_swept_manifests`]) runs the same statements for
+/// a set of digests. The caller holds the manifest's locks.
+async fn clear_untagged_manifest_edges_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    digest: &str,
+) -> Result<(), sqlx::Error> {
+    clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
+    delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
+    sqlx::query(
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The manifest digests whose `artifacts` rows the lifecycle sweep of
+/// repository `$1` stamped `deleted_at = $2` and that the OCI index still
+/// records (a non-OCI repository, or a manifest with nothing left to unwind,
+/// yields nothing), indexes first (a manifest that is the parent of an
+/// `oci_manifest_refs` edge), so a child is unwound after the index that held
+/// it. Same manifest path shape as the reindex scan.
+const SWEPT_MANIFEST_DIGESTS_SQL: &str = concat!(
+    r#"
+    SELECT d.digest
+    FROM (
+        SELECT DISTINCT 'sha256:' || a.checksum_sha256::text AS digest
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = true
+          AND a.deleted_at = $2
+          AND "#,
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+    r#"
+    ) d
+    WHERE EXISTS (SELECT 1 FROM oci_manifests om
+                  WHERE om.repository_id = $1 AND om.digest = d.digest)
+       OR EXISTS (SELECT 1 FROM manifest_blob_refs mbr
+                  WHERE mbr.repository_id = $1 AND mbr.manifest_digest = d.digest)
+       OR EXISTS (SELECT 1 FROM oci_manifest_refs omr
+                  WHERE omr.repository_id = $1
+                    AND (omr.parent_digest = d.digest OR omr.child_digest = d.digest))
+       OR EXISTS (SELECT 1 FROM oci_manifest_subjects s
+                  WHERE s.repository_id = $1 AND s.manifest_digest = d.digest)
+    ORDER BY EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1 AND omr.parent_digest = d.digest
+    ) DESC, d.digest
+    "#
+);
+
+/// The digests of `$2` that repository `$1` no longer holds after a sweep: no
+/// tag (any image name) names it, and no live `artifacts` row stores it (by
+/// checksum, which covers a pre-#2457 migrated row at a generic CAS key, or
+/// by the canonical `oci-manifests/<digest>` key). The same two tests the
+/// sweep's `oci_tags` cascade applies (#1682, #3732), so the unwind never
+/// touches a manifest the cascade kept.
+const SWEPT_MANIFESTS_UNHELD_SQL: &str = r#"
+    SELECT t.d
+    FROM UNNEST($2::text[]) AS t(d)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM oci_tags ot
+        WHERE ot.repository_id = $1 AND ot.manifest_digest = t.d
+    ) AND NOT EXISTS (
+        SELECT 1 FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (
+              a.checksum_sha256 = SUBSTRING(t.d FROM 8)::bpchar
+              OR a.storage_key = 'oci-manifests/' || t.d
+          )
+    )
+"#;
+
+/// [`clear_repo_manifest_refs`] for every digest of `$2` at once: an edge
+/// naming one of them as the PARENT goes unless that parent is itself a live
+/// child, an edge naming one as the CHILD goes unless its parent is live.
+const UNWIND_MANIFEST_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM oci_manifest_refs omr
+    WHERE omr.repository_id = $1
+      AND (
+        (
+          omr.parent_digest = ANY($2)
+          AND NOT EXISTS (
+            SELECT 1 FROM oci_manifest_refs up
+            WHERE up.repository_id = $1
+              AND up.child_digest = omr.parent_digest
+              AND "#,
+    live_parent_sql!("up"),
+    r#"
+          )
+        )
+        OR (
+          omr.child_digest = ANY($2)
+          AND NOT "#,
+    live_parent_sql!("omr"),
+    r#"
+        )
+      )
+    "#
+);
+
+/// [`delete_manifest_blob_refs`] for every digest of `$2` at once. Runs after
+/// [`UNWIND_MANIFEST_REFS_SQL`], so a child whose index goes in the same
+/// chunk is no longer protected by that index's edge.
+const UNWIND_MANIFEST_BLOB_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM manifest_blob_refs mbr
+    WHERE mbr.repository_id = $1
+      AND mbr.manifest_digest = ANY($2)
+      AND NOT EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1
+          AND omr.child_digest = mbr.manifest_digest
+          AND "#,
+    live_parent_sql!("omr"),
+    r#"
+      )
+    "#
+);
+
+/// Digests unwound per transaction by [`unwind_swept_manifests`]. Each
+/// chunk's transaction holds one advisory lock per digest, so up to this many
+/// at once: within Postgres's default shared lock table
+/// (`max_locks_per_transaction` 64 x `max_connections` 100 slots), but a
+/// deployment that lowered either, or runs many sweeps in parallel, may need
+/// to raise `max_locks_per_transaction`.
+const UNWIND_CHUNK: usize = 500;
+
+/// Passes of [`unwind_swept_manifests`] over the records an earlier pass kept
+/// (a child whose index was in a later chunk, or a deeper index level).
+const UNWIND_MAX_PASSES: usize = 8;
+
+/// What [`unwind_swept_manifests`] did, for logs and tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweptUnwind {
+    /// Swept digests no longer held whose edges were cleared.
+    pub manifests: usize,
+    /// `oci_manifests` records removed.
+    pub records_removed: u64,
+    /// Records kept because a live index still references the manifest.
+    pub records_kept: usize,
+}
+
+/// The rest of the OCI index unwind for the manifests a lifecycle sweep of
+/// `repo_id` trashed in its transaction stamped `deleted_at` (#6581, from
+/// #6489). The sweep's cascade already removed their `oci_tags` rows and the
+/// image links. This removes what a REST or `/v2` delete
+/// ([`delete_oci_manifest_content_in_tx`]) removes once the last tag is gone:
+/// the ref, blob-ref and subject edges and the `oci_manifests` record, which
+/// stays only for a child a live index still references.
+///
+/// Without it the record kept the swept manifest out of the storage GC's
+/// orphan set (arm 2 of its predicate), and an index's record kept its
+/// children's blob refs, until the reconcile (every 6 h by default) retired
+/// it.
+///
+/// Set-based, [`UNWIND_CHUNK`] digests per transaction, a fixed number of
+/// statements each. Each transaction first takes the per-(repository,
+/// digest) manifest lock ([`crate::services::oci_manifests::lock_digests_in_tx`])
+/// that a push takes before its first index write, then the `oci_manifests`
+/// row locks (#4449), and only then reads which digests are still held
+/// ([`SWEPT_MANIFESTS_UNHELD_SQL`]). A concurrent re-push therefore either
+/// committed first, and its tag keeps the manifest, or writes all its rows
+/// after this commit. Records kept because their parent index went in a
+/// later chunk get another pass, up to [`UNWIND_MAX_PASSES`]. A chunk that
+/// fails is logged and skipped; the reconcile is the backstop for it.
+pub(crate) async fn unwind_swept_manifests(
+    db: &PgPool,
+    repo_id: Uuid,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<SweptUnwind, sqlx::Error> {
+    let mut pending: Vec<String> = sqlx::query_scalar(SWEPT_MANIFEST_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(deleted_at)
+        .fetch_all(db)
+        .await?;
+    let mut out = SweptUnwind::default();
+    for pass in 0..UNWIND_MAX_PASSES {
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for chunk in pending.chunks(UNWIND_CHUNK) {
+            match unwind_swept_chunk(db, repo_id, chunk).await {
+                Ok((unwound, n, k)) => {
+                    if pass == 0 {
+                        out.manifests += unwound;
+                    }
+                    removed += n;
+                    kept.extend(k);
+                }
+                Err(e) => tracing::warn!(
+                    repository_id = %repo_id,
+                    digests = chunk.len(),
+                    error = %e,
+                    "Lifecycle: failed to unwind swept manifests' OCI index rows; the reconcile retires them later"
+                ),
+            }
+        }
+        out.records_removed += removed;
+        out.records_kept = kept.len();
+        if kept.is_empty() || removed == 0 {
+            break;
+        }
+        pending = kept;
+    }
+    Ok(out)
+}
+
+/// One transaction of [`unwind_swept_manifests`] over `digests`: returns how
+/// many were no longer held, how many records it removed, and the digests
+/// whose record it kept.
+async fn unwind_swept_chunk(
+    db: &PgPool,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(usize, u64, Vec<String>), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    crate::services::oci_manifests::lock_digests_in_tx(&mut tx, repo_id, digests).await?;
+    sqlx::query(
+        "SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2) \
+         ORDER BY digest FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(digests)
+    .execute(&mut *tx)
+    .await?;
+    let unheld: Vec<String> = sqlx::query_scalar(SWEPT_MANIFESTS_UNHELD_SQL)
+        .bind(repo_id)
+        .bind(digests)
+        .fetch_all(&mut *tx)
+        .await?;
+    if unheld.is_empty() {
+        tx.commit().await?;
+        return Ok((0, 0, Vec::new()));
+    }
+    for sql in [
+        UNWIND_MANIFEST_REFS_SQL,
+        UNWIND_MANIFEST_BLOB_REFS_SQL,
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = ANY($2)",
+    ] {
+        sqlx::query(sql)
+            .bind(repo_id)
+            .bind(&unheld)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `oci_manifests::delete_in_tx` for the whole set: a record stays while
+    // an edge still names it as a child (a live index references it).
+    let removed = sqlx::query(
+        "DELETE FROM oci_manifests om WHERE om.repository_id = $1 AND om.digest = ANY($2) \
+         AND NOT EXISTS (SELECT 1 FROM oci_manifest_refs omr \
+                         WHERE omr.repository_id = $1 AND omr.child_digest = om.digest)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT digest FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((unheld.len(), removed, kept))
 }
 
 // ---------------------------------------------------------------------------
@@ -15461,7 +16651,7 @@ pub fn version_check_handler() -> axum::routing::MethodRouter<SharedState> {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16332,6 +17522,7 @@ mod tests {
         let resp = oci_curation_deny_response(&proxy_helpers::CurationBlock {
             package: "someimage".to_string(),
             reason: "blocked by test rule".to_string(),
+            unavailable: false,
         });
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
@@ -16361,6 +17552,24 @@ mod tests {
             parsed["errors"][0]["detail"]["package"].as_str(),
             Some("someimage"),
             "detail must carry the blocked package: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oci_curation_unavailable_is_a_retryable_503() {
+        // docker and containerd treat 403 as final, so an unreadable policy
+        // must not look like a rule verdict. It is not an allow either
+        let resp =
+            oci_curation_deny_response(&proxy_helpers::CurationBlock::unavailable("someimage"));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(axum::http::header::RETRY_AFTER));
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("OCI error body must be valid JSON");
+        assert_eq!(parsed["errors"][0]["code"].as_str(), Some("UNAVAILABLE"));
+        assert!(
+            parsed["errors"][0]["detail"].is_null(),
+            "no rule fired, so no rule detail: {parsed}"
         );
     }
 
@@ -18934,6 +20143,101 @@ mod tests {
         assert!(merged.is_empty());
     }
 
+    /// #6417: a virtual tag walk with no tags and an unavailable member is
+    /// the retryable 503, not the empty page answered `404 NAME_UNKNOWN`; a
+    /// member that answered keeps the merge, and an empty walk with every
+    /// member answering stays empty.
+    #[test]
+    fn test_virtual_tags_walk_result_6417() {
+        let down = virtual_tags_walk_result(vec![], true).expect_err("an outage is an error");
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert_eq!(
+            virtual_tags_walk_result(vec!["v1".to_string()], true).unwrap(),
+            vec!["v1".to_string()]
+        );
+        assert!(virtual_tags_walk_result(vec![], false).unwrap().is_empty());
+    }
+
+    /// #6589: a walk (or a direct Remote fetch) that ended on a Remote's own
+    /// limit refusal answers it on `/v2`: a spent budget is the `429` with
+    /// `Retry-After` the quota envelope renders as `TOOMANYREQUESTS`, an
+    /// object over `max_object_bytes` the `502 UPSTREAM_OBJECT_TOO_LARGE`
+    /// envelope. With none it is still the generic `503 UNAVAILABLE`.
+    #[tokio::test]
+    async fn oci_unavailable_answer_is_the_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let generic = oci_unavailable_answer(None);
+        assert_eq!(generic.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let refusal = crate::services::quota::QuotaRefusal::upstream_budget(
+            "oci-remote",
+            10,
+            10,
+            chrono::Utc::now(),
+            300,
+        );
+        let budget = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::Budget(
+            Box::new(refusal.clone()),
+        )));
+        assert_eq!(budget.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budget.headers()[axum::http::header::RETRY_AFTER], "300");
+        assert_eq!(
+            budget
+                .extensions()
+                .get::<crate::services::quota::QuotaRefusal>(),
+            Some(&refusal),
+            "the quota envelope re-renders it as TOOMANYREQUESTS on /v2"
+        );
+        assert_eq!(refusal.oci_code(), "TOOMANYREQUESTS");
+
+        let large = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::TooLarge(
+            "over the limit".into(),
+        )));
+        assert_eq!(large.status(), StatusCode::BAD_GATEWAY);
+        assert!(proxy_helpers::is_member_unavailable_response(&large));
+        let body = large.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+        assert_eq!(body["errors"][0]["message"], "over the limit");
+    }
+
+    /// #6589: a buffered fetch refused by the Remote's own limits is an
+    /// unavailable, indeterminate outcome that carries the refusal.
+    #[test]
+    fn limit_refused_outcome_is_unavailable_6589() {
+        let outcome = UpstreamFetchOutcome::LimitRefused(
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("m".into()),
+        );
+        assert!(outcome.is_unavailable() && outcome.is_indeterminate());
+        assert!(outcome.limit_refusal().is_some());
+        assert!(UpstreamFetchOutcome::Unavailable.is_unavailable());
+        assert!(UpstreamFetchOutcome::Unavailable.limit_refusal().is_none());
+        assert!(!UpstreamFetchOutcome::Missing.is_unavailable());
+    }
+
+    /// #6417: only an upstream that could not answer is unavailable: not a
+    /// 404, not an unmarked failure, and not the token endpoint's permanent
+    /// refusal (#4527) though it carries the marker.
+    #[test]
+    fn test_upstream_error_is_unavailable_6417() {
+        assert!(upstream_error_is_unavailable(
+            &proxy_helpers::member_unavailable_response()
+        ));
+        let miss = (StatusCode::NOT_FOUND, "miss").into_response();
+        assert!(!upstream_error_is_unavailable(&miss));
+        let refused = (StatusCode::BAD_GATEWAY, "refused").into_response();
+        assert!(!upstream_error_is_unavailable(&refused));
+        let mut token = (StatusCode::BAD_GATEWAY, "token").into_response();
+        token
+            .extensions_mut()
+            .insert(proxy_helpers::MemberUnavailable);
+        token
+            .extensions_mut()
+            .insert(proxy_helpers::TokenEndpointRefusal);
+        assert!(!upstream_error_is_unavailable(&token));
+    }
+
     #[test]
     fn test_merge_and_dedup_tags_exact_dedup() {
         let sets = vec![
@@ -20189,7 +21493,7 @@ mod tests {
 // and the swap.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_claims_isactive_regression_tests {
     use super::*;
@@ -20265,7 +21569,7 @@ mod token_claims_isactive_regression_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod blob_pull_streaming_tests {
     use super::*;
@@ -20465,7 +21769,7 @@ mod blob_pull_streaming_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_repair_tests {
     use super::*;
@@ -20926,7 +22230,7 @@ mod remote_blob_repair_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_streaming_fallback_tests {
     use super::*;
@@ -21299,7 +22603,7 @@ mod remote_blob_streaming_fallback_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_blob_streaming_fallback_tests {
     use super::*;
@@ -22034,7 +23338,7 @@ mod virtual_blob_streaming_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_lockout_regression_tests {
     use super::*;
@@ -22468,7 +23772,7 @@ mod token_lockout_regression_tests {
 // ---------------------------------------------------------------------------
 // Tests for the #1179 multi-arch index-manifest reference helpers.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_manifest_refs_tests {
     use super::*;
@@ -22903,10 +24207,11 @@ mod oci_manifest_refs_tests {
 // without a live database (mirrors verify_digest_or_fall_through tests).
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_fallback_tests {
     use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
     use crate::formats::oci::media_types;
     use crate::storage::filesystem::FilesystemStorage;
     use crate::storage::StorageBackend;
@@ -23082,7 +24387,7 @@ mod manifest_digest_fallback_tests {
         // records in `oci_manifests` (#1683): the digest and the row's type.
         let row = Some((digest.clone(), media_types::OCI_INDEX.to_string()));
         let got = resolve_local_manifest_from_storage(&storage, &digest, row).await;
-        let (out_digest, ct, data) = got.expect("a recorded digest must resolve");
+        let (out_digest, ct, data) = got.ok().flatten().expect("a recorded digest must resolve");
         assert_eq!(out_digest, digest);
         assert_eq!(ct, media_types::OCI_INDEX);
         assert_eq!(data.as_ref(), OCI_INDEX);
@@ -23098,7 +24403,7 @@ mod manifest_digest_fallback_tests {
         // content-addressable fallback any more (#1683).
         assert!(resolve_local_manifest_from_storage(&storage, &digest, None)
             .await
-            .is_none());
+            .is_ok_and(|r| r.is_none()));
     }
 
     #[tokio::test]
@@ -23108,7 +24413,7 @@ mod manifest_digest_fallback_tests {
         let row = Some((missing.clone(), media_types::OCI_MANIFEST.to_string()));
         assert!(resolve_local_manifest_from_storage(&storage, &missing, row)
             .await
-            .is_none());
+            .is_ok_and(|r| r.is_none()));
     }
 
     #[tokio::test]
@@ -23126,7 +24431,7 @@ mod manifest_digest_fallback_tests {
         let row = Some((claimed.clone(), media_types::OCI_MANIFEST.to_string()));
         assert!(resolve_local_manifest_from_storage(&storage, &claimed, row)
             .await
-            .is_none());
+            .is_ok_and(|r| r.is_none()));
     }
 
     #[tokio::test]
@@ -23137,6 +24442,8 @@ mod manifest_digest_fallback_tests {
         let (out_digest, ct, data) =
             resolve_local_manifest_from_storage(&storage, "latest", tag_row)
                 .await
+                .ok()
+                .flatten()
                 .expect("tagged manifest must resolve");
         assert_eq!(out_digest, digest);
         assert_eq!(ct, media_types::MANIFEST_V2);
@@ -23152,8 +24459,43 @@ mod manifest_digest_fallback_tests {
         assert!(
             resolve_local_manifest_from_storage(&storage, "latest", tag_row)
                 .await
-                .is_none()
+                .is_ok_and(|r| r.is_none())
         );
+    }
+
+    /// #5894: a manifest the repository records, read while the storage
+    /// backend is unreachable, answers the retryable `503 UNAVAILABLE` (with
+    /// `Retry-After`) instead of falling through to `404 MANIFEST_UNKNOWN`.
+    /// Any other read error still falls through, so a Remote refetches.
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test exempt — buffering a small error body in a test assertion is not an artifact path (#1608)
+    #[tokio::test]
+    async fn resolve_answers_503_when_storage_is_unreachable_5894() {
+        let digest = compute_sha256(OCI_IMAGE_MANIFEST);
+        let row = || Some((digest.clone(), media_types::OCI_MANIFEST.to_string()));
+
+        let down = tdh::FailingStorage::new(tdh::minio_unreachable_error());
+        let resp = resolve_local_manifest_from_storage(&down, "latest", row())
+            .await
+            .expect_err("an unreachable store must not fall through");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(axum::http::header::RETRY_AFTER));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("/v2 envelope");
+        assert_eq!(json["errors"][0]["code"], "UNAVAILABLE");
+        assert_eq!(
+            json["errors"][0]["message"],
+            crate::error::STORAGE_UNAVAILABLE_MESSAGE
+        );
+        tdh::assert_no_storage_backend_text("manifest 503", &body);
+
+        // An unclassified storage error is not an outage: fall through.
+        let other = tdh::FailingStorage::new("S3 request failed: access denied");
+        assert!(resolve_local_manifest_from_storage(&other, "latest", row())
+            .await
+            .is_ok_and(|r| r.is_none()));
     }
 }
 
@@ -23168,7 +24510,7 @@ mod manifest_digest_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_db_tests {
     use super::*;
@@ -23622,6 +24964,763 @@ mod manifest_digest_db_tests {
         cleanup(&fx).await;
     }
 
+    // -----------------------------------------------------------------
+    // #5793: a hosted digest resolves only under an image that holds it.
+    // -----------------------------------------------------------------
+
+    const SCOPE_MANIFEST_CT: &str = "application/vnd.oci.image.manifest.v1+json";
+    const SCOPE_INDEX_CT: &str = "application/vnd.oci.image.index.v1+json";
+
+    fn sha256_digest(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("sha256:{:x}", hasher.finalize())
+    }
+
+    /// An image manifest naming `config` and `layer` (with their real sizes).
+    fn scope_image_manifest(config: &[u8], layer: &[u8], note: &str) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_MANIFEST_CT,
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": sha256_digest(config),
+                    "size": config.len(),
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": sha256_digest(layer),
+                    "size": layer.len(),
+                }],
+                "annotations": {"note": note},
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn scope_index(child: &str, child_len: usize) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": [{
+                    "mediaType": SCOPE_MANIFEST_CT,
+                    "digest": child,
+                    "size": child_len,
+                    "platform": {"architecture": "amd64", "os": "linux"},
+                }],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Requests against one fixture repository, as `fx.user_id`.
+    struct ScopeRig {
+        fx: tdh::Fixture,
+        auth: String,
+    }
+
+    impl ScopeRig {
+        async fn setup() -> Option<Self> {
+            if std::env::var("DATABASE_URL").is_err() {
+                if require_db_under_coverage() {
+                    panic!("DATABASE_URL must be set for OCI image-scope tests");
+                }
+                return None;
+            }
+            let fx = tdh::Fixture::setup("local", "docker")
+                .await
+                .expect("fixture setup");
+            tdh::grant_repo_actions(
+                &fx.pool,
+                fx.repo_id,
+                fx.user_id,
+                &["read", "write", "delete"],
+            )
+            .await;
+            let auth = bearer(&fx).await;
+            Some(Self { fx, auth })
+        }
+
+        async fn call(
+            &self,
+            method: Method,
+            path: String,
+            content_type: Option<&str>,
+            body: Bytes,
+        ) -> (StatusCode, HeaderMap, Bytes) {
+            send(
+                router(None).with_state(self.fx.state.clone()),
+                req(method, path, &self.auth, content_type, body),
+            )
+            .await
+        }
+
+        /// `<method> /v2/<key>/<image>/<rest>`, answering the status only.
+        async fn status(&self, method: Method, image: &str, rest: &str) -> StatusCode {
+            self.call(
+                method,
+                format!("/{}/{}/{}", self.fx.repo_key, image, rest),
+                None,
+                Bytes::new(),
+            )
+            .await
+            .0
+        }
+
+        /// The OCI error code of a `GET /v2/<key>/<image>/<rest>`.
+        async fn error_code(&self, image: &str, rest: &str) -> String {
+            let (_, _, body) = self
+                .call(
+                    Method::GET,
+                    format!("/{}/{}/{}", self.fx.repo_key, image, rest),
+                    None,
+                    Bytes::new(),
+                )
+                .await;
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["errors"][0]["code"].as_str().map(str::to_string))
+                .unwrap_or_default()
+        }
+
+        /// Monolithic blob upload under `image`.
+        async fn push_blob(&self, image: &str, bytes: &[u8]) -> String {
+            let digest = sha256_digest(bytes);
+            let (st, _, body) = self
+                .call(
+                    Method::POST,
+                    format!(
+                        "/{}/{}/blobs/uploads/?digest={}",
+                        self.fx.repo_key, image, digest
+                    ),
+                    Some("application/octet-stream"),
+                    Bytes::copy_from_slice(bytes),
+                )
+                .await;
+            assert_eq!(
+                st,
+                StatusCode::CREATED,
+                "blob upload under {image}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            digest
+        }
+
+        async fn push_manifest(
+            &self,
+            image: &str,
+            reference: &str,
+            ct: &str,
+            body: &Bytes,
+        ) -> String {
+            let (st, h, resp) = self
+                .call(
+                    Method::PUT,
+                    format!("/{}/{}/manifests/{}", self.fx.repo_key, image, reference),
+                    Some(ct),
+                    body.clone(),
+                )
+                .await;
+            assert_eq!(
+                st,
+                StatusCode::CREATED,
+                "PUT {image}:{reference}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+            h["Docker-Content-Digest"].to_str().unwrap().to_string()
+        }
+
+        /// Push a config + layer and an image manifest referencing them under
+        /// `image:reference`; returns (manifest digest, manifest bytes, layer
+        /// digest).
+        async fn push_image(
+            &self,
+            image: &str,
+            reference: &str,
+            note: &str,
+        ) -> (String, Bytes, String) {
+            let config = format!("{{\"note\":\"{note}\"}}").into_bytes();
+            let layer = format!("layer bytes of {note}").into_bytes();
+            self.push_blob(image, &config).await;
+            let layer_digest = self.push_blob(image, &layer).await;
+            let manifest = scope_image_manifest(&config, &layer, note);
+            let digest = self
+                .push_manifest(image, reference, SCOPE_MANIFEST_CT, &manifest)
+                .await;
+            (digest, manifest, layer_digest)
+        }
+
+        async fn scoped(&self) -> bool {
+            crate::services::oci_image_scope::scope_enforced(&self.fx.pool, self.fx.repo_id)
+                .await
+                .expect("read scope marker")
+        }
+
+        async fn teardown(self) {
+            for table in ["oci_image_scope_backfill", "oci_manifests"] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                    "DELETE FROM {table} WHERE repository_id = $1"
+                )))
+                .bind(self.fx.repo_id)
+                .execute(&self.fx.pool)
+                .await;
+            }
+            cleanup(&self.fx).await;
+        }
+    }
+
+    /// #5793: a never-pushed name, and a name that holds a different image,
+    /// answer 404 MANIFEST_UNKNOWN / BLOB_UNKNOWN for an index digest, its
+    /// platform child and a layer, while the image that holds them serves
+    /// all three. On `main` every one of these resolved under any name.
+    #[tokio::test]
+    async fn digest_resolves_only_under_an_image_that_holds_it_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        // A multi-platform push: the child by digest, then the index by tag.
+        let config = b"{\"arch\":\"amd64\"}".to_vec();
+        let layer = b"aktest/tags layer bytes".to_vec();
+        rig.push_blob("aktest/tags", &config).await;
+        let layer_digest = rig.push_blob("aktest/tags", &layer).await;
+        let child = scope_image_manifest(&config, &layer, "child");
+        let child_digest = sha256_digest(&child);
+        rig.push_manifest("aktest/tags", &child_digest, SCOPE_MANIFEST_CT, &child)
+            .await;
+        let index = scope_index(&child_digest, child.len());
+        let index_digest = rig
+            .push_manifest("aktest/tags", "1.0", SCOPE_INDEX_CT, &index)
+            .await;
+        // A different image in the same repository.
+        let (other_digest, _, other_layer) = rig.push_image("other/img", "v1", "other").await;
+        let scoped = rig.scoped().await;
+
+        let index_ref = format!("manifests/{index_digest}");
+        let child_ref = format!("manifests/{child_digest}");
+        let blob_ref = format!("blobs/{layer_digest}");
+        let mut got = Vec::new();
+        for image in ["nobody/ever", "other/img"] {
+            for rest in [&index_ref, &child_ref, &blob_ref] {
+                got.push((
+                    format!("GET {image}/{rest}"),
+                    rig.status(Method::GET, image, rest).await,
+                    rig.error_code(image, rest).await,
+                ));
+                got.push((
+                    format!("HEAD {image}/{rest}"),
+                    rig.status(Method::HEAD, image, rest).await,
+                    String::new(),
+                ));
+            }
+        }
+        let holder: Vec<(String, StatusCode)> = {
+            let mut v = Vec::new();
+            for rest in [&index_ref, &child_ref, &blob_ref, &"tags/list".to_string()] {
+                v.push((
+                    format!("aktest/tags/{rest}"),
+                    rig.status(Method::GET, "aktest/tags", rest).await,
+                ));
+            }
+            v.push((
+                "other/img own manifest".into(),
+                rig.status(
+                    Method::GET,
+                    "other/img",
+                    &format!("manifests/{other_digest}"),
+                )
+                .await,
+            ));
+            v.push((
+                "other/img own layer".into(),
+                rig.status(Method::GET, "other/img", &format!("blobs/{other_layer}"))
+                    .await,
+            ));
+            v
+        };
+        let foreign_layer = rig
+            .status(Method::GET, "aktest/tags", &format!("blobs/{other_layer}"))
+            .await;
+        rig.teardown().await;
+
+        assert!(scoped, "a repository's first push scopes it");
+        for (what, status, code) in got {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+            if what.starts_with("GET") {
+                let want = if what.contains("/blobs/") {
+                    "BLOB_UNKNOWN"
+                } else {
+                    "MANIFEST_UNKNOWN"
+                };
+                assert_eq!(code, want, "{what}");
+            }
+        }
+        for (what, status) in holder {
+            assert_eq!(status, StatusCode::OK, "{what}");
+        }
+        assert_eq!(
+            foreign_layer,
+            StatusCode::NOT_FOUND,
+            "aktest/tags must not serve other/img's layer"
+        );
+    }
+
+    /// #1681 under #5793: the old digest of an overwritten tag stays pullable
+    /// by digest under its own image (through the image's link), and only
+    /// there.
+    #[tokio::test]
+    async fn overwritten_tag_digest_stays_pullable_only_under_its_image_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (old_digest, old_body, old_layer) = rig.push_image("xb", "v1", "old").await;
+        let (new_digest, _, _) = rig.push_image("xb", "v1", "new").await;
+        rig.push_image("xd", "v1", "xd").await;
+        let (st, _, body) = rig
+            .call(
+                Method::GET,
+                format!("/{}/xb/manifests/{}", rig.fx.repo_key, old_digest),
+                None,
+                Bytes::new(),
+            )
+            .await;
+        let new_by_digest = rig
+            .status(Method::GET, "xb", &format!("manifests/{new_digest}"))
+            .await;
+        let old_layer_xb = rig
+            .status(Method::GET, "xb", &format!("blobs/{old_layer}"))
+            .await;
+        let never = rig
+            .status(Method::GET, "xc", &format!("manifests/{old_digest}"))
+            .await;
+        let other = rig
+            .status(Method::GET, "xd", &format!("manifests/{old_digest}"))
+            .await;
+        rig.teardown().await;
+
+        assert_eq!(st, StatusCode::OK, "xb@old digest after the overwrite");
+        assert_eq!(body, old_body);
+        assert_eq!(new_by_digest, StatusCode::OK);
+        assert_eq!(
+            old_layer_xb,
+            StatusCode::OK,
+            "the old image's layer under xb"
+        );
+        assert_eq!(never, StatusCode::NOT_FOUND, "a never-pushed name");
+        assert_eq!(
+            other,
+            StatusCode::NOT_FOUND,
+            "a name holding a different image"
+        );
+    }
+
+    /// The pre-upgrade overwrite (#1681 via the legacy marker): a tag
+    /// overwritten before migration 363 left no row naming its old digest.
+    /// Before the backfill the old repository-wide rule still serves it
+    /// (reads work while the repository is unmarked); the first backfill
+    /// marks it legacy, after which it resolves under an image that holds
+    /// content (xb) but not under a never-pushed name. A second pass changes
+    /// nothing.
+    #[tokio::test]
+    async fn pre_upgrade_overwrite_resolves_through_the_legacy_marker_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (old_digest, _, _) = rig.push_image("xb", "v1", "old").await;
+        let (new_digest, _, _) = rig.push_image("xb", "v1", "new").await;
+        // Back to the pre-363 state: no links, no marker.
+        sqlx::query("DELETE FROM oci_image_manifests WHERE repository_id = $1")
+            .bind(rig.fx.repo_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("drop links");
+        sqlx::query("DELETE FROM oci_image_blobs WHERE repository_id = $1")
+            .bind(rig.fx.repo_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("drop blob links");
+        sqlx::query("DELETE FROM oci_image_scope_backfill WHERE repository_id = $1")
+            .bind(rig.fx.repo_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("drop marker");
+        let old_ref = format!("manifests/{old_digest}");
+        let before = (
+            rig.status(Method::GET, "xb", &old_ref).await,
+            rig.status(Method::GET, "nobody", &old_ref).await,
+        );
+
+        let first =
+            crate::services::oci_image_scope::run_backfill(&rig.fx.pool, Some(rig.fx.repo_id))
+                .await;
+        let after = (
+            rig.status(Method::GET, "xb", &old_ref).await,
+            rig.status(Method::GET, "nobody", &old_ref).await,
+            rig.status(Method::GET, "xb", &format!("manifests/{new_digest}"))
+                .await,
+            rig.status(Method::GET, "nobody", &format!("manifests/{new_digest}"))
+                .await,
+        );
+        let second =
+            crate::services::oci_image_scope::run_backfill(&rig.fx.pool, Some(rig.fx.repo_id))
+                .await;
+        let legacy_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_image_manifests WHERE repository_id = $1 AND image = ''",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_one(&rig.fx.pool)
+        .await
+        .expect("count legacy markers");
+        rig.teardown().await;
+
+        assert_eq!(
+            before,
+            (StatusCode::OK, StatusCode::OK),
+            "before the backfill the repository keeps the old rule"
+        );
+        assert_eq!(first.repositories_completed, 1, "{first:?}");
+        assert_eq!(
+            first.legacy_markers, 1,
+            "only the overwritten digest is legacy: {first:?}"
+        );
+        assert!(first.links_inserted >= 1, "{first:?}");
+        assert_eq!(
+            after.0,
+            StatusCode::OK,
+            "xb@old digest through the legacy marker"
+        );
+        assert_eq!(
+            after.1,
+            StatusCode::NOT_FOUND,
+            "never-pushed name after the backfill"
+        );
+        assert_eq!(after.2, StatusCode::OK, "xb@new digest");
+        assert_eq!(
+            after.3,
+            StatusCode::NOT_FOUND,
+            "never-pushed name, tagged digest"
+        );
+        assert_eq!(
+            (
+                second.repositories_completed,
+                second.legacy_markers,
+                second.links_inserted
+            ),
+            (0, 0, 0),
+            "a second pass is a no-op: {second:?}"
+        );
+        // The legacy read linked xb, so the marker is all that stays legacy.
+        assert_eq!(legacy_rows, 1);
+    }
+
+    /// A push a 1.11 replica serves writes no link. The reconcile's recurring
+    /// backfill pass links it, so a later overwrite keeps the old digest
+    /// pullable under its image (without the pass it would 404).
+    #[tokio::test]
+    async fn mixed_version_push_is_linked_by_the_next_backfill_pass_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        rig.push_image("first", "v1", "first").await;
+        let (old_digest, _, _) = rig.push_image("app", "v1", "old").await;
+        // What a 1.11 replica leaves: no link for its push.
+        sqlx::query("DELETE FROM oci_image_manifests WHERE repository_id = $1 AND image = 'app'")
+            .bind(rig.fx.repo_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("drop the push's link");
+        let tagged_before = rig
+            .status(Method::GET, "app", &format!("manifests/{old_digest}"))
+            .await;
+        let pass =
+            crate::services::oci_image_scope::run_backfill(&rig.fx.pool, Some(rig.fx.repo_id))
+                .await;
+        rig.push_image("app", "v1", "new").await;
+        let after_overwrite = rig
+            .status(Method::GET, "app", &format!("manifests/{old_digest}"))
+            .await;
+        rig.teardown().await;
+
+        assert_eq!(
+            tagged_before,
+            StatusCode::OK,
+            "a tagged digest resolves through its tag"
+        );
+        assert!(
+            pass.links_inserted >= 1,
+            "the pass links the 1.11 push: {pass:?}"
+        );
+        assert_eq!(
+            pass.legacy_markers, 0,
+            "a scoped repository gets no new markers"
+        );
+        assert_eq!(
+            after_overwrite,
+            StatusCode::OK,
+            "the reconciled link keeps the overwritten digest pullable under app"
+        );
+    }
+
+    /// #4525 under #5793, directly and through a Virtual repository: after
+    /// `DELETE xa@<digest>` the digest answers 404 under xa and keeps
+    /// resolving under xb; through the Virtual, under a never-pushed name, it
+    /// answers 404 as well.
+    #[tokio::test]
+    async fn digest_deleted_under_one_image_is_scoped_directly_and_via_virtual_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (digest, _, layer) = rig.push_image("xa", "v1", "shared").await;
+        let manifest =
+            scope_image_manifest(b"{\"note\":\"shared\"}", b"layer bytes of shared", "shared");
+        rig.push_manifest("xb", "v1", SCOPE_MANIFEST_CT, &manifest)
+            .await;
+        let (st, _, _) = rig
+            .call(
+                Method::DELETE,
+                format!("/{}/xa/manifests/{}", rig.fx.repo_key, digest),
+                None,
+                Bytes::new(),
+            )
+            .await;
+
+        let (virt_id, virt_key, virt_dir) =
+            tdh::create_repo(&rig.fx.pool, "virtual", "docker").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virt_id)
+        .bind(rig.fx.repo_id)
+        .execute(&rig.fx.pool)
+        .await
+        .expect("link virtual member");
+        tdh::grant_repo_actions(&rig.fx.pool, virt_id, rig.fx.user_id, &["read"]).await;
+        let via = |image: &str, rest: &str| format!("/{virt_key}/{image}/{rest}");
+        let m = format!("manifests/{digest}");
+        let direct = (
+            rig.status(Method::GET, "xa", &m).await,
+            rig.status(Method::GET, "xb", &m).await,
+        );
+        let mut virt = Vec::new();
+        for (image, rest) in [
+            ("xa", m.clone()),
+            ("xb", m.clone()),
+            ("nobody", m.clone()),
+            ("xb", format!("blobs/{layer}")),
+            ("nobody", format!("blobs/{layer}")),
+        ] {
+            virt.push(
+                rig.call(Method::GET, via(image, &rest), None, Bytes::new())
+                    .await
+                    .0,
+            );
+        }
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virt_id)
+            .execute(&rig.fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virt_id)
+            .execute(&rig.fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+        rig.teardown().await;
+
+        assert_eq!(st, StatusCode::ACCEPTED, "DELETE xa@digest");
+        assert_eq!(
+            direct,
+            (StatusCode::NOT_FOUND, StatusCode::OK),
+            "direct xa / xb"
+        );
+        assert_eq!(
+            virt[0],
+            StatusCode::NOT_FOUND,
+            "virtual xa@digest after the delete"
+        );
+        assert_eq!(virt[1], StatusCode::OK, "virtual xb@digest");
+        assert_eq!(virt[2], StatusCode::NOT_FOUND, "virtual never-pushed name");
+        assert_eq!(virt[3], StatusCode::OK, "virtual xb layer");
+        assert_eq!(
+            virt[4],
+            StatusCode::NOT_FOUND,
+            "virtual never-pushed name, layer"
+        );
+    }
+
+    /// The conformance push flow: a chunked blob upload under an image is
+    /// HEAD-able under that image before any manifest references it (and not
+    /// under another name), then the manifest PUT referencing it succeeds.
+    #[tokio::test]
+    async fn uploaded_blob_heads_under_its_image_before_the_manifest_put_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        rig.push_image("seed", "v1", "seed").await; // scopes the repository
+        let config = b"{\"flow\":\"chunked\"}".to_vec();
+        rig.push_blob("flow", &config).await;
+        let layer = b"chunked upload layer bytes".to_vec();
+        let layer_digest = sha256_digest(&layer);
+        let (st, h, _) = rig
+            .call(
+                Method::POST,
+                format!("/{}/flow/blobs/uploads/", rig.fx.repo_key),
+                None,
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "open upload session");
+        let location = h[LOCATION].to_str().unwrap().to_string();
+        let location = location
+            .strip_prefix("/v2")
+            .unwrap_or(&location)
+            .to_string();
+        let (st, h, _) = rig
+            .call(
+                Method::PATCH,
+                location.clone(),
+                Some("application/octet-stream"),
+                Bytes::from(layer.clone()),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "PATCH chunk");
+        let location = h[LOCATION].to_str().unwrap().to_string();
+        let location = location
+            .strip_prefix("/v2")
+            .unwrap_or(&location)
+            .to_string();
+        let sep = if location.contains('?') { '&' } else { '?' };
+        let (st, _, body) = rig
+            .call(
+                Method::PUT,
+                format!("{location}{sep}digest={layer_digest}"),
+                Some("application/octet-stream"),
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "finalize: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let blob = format!("blobs/{layer_digest}");
+        let head_own = rig.status(Method::HEAD, "flow", &blob).await;
+        let head_other = rig.status(Method::HEAD, "seed", &blob).await;
+        let manifest = scope_image_manifest(&config, &layer, "flow");
+        let put = rig
+            .call(
+                Method::PUT,
+                format!("/{}/flow/manifests/v1", rig.fx.repo_key),
+                Some(SCOPE_MANIFEST_CT),
+                manifest,
+            )
+            .await
+            .0;
+        let pull_layer = rig.status(Method::GET, "flow", &blob).await;
+        rig.teardown().await;
+
+        assert_eq!(head_own, StatusCode::OK, "HEAD under the uploading image");
+        assert_eq!(
+            head_other,
+            StatusCode::NOT_FOUND,
+            "HEAD under another image"
+        );
+        assert_eq!(put, StatusCode::CREATED, "manifest PUT");
+        assert_eq!(pull_layer, StatusCode::OK);
+    }
+
+    /// A mount from another image of the same repository is honoured (201)
+    /// when that image holds the blob, and links it to the target image; a
+    /// mount the source cannot satisfy falls back to an upload session (202).
+    #[tokio::test]
+    async fn same_repository_mount_links_the_blob_to_the_target_image_5793() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (_, _, layer) = rig.push_image("src", "v1", "mount").await;
+        let blob = format!("blobs/{layer}");
+        let before = rig.status(Method::HEAD, "dst", &blob).await;
+        let mount = |from: &str, digest: &str| {
+            format!(
+                "/{key}/dst/blobs/uploads/?mount={digest}&from={key}/{from}",
+                key = rig.fx.repo_key
+            )
+        };
+        let (mounted, h, _) = rig
+            .call(Method::POST, mount("src", &layer), None, Bytes::new())
+            .await;
+        let location = h
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let after = rig.status(Method::HEAD, "dst", &blob).await;
+        let missing = sha256_digest(b"never uploaded");
+        let (not_held, _, _) = rig
+            .call(Method::POST, mount("src", &missing), None, Bytes::new())
+            .await;
+        let (wrong_source, _, _) = rig
+            .call(Method::POST, mount("nobody", &layer), None, Bytes::new())
+            .await;
+        rig.teardown().await;
+
+        assert_eq!(
+            before,
+            StatusCode::NOT_FOUND,
+            "dst does not hold the layer yet"
+        );
+        assert_eq!(mounted, StatusCode::CREATED, "same-repository mount");
+        assert!(
+            location.ends_with(&format!("/dst/blobs/{layer}")),
+            "{location}"
+        );
+        assert_eq!(after, StatusCode::OK, "the mount links the layer to dst");
+        assert_eq!(
+            not_held,
+            StatusCode::ACCEPTED,
+            "a missing blob opens an upload"
+        );
+        assert_eq!(
+            wrong_source,
+            StatusCode::ACCEPTED,
+            "a source image that does not hold the blob opens an upload"
+        );
+    }
+
+    /// `AK_OCI_BLOB_SCOPE=report` serves the blob enforcement refuses (and
+    /// counts the miss); the image that holds the blob is served either way.
+    #[tokio::test]
+    async fn report_mode_serves_an_unheld_blob_that_enforce_refuses_5793() {
+        use crate::services::oci_image_scope::BlobScopeMode;
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (_, _, layer) = rig.push_image("src", "v1", "report").await;
+        let Ok(mut repo) = resolve_repo(&rig.fx.pool, &format!("{}/nobody", rig.fx.repo_key)).await
+        else {
+            panic!("resolve repo");
+        };
+        let state = &rig.fx.state;
+        let nobody = (
+            blob_scope_allows_in(state, &repo, &layer, BlobScopeMode::Enforce)
+                .await
+                .expect("scope check"),
+            blob_scope_allows_in(state, &repo, &layer, BlobScopeMode::Report)
+                .await
+                .expect("scope check"),
+        );
+        repo.image = "src".to_string();
+        let holder = blob_scope_allows_in(state, &repo, &layer, BlobScopeMode::Enforce)
+            .await
+            .expect("scope check");
+        rig.teardown().await;
+
+        assert_eq!(nobody, (false, true), "enforce refuses, report serves");
+        assert!(holder, "the holding image is served under enforcement");
+    }
+
     /// Repo-scoped content addressing: on a shared storage backend a digest
     /// pushed to one repo must NOT be pullable by digest through another repo
     /// that never received it (#1681 review P1).
@@ -23877,15 +25976,12 @@ mod manifest_digest_db_tests {
         .await
         .expect("count refs");
 
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&fx.pool)
-        .await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&fx.pool)
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &fx.pool,
+            "manifest_blob_refs",
+            &trigger_name,
+            &function_name,
+        )
         .await;
         cleanup(&fx).await;
 
@@ -24565,7 +26661,7 @@ mod manifest_digest_db_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_blob_upload_streaming_tests {
     use super::*;
@@ -25513,18 +27609,13 @@ mod oci_blob_upload_streaming_tests {
         }
 
         async fn drop(self, pool: &PgPool) {
-            let drop_trigger = format!(
-                "DROP TRIGGER IF EXISTS {} ON {}",
-                self.trigger_name, self.table
-            );
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_trigger))
-                .execute(pool)
-                .await;
-
-            let drop_function = format!("DROP FUNCTION IF EXISTS {}()", self.function_name);
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_function))
-                .execute(pool)
-                .await;
+            crate::api::handlers::test_db_helpers::drop_test_trigger(
+                pool,
+                self.table,
+                &self.trigger_name,
+                &self.function_name,
+            )
+            .await;
         }
 
         async fn create(pool: &PgPool, table: &'static str) -> Self {
@@ -26105,18 +28196,13 @@ mod oci_blob_upload_streaming_tests {
     }
 
     async fn drop_reject_blob_insert_trigger(pool: &PgPool, trigger_name: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON oci_blobs"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob trigger");
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trigger_name}_fn()"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob function");
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            pool,
+            "oci_blobs",
+            trigger_name,
+            &format!("{trigger_name}_fn"),
+        )
+        .await;
     }
 
     /// Storage backend whose `copy` succeeds (so the `oci-blobs/<digest>`
@@ -27031,6 +29117,779 @@ mod oci_blob_upload_streaming_tests {
         f.teardown().await;
     }
 
+    /// Push a config blob and an image manifest (`image:v1`, no layers)
+    /// into the fixture's repository; returns `(blob digest, manifest
+    /// digest)` (#5894).
+    async fn push_test_image(f: &OciUploadFixture) -> (String, String) {
+        let repo = &f.inner.repo_key;
+        let config = Bytes::from_static(b"{\"architecture\":\"amd64\",\"os\":\"linux\"}");
+        let blob_digest = compute_sha256(&config);
+        let (status, _, body) = send(
+            f.app(),
+            request(
+                Method::POST,
+                format!("/{repo}/image/blobs/uploads/?digest={blob_digest}"),
+                &f.authorization,
+                config.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "blob upload: {body:?}");
+        let manifest = Bytes::from(format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{blob_digest}","size":{}}},"layers":[]}}"#,
+            config.len()
+        ));
+        let mut put = request(
+            Method::PUT,
+            format!("/{repo}/image/manifests/v1"),
+            &f.authorization,
+            manifest.clone(),
+        );
+        put.headers_mut().insert(
+            CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/vnd.oci.image.manifest.v1+json"),
+        );
+        let (status, headers, body) = send(f.app(), put).await;
+        assert_eq!(status, StatusCode::CREATED, "manifest PUT: {body:?}");
+        let manifest_digest = headers
+            .get("Docker-Content-Digest")
+            .and_then(|v| v.to_str().ok())
+            .expect("Docker-Content-Digest")
+            .to_string();
+        (blob_digest, manifest_digest)
+    }
+
+    /// #5894: with the object store down, a pull of a blob and a manifest the
+    /// repository holds answers `503 UNAVAILABLE` + `Retry-After`, on GET and
+    /// HEAD alike. Before the fix the blob GET and both manifest verbs read
+    /// the storage error as "not stored here" and answered `404
+    /// BLOB_UNKNOWN` / `MANIFEST_UNKNOWN`, which a client takes as "this
+    /// image does not exist". A blob whose object is really gone still
+    /// answers 404.
+    #[tokio::test]
+    async fn pull_of_stored_content_answers_503_while_storage_is_down_5894() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let repo = f.inner.repo_key.clone();
+        let (blob_digest, manifest_digest) = push_test_image(&f).await;
+
+        let pulls = [
+            (Method::GET, format!("/{repo}/image/blobs/{blob_digest}")),
+            (Method::HEAD, format!("/{repo}/image/blobs/{blob_digest}")),
+            (Method::GET, format!("/{repo}/image/manifests/v1")),
+            (Method::HEAD, format!("/{repo}/image/manifests/v1")),
+            (
+                Method::GET,
+                format!("/{repo}/image/manifests/{manifest_digest}"),
+            ),
+        ];
+        // Control: every pull is served while the store works.
+        for (method, uri) in &pulls {
+            let (status, _, _) = send(
+                f.app(),
+                request(method.clone(), uri.clone(), &f.authorization, Bytes::new()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri} with storage up");
+        }
+
+        let state = tdh::route_repo_to_storage(
+            &f.inner.pool,
+            &f.inner.state,
+            f.inner.repo_id,
+            tdh::FailingStorage::new(tdh::minio_unreachable_error()).failing_exists(),
+        )
+        .await;
+        let app = router(None).with_state(state);
+        for (method, uri) in &pulls {
+            let label = format!("{method} {uri} with storage down");
+            let (status, headers, body) = send(
+                app.clone(),
+                request(method.clone(), uri.clone(), &f.authorization, Bytes::new()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{label}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(
+                headers.contains_key(axum::http::header::RETRY_AFTER),
+                "{label}: Retry-After"
+            );
+            if *method == Method::GET {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).expect("/v2 error envelope");
+                assert_eq!(json["errors"][0]["code"], "UNAVAILABLE", "{label}");
+                assert_eq!(
+                    json["errors"][0]["message"],
+                    crate::error::STORAGE_UNAVAILABLE_MESSAGE,
+                    "{label}"
+                );
+                tdh::assert_no_storage_backend_text(&label, &body);
+            }
+        }
+
+        // A blob whose object is really gone is still unknown: back on the
+        // working store with the object deleted, the GET answers 404.
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 'filesystem', storage_path = $2 \
+             WHERE id = $1",
+        )
+        .bind(f.inner.repo_id)
+        .bind(f.inner.storage_dir.to_string_lossy().into_owned())
+        .execute(&f.inner.pool)
+        .await
+        .expect("back on the working store");
+        let storage_key: String = sqlx::query_scalar(
+            "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(f.inner.repo_id)
+        .bind(&blob_digest)
+        .fetch_one(&f.inner.pool)
+        .await
+        .expect("blob row");
+        f.storage()
+            .delete(&storage_key)
+            .await
+            .expect("delete object");
+        let (status, _, body) = send(
+            f.app(),
+            request(
+                Method::GET,
+                format!("/{repo}/image/blobs/{blob_digest}"),
+                &f.authorization,
+                Bytes::new(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("/v2 error envelope");
+        assert_eq!(json["errors"][0]["code"], "BLOB_UNKNOWN");
+
+        f.teardown().await;
+    }
+
+    /// #5894, database facet: a pull whose blob or manifest lookup cannot be
+    /// answered by the database answers `503 UNAVAILABLE` + `Retry-After`, on
+    /// GET and HEAD, on a hosted repository and through a virtual one. Before
+    /// the fix the blob lookup's error was logged and fell through to `404
+    /// BLOB_UNKNOWN`, the manifest tag lookup answered a 500, and the virtual
+    /// walk read a failed member lookup as "no member has it" (404).
+    ///
+    /// The outage is [`tdh::TableQueryOutage`]: through its pool every query
+    /// on the shadowed tables hits `statement_timeout`, everything else
+    /// (repository, auth, scan gates) works.
+    #[tokio::test]
+    async fn pull_answers_503_when_the_database_lookup_fails_5894() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let pool = f.inner.pool.clone();
+        let repo = f.inner.repo_key.clone();
+        let (blob_digest, manifest_digest) = push_test_image(&f).await;
+        // The hosted name scope (#5793) reads `oci_blobs` before the lookup
+        // under test; with the repository not yet backfilled it is skipped,
+        // so the outage meets the lookup itself.
+        sqlx::query("DELETE FROM oci_image_scope_backfill WHERE repository_id = $1")
+            .bind(f.inner.repo_id)
+            .execute(&pool)
+            .await
+            .expect("unmark backfill");
+        // A public virtual repository whose only member is the fixture's.
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(f.inner.repo_id)
+            .execute(&pool)
+            .await
+            .expect("member public");
+        let virt_id = Uuid::new_v4();
+        let virt = format!("oci-5894-virt-{}", &virt_id.simple().to_string()[..8]);
+        sqlx::query(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
+             VALUES ($1, $2, $2, $3, 'virtual', 'docker'::repository_format, true)",
+        )
+        .bind(virt_id)
+        .bind(&virt)
+        .bind(format!("/tmp/{virt}"))
+        .execute(&pool)
+        .await
+        .expect("insert virtual repo");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virt_id)
+        .bind(f.inner.repo_id)
+        .execute(&pool)
+        .await
+        .expect("link member");
+
+        let blob_pulls = [
+            (Method::GET, format!("/{repo}/image/blobs/{blob_digest}")),
+            (Method::HEAD, format!("/{repo}/image/blobs/{blob_digest}")),
+            (Method::GET, format!("/{virt}/image/blobs/{blob_digest}")),
+            (Method::HEAD, format!("/{virt}/image/blobs/{blob_digest}")),
+        ];
+        let manifest_pulls = [
+            (Method::GET, format!("/{repo}/image/manifests/v1")),
+            (Method::HEAD, format!("/{repo}/image/manifests/v1")),
+            (
+                Method::GET,
+                format!("/{repo}/image/manifests/{manifest_digest}"),
+            ),
+            (Method::GET, format!("/{virt}/image/manifests/v1")),
+            (Method::HEAD, format!("/{virt}/image/manifests/v1")),
+        ];
+        // Control: every pull is served while the database answers.
+        for (method, uri) in blob_pulls.iter().chain(manifest_pulls.iter()) {
+            let (status, _, body) = send(
+                f.app(),
+                request(method.clone(), uri.clone(), &f.authorization, Bytes::new()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri}: {body:?}");
+        }
+
+        async fn assert_503(app: Router, authorization: &str, method: &Method, uri: &str) {
+            let label = format!("{method} {uri} with the lookup failing");
+            let (status, headers, body) = send(
+                app,
+                request(method.clone(), uri.to_string(), authorization, Bytes::new()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{label}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(
+                headers.contains_key(axum::http::header::RETRY_AFTER),
+                "{label}: Retry-After"
+            );
+            if *method == Method::GET {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).expect("/v2 error envelope");
+                assert_eq!(json["errors"][0]["code"], "UNAVAILABLE", "{label}");
+                let text = String::from_utf8_lossy(&body);
+                assert!(!text.contains("statement timeout"), "{label}: {text}");
+            }
+        }
+        fn with_pool(state: &SharedState, pool: &sqlx::PgPool) -> SharedState {
+            let mut next = (**state).clone();
+            next.db = pool.clone();
+            Arc::new(next)
+        }
+
+        for (tables, pulls) in [
+            (&["oci_blobs"][..], &blob_pulls[..]),
+            (&["oci_tags", "oci_manifests"][..], &manifest_pulls[..]),
+        ] {
+            let outage = tdh::TableQueryOutage::start(&pool, tables)
+                .await
+                .expect("outage pool");
+            let state = with_pool(&f.inner.state, &outage.pool);
+            let app = router(None).with_state(state.clone());
+            for (method, uri) in pulls {
+                assert_503(app.clone(), &f.authorization, method, uri).await;
+            }
+            // The virtual walk itself (its member lookups), not only the
+            // virtual repository's own lookup in front of it.
+            virtual_negative_cache_clear();
+            let walk = if tables[0] == "oci_blobs" {
+                try_resolve_virtual_blob(&state, None, virt_id, "image", &blob_digest, false)
+                    .await
+                    .map(|r| r.is_some())
+            } else {
+                try_resolve_virtual_manifest(&state, None, virt_id, "image", "v1", None)
+                    .await
+                    .map(|r| r.is_some())
+            };
+            let resp = walk.expect_err("a failed member lookup is not a miss");
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{tables:?}");
+            outage.end().await;
+        }
+
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virt_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virt_id)
+            .execute(&pool)
+            .await;
+        f.teardown().await;
+    }
+
+    /// #5901: a push whose database work fails answers the sanitised
+    /// message, never the database's own text (table, column and constraint
+    /// names, rejected values): 503 UNAVAILABLE + Retry-After for a database
+    /// that cannot answer in time, 500 "Database operation failed" for any
+    /// other database error. Covers the upload start, the chunked PATCH and
+    /// the completing PUT.
+    ///
+    /// Through [`tdh::TableQueryOutage`]'s pool a read of
+    /// `oci_upload_sessions` hits `statement_timeout` (an unavailable
+    /// database), and a write to it fails because the shadow is a read-only
+    /// view (`cannot insert into view`, an ordinary database error).
+    #[tokio::test]
+    async fn push_database_errors_answer_the_sanitised_message_5901() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let pool = f.inner.pool.clone();
+        let repo = f.inner.repo_key.clone();
+        let content = Bytes::from_static(b"oci layer 5901");
+        let digest = compute_sha256(&content);
+
+        // Two sessions opened while the database works.
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let (status, headers, body) = send(
+                f.app(),
+                request(
+                    Method::POST,
+                    format!("/{repo}/image/blobs/uploads/"),
+                    &f.authorization,
+                    Bytes::new(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "start upload: {body:?}");
+            sessions.push(
+                headers
+                    .get("Docker-Upload-UUID")
+                    .and_then(|v| v.to_str().ok())
+                    .expect("Docker-Upload-UUID")
+                    .to_string(),
+            );
+        }
+
+        let outage = tdh::TableQueryOutage::start(&pool, &["oci_upload_sessions"])
+            .await
+            .expect("outage pool");
+        let mut state = (*f.inner.state).clone();
+        state.db = outage.pool.clone();
+        let app = router(None).with_state(Arc::new(state));
+
+        let start = send(
+            app.clone(),
+            request(
+                Method::POST,
+                format!("/{repo}/image/blobs/uploads/"),
+                &f.authorization,
+                Bytes::new(),
+            ),
+        )
+        .await;
+        let patch = send(
+            app.clone(),
+            request(
+                Method::PATCH,
+                format!("/{repo}/image/blobs/uploads/{}", sessions[0]),
+                &f.authorization,
+                content.clone(),
+            ),
+        )
+        .await;
+        let complete = send(
+            app.clone(),
+            request(
+                Method::PUT,
+                format!(
+                    "/{repo}/image/blobs/uploads/{}?digest={digest}",
+                    sessions[1]
+                ),
+                &f.authorization,
+                content.clone(),
+            ),
+        )
+        .await;
+        outage.end().await;
+
+        for (label, (status, headers, body)) in [
+            ("upload start", start),
+            ("chunked PATCH", patch),
+            ("completing PUT", complete),
+        ] {
+            let text = String::from_utf8_lossy(&body).into_owned();
+            assert!(status.is_server_error(), "{label}: {status} {text}");
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("/v2 error envelope");
+            let message = json["errors"][0]["message"].as_str().unwrap_or_default();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(json["errors"][0]["code"], "UNAVAILABLE", "{label}: {text}");
+                assert_eq!(
+                    message, "Database is temporarily unavailable, retry shortly",
+                    "{label}"
+                );
+                assert!(
+                    headers.contains_key(axum::http::header::RETRY_AFTER),
+                    "{label}: Retry-After"
+                );
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {text}");
+                assert_eq!(message, "Database operation failed", "{label}");
+            }
+            for leak in [
+                "oci_upload_sessions",
+                "error returned from database",
+                "statement timeout",
+                "Database error:",
+                "view",
+            ] {
+                assert!(!text.contains(leak), "{label} leaks {leak:?}: {text}");
+            }
+        }
+
+        f.teardown().await;
+    }
+
+    /// The app on `pool` instead of the fixture's own pool.
+    fn app_on_pool_5901(f: &OciUploadFixture, pool: &sqlx::PgPool) -> Router {
+        let mut state = (*f.inner.state).clone();
+        state.db = pool.clone();
+        router(None).with_state(Arc::new(state))
+    }
+
+    /// Open an upload session while the database works, its first part
+    /// `body` (none when empty).
+    async fn open_upload_session_5901(f: &OciUploadFixture, body: Bytes) -> String {
+        let repo = &f.inner.repo_key;
+        let (status, headers, resp) = send(
+            f.app(),
+            request(
+                Method::POST,
+                format!("/{repo}/image/blobs/uploads/"),
+                &f.authorization,
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "start upload: {resp:?}");
+        headers
+            .get("Docker-Upload-UUID")
+            .and_then(|v| v.to_str().ok())
+            .expect("Docker-Upload-UUID")
+            .to_string()
+    }
+
+    /// A `/v2` database failure answers `expected` with the sanitised message
+    /// and none of the database's own text (#5901).
+    fn assert_sanitised_db_error_5901(
+        label: &str,
+        (status, headers, body): (StatusCode, HeaderMap, Bytes),
+        expected: StatusCode,
+    ) {
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(status, expected, "{label}: {text}");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("/v2 error envelope");
+        let message = json["errors"][0]["message"].as_str().unwrap_or_default();
+        if expected == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(json["errors"][0]["code"], "UNAVAILABLE", "{label}: {text}");
+            assert_eq!(
+                message, "Database is temporarily unavailable, retry shortly",
+                "{label}"
+            );
+            assert!(
+                headers.contains_key(axum::http::header::RETRY_AFTER),
+                "{label}: Retry-After"
+            );
+        } else {
+            assert_eq!(message, "Database operation failed", "{label}: {text}");
+        }
+        for leak in [
+            "oci_",
+            "error returned from database",
+            "statement timeout",
+            "Database error:",
+            "view",
+        ] {
+            assert!(!text.contains(leak), "{label} leaks {leak:?}: {text}");
+        }
+    }
+
+    /// #5901: the push and upload writes that follow a read of the same table
+    /// answer the sanitised message too: the chunked PATCH's part insert, its
+    /// legacy first-part backfill and its session update, a POST's first-part
+    /// insert, the monolithic POST's `oci_blobs` insert and image link, the
+    /// completing PUT's `oci_blobs` insert, and the cancel's session claim and
+    /// part listing.
+    ///
+    /// [`tdh::TableQueryOutage::start_read_only`] lets reads of a table through
+    /// and fails every write to it (an ordinary database error, 500);
+    /// [`tdh::TableQueryOutage::start`] stalls its reads into
+    /// `statement_timeout` (an unavailable database, 503 + Retry-After).
+    #[tokio::test]
+    async fn push_writes_after_reads_answer_the_sanitised_message_5901() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let pool = f.inner.pool.clone();
+        let repo = f.inner.repo_key.clone();
+        let chunk = Bytes::from_static(b"oci 5901 chunk");
+
+        let s_patch = open_upload_session_5901(&f, Bytes::new()).await;
+        let s_legacy =
+            open_upload_session_5901(&f, Bytes::from_static(b"oci 5901 legacy first part")).await;
+        // A session from before migration 117: bytes received but no part row.
+        sqlx::query("DELETE FROM oci_upload_parts WHERE upload_session_id = $1")
+            .bind(Uuid::parse_str(&s_legacy).expect("session id"))
+            .execute(&pool)
+            .await
+            .expect("drop the legacy session's part row");
+        let s_update = open_upload_session_5901(&f, Bytes::new()).await;
+        let s_cancel = open_upload_session_5901(&f, Bytes::new()).await;
+        let s_complete = open_upload_session_5901(&f, Bytes::new()).await;
+
+        let patch = |app: Router, session: String, body: Bytes| {
+            let req = request(
+                Method::PATCH,
+                format!("/{repo}/image/blobs/uploads/{session}"),
+                &f.authorization,
+                body,
+            );
+            send(app, req)
+        };
+        let cancel = |app: Router, session: String| {
+            let req = request(
+                Method::DELETE,
+                format!("/{repo}/image/blobs/uploads/{session}"),
+                &f.authorization,
+                Bytes::new(),
+            );
+            send(app, req)
+        };
+        let monolithic = |app: Router, body: Bytes| {
+            let digest = compute_sha256(&body);
+            let req = request(
+                Method::POST,
+                format!("/{repo}/image/blobs/uploads/?digest={digest}"),
+                &f.authorization,
+                body,
+            );
+            send(app, req)
+        };
+
+        // Part writes fail, part reads answer.
+        let outage = tdh::TableQueryOutage::start_read_only(&pool, &["oci_upload_parts"])
+            .await
+            .expect("outage pool");
+        let app = app_on_pool_5901(&f, &outage.pool);
+        let part_insert = patch(app.clone(), s_patch.clone(), chunk.clone()).await;
+        let backfill = patch(app.clone(), s_legacy.clone(), chunk.clone()).await;
+        let first_part = send(
+            app.clone(),
+            request(
+                Method::POST,
+                format!("/{repo}/image/blobs/uploads/"),
+                &f.authorization,
+                Bytes::from_static(b"oci 5901 first part"),
+            ),
+        )
+        .await;
+        outage.end().await;
+
+        // Session writes fail, session reads answer.
+        let outage = tdh::TableQueryOutage::start_read_only(&pool, &["oci_upload_sessions"])
+            .await
+            .expect("outage pool");
+        let app = app_on_pool_5901(&f, &outage.pool);
+        let session_update = patch(app.clone(), s_update.clone(), chunk.clone()).await;
+        let cancel_claim = cancel(app.clone(), s_cancel.clone()).await;
+        outage.end().await;
+
+        // Part reads stall: the cancel claims the session, cannot list its
+        // parts, and hands the session back.
+        let outage = tdh::TableQueryOutage::start(&pool, &["oci_upload_parts"])
+            .await
+            .expect("outage pool");
+        let app = app_on_pool_5901(&f, &outage.pool);
+        let cancel_parts = cancel(app.clone(), s_cancel.clone()).await;
+        outage.end().await;
+        let cancel_state: String =
+            sqlx::query_scalar("SELECT state FROM oci_upload_sessions WHERE id = $1")
+                .bind(Uuid::parse_str(&s_cancel).expect("session id"))
+                .fetch_one(&pool)
+                .await
+                .expect("cancelled session is still there");
+
+        // Blob row writes fail, blob reads (quota admission) answer.
+        let outage = tdh::TableQueryOutage::start_read_only(&pool, &["oci_blobs"])
+            .await
+            .expect("outage pool");
+        let app = app_on_pool_5901(&f, &outage.pool);
+        let blob_insert = monolithic(app.clone(), Bytes::from_static(b"oci 5901 mono row")).await;
+        let complete_content = Bytes::from_static(b"oci 5901 completing put");
+        let complete_digest = compute_sha256(&complete_content);
+        let complete = send(
+            app.clone(),
+            request(
+                Method::PUT,
+                format!("/{repo}/image/blobs/uploads/{s_complete}?digest={complete_digest}"),
+                &f.authorization,
+                complete_content,
+            ),
+        )
+        .await;
+        outage.end().await;
+
+        // The image link fails after the blob row is written.
+        let outage = tdh::TableQueryOutage::start_read_only(&pool, &["oci_image_blobs"])
+            .await
+            .expect("outage pool");
+        let app = app_on_pool_5901(&f, &outage.pool);
+        let blob_link = monolithic(app.clone(), Bytes::from_static(b"oci 5901 mono link")).await;
+        outage.end().await;
+
+        let blobs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1")
+                .bind(f.inner.repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count blobs");
+        f.teardown().await;
+
+        let failed = StatusCode::INTERNAL_SERVER_ERROR;
+        for (label, resp, expected) in [
+            ("PATCH part insert", part_insert, failed),
+            ("PATCH legacy first-part backfill", backfill, failed),
+            ("POST first-part insert", first_part, failed),
+            ("PATCH session update", session_update, failed),
+            ("cancel session claim", cancel_claim, failed),
+            (
+                "cancel part listing",
+                cancel_parts,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            ("monolithic blob insert", blob_insert, failed),
+            ("completing PUT blob insert", complete, failed),
+            ("monolithic image link", blob_link, failed),
+        ] {
+            assert_sanitised_db_error_5901(label, resp, expected);
+        }
+        assert_eq!(
+            cancel_state, "open",
+            "a cancel that cannot list the parts hands the session back"
+        );
+        assert_eq!(blobs, 0, "no failed push publishes a blob row");
+    }
+
+    /// #5901: a referrers listing whose query cannot run answers the
+    /// sanitised 503, not the database's text.
+    #[tokio::test]
+    async fn referrers_database_outage_answers_the_sanitised_message_5901() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let pool = f.inner.pool.clone();
+        let repo = f.inner.repo_key.clone();
+        let outage =
+            tdh::TableQueryOutage::start(&pool, &["oci_manifests", "oci_manifest_subjects"])
+                .await
+                .expect("outage pool");
+        let subject = compute_sha256(b"oci 5901 referrers subject");
+        let resp = send(
+            app_on_pool_5901(&f, &outage.pool),
+            request(
+                Method::GET,
+                format!("/{repo}/image/referrers/{subject}"),
+                &f.authorization,
+                Bytes::new(),
+            ),
+        )
+        .await;
+        outage.end().await;
+        f.teardown().await;
+        assert_sanitised_db_error_5901("referrers", resp, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// #5901: the sqlx-core 0.9 renderings the backstop recognises beyond
+    /// `Database error: …` and `error returned from database`, each through
+    /// the envelope, plus the 5xx-other-than-500 path that keeps its status.
+    #[test]
+    fn carries_database_error_text_knows_the_sqlx_renderings_5901() {
+        for err in [
+            sqlx::Error::TypeNotFound {
+                type_name: "oci_upload_state".into(),
+            },
+            sqlx::Error::AnyDriverError("unsupported type oci_upload_state".into()),
+            sqlx::Error::BeginFailed,
+            sqlx::Error::InvalidSavePointStatement,
+            sqlx::Error::RowNotFound,
+            sqlx::Error::PoolClosed,
+        ] {
+            let text = err.to_string();
+            assert!(carries_database_error_text(&text), "{text}");
+            let (status, message) = oci_database_envelope(StatusCode::INTERNAL_SERVER_ERROR, &text);
+            assert!(status.is_server_error(), "{text}");
+            assert!(
+                !message.contains("oci_upload_state") && message != text,
+                "{text} -> {message}"
+            );
+        }
+        for plain in [
+            "manifest not found",
+            "image type named in the request is unsupported",
+            "upload session not found",
+        ] {
+            assert!(!carries_database_error_text(plain), "{plain}");
+        }
+        // A 5xx other than 500 keeps its status; only the message changes.
+        let (status, message) = oci_database_envelope(
+            StatusCode::BAD_GATEWAY,
+            "Database error: error returned from database: relation \"oci_blobs\"",
+        );
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(message, "Database operation failed");
+    }
+
+    /// #5901: the `/v2` envelope's backstop takes a database error's own text
+    /// out of any 5xx (and answers 503 for an unavailable database on a plain
+    /// 500), keeps 4xx messages and a classified storage failure as they are.
+    #[test]
+    fn oci_database_envelope_sanitises_database_text_on_5xx_only_5901() {
+        let unique = AppError::Database(
+            "error returned from database: duplicate key value violates unique constraint \"oci_blobs_pkey\""
+                .into(),
+        )
+        .to_string();
+        let (status, message) = oci_database_envelope(StatusCode::INTERNAL_SERVER_ERROR, &unique);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(message, "Database operation failed");
+
+        let pool = sqlx::Error::PoolTimedOut.to_string();
+        let (status, message) = oci_database_envelope(StatusCode::INTERNAL_SERVER_ERROR, &pool);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!message.contains("pool timed out"), "{message}");
+
+        let (status, message) = oci_database_envelope(StatusCode::BAD_REQUEST, &unique);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(message, unique);
+
+        let plain = "upload part 2 is 10 bytes short";
+        let (_, message) = oci_database_envelope(StatusCode::INTERNAL_SERVER_ERROR, plain);
+        assert_eq!(message, plain);
+
+        // `oci_db_error` keeps a classified storage failure's own answer.
+        let down = AppError::Storage(tdh::minio_unreachable_error());
+        assert_eq!(
+            oci_db_error(&down).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let full = AppError::Storage(tdh::minio_quota_exceeded_error());
+        assert_eq!(
+            oci_db_error(&full).status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert_eq!(
+            oci_db_error(&unique).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     /// The `/v2` envelope keeps client errors as written and never lets a
     /// storage error's own text through on a 5xx, classified or not.
     #[test]
@@ -27163,20 +30022,7 @@ mod oci_blob_upload_streaming_tests {
 
         // Drop the injected trigger so it cannot affect other tests sharing the
         // `oci_blobs` table.
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trig} ON oci_blobs",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger");
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trig}_fn()",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger function");
+        drop_reject_blob_insert_trigger(&f.inner.pool, &storage.trigger_name).await;
 
         f.teardown().await;
     }
@@ -28028,7 +30874,7 @@ mod oci_blob_upload_streaming_tests {
             .await;
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: {body:?}");
             assert!(
-                String::from_utf8_lossy(&body).contains("BLOB_UPLOAD_INVALID"),
+                String::from_utf8_lossy(&body).contains("SIZE_INVALID"),
                 "{uri}: {body:?}"
             );
             assert_eq!(
@@ -32237,7 +35083,7 @@ mod oci_blob_upload_streaming_tests {
 // values stay accepted for backward compatibility with curl-style clients.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_service_query_validation_tests {
     use super::*;
@@ -32337,7 +35183,7 @@ mod token_service_query_validation_tests {
 // `proxy-cache/...` backend that drove the #1278 doubled-prefix bug.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_manifest_artifact_indexing_tests {
     use super::*;
@@ -33050,15 +35896,12 @@ mod proxy_manifest_artifact_indexing_tests {
                 .expect("count refs");
 
         // Cleanup (trigger first, so the cascade delete on repositories works).
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&pool)
-        .await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&pool)
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &pool,
+            "manifest_blob_refs",
+            &trigger_name,
+            &function_name,
+        )
         .await;
         let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(repo_id)
@@ -33620,7 +36463,7 @@ mod proxy_manifest_artifact_indexing_tests {
 // `handle_complete_upload` would appear uncovered to the coverage gate.
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cross_repo_session_regression_tests {
     use super::*;
@@ -33898,7 +36741,7 @@ mod cross_repo_session_regression_tests {
     }
 
     /// #4422 review: the chunked `docker push` path (POST, PATCH, PUT
-    /// `?digest=`) is refused with `507 DENIED` when the blob exceeds the
+    /// `?digest=`) is refused with `403 DENIED` when the blob exceeds the
     /// quota. The refusal rolls back (no `oci_blobs` row) and resets the
     /// session, so the same PUT succeeds once the quota allows it.
     #[tokio::test]
@@ -33970,7 +36813,7 @@ mod cross_repo_session_regression_tests {
 
         let (status, body) = send(complete()).await;
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("DENIED"), "{body}");
         let blobs: i64 =
             sqlx::query_scalar("SELECT count(*) FROM oci_blobs WHERE repository_id = $1")
@@ -34427,12 +37270,13 @@ mod cross_repo_session_regression_tests {
         let resp = oci_quota_refusal(Err(AppError::Database("x".into()))).expect("refused");
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         // A mount: a denial refuses, a failed check falls back to an upload.
-        use crate::services::repository_service::QuotaScope;
+        use crate::services::repository_service::{QuotaDenial, QuotaScope};
         assert!(mount_quota_refusal(Ok(None)).is_ok());
-        let refused = mount_quota_refusal(Ok(Some(QuotaScope::Project))).unwrap_err();
+        let refused =
+            mount_quota_refusal(Ok(Some(QuotaDenial::new(QuotaScope::Project, 1, 1)))).unwrap_err();
         assert_eq!(
             refused.expect("a denial refuses").status(),
-            StatusCode::INSUFFICIENT_STORAGE
+            StatusCode::FORBIDDEN
         );
         assert!(mount_quota_refusal(Err(AppError::Database("x".into())))
             .unwrap_err()
@@ -34442,7 +37286,7 @@ mod cross_repo_session_regression_tests {
     /// #4422: a `docker push` is admitted against the repository's storage
     /// quota on every write it makes. A blob that would exceed the quota (a
     /// monolithic upload or a cross-repository mount) is refused with the
-    /// registry's `507 DENIED` and nothing is recorded; a re-push of a blob the
+    /// registry's `403 DENIED` and nothing is recorded; a re-push of a blob the
     /// repository holds costs nothing, and the manifest (charged 0, #4545) is
     /// accepted.
     #[tokio::test]
@@ -34473,8 +37317,9 @@ mod cross_repo_session_regression_tests {
             }
         };
         let refused = |(status, body): (StatusCode, String), what: &str| {
-            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{what}: {body}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
             assert!(body.contains("DENIED"), "{what}: {body}");
+            assert!(body.contains("\"scope\":\"repository\""), "{what}: {body}");
             assert!(
                 body.contains("Repository storage quota exceeded"),
                 "{what}: {body}"
@@ -34854,6 +37699,54 @@ mod cross_repo_session_regression_tests {
             .bind(repo_id)
             .execute(&pool)
             .await;
+        cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+    }
+
+    /// #5869: a manifest PUT whose reference is neither a digest nor a valid
+    /// tag is refused with 400 `TAG_INVALID` and stores nothing, instead of
+    /// answering 201 and advertising a name no conforming client can address.
+    #[tokio::test]
+    async fn manifest_put_with_an_invalid_tag_is_refused_5869() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) =
+            create_typed_oci_repo(&pool, "local", "tag5869").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+
+        let too_long = "x".repeat(129);
+        for bad in [
+            "bad%21tag",
+            "-lead",
+            ".lead",
+            "a%20b",
+            "Spatny%3ATag",
+            too_long.as_str(),
+        ] {
+            let manifest = br#"{"config":{"digest":"sha256:cfg"},"layers":[]}"#.to_vec();
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/{}/myimage/manifests/{}", repo_key, bad))
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(manifest))
+                .unwrap();
+            let (status, body) = tdh::send(router(None).with_state(state.clone()), req).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "tag {bad:?}: {body}");
+            assert!(body.contains("TAG_INVALID"), "tag {bad:?}: {body}");
+        }
+
+        let tag_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM oci_tags WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tag_rows, 0, "an invalid tag must not be stored");
+
         cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
     }
 
@@ -35799,7 +38692,7 @@ mod cross_repo_session_regression_tests {
 // Content-Length / Content-Range rejection, or the streaming cumulative cap),
 // never 400, so size rejections are distinguishable from malformed bodies.
 // ===========================================================================
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_write_authz_and_size_tests {
     use super::*;
@@ -36000,6 +38893,9 @@ mod oci_write_authz_and_size_tests {
         let auth = tdh::bearer_for(&fx.state, fx.user_id).await;
         let manifest = serde_json::json!({
             "schemaVersion": 2,
+            // Unique bytes per run: concurrent OCI tests push manifests too, and
+            // identical bytes would let this scan reuse another test's result.
+            "annotations": {"test.nonce": Uuid::new_v4().to_string()},
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": {
                 "mediaType": "application/vnd.oci.image.config.v1+json",
@@ -36046,6 +38942,216 @@ mod oci_write_authz_and_size_tests {
         };
         assert_eq!(scans, 0, "scan_on_upload is off, so the push must not scan");
     }
+
+    /// #5946: push `pushes` times the same image manifest under tag `1.0`,
+    /// queued or in-process, and return what the scans recorded.
+    async fn image_push_scan_on_upload(
+        pushes: usize,
+        queued: bool,
+    ) -> Option<(tdh::ScanOnUploadProbe, String)> {
+        let fx = tdh::Fixture::setup("local", "docker").await?;
+        let auth = tdh::bearer_for(&fx.state, fx.user_id).await;
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            // Unique bytes per run: concurrent OCI tests push manifests too, and
+            // identical bytes would let this scan reuse another test's result.
+            "annotations": {"test.nonce": Uuid::new_v4().to_string()},
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", "c".repeat(64)),
+                "size": 37,
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": format!("sha256:{}", "1".repeat(64)),
+                "size": 17,
+            }],
+        }))
+        .unwrap();
+        let digest = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(&manifest))
+        };
+        let uri = format!("/{}/scanme/manifests/1.0", fx.repo_key);
+        let make_req = || {
+            Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header(AUTHORIZATION, auth.clone())
+                .header(CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(manifest.clone()))
+                .unwrap()
+        };
+        let probe = tdh::scan_on_upload_probe(
+            &fx,
+            router(None),
+            make_req,
+            pushes,
+            queued,
+            Duration::from_secs(60),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+        Some((probe, digest))
+    }
+
+    /// #5946: with the queue on, a push queues ONE `hosted_image` job keyed
+    /// by the manifest digest, a second push of the same manifest while it is
+    /// pending adds none, nothing scans until a worker runs, and the worker
+    /// records the same findings the in-process trigger does.
+    #[tokio::test]
+    async fn image_push_scans_through_one_hosted_image_job_queued() {
+        let Some((queued, _)) = image_push_scan_on_upload(2, true).await else {
+            return;
+        };
+        assert_eq!(
+            queued.jobs_before_worker,
+            vec![("hosted_image".to_string(), "pending".to_string())],
+            "two pushes of one manifest must queue exactly one hosted_image job"
+        );
+        assert_eq!(
+            queued.scans_before_worker, 0,
+            "with the queue on the push must not scan in-process"
+        );
+        assert_eq!(queued.jobs_left, 0, "the worker must complete the job");
+        assert!(
+            queued
+                .rows
+                .iter()
+                .any(|(_, status, _, cves)| status == "completed"
+                    && cves.iter().any(|c| c == tdh::PROBE_FINDING_CVE)),
+            "the worker must record the scanner's finding: {:?}",
+            queued.rows
+        );
+
+        // Compared with ONE in-process push. Two back-to-back in-process
+        // pushes spawn two concurrent scans of the same row, and whether the
+        // second finds the first's result (one row) or races it (two rows)
+        // is timing: that comparison flaked. The queue removes the race by
+        // deduplicating the pushes into one job, so its two pushes must
+        // record what a single in-process scan records.
+        let Some((spawned, _)) = image_push_scan_on_upload(1, false).await else {
+            return;
+        };
+        assert!(spawned.jobs_before_worker.is_empty());
+        assert_eq!(
+            queued.rows, spawned.rows,
+            "the queued scan must record what the in-process scan records"
+        );
+    }
+
+    /// #5946: the job row carries the repository and the manifest digest, the
+    /// key it is deduplicated on.
+    #[tokio::test]
+    async fn image_push_job_is_keyed_by_repository_and_manifest_digest_queued() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let auth = tdh::bearer_for(&fx.state, fx.user_id).await;
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            // Unique bytes per run: concurrent OCI tests push manifests too, and
+            // identical bytes would let this scan reuse another test's result.
+            "annotations": {"test.nonce": Uuid::new_v4().to_string()},
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", "d".repeat(64)),
+                "size": 37,
+            },
+            "layers": [],
+        }))
+        .unwrap();
+        let digest = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(&manifest))
+        };
+        sqlx::query(
+            "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
+                 scan_on_proxy, block_on_policy_violation, severity_threshold) \
+             VALUES ($1, true, true, false, false, 'high')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed scan_configs");
+        let storage_path = fx.storage_dir.to_string_lossy().into_owned();
+        let state = tdh::with_scan_queue(tdh::build_scan_state_with_leaf_scanners(
+            &fx,
+            &storage_path,
+            vec![],
+        ));
+        // Two tags of one manifest: still one job for the digest.
+        for tag in ["1.0", "latest"] {
+            let app = tdh::router_with_auth(
+                router(None),
+                state.clone(),
+                tdh::make_auth(fx.user_id, &fx.username),
+            );
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/{}/keyed/manifests/{tag}", fx.repo_key))
+                .header(AUTHORIZATION, auth.clone())
+                .header(CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(manifest.clone()))
+                .unwrap();
+            let (status, body) = tdh::send(app, req).await;
+            assert!(
+                status.is_success(),
+                "push failed: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        /// `(kind, repository_id, digest, artifact_id, priority)`.
+        type JobRow = (String, Option<Uuid>, Option<String>, Option<Uuid>, i16);
+        let jobs: Vec<JobRow> = sqlx::query_as(
+            "SELECT kind, repository_id, digest, artifact_id, priority FROM scan_queue \
+                 WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read jobs");
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+        assert_eq!(
+            jobs,
+            vec![(
+                "hosted_image".to_string(),
+                Some(fx.repo_id),
+                Some(digest),
+                None,
+                crate::services::scan_queue::PRIORITY_HOSTED,
+            )]
+        );
+    }
+
+    /// #5946: with the queue off a push scans in-process exactly as before
+    /// and writes no queue row.
+    #[tokio::test]
+    async fn image_push_with_the_queue_off_scans_in_process_and_queues_nothing() {
+        let Some((probe, _)) = image_push_scan_on_upload(1, false).await else {
+            return;
+        };
+        assert!(probe.jobs_before_worker.is_empty(), "{probe:?}");
+        assert_eq!(probe.jobs_left, 0, "{probe:?}");
+        assert!(
+            probe
+                .rows
+                .iter()
+                .any(|(_, status, _, cves)| status == "completed"
+                    && cves.iter().any(|c| c == tdh::PROBE_FINDING_CVE)),
+            "the in-process scan must still run: {probe:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -36057,7 +39163,7 @@ mod oci_write_authz_and_size_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_refresh_grant_tests {
     use super::*;
@@ -36913,7 +40019,7 @@ mod token_refresh_grant_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -43154,7 +46260,7 @@ mod proxy_scan_block_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_scan_gate_tests {
     use super::*;
@@ -44213,6 +47319,62 @@ mod virtual_scan_gate_tests {
 
     // Review: the manifest push-by-digest integrity guard (previously untested).
     #[test]
+    fn test_oci_tag_grammar_5869() {
+        for ok in [
+            "latest",
+            "v1.0.0",
+            "_private",
+            "0",
+            "a",
+            "UPPER",
+            "my-tag_1.2",
+            &"x".repeat(128),
+        ] {
+            assert!(is_valid_oci_tag(ok), "{ok} is a valid tag");
+        }
+        for bad in [
+            "",
+            "-lead",
+            ".lead",
+            "bad!tag",
+            "a b",
+            "a%20b",
+            "bad%21tag",
+            "Spatny%3ATag",
+            "a:b",
+            "a/b",
+            "tag+plus",
+            &"x".repeat(129),
+        ] {
+            assert!(!is_valid_oci_tag(bad), "{bad:?} is not a valid tag");
+        }
+    }
+
+    #[test]
+    fn test_manifest_put_reference_is_valid_5869() {
+        assert!(manifest_put_reference_is_valid("latest"));
+        assert!(manifest_put_reference_is_valid(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+        // A mismatching sha256 reference is refused later with DIGEST_INVALID,
+        // so it is not a TAG_INVALID here.
+        assert!(manifest_put_reference_is_valid("sha256:deadbeef"));
+        for bad in ["-lead", "bad!tag", "sha512:abc", "a:b", ""] {
+            assert!(!manifest_put_reference_is_valid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_replication_reference_still_accepts_its_digest_and_tags_5869() {
+        let d = "sha256:abc";
+        assert!(is_valid_replication_reference(d, d));
+        assert!(is_valid_replication_reference("v1", d));
+        assert!(!is_valid_replication_reference("-bad", d));
+        assert!(!is_valid_replication_reference("", d));
+    }
+
+    #[test]
     fn test_manifest_digest_reference_matches() {
         let d = "sha256:abcdef";
         assert!(
@@ -44241,7 +47403,7 @@ mod virtual_scan_gate_tests {
 /// discarding the coding, so a registry behind a coding intermediary handed
 /// Docker a layer it could not inflate — and whose digest therefore could not
 /// match `Docker-Content-Digest`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -44792,7 +47954,7 @@ mod content_encoding_forwarding_tests {
 ///   `cache_classifier::classify` fell back to the 5-minute mutable TTL and
 ///   every cached layer expired minutes after the pull (fixed for the
 ///   streaming blob arm by #2312; the buffered manifest arm is fixed here).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_pull_through_cache_tests {
     use super::*;
@@ -45699,7 +48861,7 @@ mod remote_pull_through_cache_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_read_authz_tests {
     use super::*;
@@ -47234,6 +50396,222 @@ mod oci_read_authz_tests {
         );
     }
 
+    /// #5792: `GET /v2/<virtual>/<image>/referrers/<digest>` answered an empty
+    /// index, because the Virtual itself owns no `oci_manifest_subjects`
+    /// rows and its members were never consulted, so `oras discover` listed
+    /// nothing and cosign v3 (new bundle format) found no signature through
+    /// the Virtual. It now merges the referrers of the members the caller may
+    /// read, in member order, each digest once, with the `artifactType` filter
+    /// and `OCI-Filters-Applied` applied to the merged list.
+    ///
+    /// Fixture: a PUBLIC Virtual over the PRIVATE fixture repo (priority 1)
+    /// and a PUBLIC hosted repo (priority 2). The same signature referrer is
+    /// pushed into both (dedupe), an SBOM only into the private member, and a
+    /// second SBOM only into the public member.
+    #[tokio::test]
+    async fn virtual_referrers_merge_readable_members_5792() {
+        const SIG_TYPE: &str = "application/vnd.example.sig";
+        const SBOM_TYPE: &str = "application/vnd.example.sbom";
+
+        fn referrer(artifact_type: &str, subject: &str, marker: &str) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "artifactType": artifact_type,
+                "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                           "digest": format!("sha256:{}", "6".repeat(64)), "size": 2},
+                "layers": [{"mediaType": "application/vnd.example.layer",
+                            "digest": format!("sha256:{}", "7".repeat(64)), "size": 2}],
+                "subject": {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": subject, "size": 100},
+                "annotations": {"org.example.marker": marker},
+            }))
+            .unwrap()
+        }
+
+        fn digests(body: &Bytes) -> Vec<String> {
+            let index: serde_json::Value = serde_json::from_slice(body).expect("index json");
+            index["manifests"]
+                .as_array()
+                .expect("manifests array")
+                .iter()
+                .map(|d| d["digest"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let (public_id, public_key, public_dir) =
+            tdh::create_repo(&f.pool, "local", "docker").await;
+        let (virt_id, virt_key, virt_dir) = tdh::create_repo(&f.pool, "virtual", "docker").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+            .bind(vec![public_id, virt_id])
+            .execute(&f.pool)
+            .await
+            .expect("publish member + virtual");
+        for (member, priority) in [(f.repo_id, 1i32), (public_id, 2i32)] {
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(virt_id)
+            .bind(member)
+            .bind(priority)
+            .execute(&f.pool)
+            .await
+            .expect("link virtual member");
+        }
+
+        let subject = format!("sha256:{}", "5".repeat(64));
+        let sig = referrer(SIG_TYPE, &subject, "shared-sig");
+        let private_sbom = referrer(SBOM_TYPE, &subject, "private-sbom");
+        let public_sbom = referrer(SBOM_TYPE, &subject, "public-sbom");
+        let (sig_d, private_sbom_d, public_sbom_d) = (
+            compute_sha256(&sig),
+            compute_sha256(&private_sbom),
+            compute_sha256(&public_sbom),
+        );
+
+        let admin = f.add_user(true).await;
+        let admin_bearer = f.bearer(admin).await;
+        for (key, body) in [
+            (&f.repo_key, &sig),
+            (&f.repo_key, &private_sbom),
+            (&public_key, &sig),
+            (&public_key, &public_sbom),
+        ] {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/{}/{}/manifests/{}",
+                    key,
+                    IMAGE,
+                    compute_sha256(body)
+                ))
+                .header(AUTHORIZATION, &admin_bearer)
+                .header(CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, resp_body) =
+                tdh::send(router(None).with_state(f.state.clone()), req).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "push referrer into {key}: {}",
+                String::from_utf8_lossy(&resp_body)
+            );
+        }
+
+        let path = format!("/{}/{}/referrers/{}", virt_key, IMAGE, subject);
+        let filtered_path = format!("{path}?artifactType=application%2Fvnd.example.sbom");
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let outsider = f.add_user(false).await;
+        let outsider_bearer = f.bearer(outsider).await;
+        let member_bearer = f.bearer(f.member_id).await;
+        // A grant without `read` on the private member (#3325).
+        let write_only = f.add_user(false).await;
+        tdh::grant_repo_actions(&f.pool, f.repo_id, write_only, &["write"]).await;
+        let write_only_bearer = f.bearer(write_only).await;
+
+        let (granted, granted_body, granted_headers) = f
+            .call_with_headers("GET", path.clone(), &member_bearer)
+            .await;
+        let (filtered, filtered_body, filtered_headers) = f
+            .call_with_headers("GET", filtered_path, &member_bearer)
+            .await;
+        let (anon_status, anon_body, _) = f.call_with_headers("GET", path.clone(), &anon).await;
+        let (outsider_status, outsider_body, _) = f
+            .call_with_headers("GET", path.clone(), &outsider_bearer)
+            .await;
+        let (write_only_status, write_only_body, _) = f
+            .call_with_headers("GET", path.clone(), &write_only_bearer)
+            .await;
+        let (direct, direct_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{}/{}/referrers/{}", public_key, IMAGE, subject),
+                &anon,
+            )
+            .await;
+
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virt_id)
+            .execute(&f.pool)
+            .await;
+        for repo in [f.repo_id, public_id] {
+            for table in ["oci_manifest_subjects", "manifest_blob_refs", "artifacts"] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                    "DELETE FROM {table} WHERE repository_id = $1"
+                )))
+                .bind(repo)
+                .execute(&f.pool)
+                .await;
+            }
+        }
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(public_id)
+            .execute(&f.pool)
+            .await;
+        for repo in [public_id, virt_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(repo)
+                .execute(&f.pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&public_dir);
+        let _ = std::fs::remove_dir_all(&virt_dir);
+        f.teardown().await;
+
+        assert_eq!(direct, StatusCode::OK);
+        assert_eq!(
+            digests(&direct_body),
+            vec![sig_d.clone(), public_sbom_d.clone()],
+            "control: the hosted member lists its referrers directly"
+        );
+
+        assert_eq!(granted, StatusCode::OK);
+        assert_eq!(
+            granted_headers.get(CONTENT_TYPE).unwrap(),
+            OCI_INDEX_MEDIA_TYPE
+        );
+        assert!(
+            granted_headers.get("OCI-Filters-Applied").is_none(),
+            "no artifactType param, no OCI-Filters-Applied header"
+        );
+        assert_eq!(
+            digests(&granted_body),
+            vec![sig_d.clone(), private_sbom_d.clone(), public_sbom_d.clone()],
+            "the Virtual must list its members' referrers in member order, the \
+             signature both members hold once (#5792)"
+        );
+
+        assert_eq!(filtered, StatusCode::OK);
+        assert_eq!(
+            filtered_headers.get("OCI-Filters-Applied").unwrap(),
+            "artifactType"
+        );
+        assert_eq!(
+            digests(&filtered_body),
+            vec![private_sbom_d.clone(), public_sbom_d.clone()],
+            "the artifactType filter applies to the merged list"
+        );
+
+        for (who, status, body) in [
+            ("anonymous", anon_status, &anon_body),
+            ("ungranted", outsider_status, &outsider_body),
+            ("write-only", write_only_status, &write_only_body),
+        ] {
+            assert_eq!(status, StatusCode::OK, "{who} lists the public Virtual");
+            assert_eq!(
+                digests(body),
+                vec![sig_d.clone(), public_sbom_d.clone()],
+                "a {who} caller sees only the public member's referrers, never \
+                 the private member's"
+            );
+        }
+    }
+
     /// #3325, driven end-to-end through the real `tags/list` route: a grant
     /// that does not carry `read` must not enumerate a private member's tags
     /// through a virtual parent.
@@ -47403,7 +50781,7 @@ mod oci_read_authz_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_error_envelope_db_tests {
     use super::*;
@@ -47717,7 +51095,7 @@ mod oci_error_envelope_db_tests {
 /// These are DB-backed: they no-op when no database is configured and PANIC
 /// under `AK_TESTS_REQUIRE_DB=1` if the pool is missing (revert-proof: a
 /// sub-second "pass" means the body never ran).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod direct_credential_repo_scope_regression_3316 {
     use super::*;
@@ -48032,7 +51410,7 @@ mod direct_credential_repo_scope_regression_3316 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_catalog_read_scope_tests {
     use super::*;
@@ -48392,7 +51770,7 @@ mod oci_catalog_read_scope_tests {
 //
 // Needs no database and runs in the offline lib suite.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod action_scope_structural_tests {
     /// Bytes after an `authenticate_oci_with_scopes(` call in which the
@@ -48581,7 +51959,7 @@ mod action_scope_structural_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod read_scope_db_tests {
     use super::*;
@@ -48883,7 +52261,7 @@ mod read_scope_db_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod public_read_repo_scope_3704 {
     use super::*;
@@ -49746,7 +53124,7 @@ mod public_read_repo_scope_3704 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_v2_resolution_db_error_leak_3761 {
     //! #3761: `/v2` repository resolution must not echo the driver's error
@@ -50054,7 +53432,7 @@ mod oci_v2_resolution_db_error_leak_3761 {
 /// DB-backed: they no-op when no database is configured (CI provisions
 /// Postgres before `cargo test --lib`).
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_expiry_cap_3460 {
     use super::*;
@@ -50205,7 +53583,7 @@ mod token_exchange_expiry_cap_3460 {
 }
 
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_bearer_api_token_4903 {
     use super::*;
@@ -50309,7 +53687,7 @@ mod token_exchange_bearer_api_token_4903 {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cleanup_journal_repository_scope_tests {
     //! #3851: the OCI upload cleanup journal is scoped per (repository, key).
@@ -50602,7 +53980,7 @@ mod cleanup_journal_repository_scope_tests {
 }
 
 /// #4365 item 5: an unreadable scan config is an OCI-shaped 503.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_config_unreadable_4365_tests {
     use super::*;
@@ -50619,7 +53997,7 @@ mod scan_config_unreadable_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_push_replication_4790_tests {
     use super::*;
@@ -50953,6 +54331,53 @@ mod oci_push_replication_4790_tests {
         );
     }
 
+    /// #5901: a replicated blob whose `oci_blobs` row cannot be written
+    /// answers the sanitised 500, not the database's text, and records no row.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test assertion buffers a bounded error body, not an artifact path (#1608)
+    async fn oci_replication_blob_row_failure_answers_the_sanitised_message_5901() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let body = b"replicated-blob-5901";
+        let digest = format!("sha256:{}", sha256_hex(body));
+        let outage = tdh::TableQueryOutage::start_read_only(&fx.pool, &["oci_blobs"])
+            .await
+            .expect("outage pool");
+        let mut state = (*fx.state).clone();
+        state.db = outage.pool.clone();
+        let resp = replicate_oci_blob(
+            State(Arc::new(state)),
+            Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Path((fx.repo_key.clone(), digest)),
+            replication_headers(&[]),
+            Body::from(body.to_vec()),
+        )
+        .await;
+        outage.end().await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("count blobs");
+        cleanup_oci_rows(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert!(text.contains("Database operation failed"), "{text}");
+        for leak in ["oci_blobs", "view", "error returned from database"] {
+            assert!(!text.contains(leak), "leaks {leak:?}: {text}");
+        }
+        assert_eq!(rows, 0, "no row for a failed replication write");
+    }
+
     /// A replication write names its repository by key, and the generic
     /// upload gate admits any format: a writer of an npm (or MCP) repository
     /// must not be able to create OCI blob, manifest or tag rows in it.
@@ -51089,5 +54514,524 @@ mod oci_push_replication_4790_tests {
         );
         assert_eq!(promotion_status, StatusCode::FORBIDDEN, "promotion-only");
         assert_eq!(held_blobs, 0, "a refused write stores nothing");
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod virtual_manifest_strict_fallback_5810 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn insert_repo(pool: &sqlx::PgPool, repo_type: &str, upstream_url: Option<&str>) -> Uuid {
+        let id = Uuid::new_v4();
+        let key = format!("oci-5810-{repo_type}-{}", &id.to_string()[..8]);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
+             VALUES ($1, $2, $2, $3, '{repo_type}', 'docker'::repository_format, $4, true)"
+        )))
+        .bind(id)
+        .bind(&key)
+        .bind(format!("/tmp/oci-5810-{id}"))
+        .bind(upstream_url)
+        .execute(pool)
+        .await
+        .expect("insert repository");
+        id
+    }
+
+    async fn mount(server: &MockServer, reference: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/manifests/{reference}")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn manifest(body: &[u8]) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+            .set_body_bytes(body.to_vec())
+    }
+
+    /// Two Remote members hold different images under `:latest`. While the
+    /// higher one answers `503`, a pull by tag through a strict virtual
+    /// answers `503 UNAVAILABLE` with `Retry-After` instead of the lower
+    /// member's image; the default (`available`) serves the lower member.
+    /// A `404` from the higher member is still a miss, and a pull by digest
+    /// still walks on (the bytes are checked against the digest).
+    ///
+    /// FAILS BEFORE THE FIX: the strict pull of `:latest` served member B's
+    /// image.
+    #[tokio::test]
+    async fn a_strict_virtual_tag_pull_does_not_serve_a_lower_member_while_a_higher_one_is_unavailable_5810(
+    ) {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body_b =
+            br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","member":"b-5810"}"#;
+        let digest_b = compute_sha256(body_b);
+
+        let server_a = MockServer::start().await;
+        mount(&server_a, "latest", ResponseTemplate::new(503)).await;
+        mount(&server_a, &digest_b, ResponseTemplate::new(503)).await;
+        mount(&server_a, "gone", ResponseTemplate::new(404)).await;
+        let server_b = MockServer::start().await;
+        for reference in ["latest", "gone", digest_b.as_str()] {
+            mount(&server_b, reference, manifest(body_b)).await;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("oci-5810-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let member_a = insert_repo(&pool, "remote", Some(&server_a.uri())).await;
+        let member_b = insert_repo(&pool, "remote", Some(&server_b.uri())).await;
+        let virt = insert_repo(&pool, "virtual", None).await;
+        for (member, priority) in [(member_a, 1), (member_b, 2)] {
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(virt)
+            .bind(member)
+            .bind(priority)
+            .execute(&pool)
+            .await
+            .expect("link member");
+        }
+
+        async fn pull(
+            state: &SharedState,
+            virt: Uuid,
+            reference: &str,
+        ) -> Result<Option<VirtualManifestResolution>, Response> {
+            virtual_negative_cache_clear();
+            try_resolve_virtual_manifest(state, None, virt, "myimage", reference, None).await
+        }
+
+        // Control: `available` (unset) serves member B's image.
+        let served = pull(&state, virt, "latest")
+            .await
+            .expect("available walk")
+            .expect("member B serves");
+        assert_eq!(served.3.id, member_b);
+
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, 'strict')",
+        )
+        .bind(virt)
+        .bind(proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
+        .execute(&pool)
+        .await
+        .expect("set strict");
+
+        let strict_latest = pull(&state, virt, "latest").await;
+        let strict_gone = pull(&state, virt, "gone").await;
+        let strict_digest = pull(&state, virt, &digest_b).await;
+
+        for id in [virt, member_a, member_b] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let resp = match strict_latest {
+            Err(resp) => resp,
+            Ok(Some(found)) => panic!("strict served member {} for :latest", found.3.key),
+            Ok(None) => panic!("strict answered a miss for :latest"),
+        };
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(axum::http::header::RETRY_AFTER));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("/v2 envelope");
+        assert_eq!(json["errors"][0]["code"], "UNAVAILABLE");
+
+        let gone = strict_gone
+            .expect("a 404 is a miss")
+            .expect("member B serves after A's 404");
+        assert_eq!(gone.3.id, member_b);
+        let by_digest = strict_digest
+            .expect("a digest pull walks on")
+            .expect("member B serves the digest");
+        assert_eq!(
+            (by_digest.0.as_str(), by_digest.3.id),
+            (digest_b.as_str(), member_b)
+        );
+    }
+
+    async fn strict_virtual(pool: &sqlx::PgPool, members: &[Uuid], strict: bool) -> Uuid {
+        let virt = insert_repo(pool, "virtual", None).await;
+        for (priority, member) in members.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(virt)
+            .bind(member)
+            .bind(priority as i32 + 1)
+            .execute(pool)
+            .await
+            .expect("link member");
+        }
+        if strict {
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) \
+                 VALUES ($1, $2, 'strict')",
+            )
+            .bind(virt)
+            .bind(proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
+            .execute(pool)
+            .await
+            .expect("set strict");
+        }
+        virt
+    }
+
+    async fn delete_repos(pool: &sqlx::PgPool, ids: &[Uuid]) {
+        for id in ids {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await;
+        }
+    }
+
+    /// A token endpoint refusing an anonymous token request (`401`) is a
+    /// miss (#4527), not an unavailable member: a strict virtual walks on to
+    /// the lower member and the pull succeeds.
+    ///
+    /// FAILS on `af614f19`: the refusal's `Storage` error carries
+    /// `MemberUnavailable`, so strict mode answered 503.
+    #[tokio::test]
+    async fn a_strict_virtual_walks_past_an_anonymous_token_refusal_5810() {
+        use wiremock::matchers::path;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // The realm goes through the SSRF guard, which refuses loopback.
+        let (server_a, _ssrf_guard) = tdh::non_loopback_mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myimage/manifests/latest"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    r#"Bearer realm="{}/token",service="reg.test",scope="repository:myimage:pull""#,
+                    server_a.uri()
+                )
+                .as_str(),
+            ))
+            .mount(&server_a)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server_a)
+            .await;
+        let body_b =
+            br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","member":"b-5810-token"}"#;
+        let server_b = MockServer::start().await;
+        mount(&server_b, "latest", manifest(body_b)).await;
+
+        let tmp = std::env::temp_dir().join(format!("oci-5810-token-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let member_a = insert_repo(&pool, "remote", Some(&server_a.uri())).await;
+        let member_b = insert_repo(&pool, "remote", Some(&server_b.uri())).await;
+        let virt = strict_virtual(&pool, &[member_a, member_b], true).await;
+
+        virtual_negative_cache_clear();
+        let pulled =
+            try_resolve_virtual_manifest(&state, None, virt, "myimage", "latest", None).await;
+        delete_repos(&pool, &[virt, member_a, member_b]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let served = match pulled {
+            Ok(Some(found)) => found,
+            Ok(None) => panic!("member B holds :latest"),
+            Err(resp) => panic!(
+                "an anonymous token refusal is a miss, got {}",
+                resp.status()
+            ),
+        };
+        assert_eq!(served.3.id, member_b);
+        assert_eq!(served.2.as_ref(), body_b.as_slice());
+    }
+
+    /// A Local member whose tag lookup fails (the database times out) is
+    /// unavailable: a strict virtual answers that `503` instead of the lower
+    /// Remote member's tag, which the default mode serves. With the setting
+    /// itself unreadable too, the walk reads it as `available`: a default
+    /// virtual is served exactly as before #5810, and so is a strict one.
+    #[tokio::test]
+    async fn a_strict_virtual_stops_at_a_local_member_whose_lookup_fails_5810() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body_b =
+            br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","member":"b-5810-db"}"#;
+        let server_b = MockServer::start().await;
+        mount(&server_b, "latest", manifest(body_b)).await;
+
+        let tmp = std::env::temp_dir().join(format!("oci-5810-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let local = insert_repo(&pool, "local", None).await;
+        let member_b = insert_repo(&pool, "remote", Some(&server_b.uri())).await;
+        let available = strict_virtual(&pool, &[local, member_b], false).await;
+        let strict = strict_virtual(&pool, &[local, member_b], true).await;
+
+        async fn pull_through(
+            pool: &sqlx::PgPool,
+            tmp: &std::path::Path,
+            tables: &[&str],
+            virt: Uuid,
+        ) -> Result<Option<VirtualManifestResolution>, Response> {
+            let outage = tdh::TableQueryOutage::start(pool, tables)
+                .await
+                .expect("outage pool");
+            let proxy =
+                tdh::build_proxy_service_with_fs(outage.pool.clone(), tmp.to_str().unwrap());
+            let state =
+                tdh::build_state_with_proxy(outage.pool.clone(), tmp.to_str().unwrap(), proxy);
+            virtual_negative_cache_clear();
+            let pulled =
+                try_resolve_virtual_manifest(&state, None, virt, "myimage", "latest", None).await;
+            outage.end().await;
+            pulled
+        }
+
+        let default_mode = pull_through(&pool, &tmp, &["oci_tags"], available).await;
+        let strict_mode = pull_through(&pool, &tmp, &["oci_tags"], strict).await;
+        let default_unreadable =
+            pull_through(&pool, &tmp, &["oci_tags", "repository_config"], available).await;
+        let strict_unreadable =
+            pull_through(&pool, &tmp, &["oci_tags", "repository_config"], strict).await;
+        delete_repos(&pool, &[available, strict, local, member_b]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        for (label, pulled) in [
+            ("default", default_mode),
+            ("default, setting unreadable", default_unreadable),
+            ("strict, setting unreadable", strict_unreadable),
+        ] {
+            match pulled {
+                Ok(Some(found)) => assert_eq!(found.3.id, member_b, "{label}"),
+                Ok(None) => panic!("{label}: answered a miss"),
+                Err(resp) => panic!("{label}: answered {}", resp.status()),
+            }
+        }
+        match strict_mode {
+            Err(resp) => assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE),
+            Ok(Some(found)) => panic!("strict: served member {}", found.3.key),
+            Ok(None) => panic!("strict: answered a miss"),
+        }
+    }
+
+    #[test]
+    fn only_a_permanent_token_endpoint_status_is_a_refusal_5810() {
+        use crate::services::proxy_service::is_permanent_token_endpoint_refusal as refusal;
+        let token = |status: StatusCode| {
+            crate::services::proxy_service::token_endpoint_status_error(
+                "https://auth.example.test/token",
+                status,
+                false,
+                None,
+            )
+        };
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(refusal(&token(status)), "{status}");
+        }
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!refusal(&token(status)), "{status}");
+        }
+        assert!(!refusal(&AppError::Storage("connection reset".into())));
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod virtual_limit_refusal_6589 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{self as tdh, RemoteLimit};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BLOB: &str = "sha256:6589000000000000000000000000000000000000000000000000000000000001";
+
+    /// An upstream answering every GET with `status` (a 4 KiB body on 200).
+    async fn upstream(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .set_body_bytes(vec![b'x'; 4096]),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        virt: Uuid,
+        repos: Vec<(Uuid, std::path::PathBuf)>,
+    }
+
+    impl Rig {
+        /// A docker virtual over Remotes `(upstream, limit)` in priority order.
+        async fn new(members: &[(&MockServer, RemoteLimit)]) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (virt, _, vdir) = tdh::create_repo(&pool, "virtual", "docker").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(virt)
+                .execute(&pool)
+                .await
+                .expect("public virtual");
+            let mut repos = vec![(virt, vdir.clone())];
+            for (priority, (server, limit)) in members.iter().enumerate() {
+                let (id, _, dir) =
+                    tdh::limited_remote(&pool, "docker", &server.uri(), *limit).await;
+                tdh::link_virtual_member(&pool, virt, id, priority as i32 + 1).await;
+                repos.push((id, dir));
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), vdir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), vdir.to_str().unwrap(), proxy);
+            Some(Self {
+                pool,
+                state,
+                virt,
+                repos,
+            })
+        }
+
+        async fn blob(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_blob(&self.state, None, self.virt, "myimage", BLOB, false)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the blob"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn manifest(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_manifest(&self.state, None, self.virt, "myimage", "v1", None)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the manifest"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn teardown(self) {
+            for (id, dir) in self.repos.iter().rev() {
+                tdh::cleanup_member_repo(&self.pool, *id, dir).await;
+            }
+        }
+    }
+
+    async fn oci_code(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let code = json["errors"][0]["code"]
+            .as_str()
+            .or(json["code"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        (status, code)
+    }
+
+    /// #6589 review: a virtual over [a Remote refused by its own limits, a
+    /// Remote whose upstream answers 503] answers the 503 (the outage may end
+    /// in seconds), not the refusal's 429/502, in either priority order, for
+    /// the blob and the manifest walk.
+    #[tokio::test]
+    async fn a_limit_refusal_does_not_mask_another_members_outage_6589() {
+        let ok = upstream(200).await;
+        let down = upstream(503).await;
+        for members in [
+            [(&ok, RemoteLimit::TooLarge), (&down, RemoteLimit::None)],
+            [(&down, RemoteLimit::None), (&ok, RemoteLimit::BudgetSpent)],
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(
+                    got,
+                    (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".to_string()),
+                    "{what} walk over {:?}",
+                    members.map(|(_, l)| l)
+                );
+            }
+        }
+    }
+
+    /// #6589: when every unavailable member was refused by its limits, the
+    /// walk answers the refusal of the highest-priority member.
+    #[tokio::test]
+    async fn every_member_refused_answers_the_highest_priority_refusal_6589() {
+        let ok = upstream(200).await;
+        for (members, want) in [
+            (
+                [
+                    (&ok, RemoteLimit::TooLarge),
+                    (&ok, RemoteLimit::BudgetSpent),
+                ],
+                (StatusCode::BAD_GATEWAY, "UPSTREAM_OBJECT_TOO_LARGE"),
+            ),
+            (
+                [
+                    (&ok, RemoteLimit::BudgetSpent),
+                    (&ok, RemoteLimit::TooLarge),
+                ],
+                (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_BUDGET_EXCEEDED"),
+            ),
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            // The budget refusal is the standard body here; the quota
+            // envelope renders it as TOOMANYREQUESTS on /v2.
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(got, (want.0, want.1.to_string()), "{what} walk");
+            }
+        }
     }
 }

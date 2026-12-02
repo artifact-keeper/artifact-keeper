@@ -15,11 +15,17 @@ path = "src/main.rs"
 name = "ak-mcp-introspector"
 path = "src/bin/mcp_introspector/main.rs"
 
+# Serve-time SHA-256 verification cost (#6468): no database or network,
+# `cargo bench --bench serve_verify --profile ci`.
+[[bench]]
+name = "serve_verify"
+harness = false
+
 [features]
 vendored-openssl = ["openssl/vendored"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
-profiling = ["jemalloc", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "tikv-jemallocator/profiling"]
+profiling = ["jemalloc", "dep:pprof", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "tikv-jemallocator/profiling"]
 
 # CI test shards. Each one selects a subset of the inline `#[cfg(test)]`
 # modules (see scripts/ci/test-shards.py for which and why): the unit-test
@@ -32,11 +38,14 @@ profiling = ["jemalloc", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "tikv
 # `check` fails when they drift.
 test-shard-handlers-1 = []
 test-shard-handlers-2 = []
+test-shard-handlers-3 = []
 test-shard-services-1 = []
 test-shard-services-2 = []
 test-shard-router = []
 
 [dependencies]
+# Commit, version and Debian Release Date floor (#6181)
+ak-build-info = { path = "crates/ak-build-info" }
 openssl = { workspace = true, optional = true }
 # Async runtime
 tokio.workspace = true
@@ -68,6 +77,7 @@ bcrypt.workspace = true
 
 # Checksums
 sha2.workspace = true
+sha3.workspace = true
 md-5.workspace = true
 sha1.workspace = true
 hmac.workspace = true
@@ -258,6 +268,9 @@ serde_json_canonicalizer = "0.3"
 sigstore_protobuf_specs = "=0.5.2"
 
 [target.'cfg(not(windows))'.dependencies]
+# pprof-rs uses setitimer and Unix signals, so the CPU profile route is
+# unavailable on Windows even though the `profiling` feature can be enabled.
+pprof = { version = "0.15", default-features = false, features = ["prost-codec"], optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", optional = true }

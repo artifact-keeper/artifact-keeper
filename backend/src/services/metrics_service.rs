@@ -10,7 +10,8 @@
 //! [`install_otel_recorder`]). The handle returned by [`init_metrics`] keeps
 //! rendering the Prometheus half.
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
@@ -39,17 +40,31 @@ pub const HTTP_REQUEST_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
+/// Bucket upper bounds (seconds) for the scan queue wait and scan job duration
+/// histograms. Bucketed for the same reason as the HTTP histogram: every
+/// worker pod reports its own, and only buckets add up across pods. From a
+/// same-process wake-up (100 ms) to a backlog of half an hour.
+pub const SCAN_QUEUE_SECONDS_BUCKETS: &[f64] = &[
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
+];
+
 /// The configured (not yet installed) Prometheus builder: bucketed export of
-/// the HTTP latency histogram, defaults for everything else. Split out of
-/// [`init_metrics`] so tests can build a local recorder from the exact
-/// production configuration without installing a process-global one.
+/// the HTTP latency and scan queue histograms, defaults for everything else.
+/// Split out of [`init_metrics`] so tests can build a local recorder from the
+/// exact production configuration without installing a process-global one.
 pub fn prometheus_builder() -> PrometheusBuilder {
-    PrometheusBuilder::new()
+    let builder = PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Full(HTTP_REQUEST_DURATION_METRIC.to_string()),
             HTTP_REQUEST_DURATION_BUCKETS,
         )
-        .expect("HTTP_REQUEST_DURATION_BUCKETS is a non-empty constant")
+        .expect("HTTP_REQUEST_DURATION_BUCKETS is a non-empty constant");
+    ["ak_scan_queue_wait_seconds", "ak_scan_job_duration_seconds"]
+        .into_iter()
+        .fold(builder, |b, name| {
+            b.set_buckets_for_metric(Matcher::Full(name.to_string()), SCAN_QUEUE_SECONDS_BUCKETS)
+                .expect("SCAN_QUEUE_SECONDS_BUCKETS is a non-empty constant")
+        })
 }
 
 /// Initialize the Prometheus metrics recorder and return the handle for rendering.
@@ -69,6 +84,23 @@ pub fn init_metrics() -> PrometheusHandle {
     let (recorder, handle) = build_global_recorder(otel);
     metrics::set_global_recorder(recorder).expect("failed to install Prometheus recorder");
     handle
+}
+
+/// Publish `ak_build_info{version, git} 1` (#5656): the running build, for
+/// dashboards that join it onto other series and for spotting a mixed-version
+/// rollout. Called at startup, after the recorder is installed. It carries
+/// `# HELP` text, like every family that is described.
+pub fn publish_build_info() {
+    metrics::describe_gauge!(
+        "ak_build_info",
+        "Always 1. The labels name the running build: version and git commit."
+    );
+    gauge!(
+        "ak_build_info",
+        "version" => crate::build_info::VERSION,
+        "git" => crate::build_info::short_sha()
+    )
+    .set(1.0);
 }
 
 /// The recorder [`init_metrics`] installs: the Prometheus recorder alone, or a
@@ -310,10 +342,124 @@ pub fn record_proxy_scan_queue_refused(limit: &'static str) {
     counter!("ak_proxy_scan_queue_refused_total", "limit" => limit).increment(1);
 }
 
+/// A re-grade of a proxied file whose verdict, graded against the previous
+/// vulnerability-DB build, decided a pull under the DB-update grace (#6300).
+/// `outcome` is `queued` (a scan-queue job), `started` (in this process,
+/// running or waiting its turn) or `deferred` (an image or OS package
+/// re-grade found no free slot; a later pull asks again).
+pub fn record_proxy_scan_regrade(outcome: &'static str) {
+    counter!("ak_proxy_scan_regrades_total", "outcome" => outcome).increment(1);
+}
+
+/// The DB-update grace windows this process applies (#6300), in seconds:
+/// `action_class` `serving` (`fail_open`, `record_only`) and `fail_closed`.
+/// Alert when the re-grade backlog's age nears them
+/// (`ak_proxy_scan_regrade_backlog_oldest_seconds`).
+pub fn record_proxy_scan_db_grace_window(serving_secs: f64, fail_closed_secs: f64) {
+    gauge!("ak_proxy_scan_db_grace_window_seconds", "action_class" => "serving").set(serving_secs);
+    gauge!("ak_proxy_scan_db_grace_window_seconds", "action_class" => "fail_closed")
+        .set(fail_closed_secs);
+}
+
+/// Age of the oldest proxy re-grade still waiting (#6300): `where` is
+/// `queue` (a pending `proxy_file` job at the re-grade priority, published by
+/// the scan worker) or `in_process` (this process's own backlog). `0` when
+/// none waits.
+pub fn record_proxy_scan_regrade_backlog_oldest(location: &'static str, secs: f64) {
+    gauge!("ak_proxy_scan_regrade_backlog_oldest_seconds", "where" => location).set(secs);
+}
+
+/// One step of a proxy cache fill that runs detached from its request
+/// (#5220, #5509, #5617). `kind` is `buffered` (a buffered fill, detached
+/// from the start) or `stream_drain` (the rest of a streamed body whose client
+/// stopped reading). `outcome`:
+///
+/// * `started`: the fill took a `PROXY_UPSTREAM_MAX_DETACHED_FILLS` permit
+///   and runs on its own task;
+/// * `finished`: it ended within its deadline (cached, or failed upstream);
+/// * `abandoned`: it hit the fetch deadline plus the commit allowance and
+///   was dropped unfinished;
+/// * `refused`: no permit was free, so a buffered fill runs in its request
+///   (and ends if the client goes away) and a drain is not started at all.
+///
+/// A steady `refused` rate means the cap is too low for the traffic.
+pub fn record_proxy_detached_fill(kind: &'static str, outcome: &'static str) {
+    counter!("ak_proxy_detached_fills_total", "kind" => kind, "outcome" => outcome).increment(1);
+}
+
+/// Detached proxy cache fills running now, by `kind` (see
+/// [`record_proxy_detached_fill`]). `+1` when one starts, `-1` when it ends.
+pub fn record_proxy_detached_fills_in_flight(kind: &'static str, delta: f64) {
+    gauge!("ak_proxy_detached_fills_in_flight", "kind" => kind).increment(delta);
+}
+
+/// The `PROXY_UPSTREAM_MAX_DETACHED_FILLS` this process runs with (#5617), so
+/// a dashboard can compare `ak_proxy_detached_fills_in_flight` with it.
+pub fn record_proxy_detached_fills_limit(limit: usize) {
+    gauge!("ak_proxy_detached_fills_limit").set(limit as f64);
+}
+
+/// The counter of bytes a Remote read from its upstream (#6400):
+/// `ak_proxy_upstream_bytes_total{repository}`. Counted where the bytes come
+/// off the upstream connection, so detached fills and drains count too. The
+/// handle is taken once per Remote and incremented per chunk.
+pub fn proxy_upstream_bytes_counter(repo_key: &str) -> metrics::Counter {
+    counter!(
+        "ak_proxy_upstream_bytes_total",
+        "repository" => repo_key.to_string()
+    )
+}
+
+/// An upstream fetch of Remote `repo_key` refused or cut off at one of its
+/// upstream limits (#6400), by `reason`: `budget` (the Remote spent its
+/// `upstream_bytes_per_day`), `max_object_size` (an object over
+/// `upstream_max_object_bytes`) or `stream_deadline` (a streamed body cut off
+/// at `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`).
+pub fn record_proxy_upstream_refusal(repo_key: &str, reason: &'static str) {
+    counter!(
+        "ak_proxy_upstream_refusals_total",
+        "repository" => repo_key.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+/// A request that waited on another request's buffered fill, whose upstream
+/// fetch then hit `PROXY_UPSTREAM_FETCH_DEADLINE_SECS`, took that verdict
+/// (the stale copy, or the error) instead of fetching again (#5617).
+pub fn record_proxy_fill_follower_inherited() {
+    counter!("ak_proxy_fill_followers_inherited_total").increment(1);
+}
+
+/// A `popularity` curation rule flagged a Remote or Virtual download, which
+/// is served (#5840). Counted on every flag; the log line is written at
+/// `warn` once per (repository, package, rule) per hour. `rule_id` is the
+/// rule's UUID, so the cardinality is bounded by the number of rules.
+pub fn record_curation_proxy_flag(repo_key: &str, rule_id: uuid::Uuid) {
+    counter!(
+        "ak_curation_proxy_flags_total",
+        "repository" => repo_key.to_string(),
+        "rule_id" => rule_id.to_string(),
+    )
+    .increment(1);
+}
+
 /// A queued `fail_closed` proxy scan dropped because no request wanted it any
 /// more (#5231).
 pub fn record_proxy_scan_abandoned() {
     counter!("ak_proxy_scan_abandoned_total").increment(1);
+}
+
+/// Count one proxied pull served without a scan and without one queued, so it
+/// never gets a verdict. `reason` is a fixed string, never the file name
+pub fn record_proxy_scan_unscannable(repo_key: &str, format: &str, reason: &'static str) {
+    counter!(
+        "ak_proxy_scan_unscannable_total",
+        "repository" => repo_key.to_string(),
+        "format" => format.to_string(),
+        "reason" => reason,
+    )
+    .increment(1);
 }
 
 /// Record one committed artifact upload: `ak_artifact_uploads_total` and the
@@ -445,6 +591,32 @@ pub fn record_serve_verify_buffer_fallback() {
     counter!("ak_serve_verify_buffer_fallback_total").increment(1);
 }
 
+/// A stored object whose bytes did not match their recorded SHA-256, found by
+/// the serve-time verifier (`storage::verify`, #4323). `phase` is
+/// `before_headers` (an object of at most 4 MiB, checked before anything is
+/// sent: refused with the `502 STORED_OBJECT_INTEGRITY`, or for a Remote OCI
+/// blob repaired from upstream, #5169) or `streaming` (the transfer was
+/// aborted before its last chunk: a larger object, one the verification
+/// budget had no room for, and every proxy-cache hit). The buffered
+/// proxy-cache read is not counted here: its mismatch is a cache miss,
+/// `ak_proxy_cache_lookups_total{result="miss_checksum_mismatch"}`. Any
+/// increase means corrupted storage: the admin storage scrub finds the
+/// affected rows.
+pub fn record_stored_object_integrity_failure(phase: &'static str) {
+    counter!("ak_stored_object_integrity_failures_total", "phase" => phase).increment(1);
+}
+
+/// A Remote's proxy-cache entry evicted because its stored bytes did not
+/// match the digest its sidecar records (#4323); the next read refetches it
+/// upstream. `repository` is the Remote's key.
+pub fn record_proxy_cache_integrity_eviction(repository: &str) {
+    counter!(
+        "ak_proxy_cache_integrity_evictions_total",
+        "repository" => repository.to_string()
+    )
+    .increment(1);
+}
+
 /// Outcome of a CEP-27 publish attestation decision (#4711). `outcome` is one
 /// of [`CONDA_ATTESTATION_OUTCOMES`]; `repository` is the repository key.
 ///
@@ -467,6 +639,23 @@ pub fn record_conda_attestation(repo_key: &str, outcome: &'static str) {
 
 /// The bounded `outcome` label values of `ak_conda_attestation_total`.
 pub const CONDA_ATTESTATION_OUTCOMES: [&str; 4] = ["verified", "failed", "absent", "rejected"];
+
+/// A hosted conda upload whose builder `timestamp` lies past the allowed
+/// clock skew (#6529, CEP 47 timestamp validation). `action` is one of
+/// [`CONDA_FUTURE_TIMESTAMP_ACTIONS`]: `flagged` (accepted, the default) or
+/// `rejected` (refused 400 under `CONDA_FUTURE_TIMESTAMP=reject`).
+pub fn record_conda_future_timestamp(repo_key: &str, action: &'static str) {
+    debug_assert!(CONDA_FUTURE_TIMESTAMP_ACTIONS.contains(&action));
+    counter!(
+        "ak_conda_future_timestamp_total",
+        "repository" => repo_key.to_string(),
+        "action" => action,
+    )
+    .increment(1);
+}
+
+/// The bounded `action` label values of `ak_conda_future_timestamp_total`.
+pub const CONDA_FUTURE_TIMESTAMP_ACTIONS: [&str; 2] = ["flagged", "rejected"];
 
 /// Install scripts found in an uploaded conda package's payload (#4711).
 /// `kind` is the conda hook the script implements (`pre-link`, `post-link`,
@@ -497,6 +686,35 @@ pub fn record_conda_allowlist_dropped(virtual_repo_key: &str, member: &str, coun
         "member" => member.to_string(),
     )
     .increment(count);
+}
+
+/// A conda first-listing stamp (#6525) that failed, by the build that tried
+/// (`site`: `listing`, `render`, `shard_store`, `member_merge`,
+/// `replication`). The rows stay pending and out of that build; the next one
+/// stamps them, so a steady non-zero rate means stamps keep failing (lock
+/// waits past 500 ms, or the database refusing writes).
+pub fn record_conda_index_stamp_failure(site: &'static str) {
+    counter!("ak_conda_index_stamp_failures_total", "site" => site).increment(1);
+}
+
+/// The delayed shard re-mark that follows a failed first-listing stamp
+/// (#6525) failed as well (#6561). The rows it would have marked stay out of
+/// the stored shards and repodata until something else changes the channel,
+/// so any increase is worth an alert.
+pub fn record_conda_index_remark_failure() {
+    counter!("ak_conda_index_remark_failures_total").increment(1);
+}
+
+/// Publish `ak_conda_index_remark_failures_total` at 0 at startup (#6561), so
+/// an alert on its increase has a series to compare against before the first
+/// failure. `increment(0)` creates the series without changing it.
+pub fn register_conda_index_counters() {
+    metrics::describe_counter!(
+        "ak_conda_index_remark_failures_total",
+        "Shard re-marks after a failed conda first-listing stamp that failed too; \
+         the rows stay unlisted until the channel next changes."
+    );
+    counter!("ak_conda_index_remark_failures_total").increment(0);
 }
 
 /// Record a lookup against the npm attestation negative cache (#3764),
@@ -566,6 +784,72 @@ pub fn record_security_scan(scanner: &str, success: bool, duration_secs: f64) {
         .record(duration_secs);
 }
 
+/// Scan queue depth, the worker Deployment's scaling signal. Pair it with
+/// [`record_scan_queue_oldest_pending`]: depth alone cannot tell a draining
+/// queue from a wedged one.
+pub fn record_scan_queue_depth(kind: &str, state: &str, jobs: f64) {
+    gauge!(
+        "ak_scan_queue_depth",
+        "kind" => kind.to_string(),
+        "state" => state.to_string()
+    )
+    .set(jobs);
+}
+
+/// Seconds the oldest DUE pending job of this kind has waited.
+pub fn record_scan_queue_oldest_pending(kind: &str, secs: f64) {
+    gauge!(
+        "ak_scan_queue_oldest_pending_seconds",
+        "kind" => kind.to_string()
+    )
+    .set(secs);
+}
+
+/// How long one job actually WAITED before a worker picked it up
+/// (`created_at` -> claim).
+///
+/// Distinct from [`record_scan_queue_oldest_pending`], which is a max: the
+/// backlog age tells you the worst case, this tells you the distribution. A
+/// single poison job stuck behind its backoff pins the gauge high while p50
+/// stays healthy, and only the histogram separates those two situations.
+pub fn record_scan_queue_wait(kind: &str, secs: f64) {
+    histogram!("ak_scan_queue_wait_seconds", "kind" => kind.to_string()).record(secs);
+}
+
+/// Live consumers of the queue: distinct workers currently holding a claim
+/// that has not lapsed.
+///
+/// Cluster-wide, read from the queue table, so EVERY replica publishes the
+/// same number. Aggregate with `max()` or `avg()` in a dashboard, never
+/// `sum()`, which would multiply it by the replica count.
+pub fn record_scan_queue_consumers(consumers: f64) {
+    gauge!("ak_scan_queue_consumers").set(consumers);
+}
+
+/// This worker's own extraction-slot occupancy and ceiling.
+///
+/// Per-pod on purpose, unlike [`record_scan_queue_consumers`]: `sum()` across
+/// pods gives the cluster capacity, and the per-pod series also shows an
+/// imbalance where one replica is saturated while another idles. Occupancy at
+/// capacity for a sustained period is the signal to scale the worker out.
+pub fn record_scan_worker_slots(in_flight: f64, capacity: f64) {
+    gauge!("ak_scan_worker_slots_in_flight").set(in_flight);
+    gauge!("ak_scan_worker_slots_capacity").set(capacity);
+}
+
+/// Outcome and cost of one drained job. Separate from [`record_security_scan`],
+/// which is labelled by *scanner*: putting `proxy_file` in that series would
+/// read as a scanner name on every dashboard.
+pub fn record_scan_job(kind: &str, outcome: &str, duration_secs: f64) {
+    counter!(
+        "ak_scan_jobs_total",
+        "kind" => kind.to_string(),
+        "outcome" => outcome.to_string()
+    )
+    .increment(1);
+    histogram!("ak_scan_job_duration_seconds", "kind" => kind.to_string()).record(duration_secs);
+}
+
 /// Record a scanner backend health-check failure. Distinct from
 /// `record_security_scan` so dashboards can separate "Trivy was down" from
 /// "scan ran and failed mid-execution". `reason` is "unreachable" (network
@@ -609,6 +893,33 @@ pub fn record_scan_inventory_success(scan_type: &str) {
     .increment(1);
 }
 
+/// `ak_health_monitor_up{service}`: 1 when the health monitor's last check of
+/// `service` was healthy, else 0 (#5651). One series per checked dependency
+/// (database, storage, scanner-adapter, ...), so an alert can fire on a
+/// component going down without polling the health log.
+pub fn record_health_monitor_status(service: &str, healthy: bool) {
+    metrics::describe_gauge!(
+        "ak_health_monitor_up",
+        "1 when the health monitor's last check of the service was healthy, else 0."
+    );
+    gauge!("ak_health_monitor_up", "service" => service.to_string()).set(if healthy {
+        1.0
+    } else {
+        0.0
+    });
+}
+
+/// `ak_health_monitor_postgres_restarts_total`: Postgres restarts the health
+/// monitor detected (#5651). A restart is usually over before the next check,
+/// so the up gauge alone would not show it.
+pub fn record_health_monitor_postgres_restart() {
+    metrics::describe_counter!(
+        "ak_health_monitor_postgres_restarts_total",
+        "Postgres restarts detected by the health monitor (pg_postmaster_start_time after the last check)."
+    );
+    counter!("ak_health_monitor_postgres_restarts_total").increment(1);
+}
+
 /// Record a webhook delivery event.
 pub fn record_webhook_delivery(event: &str, success: bool) {
     let status = if success { "success" } else { "failure" };
@@ -646,6 +957,25 @@ pub fn record_webhook_dead_letter(event: &str) {
         "event" => event.to_string()
     )
     .increment(1);
+}
+
+/// Record a failed send to one webhook endpoint and the backoff it now waits
+/// out (#5195). Labelled by webhook id: webhooks are created by
+/// administrators, so the label set stays small.
+pub fn record_webhook_endpoint_failure(webhook_id: uuid::Uuid, backoff_secs: f64) {
+    let id = webhook_id.to_string();
+    counter!("ak_webhook_endpoint_failures_total", "webhook_id" => id.clone()).increment(1);
+    gauge!("ak_webhook_endpoint_backoff_seconds", "webhook_id" => id).set(backoff_secs);
+}
+
+/// Record that a backed-off webhook endpoint accepted a delivery again.
+pub fn record_webhook_endpoint_recovered(webhook_id: uuid::Uuid) {
+    gauge!("ak_webhook_endpoint_backoff_seconds", "webhook_id" => webhook_id.to_string()).set(0.0);
+}
+
+/// Pending (not delivered, not dead-lettered) deliveries for one webhook.
+pub fn set_webhook_delivery_backlog(webhook_id: uuid::Uuid, pending: f64) {
+    gauge!("ak_webhook_delivery_backlog", "webhook_id" => webhook_id.to_string()).set(pending);
 }
 
 /// Record download side-effect events (stats/audit) dropped by the bounded
@@ -698,6 +1028,38 @@ pub fn set_storage_gauge(total_bytes: i64, total_artifacts: i64, total_repos: i6
 /// Update user count gauge.
 pub fn set_user_gauge(total_users: i64) {
     gauge!("ak_users_total").set(total_users as f64);
+}
+
+/// Peer ids with a published consecutive-failure gauge (#6565). Remembering
+/// them lets a refresh zero the gauge of a peer that was unregistered, so its
+/// last value is not mistaken for a current failure count. The exporter keeps
+/// that zeroed series until the process restarts.
+static PEER_FAILURE_GAUGE_PEERS: OnceLock<Mutex<HashSet<uuid::Uuid>>> = OnceLock::new();
+
+fn set_peer_consecutive_failures_gauge(peer_id: uuid::Uuid, failures: i32) {
+    gauge!(
+        "ak_peer_consecutive_failures",
+        "peer_id" => peer_id.to_string()
+    )
+    .set(failures.max(0) as f64);
+}
+
+/// Refresh the per-peer consecutive-failure gauges from current peer rows. The
+/// label keeps the signal per peer so operators can choose their own threshold
+/// without a new status value (#6565).
+pub fn sync_peer_consecutive_failures_gauges(values: &[(uuid::Uuid, i32)]) {
+    let mut known = PEER_FAILURE_GAUGE_PEERS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current: HashSet<uuid::Uuid> = values.iter().map(|(id, _)| *id).collect();
+    for id in known.difference(&current) {
+        set_peer_consecutive_failures_gauge(*id, 0);
+    }
+    for (id, failures) in values {
+        set_peer_consecutive_failures_gauge(*id, *failures);
+    }
+    *known = current;
 }
 
 /// Update database connection pool gauge metrics.
@@ -898,6 +1260,20 @@ pub fn record_proxy_cache_cap_refusing(repo_key: &str) {
     .increment(1);
 }
 
+/// One re-catalog sweep pass's counts (#6429), by `outcome`: `scanned` keys
+/// listed, `recataloged` rows restored from a sidecar, the `skipped_*`
+/// reasons, `met_row`, `raced` and `failed`. A steady `recataloged` rate means
+/// catalog rows are being lost (a database crash or failover under the async
+/// catalog commit, or failing catalog writes).
+pub fn record_proxy_cache_recatalog(outcome: &'static str, count: u64) {
+    counter!("ak_proxy_cache_recatalog_total", "outcome" => outcome).increment(count);
+}
+
+/// Bytes the re-catalog sweep put back on Remotes' ledgers (#6429).
+pub fn record_proxy_cache_recatalog_bytes(bytes: u64) {
+    counter!("ak_proxy_cache_recatalog_bytes_total").increment(bytes);
+}
+
 /// Counters recorded while a test ran, as `(name, labels, value)`; read one
 /// with [`CounterCapture::get`].
 #[cfg(test)]
@@ -985,6 +1361,24 @@ mod tests {
     }
 
     #[test]
+    fn test_proxy_upstream_bytes_counter_sums_by_repository_6400() {
+        let out = render_with_production_recorder(|| {
+            let c = proxy_upstream_bytes_counter("npm-remote");
+            c.increment(1000);
+            c.increment(24);
+            proxy_upstream_bytes_counter("other").increment(5);
+        });
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"npm-remote\"} 1024"),
+            "unexpected exposition: {out}"
+        );
+        assert!(
+            out.contains("ak_proxy_upstream_bytes_total{repository=\"other\"} 5"),
+            "unexpected exposition: {out}"
+        );
+    }
+
+    #[test]
     fn test_stale_if_error_counter_is_labelled_by_repo() {
         let out = render_with_production_recorder(|| {
             record_proxy_stale_if_error_response("conda-forge");
@@ -1029,10 +1423,37 @@ mod tests {
         ));
     }
 
+    /// The scan queue dashboard reads `_bucket` across worker pods. As a
+    /// summary each pod would export its own quantiles, which do not add up.
+    #[test]
+    fn test_scan_queue_histograms_export_as_buckets() {
+        let rendered = render_with_production_recorder(|| {
+            record_scan_queue_wait("proxy_file", 42.0);
+            record_scan_job("proxy_file", "completed", 0.3);
+        });
+        for name in ["ak_scan_queue_wait_seconds", "ak_scan_job_duration_seconds"] {
+            assert!(
+                rendered.contains(&format!("# TYPE {name} histogram")),
+                "{name} is not a histogram, got:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("quantile="), "got:\n{rendered}");
+        assert!(
+            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",le=\"60\"} 1")
+        );
+        assert!(
+            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",le=\"30\"} 0")
+        );
+        assert!(rendered
+            .contains("ak_scan_job_duration_seconds_bucket{kind=\"proxy_file\",le=\"0.5\"} 1"));
+        let b = SCAN_QUEUE_SECONDS_BUCKETS;
+        assert!(b.windows(2).all(|w| w[0] < w[1]));
+    }
+
     #[test]
     fn test_unbucketed_histograms_keep_summary_export() {
-        // Buckets are scoped to the HTTP latency metric only; every other
-        // histogram keeps its existing exposition shape.
+        // Buckets are scoped to the metrics `prometheus_builder` names; every
+        // other histogram keeps its existing exposition shape.
         let rendered = render_with_production_recorder(|| {
             record_artifact_upload("my-repo", "maven", 1024);
         });
@@ -1202,6 +1623,17 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_queue_scaling_metrics_do_not_panic() {
+        record_scan_queue_wait("proxy_file", 12.5);
+        record_scan_queue_wait("hosted_artifact", 0.0);
+        record_scan_queue_consumers(3.0);
+        record_scan_worker_slots(2.0, 4.0);
+        // The zero-capacity case a pod reports before it has started: the
+        // dashboard guards the divide with clamp_min, this guards the emit.
+        record_scan_worker_slots(0.0, 0.0);
+    }
+
+    #[test]
     fn test_record_age_gate_blocked_request_does_not_panic() {
         record_age_gate_blocked_request("npm-remote", "npm");
         record_age_gate_blocked_request("pypi-remote", "pypi");
@@ -1238,6 +1670,24 @@ mod tests {
     }
 
     #[test]
+    fn build_info_is_exported_with_help_text_5656() {
+        let recorder = prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, publish_build_info);
+        let text = handle.render();
+        assert!(text.contains("# HELP ak_build_info "), "{text}");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("ak_build_info{"))
+            .unwrap_or_else(|| panic!("no ak_build_info sample: {text}"));
+        assert!(
+            line.contains(&format!("version=\"{}\"", crate::build_info::VERSION)),
+            "{line}"
+        );
+        assert!(line.ends_with(" 1"), "{line}");
+    }
+
+    #[test]
     fn test_record_scan_inventory_success_does_not_panic() {
         record_scan_inventory_success("trivy");
         record_scan_inventory_success("openscap");
@@ -1271,6 +1721,31 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_consecutive_failures_gauges_report_current_and_removed_peers() {
+        let active_peer = uuid::Uuid::new_v4();
+        let removed_peer = uuid::Uuid::new_v4();
+        sync_peer_consecutive_failures_gauges(&[(removed_peer, 3)]);
+        let rendered = render_with_production_recorder(|| {
+            sync_peer_consecutive_failures_gauges(&[(active_peer, 4)]);
+        });
+
+        assert!(
+            rendered.contains(&format!(
+                "ak_peer_consecutive_failures{{peer_id=\"{}\"}} 4",
+                active_peer
+            )),
+            "unexpected exposition: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "ak_peer_consecutive_failures{{peer_id=\"{}\"}} 0",
+                removed_peer
+            )),
+            "unexpected exposition: {rendered}"
+        );
+    }
+
+    #[test]
     fn test_record_webhook_delivery_enqueued_does_not_panic() {
         record_webhook_delivery_enqueued("artifact.uploaded");
     }
@@ -1283,6 +1758,14 @@ mod tests {
     #[test]
     fn test_record_webhook_dead_letter_does_not_panic() {
         record_webhook_dead_letter("artifact.uploaded");
+    }
+
+    #[test]
+    fn test_record_webhook_endpoint_metrics_do_not_panic() {
+        let id = uuid::Uuid::new_v4();
+        record_webhook_endpoint_failure(id, 30.0);
+        record_webhook_endpoint_recovered(id);
+        set_webhook_delivery_backlog(id, 3.0);
     }
 
     #[test]

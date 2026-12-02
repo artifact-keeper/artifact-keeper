@@ -3400,6 +3400,9 @@ fn hosted_extension_json(
         "extensionName": extension.name,
         "displayName": extension.display_name.as_deref().unwrap_or(&extension.name),
         "shortDescription": extension.description.as_deref().unwrap_or_default(),
+        // VS Code and VSCodium read `flags` as a string to tell preview
+        // extensions apart, a missing one fails the whole search (#6514)
+        "flags": "public",
         "versions": versions,
         "statistics": [],
         "tags": [],
@@ -4007,7 +4010,9 @@ async fn serve_scanned_legacy_virtual_vsix(
         return None;
     }
 
-    let mut failures = proxy_helpers::MemberWalkFailures::default();
+    // #5810: the virtual's member-fallback policy, for every member below.
+    let fallback = proxy_helpers::virtual_member_fallback(&state.db, virtual_id).await;
+    let mut failures = proxy_helpers::MemberWalkFailures::new(fallback);
     let mut unscanned = Vec::new();
     for (member, policy) in members.into_iter().zip(policies) {
         let Some(policy) = policy else {
@@ -4016,7 +4021,16 @@ async fn serve_scanned_legacy_virtual_vsix(
         };
         let run = std::mem::take(&mut unscanned);
         if let Some(served) = failures.run_answer(
-            resolve_legacy_vsix_unscanned(state, proxy, run, legacy, extension_id, version).await,
+            resolve_legacy_vsix_unscanned(
+                state,
+                proxy,
+                run,
+                fallback,
+                legacy,
+                extension_id,
+                version,
+            )
+            .await,
         ) {
             return Some(served);
         }
@@ -4042,7 +4056,9 @@ async fn serve_scanned_legacy_virtual_vsix(
                 return Some(Err(resp))
             }
             Err(resp) => {
-                failures.note(&resp);
+                if let Some(ended) = failures.note(&resp) {
+                    return Some(ended);
+                }
                 tracing::debug!(
                     member_key = %member.key, status = %resp.status(),
                     "scanned legacy VSIX member did not serve; trying next member"
@@ -4050,9 +4066,20 @@ async fn serve_scanned_legacy_virtual_vsix(
             }
         }
     }
-    Some(failures.finish(
-        resolve_legacy_vsix_unscanned(state, proxy, unscanned, legacy, extension_id, version).await,
-    ))
+    Some(
+        failures.finish(
+            resolve_legacy_vsix_unscanned(
+                state,
+                proxy,
+                unscanned,
+                fallback,
+                legacy,
+                extension_id,
+                version,
+            )
+            .await,
+        ),
+    )
 }
 
 /// One run of non-scanning members through the shared resolver. `None` is a
@@ -4061,6 +4088,7 @@ async fn resolve_legacy_vsix_unscanned(
     state: &SharedState,
     proxy: &crate::services::proxy_service::ProxyService,
     members: Vec<crate::models::repository::Repository>,
+    fallback: proxy_helpers::VirtualMemberFallback,
     legacy: &LegacyVsixRequest<'_>,
     extension_id: &str,
     version: &str,
@@ -4070,6 +4098,7 @@ async fn resolve_legacy_vsix_unscanned(
     }
     let result = proxy_helpers::resolve_virtual_download_from_members(
         members,
+        fallback,
         Some(proxy),
         legacy.upstream_path,
         Some(legacy.ctx),
@@ -4122,7 +4151,14 @@ async fn download_vsix(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Extension not found").into_response());
 
     let artifact = match artifact {
@@ -4312,15 +4348,19 @@ async fn publish_extension(
     // #4673: entry names that would escape a client's extraction directory
     // are refused before anything else, as a 400 VALIDATION_ERROR, whether or
     // not the archive carries a usable manifest.
-    bounded_archive::with_ingest_extraction(|| vscode_extensions::reject_unsafe_entry_names(&body))
-        .and_then(|checked| checked)
-        .map_err(|e| e.into_response())?;
+    bounded_archive::with_ingest_extraction_waiting(|| {
+        vscode_extensions::reject_unsafe_entry_names(&body)
+    })
+    .await
+    .and_then(|checked| checked)
+    .map_err(|e| e.into_response())?;
 
     // The archive is the source of truth (#3961); the `x-*` headers only assert.
-    let manifest = match bounded_archive::with_ingest_extraction(|| {
+    let manifest = match bounded_archive::with_ingest_extraction_waiting(|| {
         vscode_extensions::extract_vsix_metadata(&body)
             .map_err(|e| (e, vscode_extensions::has_extension_manifest(&body)))
     })
+    .await
     .map_err(|e| e.into_response())?
     {
         Ok(manifest) => {
@@ -9298,6 +9338,10 @@ mod hosted_gallery_tests {
         assert!(version["lastUpdated"].is_string());
         assert_eq!(json["displayName"], "Acme Demo");
         assert_eq!(json["shortDescription"], "Demonstrates things.");
+        assert_eq!(
+            json["flags"], "public",
+            "#6514: clients read `flags` as a string, null fails their search"
+        );
         assert_eq!(json["categories"], serde_json::json!(["Linters"]));
 
         // A platform-independent build omits `targetPlatform`.
@@ -10203,6 +10247,37 @@ mod catalog_registration_tests {
         let row = row.expect("a vscode publish must write a packages row (#3659)");
         assert_eq!(row.version, "3.1.4");
         assert_eq!(row.versions, vec!["3.1.4".to_string()]);
+    }
+
+    /// #6230: an extension publish whose repository's ingest bucket is full
+    /// waits for a permit instead of shedding 503 at once, and succeeds once
+    /// one frees.
+    #[tokio::test]
+    async fn extension_publish_waits_for_ingest_permit_6230() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{}/api/extensions", fx.repo_key))
+            .header("x-publisher", "acme")
+            .header("x-extension-name", "queued-tools")
+            .header("x-extension-version", "1.0.0")
+            .body(axum::body::Body::from("vsix-bytes"))
+            .unwrap();
+        let ((status, body), queued) =
+            crate::util::bounded_archive::test_support::run_queued_behind_full_tenant(
+                crate::util::bounded_archive::TenantKey::Repo(fx.repo_id),
+                tdh::send(fx.router_with_auth(super::router()), req),
+            )
+            .await;
+        fx.teardown().await;
+        assert!(queued, "the publish must have waited for a permit");
+        assert!(
+            status.is_success(),
+            "a queued extension publish must succeed once a permit frees: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
     }
 
     /// #4725: an extension publish to a hosted repository must queue a push

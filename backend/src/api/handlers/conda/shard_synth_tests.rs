@@ -146,6 +146,66 @@ fn shards_group_a_name_across_sections_and_encodings_4178() {
         .any(|k| k.to_string() == "a-2.0-0.conda"));
 }
 
+/// #5432: an upstream `repodata.json` whose records carry `fn` (older
+/// channels and `conda index` output do) is synthesised into shard records
+/// without it, since conda 26.7 takes the filename from the record's key and
+/// refuses a second `fn`. The rest of the record is kept.
+#[test]
+fn synthesised_records_omit_an_upstream_fn_5432() {
+    let mut doc = repodata("noarch", &["a-1.0-0.tar.bz2"], &["a-2.0-0.conda"]);
+    for (section, filename) in [
+        ("packages", "a-1.0-0.tar.bz2"),
+        ("packages.conda", "a-2.0-0.conda"),
+    ] {
+        doc[section][filename]["fn"] = serde_json::json!(filename);
+        doc[section][filename]["license"] = serde_json::json!("MIT");
+    }
+    let (parts, records) = spill_document(
+        serde_json::to_vec(&doc).unwrap().into(),
+        None,
+        RepodataEncoding::Json,
+    )
+    .unwrap();
+    assert_eq!(records, 2);
+    let mut shards = Vec::new();
+    for p in &parts.paths {
+        shards.extend(shards_of_partition(p).unwrap());
+    }
+    assert_eq!(shards.len(), 1);
+    type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        packages: std::collections::BTreeMap<String, Keys>,
+        #[serde(rename = "packages.conda")]
+        packages_conda: std::collections::BTreeMap<String, Keys>,
+    }
+    let raw: Raw = rmp_serde::from_slice(&zstd::decode_all(&shards[0].1[..]).unwrap()).unwrap();
+    for (records, filename) in [
+        (&raw.packages, "a-1.0-0.tar.bz2"),
+        (&raw.packages_conda, "a-2.0-0.conda"),
+    ] {
+        let keys: Vec<&String> = records[filename].keys().collect();
+        assert!(
+            !records[filename].contains_key("fn"),
+            "{filename}: {keys:?}"
+        );
+        for kept in ["license", "sha256", "md5", "depends", "name", "version"] {
+            assert!(
+                records[filename].contains_key(kept),
+                "{filename}: {kept} in {keys:?}"
+            );
+        }
+    }
+    // A rattler reader still sees both records under their filenames.
+    let shard = decode_shard(&shards[0].1);
+    assert_eq!(shard.packages.len(), 1);
+    assert_eq!(shard.conda_packages.len(), 1);
+    assert!(shard
+        .conda_packages
+        .values()
+        .all(|r| r.license.as_deref() == Some("MIT")));
+}
+
 /// #4178, hostile upstream: a record whose `name` is not the package its
 /// filename names lands in the shard of the name it carries (what a solver
 /// reading the upstream `repodata.json` would see) and leaves the other
@@ -552,4 +612,300 @@ async fn an_upstream_refusing_optional_documents_is_synthesised_from_plain_json_
     );
     assert_eq!(names(&decode_index(&body)), ["s3-a", "s3-b"]);
     assert_eq!(plain_hits, 1, "the plain document is the synthesis source");
+}
+
+/// #5005: the shards encoded before the store transaction opens read back as
+/// exactly the shards of the partitions, with every name listed once.
+#[test]
+fn built_shards_round_trip_the_partitions_5005() {
+    let doc = repodata(
+        "noarch",
+        &["a-1.0-0.tar.bz2", "b-1.0-0.tar.bz2", "c-1.0-0.tar.bz2"],
+        &["a-2.0-0.conda"],
+    );
+    let plain = serde_json::to_vec(&doc).unwrap();
+    let (parts, _) = spill_document(plain.clone().into(), None, RepodataEncoding::Json).unwrap();
+    let mut direct = Vec::new();
+    for p in &parts.paths {
+        direct.extend(shards_of_partition(p).unwrap());
+    }
+    let (parts, _) = spill_document(plain.into(), None, RepodataEncoding::Json).unwrap();
+    let built = shard_synth::build_shards(parts).unwrap();
+    let mut read = Vec::new();
+    for p in &built.paths {
+        read.extend(shard_synth::read_built(p).unwrap());
+    }
+    assert_eq!(read, direct);
+    let mut names = built.names.clone();
+    names.sort();
+    assert_eq!(names, ["a", "b", "c"]);
+    let dir = built.paths[0].parent().unwrap().to_path_buf();
+    drop(built);
+    assert!(
+        !dir.exists(),
+        "the spill directory goes with the built shards"
+    );
+}
+
+/// #5005: a spill directory left by a killed process is removed at startup
+/// once it is old enough; a recent one (a synthesis that may be running) and
+/// anything that is not a spill directory are left alone.
+#[test]
+fn leftover_spill_directories_are_swept_5005() {
+    let parent = tempfile::tempdir().unwrap();
+    let spill = parent.path().join("ak-conda-shard-synth-left");
+    std::fs::create_dir(&spill).unwrap();
+    std::fs::write(spill.join("00"), b"records").unwrap();
+    let other = parent.path().join("ak-something-else");
+    std::fs::create_dir(&other).unwrap();
+    let file = parent.path().join("ak-conda-shard-synth-file");
+    std::fs::write(&file, b"not a directory").unwrap();
+
+    // Recent: kept.
+    assert_eq!(
+        shard_synth::sweep_leftover_spills_in(parent.path(), std::time::Duration::from_secs(3600)),
+        0
+    );
+    assert!(spill.exists());
+    // Old enough: removed, and only it.
+    assert_eq!(
+        shard_synth::sweep_leftover_spills_in(parent.path(), std::time::Duration::ZERO),
+        1
+    );
+    assert!(!spill.exists());
+    assert!(other.exists());
+    assert!(file.exists());
+}
+
+/// #5005: concurrent first requests for one remote subdir make one flight:
+/// the upstream document is read (and held) once, and every request gets
+/// the shards it stored. `ensure` is called directly: through the router the
+/// upstream shard-index probe staggers the requests, which hides the race.
+#[tokio::test]
+async fn concurrent_first_requests_fetch_the_upstream_once_5005() {
+    let Some(pool) = tdh::try_pool().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let doc = repodata("noarch", &["sf-a-1.0-0.tar.bz2", "sf-b-1.0-0.tar.bz2"], &[]);
+    Mock::given(method("GET"))
+        .and(wm_path("/noarch/repodata.json.bz2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(bz2(&doc))
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&server)
+        .await;
+    let (state, _cache) = state_with_proxy_cache(&pool);
+    let (repo_id, repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
+    let proxy = state.proxy_service.as_deref().expect("proxy service");
+    let upstream = server.uri();
+    let calls =
+        (0..6).map(|_| shard_synth::ensure(&pool, proxy, repo_id, &repo_key, &upstream, "noarch"));
+    let results = futures::future::join_all(calls).await;
+    let mut sources = Vec::new();
+    for result in results {
+        match result {
+            Ok(Some(source)) => sources.push(source),
+            Ok(None) => panic!("the upstream publishes repodata.json"),
+            Err(response) => panic!("ensure failed: {}", response.status()),
+        }
+    }
+    assert!(
+        sources.windows(2).all(|w| w[0] == w[1]),
+        "one source for all"
+    );
+    assert_eq!(
+        shard_synth::source_fetches(repo_id),
+        1,
+        "one flight fetched the document for all six requests"
+    );
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT revision FROM conda_subdir_revisions WHERE repository_id = $1 AND subdir = 'noarch'",
+    )
+    .bind(repo_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revision, 1, "one rebuild stored the shards");
+    cleanup_conda_repo(&pool, repo_id).await;
+}
+
+/// #5005: when the flight fails, every request that waited on it gets the
+/// leader's answer (the upstream document is unusable: 502), instead of each
+/// fetching and parsing it again in turn.
+#[tokio::test]
+async fn a_failed_flight_answers_every_waiter_with_its_error_5005() {
+    let Some(pool) = tdh::try_pool().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(wm_path("/noarch/repodata.json.bz2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"BZh91AY&SY not really bzip2".to_vec())
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&server)
+        .await;
+    let (state, _cache) = state_with_proxy_cache(&pool);
+    let (repo_id, repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
+    let proxy = state.proxy_service.as_deref().expect("proxy service");
+    let upstream = server.uri();
+    let calls =
+        (0..6).map(|_| shard_synth::ensure(&pool, proxy, repo_id, &repo_key, &upstream, "noarch"));
+    for result in futures::future::join_all(calls).await {
+        let status = result.err().map(|r| r.status());
+        assert_eq!(status, Some(StatusCode::BAD_GATEWAY));
+    }
+    assert_eq!(
+        shard_synth::source_fetches(repo_id),
+        1,
+        "one fetch and parse for all six"
+    );
+    cleanup_conda_repo(&pool, repo_id).await;
+}
+
+/// #5005: a replica that finds another one building the same subdir (the
+/// cross-replica build lock held) waits for it and, once the shards are
+/// stored from the same document, returns without parsing.
+#[tokio::test]
+async fn a_replica_waits_for_another_ones_build_instead_of_parsing_5005() {
+    let Some(pool) = tdh::try_pool().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let (_state, _cache) = state_with_proxy_cache(&pool);
+    let (repo_id, _repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
+    let from = shard_synth::Source {
+        path: "noarch/repodata.json.bz2".to_string(),
+        sha256: "ab".repeat(32),
+    };
+    // The other replica: holds the build lock on its own session.
+    let mut other = pool.acquire().await.unwrap();
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_lock($1, hashtext($2 || '/' || $3))")
+            .bind(0x4179_i32)
+            .bind(repo_id.to_string())
+            .bind("noarch")
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+    assert!(locked);
+    // This replica, with a document that would fail to parse.
+    let rebuild = {
+        let (pool, from) = (pool.clone(), from.clone());
+        tokio::spawn(async move {
+            shard_synth::rebuild(
+                &pool,
+                repo_id,
+                "noarch",
+                bytes::Bytes::from_static(b"not a document"),
+                None,
+                RepodataEncoding::Json,
+                &from,
+            )
+            .await
+            .map_err(|r| r.status())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(
+        !rebuild.is_finished(),
+        "it waits while the other build runs"
+    );
+    // The other replica stores the shards from the same document and unlocks.
+    sqlx::query(
+        "INSERT INTO conda_synthesized_subdirs \
+           (repository_id, subdir, source_path, source_sha256, built_at, stale_since, checked_at) \
+         VALUES ($1, 'noarch', $2, $3, NOW(), NULL, NOW())",
+    )
+    .bind(repo_id)
+    .bind(&from.path)
+    .bind(&from.sha256)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2 || '/' || $3))")
+        .bind(0x4179_i32)
+        .bind(repo_id.to_string())
+        .bind("noarch")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    drop(other);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), rebuild)
+        .await
+        .expect("the waiting replica finishes")
+        .unwrap();
+    assert_eq!(
+        result,
+        Ok(()),
+        "no parse: the other replica's shards are kept"
+    );
+    cleanup_conda_repo(&pool, repo_id).await;
+}
+
+/// #5005: on the request path, a replica that finds another one building
+/// gives the upstream document back and waits outside the regeneration gate;
+/// once the lock is free it starts over (a second fetch) and builds itself.
+#[tokio::test]
+async fn a_request_waits_for_another_replica_without_holding_the_document_5005() {
+    let Some(pool) = tdh::try_pool().await else {
+        return;
+    };
+    let server = MockServer::start().await;
+    let doc = repodata("noarch", &["wr-a-1.0-0.tar.bz2"], &[]);
+    mount(&server, "/noarch/repodata.json.bz2", bz2(&doc)).await;
+    let (state, _cache) = state_with_proxy_cache(&pool);
+    let (repo_id, repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
+    // The other replica: holds the build lock on its own session.
+    let mut other = pool.acquire().await.unwrap();
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_lock($1, hashtext($2 || '/' || $3))")
+            .bind(0x4179_i32)
+            .bind(repo_id.to_string())
+            .bind("noarch")
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+    assert!(locked);
+    let task = {
+        let (pool, state, repo_key, upstream) =
+            (pool.clone(), state.clone(), repo_key.clone(), server.uri());
+        tokio::spawn(async move {
+            let proxy = state.proxy_service.as_deref().expect("proxy service");
+            shard_synth::ensure(&pool, proxy, repo_id, &repo_key, &upstream, "noarch")
+                .await
+                .map_err(|r| r.status())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(
+        !task.is_finished(),
+        "it waits while the other replica builds"
+    );
+    assert_eq!(shard_synth::source_fetches(repo_id), 1);
+    // The other replica gives up without storing anything.
+    sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2 || '/' || $3))")
+        .bind(0x4179_i32)
+        .bind(repo_id.to_string())
+        .bind("noarch")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    drop(other);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("the waiting request finishes")
+        .unwrap();
+    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    assert_eq!(
+        shard_synth::source_fetches(repo_id),
+        2,
+        "the document was given back while waiting and fetched again"
+    );
+    cleanup_conda_repo(&pool, repo_id).await;
 }

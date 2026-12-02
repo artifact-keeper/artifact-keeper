@@ -40,6 +40,10 @@ Since 1.12.0 the table is also what the registry reads (#1683, third slice):
   and when it prunes the refs of a manifest it retires the manifest's row in
   the same run if nothing else keeps it.
 
+Since 1.12.0 a hosted repository also scopes manifest and blob digests to the
+image name that holds them, through per-image links the reconcile backfills;
+see [OCI digests scoped to the image name](oci-image-scope.md) (#5793).
+
 The #1681 content-addressable fallback, which inferred that a repository owned
 a digest from its `manifest_blob_refs` and `oci_manifest_refs` rows, is gone:
 the row is that proof now. Like those rows it is per repository, which is what
@@ -53,7 +57,9 @@ that keep `oci_manifests` exact:
 
 - a 1.11.x replica serving pushes or deletes during a rolling upgrade (a
   pre-268 replica writes no row at all);
-- the lifecycle tag prune, which removes the tags of expired images;
+- the lifecycle tag prune, which removes the tags of expired images (since
+  1.13.0 the sweep also removes their rows and edges itself, see below; the
+  reconcile retires what a failed unwind left);
 - the startup orphan-tag reconciliation of migrated repositories.
 
 Without a repair, the table would claim manifests that answer 404 by digest,
@@ -135,6 +141,96 @@ the last tag of an index that a tagged index of indexes references drops the
 middle index's child edges, so its children lose their rows at the next
 reconcile and their blob protection. Avoid deleting nested index tags until
 the rollout is finished.
+
+## Lifecycle sweeps unwind their manifests (1.13.0)
+
+Since 1.13.0 a lifecycle sweep removes the index rows of the manifests it
+leaves untagged right after its tag prune, as a delete does (#6581): the
+`oci_manifest_refs`, `manifest_blob_refs` and `oci_manifest_subjects` edges
+and the `oci_manifests` row. A manifest that is still tagged or stored by a
+live row is left alone, and a child that a live index still references keeps
+its row. Storage GC can then reclaim the swept manifests at once instead of
+after the next reconcile.
+
+No lifecycle policy trashes a child manifest that a live index still
+references (#6588). Before a policy's soft-delete, the by-digest row of a child
+(`v2/<image>/manifests/<digest>`, the row a pull by digest needs) is left out
+when an index of the same image is named by a tag or by-digest reference whose
+own row stays. Storage GC applies the same rule to these children. Nested
+indexes are followed level by level. An index that the run removes does not
+hold its children, so they go with it in the same run. A tag on a child's bytes
+(`app:1.0-amd64`) is not held and expires like any other row. A preview reads
+the same rows and writes nothing. A size quota leaves held children out of its
+eviction candidates.
+
+One narrow race remains. If a tag that makes an index live again commits while
+a run is in progress, a child that the run already decided to remove is still
+trashed, and it answers 404 by digest until it is restored or re-pushed.
+
+### Children trashed before 1.13.0
+
+The fix does not restore the children that sweeps trashed before the upgrade.
+Those still answer 404 by digest. To find them (by-digest child rows in the
+trash that a live, tagged index of the same image still references, and whose
+`oci_manifests` record is still there):
+
+```sql
+SELECT DISTINCT c.repository_id, pt.name AS image, c.version AS digest, c.deleted_at
+FROM artifacts c
+JOIN oci_manifest_refs r ON r.repository_id = c.repository_id AND r.child_digest = c.version
+JOIN oci_tags pt ON pt.repository_id = r.repository_id AND pt.manifest_digest = r.parent_digest
+                AND c.path = 'v2/' || pt.name || '/manifests/' || c.version
+JOIN artifacts pa ON pa.repository_id = pt.repository_id
+                 AND pa.path = 'v2/' || pt.name || '/manifests/' || pt.tag
+                 AND pa.version = pt.tag AND pa.is_deleted = false
+WHERE c.is_deleted AND c.storage_key = 'oci-manifests/' || c.version
+  AND EXISTS (SELECT 1 FROM oci_manifests m WHERE m.repository_id = c.repository_id AND m.digest = c.version);
+```
+
+Review the list before restoring anything. A child that someone deleted by
+digest on purpose while its index stayed tagged also shows up, because that
+delete keeps the index's edge. To restore them, together with the by-digest
+reference and the image link that the sweep's cascade removed:
+
+```sql
+WITH held AS (
+    SELECT DISTINCT c.id, c.repository_id, pt.name AS image, c.version AS digest
+    FROM artifacts c
+    JOIN oci_manifest_refs r ON r.repository_id = c.repository_id AND r.child_digest = c.version
+    JOIN oci_tags pt ON pt.repository_id = r.repository_id AND pt.manifest_digest = r.parent_digest
+                    AND c.path = 'v2/' || pt.name || '/manifests/' || c.version
+    JOIN artifacts pa ON pa.repository_id = pt.repository_id
+                     AND pa.path = 'v2/' || pt.name || '/manifests/' || pt.tag
+                     AND pa.version = pt.tag AND pa.is_deleted = false
+    WHERE c.is_deleted AND c.storage_key = 'oci-manifests/' || c.version
+      AND EXISTS (SELECT 1 FROM oci_manifests m WHERE m.repository_id = c.repository_id AND m.digest = c.version)
+    -- AND c.repository_id = '<repository id>'
+), restored AS (
+    UPDATE artifacts a SET is_deleted = false FROM held WHERE a.id = held.id
+    RETURNING held.repository_id, held.image, held.digest
+), refs AS (
+    INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+    SELECT r.repository_id, r.image, r.digest, r.digest, m.content_type
+    FROM restored r JOIN oci_manifests m ON m.repository_id = r.repository_id AND m.digest = r.digest
+    ON CONFLICT (repository_id, name, tag) DO NOTHING
+)
+INSERT INTO oci_image_manifests (repository_id, image, digest)
+SELECT r.repository_id, r.image, r.digest
+FROM restored r JOIN oci_manifests m ON m.repository_id = r.repository_id AND m.digest = r.digest
+ON CONFLICT DO NOTHING;
+```
+
+- **Nested indexes.** Run it again until it restores nothing: a middle index has to come back before its own children qualify.
+- **Purged rows.** A child whose trashed row or `oci_manifests` record is already gone (trash retention, storage GC) cannot be restored this way. Push the image again instead.
+
+The unwind runs 500 digests per transaction. Each transaction holds one
+transaction-level advisory lock per digest (the per-manifest lock pushes,
+deletes and promotions also take), so up to 500 at once. That fits the
+default shared lock table (`max_locks_per_transaction` 64 x `max_connections`
+100). If you lowered either, or many sweeps run at once next to other
+lock-heavy work, raise `max_locks_per_transaction`: running out fails the
+chunk with "out of shared memory", the chunk is logged and skipped, and the
+reconcile retires its rows later.
 
 ## Schedule
 

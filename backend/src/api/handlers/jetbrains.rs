@@ -166,7 +166,14 @@ async fn download_plugin(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Plugin not found").into_response());
 
     let artifact = match artifact {
@@ -824,7 +831,7 @@ async fn read_small_field(field: &mut multer::Field<'_>) -> Result<String, Respo
         })
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
 
@@ -1752,7 +1759,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod db_cov_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -1783,7 +1790,7 @@ mod db_cov_tests {
 // #3659: the native publish path must register the package catalog row.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod catalog_registration_tests {
     use crate::api::handlers::test_db_helpers as tdh;

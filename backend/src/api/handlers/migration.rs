@@ -67,9 +67,11 @@ fn migration_encryption_key() -> Result<String> {
         Err(e) => Err(AppError::Config(e.to_string())),
     }
 }
-use crate::services::migration_service::MigrationService;
+use crate::services::cluster_work::WorkerIdentity;
+use crate::services::migration_service::{MigrationService, JOB_CLAIM_TTL_SECS, WORKER_LOST};
 use crate::services::migration_worker::{ConflictResolution, MigrationWorker, WorkerConfig};
 use crate::services::nexus_client::{NexusAuth, NexusClient, NexusClientConfig};
+use crate::services::proxy_service::redact_url_for_diagnostics;
 use crate::services::source_registry::SourceRegistry;
 
 use crate::api::validation::validate_outbound_url;
@@ -210,6 +212,20 @@ fn validate_connection_auth_type(auth_type: &str) -> Result<()> {
             ALLOWED_CONNECTION_AUTH_TYPES.join(", ")
         )))
     }
+}
+
+/// Nexus has no API-key auth, a Nexus user token is a name code and pass code
+/// pair sent as Basic credentials
+const NEXUS_BASIC_AUTH_ONLY: &str = "Nexus source connections support auth_type basic_auth only, \
+     enter a Nexus user token as its name code (username) and pass code (password)";
+
+/// Reject an `auth_type` the source client cannot use, so a Nexus connection
+/// never stores a token that would be dropped for empty Basic credentials
+fn validate_connection_source_auth(source_type: &str, auth_type: &str) -> Result<()> {
+    if source_type == "nexus" && auth_type != "basic_auth" {
+        return Err(AppError::Validation(NEXUS_BASIC_AUTH_ONLY.into()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -541,16 +557,32 @@ async fn load_job_owned(
     Ok(job)
 }
 
+/// Claims a job row for this replica's worker, `$2` owner, `$3` token, `$4`
+/// TTL seconds.
+const CLAIM_JOB_SET: &str =
+    "claimed_by = $2, claim_token = $3, claim_expires_at = NOW() + make_interval(secs => $4)";
+
+/// Extends a worker's claim on its job row while the row is still its own.
+const RENEW_JOB_CLAIM_SQL: &str = "UPDATE migration_jobs \
+     SET claim_expires_at = NOW() + make_interval(secs => $3) \
+     WHERE id = $1 AND claim_token = $2 AND status = 'running'";
+
 /// Build the [`WorkerConfig`] for `job` from its `config` JSON and spawn a
 /// background [`MigrationWorker`] to run (or resume) it. Shared by
 /// `start_migration` and `resume_migration`, which previously duplicated this
 /// entire spawn block verbatim apart from the worker entrypoint. On worker
 /// error the job is marked `failed` with the error summary (best-effort).
+///
+/// The handler moved the row to `running` under `claim_token`. The worker
+/// renews that claim while it runs, so the janitor can tell a job whose
+/// replica died from one that is still running (#6253). `cancel_token` is a
+/// child of the process shutdown token: a shutdown pauses the job instead.
 fn spawn_migration_worker(
     state: &SharedState,
     job: &MigrationJobRow,
     client: Arc<dyn SourceRegistry>,
     cancel_token: CancellationToken,
+    claim_token: Uuid,
     resume: bool,
 ) {
     let config: MigrationConfig = serde_json::from_value(job.config.clone()).unwrap_or_default();
@@ -573,11 +605,40 @@ fn spawn_migration_worker(
     let db = state.db.clone();
     let storage_registry = state.storage_registry.clone();
     let search_service = state.search_service.clone();
+    let event_bus = state.event_bus.clone();
+    let index_cache = state.index_cache.clone();
     let fail_db = state.db.clone();
+    let shutdown_token = state.shutdown_token.clone();
     let job_id = job.id;
     tokio::spawn(async move {
+        // The loss token fires when a renewal finds the row no longer ours:
+        // it left `running`, or the janitor or another worker took the claim.
+        let (_renewal, claim_lost) = crate::services::cluster_work::spawn_row_claim_renewal(
+            db.clone(),
+            format!("migration job {job_id}"),
+            RENEW_JOB_CLAIM_SQL,
+            job_id,
+            claim_token,
+            JOB_CLAIM_TTL_SECS,
+        );
+        // Stop the worker as soon as its claim is lost, rather than at its
+        // next status check, so it cannot keep migrating alongside the worker
+        // that resumed the job (#6305).
+        let stop_on_loss = {
+            let claim_lost = claim_lost.clone();
+            let cancel_token = cancel_token.clone();
+            tokio::spawn(async move {
+                claim_lost.cancelled().await;
+                cancel_token.cancel();
+            })
+        };
         let worker = MigrationWorker::new(db, storage_registry, worker_config, cancel_token)
-            .with_search_service(search_service);
+            .with_search_service(search_service)
+            .with_event_bus(Some(event_bus))
+            .with_index_cache(Some(index_cache))
+            .with_shutdown_token(shutdown_token.clone())
+            .with_claim_lost_token(claim_lost.clone())
+            .with_claim_token(Some(claim_token));
         let outcome = if resume {
             worker
                 .resume_job(job_id, client, conflict_resolution, None)
@@ -587,14 +648,26 @@ fn spawn_migration_worker(
                 .process_job(job_id, client, conflict_resolution, None)
                 .await
         };
-        if let Err(e) = outcome {
+        stop_on_loss.abort();
+        if outcome.is_err() && claim_lost.is_cancelled() {
+            // The row is no longer this worker's: leave its status alone.
+            tracing::warn!(job_id = %job_id, "Migration worker stopped after losing its claim on the job");
+        } else if outcome.is_err() && shutdown_token.is_cancelled() {
+            tracing::info!(job_id = %job_id, "Migration paused, the backend is shutting down");
+            let _ = MigrationService::new(fail_db)
+                .with_claim_token(Some(claim_token))
+                .pause_running_job(job_id)
+                .await;
+        } else if let Err(e) = outcome {
             let phase = if resume { "resume" } else { "worker" };
             tracing::error!(job_id = %job_id, error = %e, "Migration {phase} failed");
             let _ = sqlx::query(
-                "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 WHERE id = $1"
+                "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 \
+                 WHERE id = $1 AND claim_token = $3"
             )
             .bind(job_id)
             .bind(e.to_string())
+            .bind(claim_token)
             .execute(&fail_db)
             .await;
         }
@@ -670,8 +743,10 @@ async fn create_connection(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<CreateConnectionRequest>,
 ) -> Result<(StatusCode, Json<ConnectionResponse>)> {
+    // The clients append paths to the base URL, so a trailing slash became `//` and a 404
+    let url = req.url.trim().trim_end_matches('/');
     // Validate URL to prevent SSRF when migration fetches from this source
-    validate_outbound_url(&req.url, "Migration source URL")?;
+    validate_outbound_url(url, "Migration source URL")?;
 
     // Validate auth_type against the values permitted by the
     // `source_connections_auth_type_check` CHECK constraint (migration
@@ -679,6 +754,8 @@ async fn create_connection(
     // INSERT and surfaced the constraint violation as an opaque HTTP 500
     // DATABASE_ERROR instead of a clear 400.
     validate_connection_auth_type(&req.auth_type)?;
+    let source_type = req.source_type.as_deref().unwrap_or("artifactory");
+    validate_connection_source_auth(source_type, &req.auth_type)?;
 
     // Encrypt credentials before storing
     let credentials_json = serde_json::to_string(&req.credentials)?;
@@ -693,10 +770,10 @@ async fn create_connection(
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING {SOURCE_CONNECTION_COLUMNS}"
     )))
     .bind(&req.name)
-    .bind(&req.url)
+    .bind(url)
     .bind(&req.auth_type)
     .bind(&credentials_enc)
-    .bind(req.source_type.as_deref().unwrap_or("artifactory"))
+    .bind(source_type)
     .bind(auth.user_id)
     .fetch_one(&state.db)
     .await?;
@@ -788,7 +865,7 @@ async fn delete_connection(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Test connection to Artifactory
+/// Test a source connection
 #[utoipa::path(
     post,
     path = "/connections/{id}/test",
@@ -810,6 +887,13 @@ async fn test_connection(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ConnectionTestResult>> {
     let connection = load_connection_owned(&state, &auth, id).await?;
+    let source = match connection.source_type.as_str() {
+        "nexus" => "Nexus",
+        _ => "Artifactory",
+    };
+    let url = redact_url_for_diagnostics(&connection.url)
+        .trim_end_matches('/')
+        .to_string();
 
     // Create source registry client
     let client = match create_source_client(&connection, None) {
@@ -817,7 +901,7 @@ async fn test_connection(
         Err(e) => {
             return Ok(Json(ConnectionTestResult {
                 success: false,
-                message: format!("Failed to create client: {}", e),
+                message: format!("Failed to create client for {source}: {e}"),
                 artifactory_version: None,
                 license_type: None,
             }));
@@ -847,13 +931,13 @@ async fn test_connection(
         }
         Ok(false) => ConnectionTestResult {
             success: false,
-            message: "Artifactory ping returned unsuccessful response".into(),
+            message: format!("{source} ping to {url} returned an unsuccessful response"),
             artifactory_version: None,
             license_type: None,
         },
         Err(e) => ConnectionTestResult {
             success: false,
-            message: format!("Connection failed: {}", e),
+            message: format!("{source} connection to {url} failed: {e}"),
             artifactory_version: None,
             license_type: None,
         },
@@ -881,23 +965,15 @@ fn create_source_client(
 ) -> std::result::Result<Arc<dyn SourceRegistry>, String> {
     match connection.source_type.as_str() {
         "nexus" => {
-            // Mirrors `migration_encryption_key`: fall back to the dev
-            // passphrase if the env var is unset so we can decrypt rows
-            // written by `create_connection` under the same fallback.
-            let encryption_key = migration_encryption_key()
-                .map_err(|e| format!("Failed to load encryption key: {}", e))?;
-            let credentials_json =
-                decrypt_credentials(&connection.credentials_enc, &encryption_key)
-                    .map_err(|e| format!("Failed to decrypt credentials: {}", e))?;
-            let creds: ConnectionCredentials = serde_json::from_str(&credentials_json)
-                .map_err(|e| format!("Failed to parse credentials: {}", e))?;
-
+            let (username, password) = match connection.auth_type.as_str() {
+                "basic_auth" => basic_auth_credentials(connection_credentials(connection)?)?,
+                // rows stored before create_connection refused this pair
+                "api_token" => return Err(NEXUS_BASIC_AUTH_ONLY.to_string()),
+                other => return Err(format!("Unknown auth type: {}", other)),
+            };
             let config = NexusClientConfig {
                 base_url: connection.url.clone(),
-                auth: NexusAuth {
-                    username: creds.username.unwrap_or_default(),
-                    password: creds.password.unwrap_or_default(),
-                },
+                auth: NexusAuth { username, password },
                 cancel_token: cancel.cloned().unwrap_or_default(),
                 ..Default::default()
             };
@@ -913,21 +989,39 @@ fn create_source_client(
     }
 }
 
-/// Helper to create an Artifactory client from a connection row
-fn create_artifactory_client(
+/// Decrypt a connection row's credentials. Mirrors `migration_encryption_key`'s
+/// fallback so connections persisted under the built-in dev passphrase remain
+/// decryptable
+fn connection_credentials(
     connection: &SourceConnectionRow,
-) -> std::result::Result<ArtifactoryClient, String> {
-    // Decrypt credentials. Mirrors `migration_encryption_key`'s fallback
-    // so connections persisted under the built-in dev passphrase remain
-    // decryptable from this code path too.
+) -> std::result::Result<ConnectionCredentials, String> {
     let encryption_key =
         migration_encryption_key().map_err(|e| format!("Failed to load encryption key: {}", e))?;
 
     let credentials_json = decrypt_credentials(&connection.credentials_enc, &encryption_key)
         .map_err(|e| format!("Failed to decrypt credentials: {}", e))?;
 
-    let creds: ConnectionCredentials = serde_json::from_str(&credentials_json)
-        .map_err(|e| format!("Failed to parse credentials: {}", e))?;
+    serde_json::from_str(&credentials_json)
+        .map_err(|e| format!("Failed to parse credentials: {}", e))
+}
+
+fn basic_auth_credentials(
+    creds: ConnectionCredentials,
+) -> std::result::Result<(String, String), String> {
+    let username = creds
+        .username
+        .ok_or_else(|| "Username missing from credentials".to_string())?;
+    let password = creds
+        .password
+        .ok_or_else(|| "Password missing from credentials".to_string())?;
+    Ok((username, password))
+}
+
+/// Helper to create an Artifactory client from a connection row
+fn create_artifactory_client(
+    connection: &SourceConnectionRow,
+) -> std::result::Result<ArtifactoryClient, String> {
+    let creds = connection_credentials(connection)?;
 
     let auth = match connection.auth_type.as_str() {
         "api_token" => {
@@ -937,12 +1031,7 @@ fn create_artifactory_client(
             ArtifactoryAuth::ApiToken(token)
         }
         "basic_auth" => {
-            let username = creds
-                .username
-                .ok_or_else(|| "Username missing from credentials".to_string())?;
-            let password = creds
-                .password
-                .ok_or_else(|| "Password missing from credentials".to_string())?;
+            let (username, password) = basic_auth_credentials(creds)?;
             ArtifactoryAuth::BasicAuth { username, password }
         }
         other => return Err(format!("Unknown auth type: {}", other)),
@@ -1300,11 +1389,15 @@ async fn start_migration(
     // 409 that would leak the job's existence/state) and never spawns a worker.
     load_job_owned(&state, &auth, id).await?;
 
+    let claim_token = Uuid::new_v4();
     let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "UPDATE migration_jobs SET status = 'running', started_at = NOW() \
+        "UPDATE migration_jobs SET status = 'running', started_at = NOW(), {CLAIM_JOB_SET} \
          WHERE id = $1 AND status IN ('pending', 'ready') RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
     .bind(id)
+    .bind(WorkerIdentity::for_process().as_str())
+    .bind(claim_token)
+    .bind(JOB_CLAIM_TTL_SECS)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| {
@@ -1320,12 +1413,12 @@ async fn start_migration(
     .await?
     .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
 
-    let cancel_token = CancellationToken::new();
+    let cancel_token = state.shutdown_token.child_token();
     let client = create_source_client(&connection, Some(&cancel_token))
         .map_err(|e| AppError::Internal(format!("Failed to create client: {}", e)))?;
 
     // Create and spawn the migration worker (shared with resume).
-    spawn_migration_worker(&state, &job, client, cancel_token, false);
+    spawn_migration_worker(&state, &job, client, cancel_token, claim_token, false);
 
     Ok(Json(job.into()))
 }
@@ -1390,11 +1483,17 @@ async fn resume_migration(
 ) -> Result<Json<MigrationJobResponse>> {
     load_job_owned(&state, &auth, id).await?;
 
+    let claim_token = Uuid::new_v4();
     let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "UPDATE migration_jobs SET status = 'running' \
+        "UPDATE migration_jobs SET status = 'running', {CLAIM_JOB_SET}, \
+         error_summary = NULLIF(error_summary, $5) \
          WHERE id = $1 AND status = 'paused' RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
     .bind(id)
+    .bind(WorkerIdentity::for_process().as_str())
+    .bind(claim_token)
+    .bind(JOB_CLAIM_TTL_SECS)
+    .bind(WORKER_LOST)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| {
@@ -1410,12 +1509,12 @@ async fn resume_migration(
     .await?
     .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
 
-    let cancel_token = CancellationToken::new();
+    let cancel_token = state.shutdown_token.child_token();
     let client = create_source_client(&connection, Some(&cancel_token))
         .map_err(|e| AppError::Internal(format!("Failed to create client: {}", e)))?;
 
     // Spawn the worker in resume mode (shared with start).
-    spawn_migration_worker(&state, &job, client, cancel_token, true);
+    spawn_migration_worker(&state, &job, client, cancel_token, claim_token, true);
 
     Ok(Json(job.into()))
 }
@@ -1910,7 +2009,7 @@ async fn get_assessment(
     }))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3573,6 +3672,351 @@ mod tests {
         );
 
         cleanup_user(&pool, marco).await;
+    }
+
+    fn nexus_row(url: &str, auth_type: &str, creds: serde_json::Value) -> SourceConnectionRow {
+        let key = migration_encryption_key().unwrap();
+        SourceConnectionRow {
+            id: Uuid::new_v4(),
+            name: "nexus".into(),
+            url: url.into(),
+            auth_type: auth_type.into(),
+            credentials_enc: encrypt_credentials(&creds.to_string(), &key),
+            source_type: "nexus".into(),
+            created_at: chrono::Utc::now(),
+            created_by: None,
+            verified_at: None,
+        }
+    }
+
+    #[test]
+    fn test_nexus_source_client_refuses_api_token_5479() {
+        let row = nexus_row(
+            "https://nexus.example.com",
+            "api_token",
+            serde_json::json!({"token": "t"}),
+        );
+        let err = create_source_client(&row, None)
+            .err()
+            .expect("an api_token Nexus row must not build a client with empty Basic creds");
+        assert!(err.contains("basic_auth"), "{err}");
+
+        let row = nexus_row(
+            "https://nexus.example.com",
+            "basic_auth",
+            serde_json::json!({"password": "p"}),
+        );
+        let err = create_source_client(&row, None)
+            .err()
+            .expect("username is required");
+        assert!(err.contains("Username missing"), "{err}");
+    }
+
+    async fn post_connection(
+        state: SharedState,
+        auth: AuthExtension,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let (status, body) = tdh::send(
+            app_as(state, auth),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/connections")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_create_nexus_connection_trims_url_and_refuses_api_token_5479() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (marco, marco_name) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        let (status, v) = post_connection(
+            state.clone(),
+            tdh::make_auth(marco, &marco_name),
+            serde_json::json!({
+                "name": format!("nexus-token-{}", Uuid::new_v4()),
+                "url": "https://nexus.example.com",
+                "auth_type": "api_token",
+                "credentials": {"token": "t"},
+                "source_type": "nexus",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v.to_string().contains("basic_auth"), "{v}");
+
+        let (status, v) = post_connection(
+            state,
+            tdh::make_auth(marco, &marco_name),
+            serde_json::json!({
+                "name": format!("nexus-slash-{}", Uuid::new_v4()),
+                "url": "https://nexus.example.com/ ",
+                "auth_type": "basic_auth",
+                "credentials": {"username": "u", "password": "p"},
+                "source_type": "nexus",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{v}");
+        assert_eq!(v["url"], "https://nexus.example.com");
+
+        cleanup_user(&pool, marco).await;
+    }
+
+    async fn test_seeded_connection(
+        pool: &sqlx::PgPool,
+        owner: (Uuid, &str),
+        row: SourceConnectionRow,
+    ) -> serde_json::Value {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
+             VALUES ($1, $2, $3, $4, 'nexus', $5) RETURNING id",
+        )
+        .bind(format!("nexus-test-{}", Uuid::new_v4()))
+        .bind(&row.url)
+        .bind(&row.auth_type)
+        .bind(&row.credentials_enc)
+        .bind(owner.0)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let (status, body) = tdh::send(
+            app_as(
+                tdh::build_state(pool.clone(), "/tmp"),
+                tdh::make_auth(owner.0, owner.1),
+            ),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/connections/{id}/test"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_nexus_connection_test_names_nexus_and_hides_userinfo_5479() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (marco, marco_name) = tdh::create_user(&pool).await;
+        let creds = serde_json::json!({"username": "u", "password": "p"});
+
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/service/rest/v1/status/writable"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&up)
+            .await;
+        let url = format!("{}/", up.uri());
+        let v = test_seeded_connection(
+            &pool,
+            (marco, &marco_name),
+            nexus_row(&url, "basic_auth", creds.clone()),
+        )
+        .await;
+        assert_eq!(
+            v["success"], true,
+            "a trailing slash must not break the test: {v}"
+        );
+
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&down)
+            .await;
+        let url = down.uri().replacen("://", "://admin:s3cret@", 1);
+        let v = test_seeded_connection(
+            &pool,
+            (marco, &marco_name),
+            nexus_row(&url, "basic_auth", creds),
+        )
+        .await;
+        let message = v["message"].as_str().unwrap();
+        assert_eq!(v["success"], false);
+        assert!(message.starts_with("Nexus ping to "), "{message}");
+        assert!(message.contains(&down.uri()), "{message}");
+        assert!(
+            !message.contains("s3cret") && !message.contains("admin@"),
+            "{message}"
+        );
+
+        let v = test_seeded_connection(
+            &pool,
+            (marco, &marco_name),
+            nexus_row(&url, "api_token", serde_json::json!({"token": "t"})),
+        )
+        .await;
+        assert_eq!(v["success"], false);
+        assert!(v["message"].as_str().unwrap().contains("basic_auth"), "{v}");
+
+        cleanup_user(&pool, marco).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // #6253: a job whose replica died is paused by the janitor and resumable
+    // -----------------------------------------------------------------------
+
+    /// Seed a `running` job of `owner` whose worker claim, held by `claimed_by`,
+    /// expires `expires_in_secs` from now (negative: already lapsed). The
+    /// connection decrypts, so `/resume` can build a client for it.
+    async fn seed_claimed_running_job(
+        pool: &sqlx::PgPool,
+        owner: Uuid,
+        claimed_by: &str,
+        expires_in_secs: f64,
+    ) -> Uuid {
+        let key = migration_encryption_key().unwrap();
+        let creds = serde_json::json!({"username": "u", "password": "p"}).to_string();
+        let conn: Uuid = sqlx::query_scalar(
+            "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
+             VALUES ($1, 'http://127.0.0.1:9', 'basic_auth', $2, 'nexus', $3) RETURNING id",
+        )
+        .bind(format!("claim-conn-{}", Uuid::new_v4()))
+        .bind(encrypt_credentials(&creds, &key))
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .expect("seed connection");
+        let job = seed_job(pool, conn, owner).await;
+        sqlx::query(
+            "UPDATE migration_jobs SET status = 'running', claimed_by = $2, \
+             claim_token = gen_random_uuid(), \
+             claim_expires_at = NOW() + make_interval(secs => $3) WHERE id = $1",
+        )
+        .bind(job)
+        .bind(claimed_by)
+        .bind(expires_in_secs)
+        .execute(pool)
+        .await
+        .expect("claim job");
+        job
+    }
+
+    async fn job_status_and_summary(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, error_summary FROM migration_jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(pool)
+            .await
+            .expect("read job")
+    }
+
+    fn resume_request(job: Uuid) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{job}/resume"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_janitor_pauses_job_whose_worker_was_lost_and_resume_takes_it_6253() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (owner, owner_name) = tdh::create_user(&pool).await;
+        let job = seed_claimed_running_job(&pool, owner, "gone-pod:1:x", -600.0).await;
+
+        // The janitor pauses every lapsed job in the shared test database, so
+        // another test's janitor can pause this one first and leave this call
+        // a count of 0. Assert on this job's own row, not on the count.
+        MigrationService::new(pool.clone())
+            .pause_stale_running_jobs()
+            .await
+            .expect("janitor");
+        assert_eq!(
+            job_status_and_summary(&pool, job).await,
+            ("paused".to_string(), Some(WORKER_LOST.to_string()))
+        );
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let app = app_as(state, tdh::make_auth(owner, &owner_name));
+        let (status, _) = tdh::send(app, resume_request(job)).await;
+        assert_eq!(status, StatusCode::OK, "a paused job must resume");
+
+        let (claimed_by, has_token, summary): (Option<String>, bool, Option<String>) =
+            sqlx::query_as(
+                "SELECT claimed_by, claim_token IS NOT NULL, error_summary \
+                 FROM migration_jobs WHERE id = $1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed_by.as_deref(),
+            Some(WorkerIdentity::for_process().as_str()),
+            "the resuming replica must own the job"
+        );
+        assert!(has_token);
+        assert_eq!(summary, None, "resume must clear the worker-lost summary");
+
+        cleanup_user(&pool, owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_janitor_leaves_job_with_live_worker_running_6253() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (owner, owner_name) = tdh::create_user(&pool).await;
+        let job = seed_claimed_running_job(&pool, owner, "live-pod:1:x", 240.0).await;
+
+        MigrationService::new(pool.clone())
+            .pause_stale_running_jobs()
+            .await
+            .expect("janitor");
+        assert_eq!(
+            job_status_and_summary(&pool, job).await,
+            ("running".to_string(), None)
+        );
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let app = app_as(state, tdh::make_auth(owner, &owner_name));
+        let (status, _) = tdh::send(app, resume_request(job)).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a running job is not resumable"
+        );
+
+        cleanup_user(&pool, owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_pauses_only_the_jobs_of_this_replica_6253() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (owner, _) = tdh::create_user(&pool).await;
+        let replica = format!("stopping-pod:1:{}", Uuid::new_v4());
+        let ours = seed_claimed_running_job(&pool, owner, &replica, 240.0).await;
+        let theirs = seed_claimed_running_job(&pool, owner, "other-pod:1:x", 240.0).await;
+
+        crate::services::migration_service::pause_jobs_on_shutdown(pool.clone(), &replica).await;
+
+        assert_eq!(job_status_and_summary(&pool, ours).await.0, "paused");
+        assert_eq!(job_status_and_summary(&pool, theirs).await.0, "running");
+
+        cleanup_user(&pool, owner).await;
     }
 }
 

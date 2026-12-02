@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Self-test for scripts/ci/release-preflight.sh checks 1, 3, 4, 5 and 6
+# Self-test for scripts/ci/release-preflight.sh checks 1, 3, 4, 5, 6, 7 and 8
 # (issues #3308, #3309, #3338 and #3339).
 #
 # WHY THIS EXISTS
@@ -83,6 +83,9 @@ case "$1" in
   api)
     case "$2" in
       graphql)
+        # Check 7's milestone query (check-e2e-proof.py), only when a check-7
+        # case sets it.
+        if [ -n "${FAKE_E2E_GRAPHQL-}" ]; then printf '%s\n' "$FAKE_E2E_GRAPHQL"; exit 0; fi
         # The PR -> closing-issue map for check 5. $FAKE_CLOSES_MAP is already
         # in the `<pr>:<issue>,<issue>` shape the real --jq produces.
         [ "${FAKE_GRAPHQL_FAIL-0}" = "1" ] && exit 1
@@ -97,10 +100,41 @@ case "$1" in
         [ -n "${FAKE_CLOSES_MAP-}" ] && printf '%s\n' "$FAKE_CLOSES_MAP"
         exit 0
         ;;
+      *milestones*)
+        [ -n "${FAKE_E2E_MILESTONES-}" ] && printf '%s\n' "$FAKE_E2E_MILESTONES"
+        exit 0
+        ;;
       *actions/workflows/docker-publish.yml/runs*)
         [ "${FAKE_API_FAIL-0}" = "1" ] && exit 1
-        run_id="${FAKE_RUN_ID-12345}"
-        [ -n "$run_id" ] && echo "$run_id ${FAKE_RUN_STATUS-completed}"
+        # Answers as the API does (a workflow_runs JSON document) and applies
+        # the caller's REAL --jq, so the script's filters are exercised.
+        # $FAKE_RUNS, one "<id> <status> <event> [<branch>]" per line, newest
+        # first, replays several runs for one sha (a PROMOTE dispatch sharing
+        # HEAD's sha, #6168). Otherwise one push run. <branch> defaults to
+        # the audited branch.
+        jqx=""; prev=""
+        for a in "$@"; do [ "$prev" = "--jq" ] && jqx="$a"; prev="$a"; done
+        br="${PREFLIGHT_REF:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null)}"; br="${br#refs/heads/}"
+        lines="${FAKE_RUNS-}"
+        if [ -z "${FAKE_RUNS+x}" ] || [ -z "$lines" ]; then
+          run_id="${FAKE_RUN_ID-12345}"
+          lines=""; [ -n "$run_id" ] && lines="$run_id ${FAKE_RUN_STATUS-completed} push"
+        fi
+        printf '%s\n' "$lines" | awk -v b="$br" 'NF { printf "%s\t%s\t%s\t%s\n", $1, $2, $3, (NF >= 4 ? $4 : b) }' \
+          | jq -R -s 'split("\n") | map(select(length > 0) | split("\t")
+                      | {id: (.[0] | tonumber), status: .[1], event: .[2], head_branch: .[3]})
+                      | {workflow_runs: .}' \
+          | jq --argjson n "$(sed -n 's/.*[?&]per_page=\([0-9]*\).*/\1/p' <<< "$2" | grep . || echo 30)" \
+               '.workflow_runs |= .[:$n]' \
+          | jq -r "$jqx"
+        exit 0
+        ;;
+      *commits/*/statuses*)
+        # Check 8's release-gate/nightly lookup. FAKE_NIGHTLY_<sha> is the
+        # "<state> <url>" the real --jq prints; unset means no status.
+        [ "${FAKE_NIGHTLY_FAIL-0}" = "1" ] && exit 1
+        sha="${2#*commits/}"; sha="${sha%%/*}"; v="FAKE_NIGHTLY_${sha}"
+        [ -n "${!v-}" ] && printf '%s\n' "${!v}"
         exit 0
         ;;
       *contents/.trivyignore*)
@@ -115,13 +149,40 @@ case "$1" in
   run)
     case "$2" in
       view)
-        # Which of the two `gh run view` calls is this? The jq for Security
-        # Scan mentions that name; the other is the manifest.
-        if printf '%s ' "$@" | grep -q 'Security Scan'; then
-          echo "${FAKE_SECURITY_SCAN-success}"
-        else
-          echo "${FAKE_MANIFEST-success}"
+        # Builds the run's jobs document and applies the caller's REAL --jq.
+        # Per-run FAKE_SECURITY_SCAN_<id> / FAKE_MANIFEST_<id> fall back to
+        # the global answers; FAKE_FAILED_JOB_<id> adds a failed build job.
+        jqx=""; prev=""
+        for a in "$@"; do [ "$prev" = "--jq" ] && jqx="$a"; prev="$a"; done
+        # FAKE_FAILED_CONCLUSION_<id> (default failure) is that job's
+        # conclusion; FAKE_NO_JOBS_<id>=1 lists no jobs (a run cancelled
+        # before starting); FAKE_VIEW_FAIL_<id>=1 makes the call fail.
+        sv="FAKE_SECURITY_SCAN_$3"; mv="FAKE_MANIFEST_$3"; fv="FAKE_FAILED_JOB_$3"
+        cv="FAKE_FAILED_CONCLUSION_$3"; nv="FAKE_NO_JOBS_$3"; xv="FAKE_VIEW_FAIL_$3"
+        ov="FAKE_NO_SCAN_JOB_$3"  # =1: the run lists jobs but no Security Scan
+        [ "${!xv-0}" = "1" ] && exit 1
+        # FAKE_JOBS_JSON_<id>: the run's whole jobs document, verbatim (an
+        # in-flight run's jobs carry status as well as conclusion, #6166).
+        jv="FAKE_JOBS_JSON_$3"
+        if [ -n "${!jv-}" ]; then printf '%s\n' "${!jv}" | jq -r "$jqx"; exit 0; fi
+        if [ "${!nv-0}" = "1" ]; then echo '{"jobs":[]}' | jq -r "$jqx"; exit 0; fi
+        if [ "${!ov-0}" = "1" ]; then
+          echo '{"jobs":[{"name":"Resolve inputs","conclusion":"success"}]}' | jq -r "$jqx"; exit 0
         fi
+        # The image build job: FAKE_FAILED_JOB_<id> names a failed one;
+        # otherwise a PROMOTE shape (Security Scan skipped) skips it under
+        # its unexpanded matrix name, and anything else built it.
+        # FAKE_EXTRA_FAILED_<id> adds a failed non-build job (e.g. a re-tag).
+        ev="FAKE_EXTRA_FAILED_$3"
+        jq -nc --arg s "${!sv-${FAKE_SECURITY_SCAN-success}}" --arg m "${!mv-${FAKE_MANIFEST-success}}" \
+               --arg f "${!fv-}" --arg fc "${!cv-failure}" --arg e "${!ev-}" \
+          '{jobs: ([{name: "Security Scan", conclusion: $s},
+                    {name: "Backend Multi-Arch Manifest", conclusion: $m}]
+                   + (if $f != "" then [{name: $f, conclusion: $fc}]
+                      elif $s == "skipped" then [{name: "Backend (${{ matrix.platform }})", conclusion: "skipped"}]
+                      else [{name: "Backend (linux/amd64)", conclusion: "success"}] end)
+                   + (if $e == "" then [] else [{name: $e, conclusion: "failure"}] end))}' \
+          | jq -r "$jqx"
         ;;
     esac
     ;;
@@ -189,6 +250,255 @@ FAKE_RUN_ID="" FAKE_SECURITY_SCAN=success FAKE_MANIFEST=success \
 #     measurement (#3338).
 FAKE_RUN_STATUS=in_progress FAKE_SECURITY_SCAN=success FAKE_MANIFEST=success \
   expect "run still in progress -> NOT READY (wait)" 1 "still 'in_progress'"
+
+# 4d. THE 1.11.14 PROMOTE REGRESSION (#6168: run 44116256357 over push run
+#     44080746556 on e808fdac). release-promote.yml dispatches a PROMOTE on
+#     main; its head_sha is HEAD's. It skips Security Scan, fails no job, and
+#     its re-tag manifest job is green. Taking "the newest run for the sha"
+#     read it as HEAD's build and refused every cut. The push run is the build.
+FAKE_RUNS=$'900 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_900=skipped FAKE_MANIFEST_900=success \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "newer PROMOTE dispatch on HEAD's sha -> push run decides, READY" 0 "run 800 (push) is the newest build"
+
+# 4e. ...and a RED push run still decides beside a green PROMOTE: a re-tag
+#     must not launder a failed build.
+FAKE_RUNS=$'900 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_900=skipped FAKE_MANIFEST_900=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "red push run beside a green PROMOTE -> NOT READY" 1 "did NOT cleanly publish"
+
+# 4f. No push run (a docs-only tip, #3629) and only a PROMOTE: nothing built
+#     HEAD. Not a pass.
+FAKE_RUNS='900 completed workflow_dispatch' \
+FAKE_SECURITY_SCAN_900=skipped FAKE_MANIFEST_900=success \
+  expect "only a PROMOTE dispatch for HEAD -> NOT READY (not built)" 1 "NOT been built"
+
+# 4g. No push run, a hand-dispatched BUILD older than a PROMOTE: the build
+#     decides (the documented "trigger Docker Publish on this commit" path).
+FAKE_RUNS=$'901 completed workflow_dispatch\n700 completed workflow_dispatch' \
+FAKE_SECURITY_SCAN_901=skipped FAKE_MANIFEST_901=success \
+FAKE_SECURITY_SCAN_700=success FAKE_MANIFEST_700=success \
+  expect "hand-dispatched build under a PROMOTE -> READY" 0 "run 901 (workflow_dispatch) built nothing"
+
+# 4h. A FAILED hand-dispatched build also has Security Scan skipped (its build
+#     job failed first). It is a build, not a promote: it stays the verdict,
+#     and must not read as "not built" or fall through to an older run.
+FAKE_RUNS=$'902 completed workflow_dispatch\n700 completed workflow_dispatch' \
+FAKE_SECURITY_SCAN_902=skipped FAKE_MANIFEST_902=skipped FAKE_FAILED_JOB_902="Backend (linux/amd64)" \
+FAKE_SECURITY_SCAN_700=success FAKE_MANIFEST_700=success \
+  expect "failed hand-dispatched build (scan skipped) -> its red decides" 1 "run 902: Security Scan=skipped"
+
+# 4i. A red push run, then a NEWER green build dispatched on the same branch:
+#     someone rebuilt the commit; the green rebuild decides.
+FAKE_RUNS=$'903 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_903=success FAKE_MANIFEST_903=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "red push run, newer green rebuild -> READY" 0 "run 903 (workflow_dispatch) is the newest build"
+
+# 4j. The same sha pushed to ANOTHER branch is not this ref's build, and a
+#     scheduled run never counts (the real --jq filter drops it).
+FAKE_RUNS=$'905 completed schedule\n904 completed push release/1.11.x' \
+FAKE_SECURITY_SCAN_904=success FAKE_MANIFEST_904=success \
+FAKE_SECURITY_SCAN_905=success FAKE_MANIFEST_905=success \
+  expect "only another branch's push and a schedule run -> NOT READY (not built)" 1 "NOT been built"
+
+# 4k. ...while a green build of the sha on another branch does not mask a
+#     red one on this branch.
+FAKE_RUNS=$'904 completed push release/1.11.x\n800 completed push' \
+FAKE_SECURITY_SCAN_904=success FAKE_MANIFEST_904=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "green push on another branch, red here -> NOT READY" 1 "run 800: Security Scan=failure"
+
+# 4l. THE RELEASE CANDIDATE PATH: release-candidate.yml dispatches preflight
+#     with ref=<sha>, so PREFLIGHT_REF names no branch. The branch is the one
+#     the sha's push run is on; a review of #6167 caught a version that
+#     filtered on the sha and reported every candidate "not built".
+PREFLIGHT_REF=0123456789abcdef0123456789abcdef01234567 \
+FAKE_RUNS=$'900 completed workflow_dispatch main\n800 completed push main' \
+FAKE_SECURITY_SCAN_900=skipped FAKE_MANIFEST_900=success \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "candidate path: sha ref, push run on main -> READY" 0 "the sha's runs are on main"
+
+# 4m. ...and with push runs on SEVERAL branches and no branch named, every
+#     branch's newest build must be green: a green release/* build must not
+#     vouch for a red main.
+PREFLIGHT_REF=HEAD \
+FAKE_RUNS=$'904 completed push release/1.11.x\n800 completed push main' \
+FAKE_SECURITY_SCAN_904=success FAKE_MANIFEST_904=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "no branch named, push runs on two branches, one red -> NOT READY" 1 "run 800: Security Scan=failure"
+
+# 4n. PREFLIGHT_BRANCH resolves it.
+PREFLIGHT_REF=HEAD PREFLIGHT_BRANCH=main \
+FAKE_RUNS=$'904 completed push release/1.11.x\n800 completed push main' \
+FAKE_SECURITY_SCAN_904=success FAKE_MANIFEST_904=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "PREFLIGHT_BRANCH names the branch -> its red decides" 1 "run 800: Security Scan=failure"
+
+# 4o. A NEWER red rebuild over a green push run: the newest build decides,
+#     in either direction.
+FAKE_RUNS=$'906 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_906=failure FAKE_MANIFEST_906=skipped \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "newer red rebuild over a green push run -> NOT READY" 1 "run 906: Security Scan=failure"
+
+# 4p. An OLDER green dispatch under a red push run does not rescue it.
+FAKE_RUNS=$'800 completed push\n700 completed workflow_dispatch' \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+FAKE_SECURITY_SCAN_700=success FAKE_MANIFEST_700=success \
+  expect "older green dispatch under a red push run -> NOT READY" 1 "run 800: Security Scan=failure"
+
+# 4q. A dispatch cancelled before any job (it lists no jobs) built nothing;
+#     it must not block the sha with INFRA forever.
+FAKE_RUNS=$'907 completed workflow_dispatch\n800 completed push' \
+FAKE_NO_JOBS_907=1 \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "jobless cancelled dispatch over a green push run -> READY" 0 "run 907 (workflow_dispatch) built nothing"
+
+# 4q2. A PUSH run replaced while pending (main pushes coalesce, #6242) lists
+#      no jobs: NOT READY with the re-run instruction, not INFRA.
+FAKE_RUNS=$'801 completed push' \
+FAKE_NO_JOBS_801=1 \
+  expect "push run replaced before any job -> NOT READY, re-run it" 1 "gh run rerun 801"
+
+# 4q3. ...and once re-run green (same run id, new attempt), READY again.
+FAKE_RUNS=$'801 completed push' \
+FAKE_SECURITY_SCAN_801=success FAKE_MANIFEST_801=success \
+  expect "replaced push run, re-run green -> READY" 0 "this commit's images published cleanly"
+
+# 4r. A newer dispatch whose jobs cannot be read is INFRA, not a skip.
+FAKE_RUNS=$'908 completed workflow_dispatch\n800 completed push' \
+FAKE_VIEW_FAIL_908=1 \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "unreadable newer dispatch -> INFRA" 2 "could not read job conclusions from run 908"
+
+# 4s. A build job CANCELLED (or timed out) also skips Security Scan; that run
+#     built, and its result decides.
+FAKE_RUNS=$'909 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_909=skipped FAKE_MANIFEST_909=skipped \
+FAKE_FAILED_JOB_909="Backend (linux/amd64)" FAKE_FAILED_CONCLUSION_909=cancelled \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "newer rebuild with a cancelled build job -> NOT READY" 1 "run 909: Security Scan=skipped"
+
+# 4t. A run still in flight above a completed build blocks (no verdict yet)
+#     while it may still build; one that has skipped every build is 4ab.
+FAKE_RUNS=$'910 in_progress workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch above a green push run -> NOT READY (wait)" 1 "still 'in_progress'"
+
+# 4u. A dispatch that lists jobs but NO Security Scan job cannot be
+#     classified: INFRA, never skipped as "built nothing" (that would let an
+#     older run decide).
+FAKE_RUNS=$'911 completed workflow_dispatch\n700 completed workflow_dispatch' \
+FAKE_NO_SCAN_JOB_911=1 \
+FAKE_SECURITY_SCAN_700=success FAKE_MANIFEST_700=success \
+  expect "dispatch with no Security Scan job -> INFRA" 2 "could not read job conclusions from run 911"
+
+# 4v. A build job that TIMED OUT, like a failed or cancelled one, means the
+#     run built.
+FAKE_RUNS=$'912 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_912=skipped FAKE_MANIFEST_912=skipped \
+FAKE_FAILED_JOB_912="Backend (linux/amd64)" FAKE_FAILED_CONCLUSION_912=timed_out \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "newer rebuild with a timed-out build job -> NOT READY" 1 "run 912: Security Scan=skipped"
+
+# 4w. A tag ref audits the tag's own runs (head_branch is the tag name).
+PREFLIGHT_REF=refs/tags/v9.9.9 \
+FAKE_RUNS=$'913 completed push v9.9.9\n800 completed push main' \
+FAKE_SECURITY_SCAN_913=success FAKE_MANIFEST_913=success \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "tag ref: the tag's run decides, main's red does not" 0 "run 913 (push) is the newest build of this sha on v9.9.9"
+
+# 4x. No branch named and dispatch-only runs on two branches: the same
+#     every-branch rule.
+PREFLIGHT_REF=HEAD \
+FAKE_RUNS=$'914 completed workflow_dispatch release/1.11.x\n915 completed workflow_dispatch main' \
+FAKE_SECURITY_SCAN_914=success FAKE_MANIFEST_914=success \
+FAKE_SECURITY_SCAN_915=failure FAKE_MANIFEST_915=skipped \
+  expect "no branch named, dispatches on two branches, one red -> NOT READY" 1 "run 915: Security Scan=failure"
+
+# 4y. Order is by run id, not by the API's answer order.
+FAKE_RUNS=$'800 completed push\n916 completed workflow_dispatch' \
+FAKE_SECURITY_SCAN_916=failure FAKE_MANIFEST_916=skipped \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "answer listed oldest first -> the newer red rebuild still decides" 1 "run 916: Security Scan=failure"
+
+# 4z. Right after a release line is cut from this commit, its push runs on
+#     both branches are green: READY, not a dead end.
+PREFLIGHT_REF=0123456789abcdef0123456789abcdef01234567 \
+FAKE_RUNS=$'917 completed push release/1.12.x\n800 completed push main' \
+FAKE_SECURITY_SCAN_917=success FAKE_MANIFEST_917=success \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "sha built green on two branches -> READY" 0 "every branch's newest build must be green"
+
+# 4aa. A PROMOTE that FAILS in a re-tag job still built nothing: the green
+#      push run decides (the #6168 class, from a review of #6167).
+FAKE_RUNS=$'918 completed workflow_dispatch\n800 completed push' \
+FAKE_SECURITY_SCAN_918=skipped FAKE_MANIFEST_918=success FAKE_EXTRA_FAILED_918="Apply Floating Tags" \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "failed PROMOTE over a green push run -> READY" 0 "run 918 (workflow_dispatch) built nothing"
+
+# 4ab. THE #6166 RACE (candidate 44116177519, preflight 44116420573 at
+#      15:37:15Z). The floating-tag dispatch 44116256357 on e808fdac was
+#      still in_progress: publish-preflight done, every image build job and
+#      Security Scan skipped at 15:36:58, the re-tag manifest jobs running.
+#      It can build nothing, so it must not hide the green push run 44080746556
+#      ("still 'in_progress'" refused the candidate).
+# shellcheck disable=SC2016 # a literal matrix job name, not an expansion
+J_PROMOTE_INFLIGHT='{"jobs":[
+  {"name":"Publish identity preflight","status":"completed","conclusion":"success"},
+  {"name":"Backend (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"OpenSCAP (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Scanner Adapter (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Backend Alpine (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Security Scan","status":"completed","conclusion":"skipped"},
+  {"name":"Backend Multi-Arch Manifest","status":"in_progress","conclusion":""},
+  {"name":"OpenSCAP Multi-Arch Manifest","status":"in_progress","conclusion":""}]}'
+FAKE_RUNS=$'920 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight floating-tag dispatch over a green push run -> READY (#6166)" 0 "run 920 (workflow_dispatch, in_progress) has skipped every image build"
+
+# 4ac. ...and over a RED push run, the red still decides.
+FAKE_RUNS=$'920 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "in-flight floating-tag dispatch over a red push run -> NOT READY" 1 "did NOT cleanly publish"
+
+# 4ad. A dispatch whose publish-preflight is still running lists no build
+#      job yet: it may still build, so it blocks as before.
+FAKE_RUNS=$'921 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_921='{"jobs":[{"name":"Publish identity preflight","status":"in_progress","conclusion":""}]}' \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch, build jobs not listed yet -> NOT READY (wait)" 1 "still 'in_progress' (run 921)"
+
+# 4ae. An in-flight dispatch that IS building (a hand-dispatched rebuild):
+#      its verdict is coming, so it blocks.
+FAKE_RUNS=$'922 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_922='{"jobs":[
+  {"name":"Publish identity preflight","status":"completed","conclusion":"success"},
+  {"name":"Backend (linux/arm64)","status":"completed","conclusion":"success"},
+  {"name":"Backend (linux/amd64)","status":"queued","conclusion":""}]}' \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch with a build job queued -> NOT READY (wait)" 1 "still 'in_progress' (run 922)"
+
+# 4af. Its jobs cannot be read: no guess, it blocks (not INFRA, as before).
+FAKE_RUNS=$'923 in_progress workflow_dispatch\n800 completed push' \
+FAKE_VIEW_FAIL_923=1 \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch, jobs unreadable -> NOT READY (wait)" 1 "still 'in_progress' (run 923)"
+
+# 4ag. A PUSH run in flight is this commit's build whatever its jobs show.
+FAKE_RUNS=$'924 in_progress push\n800 completed push' \
+FAKE_JOBS_JSON_924="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight push run -> NOT READY (wait), never passed over" 1 "still 'in_progress' (run 924)"
+
+# 4ah. Only an in-flight floating-tag dispatch and no build: not built.
+FAKE_RUNS='920 in_progress workflow_dispatch' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+  expect "only an in-flight floating-tag dispatch -> NOT READY (not built)" 1 "NOT been built"
 
 # 5. The explicit human override reports the red but does not block. Separate
 #    from PREFLIGHT_SKIP_DOCKER_HEALTH on purpose: "I looked, it is red,
@@ -938,6 +1248,103 @@ else
   sed 's/^/        /' "$WORK/out.txt" >&2
 fi
 
+# 12. BACKED-OUT PRS (#6363). A PR and its full revert, both in range, cancel
+#     out: neither ships, so neither can carry an entry, and before this every
+#     such cut needed a hand-written citation PR (#6251 for 1.12.2). A pair
+#     cancels only on an EXACT inverse (git patch-id), so a partial back-out
+#     still needs its entry, and a reapply leaves the original PR to cite.
+REPO5D="$WORK/repo5d"
+cp -r "$REPO5" "$REPO5D"
+git -C "$REPO5D" reset -q --hard "$(git -C "$REPO5D" log --format=%H -1 --grep='(#104)$')"
+git5d() { git -C "$REPO5D" -c user.email=t@t -c user.name=t "$@"; }
+BASE_CL='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#202). prose about beta.
+
+## [9.9.8] - 2026-01-01
+- older work'
+run5d() { # <closes map>: runs check 5 on REPO5D with BASE_CL
+  printf '%s\n' "$BASE_CL" > "$REPO5D/CHANGELOG.md"
+  ( cd "$REPO5D" && PATH="$STUB4:$PATH" PREFLIGHT_REPO=artifact-keeper/artifact-keeper \
+      PREFLIGHT_SKIP_DOCKER_HEALTH=1 PREFLIGHT_SKIP_VERSION_PIN=1 \
+      FAKE_CLOSES_MAP="$1" \
+      bash scripts/ci/release-preflight.sh >"$WORK/out.txt" 2>&1 )
+}
+expect5d() { # <label> <want exit> <closes map> <needle> [absent needle]
+  local rc absent=""
+  [ -n "${5-}" ] && absent=" and no '$5'"
+  run5d "$3"; rc=$?
+  if [ "$rc" != "$2" ] || ! grep -qF -- "$4" "$WORK/out.txt" \
+     || { [ -n "${5-}" ] && grep -qF -- "$5" "$WORK/out.txt"; }; then
+    fail "$1: expected exit $2 with '$4'${absent}, got $rc"
+    sed 's/^/        /' "$WORK/out.txt" >&2
+  else
+    pass "$1 (exit $rc)"
+  fi
+}
+MAP5D=$'101:201\n102:202\n103:\n104:'
+
+# 12a. `git revert` of a PR, merged as its own PR: both cancel -> READY.
+mkdir -p "$REPO5D/backend/src"
+printf 'pub fn x() {}\n' > "$REPO5D/backend/src/x.rs"
+git5d add backend/src/x.rs; git5d commit -qm "feat(x): add x (#107)"
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Revert \"feat(x): add x (#107)\" (#108)" \
+  -m "This reverts commit $(git5d rev-parse HEAD~1)."
+MAP5D+=$'\n107:301\n108:'
+expect5d "a PR and its full revert in range cancel out -> READY" 0 "$MAP5D" \
+  "#107 cancels out with #108"
+
+# 12b. A back-out that GitHub's revert button wrote (`Reverts owner/repo#N`
+#      body, no `This reverts commit`) is paired by the PR number it cites.
+printf 'pub fn y() {}\n' > "$REPO5D/backend/src/y.rs"
+git5d add backend/src/y.rs; git5d commit -qm "feat(y): add y (#109)"
+git5d rm -q backend/src/y.rs
+git5d commit -qm "fix(y): back out y (#110)" -m "Reverts artifact-keeper/artifact-keeper#109"
+MAP5D+=$'\n109:302\n110:'
+expect5d "a back-out citing the PR number cancels out -> READY" 0 "$MAP5D" \
+  "4 backed out" "only in part"
+
+# 12b'. ...and an entry still leading with a cancelled PR's issue is a
+#       warning, not a failure.
+SAVED_CL="$BASE_CL"
+BASE_CL="${BASE_CL/'prose about beta.'/'prose about beta.'
+- **y is added** (#302). prose about y.}"
+expect5d "an entry for a backed-out PR warns but stays READY" 0 "$MAP5D" \
+  "still leads with #302, but #109 was backed out"
+BASE_CL="$SAVED_CL"
+
+# 12c. A PARTIAL back-out (#6235 shape) is not an inverse: both still need an
+#      entry, and the near miss is named.
+printf 'pub fn z1() {}\n' > "$REPO5D/backend/src/z1.rs"
+printf 'pub fn z2() {}\n' > "$REPO5D/backend/src/z2.rs"
+git5d add backend/src; git5d commit -qm "feat(z): add z1 and z2 (#111)"
+git5d rm -q backend/src/z2.rs
+git5d commit -qm "fix(z): back out z2 from #111 (#112)"
+MAP5D+=$'\n111:303\n112:'
+expect5d "a partial back-out does not cancel -> NOT READY" 1 "$MAP5D" \
+  "#112 backs out #111 only in part"
+
+# 12d. A REAPPLY. #114 reverts #113 and #115 reverts #114: the change ships
+#      again, so #113 still needs its entry; #114 and #115 cancel.
+git -C "$REPO5D" reset -q --hard HEAD~2
+printf 'pub fn w() {}\n' > "$REPO5D/backend/src/w.rs"
+git5d add backend/src/w.rs; git5d commit -qm "feat(w): add w (#113)"
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Revert \"feat(w): add w (#113)\" (#114)" -m "This reverts commit $(git5d rev-parse HEAD~1)."
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Reapply \"feat(w): add w (#113)\" (#115)" -m "This reverts commit $(git5d rev-parse HEAD~1)."
+MAP5D=$'101:201\n102:202\n103:\n104:\n107:301\n108:\n109:302\n110:\n113:304\n114:\n115:'
+expect5d "a reapply leaves the original PR to cite -> NOT READY" 1 "$MAP5D" \
+  "  - #113" "#113 cancels out"
+BASE_CL="${BASE_CL/'prose about beta.'/'prose about beta.'
+- **w is back** (#304). prose about w.}"
+expect5d "...and citing it reconciles -> READY" 0 "$MAP5D" "#114 cancels out with #115"
+
 echo
 echo "release-preflight check 6 (curated notes finished, #4468)"
 
@@ -967,6 +1374,116 @@ expect "notes marked DRAFT -> NOT READY" 1 "unfinished markers"
 # 6d. No notes file for the version is reported, not blocked.
 rm -f "$REPO_DIR/.github/release-notes/9.9.9.md"
 expect "no notes file yet -> READY (noted)" 0 "does not exist yet"
+
+echo
+echo "release-preflight check 7 (end-to-end proof for every closed bug)"
+
+# Check 7 runs scripts/ci/check-e2e-proof.py milestone (its own logic has its
+# own self-test, test-check-e2e-proof.sh). These cases pin the WIRING: which
+# milestone and tests ref it asks about, and how its three exit codes map onto
+# the preflight's in each mode. The base fixture is READY with checks 4 and 5
+# skipped, so the exit codes are a statement about check 7 alone. The fake
+# records its arguments and replays $FAKE_E2E_RC.
+FAKE_E2E="$WORK/fake-check-e2e-proof.py"
+cat > "$FAKE_E2E" <<'FAKE'
+import os, sys
+open(os.environ["FAKE_E2E_ARGS"], "w").write(" ".join(sys.argv[1:]) + "\n")
+rc = int(os.environ.get("FAKE_E2E_RC", "0"))
+if rc == 1:
+    print("  #4242   MISSING   no tier, suite or exemption (#4243): a bug")
+    print("  totals: MISSING 1, covered 3")
+elif rc == 2:
+    print("INFRA: gh api graphql failed", file=sys.stderr)
+sys.exit(rc)
+FAKE
+export FAKE_E2E_ARGS="$WORK/e2e-args.txt"
+
+PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=1 \
+  expect "7a. missing proof, default mode -> READY with a warning (advisory)" 0 "(advisory; PREFLIGHT_E2E_PROOF_MODE=enforce blocks)"
+if grep -qF "#4242   MISSING" "$WORK/out.txt"; then pass "7a. the advisory run still lists the missing bug"; else fail "7a. missing bug not listed"; fi
+if grep -qF "milestone --milestone 9.9.9 --repo artifact-keeper/artifact-keeper --tests-ref main" "$FAKE_E2E_ARGS"; then
+  pass "7a. asks about the Cargo.toml milestone with tests at main"
+else
+  fail "7a. wrong arguments: $(cat "$FAKE_E2E_ARGS")"
+fi
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=1 \
+  expect "7b. missing proof, enforce -> NOT READY" 1 "#4242   MISSING"
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=0 \
+  expect "7c. every bug proven, enforce -> READY" 0 "every closed bug in 9.9.9 has an end-to-end proof"
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=2 \
+  expect "7d. could not measure, enforce -> INFRA" 2 "INFRA: check 7 could not list"
+PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=2 \
+  expect "7e. could not measure, advisory -> READY with a warning" 0 "check 7 could not be measured (advisory)"
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$WORK/absent.py" \
+  expect "7f. script missing, enforce -> INFRA" 2 "check 7 cannot list"
+PREFLIGHT_E2E_PROOF_MODE=bogus PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" \
+  expect "7g. unknown mode -> NOT READY (a typo must not disable the check)" 1 "neither advisory nor enforce"
+PREFLIGHT_REF=release/9.9.x PREFLIGHT_E2E_PROOF_CMD="$FAKE_E2E" FAKE_E2E_RC=0 \
+  expect "7h. a release line reads the same-named test branch" 0 "artifact-keeper-test@release/9.9.x"
+PREFLIGHT_SKIP_E2E_PROOF=1 PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$WORK/absent.py" \
+  expect "7i. PREFLIGHT_SKIP_E2E_PROOF=1 -> not run" 0 "PREFLIGHT_SKIP_E2E_PROOF=1; skipped."
+
+# 7j. The real script end to end, offline: a fixture test tree with one wired
+#     tier, the gh stub answering the milestone list and query. Bug #300 is
+#     covered, #301 is not; enforce blocks on #301 only.
+TESTS7="$WORK/tests7"
+mkdir -p "$TESTS7/deploy-test/harness/tiers/wired" "$TESTS7/.github/workflows"
+printf 'PROFILES="x"\nORACLE="oracle.sh"\nCOVERS="300"\n' > "$TESTS7/deploy-test/harness/tiers/wired/manifest"
+printf 'begin_test "FIX #300: ok"\n' > "$TESTS7/deploy-test/harness/tiers/wired/oracle.sh"
+printf 'jobs:\n  dtf-gate:\n    strategy:\n      matrix:\n        include:\n          - group: g\n            tiers: wired\n' \
+  > "$TESTS7/.github/workflows/release-gate.yml"
+e2e_issue() { printf '{"number":%s,"title":"bug %s","stateReason":"COMPLETED","labels":{"nodes":[{"name":"type:bug"}]},"closedByPullRequestsReferences":{"nodes":[]}}' "$1" "$1"; }
+e2e_graphql() { printf '{"data":{"repository":{"milestone":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[%s]}}}}}' "$1"; }
+REAL_E2E="$(dirname "$SCRIPT")/check-e2e-proof.py"
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$REAL_E2E" PREFLIGHT_TESTS_DIR="$TESTS7" \
+  FAKE_E2E_MILESTONES='[{"number":9,"title":"9.9.9"}]' FAKE_E2E_GRAPHQL="$(e2e_graphql "$(e2e_issue 300),$(e2e_issue 301)")" \
+  expect "7j. real script: one bug without a proof -> NOT READY" 1 "#301    MISSING"
+PREFLIGHT_E2E_PROOF_MODE=enforce PREFLIGHT_E2E_PROOF_CMD="$REAL_E2E" PREFLIGHT_TESTS_DIR="$TESTS7" \
+  FAKE_E2E_MILESTONES='[{"number":9,"title":"9.9.9"}]' FAKE_E2E_GRAPHQL="$(e2e_graphql "$(e2e_issue 300)")" \
+  expect "7k. real script: every bug covered by a wired tier -> READY" 0 "every closed bug in 9.9.9"
+
+echo "release-preflight check 8 (nightly full gate result, #6075)"
+
+# A fixture line: GREEN (code, measured green by the nightly) <- PREP (only
+# CHANGELOG, release notes and the X.Y.Z bump) <- CODE (a real change).
+# Check 8 is advisory, so every case exits 0; the assertions are about what
+# it says.
+REPO8="$WORK/repo8"
+git clone -q "$REPO_DIR" "$REPO8"
+git -C "$REPO8" remote set-url origin https://github.com/artifact-keeper/artifact-keeper.git
+c8() { git -C "$REPO8" -c user.email=t@t -c user.name=t commit -qam "$1" && git -C "$REPO8" rev-parse HEAD; }
+echo 'fn a() {}' > "$REPO8/lib.rs"; git -C "$REPO8" add lib.rs
+SHA_GREEN="$(c8 'code: measured green')"
+mkdir -p "$REPO8/.github/release-notes"; echo notes > "$REPO8/.github/release-notes/9.9.10.md"
+echo '## [9.9.10]' > "$REPO8/CHANGELOG.md"; git -C "$REPO8" add -A
+for f in Cargo.toml backend/src/api/openapi.rs Cargo.lock; do sed -i 's/9\.9\.9/9.9.10/' "$REPO8/$f"; done
+SHA_PREP="$(c8 'chore(release): 9.9.10')"
+SAVED_REPO_DIR="$REPO_DIR"; REPO_DIR="$REPO8"
+U=https://g/runs/1
+# with_nightly <sha> <state> <expect args...>: the nightly status on one commit.
+with_nightly() {
+  local v="FAKE_NIGHTLY_$1"; export "$v=$2 $U"; shift 2
+  expect "$@"; unset "$v"
+}
+
+with_nightly "$SHA_PREP" success "8a. green on HEAD -> ok" 0 "the nightly full gate was green on this commit"
+with_nightly "$SHA_GREEN" success "8b. a bookkeeping-only prep on a green commit -> ok" 0 "differs from it only in release bookkeeping"
+with_nightly "$SHA_GREEN" failure "8c. red on the commit the prep sits on -> warn, still READY" 0 "the nightly full gate was FAILURE on ${SHA_GREEN:0:7}"
+
+echo 'fn b() {}' >> "$REPO8/lib.rs"; SHA_CODE="$(c8 'code after the prep')"
+with_nightly "$SHA_GREEN" success "8d. a code change since the green commit -> warn, names the commit to cut from" 0 "is ${SHA_GREEN:0:7} (code: measured green)"
+if grep -qF "no nightly full gate result for this commit" "$WORK/out.txt"; then pass "8d. says HEAD itself is not covered"; else fail "8d. no 'not covered' warning"; fi
+
+git -C "$REPO8" reset -q --hard "$SHA_GREEN"
+sed -i 's/^version = "9.9.9"$/version = "9.9.9"\nserde = "1"/' "$REPO8/Cargo.toml"; SHA_DEP="$(c8 'deps: add serde')"
+with_nightly "$SHA_GREEN" success "8e. a Cargo.toml change that is not the version line is not bookkeeping" 0 "no nightly full gate result for this commit"
+[ -n "$SHA_DEP" ] && [ -n "$SHA_CODE" ] || fail "8. fixture commits"
+
+FAKE_NIGHTLY_FAIL=1 \
+  expect "8f. the statuses API fails -> warn, never INFRA" 0 "check 8 not measured (advisory)"
+PREFLIGHT_SKIP_NIGHTLY_GATE=1 FAKE_NIGHTLY_FAIL=1 \
+  expect "8g. PREFLIGHT_SKIP_NIGHTLY_GATE=1 -> not run" 0 "PREFLIGHT_SKIP_NIGHTLY_GATE=1; skipped."
+REPO_DIR="$SAVED_REPO_DIR"
 
 echo
 if [ "$fails" -eq 0 ]; then

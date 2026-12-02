@@ -448,6 +448,19 @@ pub(crate) async fn hold_target(
     artifact_id: Uuid,
     seen: &str,
 ) -> Result<HoldTarget, sqlx::Error> {
+    hold_target_with(db, artifact_id, seen, true).await
+}
+
+/// [`hold_target`], creating the old digest's row only when `create`. A
+/// release (#5766) passes `false`: a digest with no live row carries no hold
+/// to release, and creating one would leave a new row behind a refused
+/// request.
+pub(crate) async fn hold_target_with(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: &str,
+    create: bool,
+) -> Result<HoldTarget, sqlx::Error> {
     let current: Option<(Uuid, String, String)> = sqlx::query_as(concat!(
         "SELECT a.repository_id, a.path, TRIM(a.checksum_sha256) FROM artifacts a \
          WHERE a.id = $1 AND a.is_deleted = false AND ",
@@ -480,7 +493,7 @@ pub(crate) async fn hold_target(
     .await?;
     let created = match (alias, image, digest_path.as_deref()) {
         (Some(id), _, _) => Some(id),
-        (None, Some(name), Some(digest_path)) => {
+        (None, Some(name), Some(digest_path)) if create => {
             sqlx::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key) \
@@ -619,6 +632,40 @@ pub(crate) async fn live_manifest_row_remains_in_tx(
         .bind(deleted_path)
         .fetch_one(conn)
         .await
+}
+
+/// Advisory-lock class of the per-(repository, digest) manifest lock
+/// ([`lock_digests_in_tx`]), in the two-int key space (`cluster_lock`).
+pub(crate) const MANIFEST_DIGEST_LOCK_CLASS: i32 = 0x6581;
+
+/// Take the per-(repository, digest) manifest lock on every digest in
+/// `digests` for the rest of the caller's transaction (#6581), in sorted
+/// order so two holders of overlapping sets cannot deadlock. A push takes it
+/// on its manifest (and an index's children) before its first index write,
+/// and a delete or a lifecycle unwind before it reads whether anything still
+/// holds the manifest. Unlike the `oci_manifests` row lock
+/// ([`lock_in_tx`]), it also serializes when the row does not exist yet: a
+/// re-push's uncommitted tag, edges and record are then either all visible
+/// to the unwind's check (it waited for the commit) or all written after the
+/// unwind committed. Must be taken before any other index row lock.
+pub(crate) async fn lock_digests_in_tx(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(), sqlx::Error> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2::text || ':' || s.d)) \
+         FROM (SELECT DISTINCT d FROM UNNEST($3::text[]) AS t(d) ORDER BY d OFFSET 0) s",
+    )
+    .bind(MANIFEST_DIGEST_LOCK_CLASS)
+    .bind(repo_id)
+    .bind(digests)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Lock a manifest's row (if any) for the rest of the caller's transaction,
@@ -1365,6 +1412,9 @@ pub struct ReconcileStats {
     pub rows_removed: usize,
     /// Removals that failed (logged at WARN, retried next pass).
     pub remove_failed: usize,
+    /// The per-image link backfill that runs after the add and remove
+    /// halves (#5793, [`crate::services::oci_image_scope::run_backfill`]).
+    pub image_scope: crate::services::oci_image_scope::ScopeBackfillStats,
 }
 
 /// One keyset page (`(repository_id, digest) > ($1, $2)`, `LIMIT $3`) of stale
@@ -1547,6 +1597,12 @@ async fn reconcile_unlocked(
         ..ReconcileStats::default()
     };
     remove_stale_rows(db, repository_id, page_size, &mut stats).await;
+    // #5793: attribute manifests to the images that hold them once the
+    // repository's rows are reconciled (a removed row takes its links with
+    // it). Recurring, so a push a 1.11 replica served (which writes no link)
+    // is linked on the next pass; a repository's first pass also writes its
+    // legacy markers and switches its reads to the per-image rule.
+    stats.image_scope = crate::services::oci_image_scope::run_backfill(db, repository_id).await;
     metrics::counter!("ak_oci_manifests_reconcile_rows_added_total")
         .increment(stats.added.rows_inserted as u64);
     metrics::counter!("ak_oci_manifests_reconcile_rows_removed_total")

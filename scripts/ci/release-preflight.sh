@@ -140,6 +140,16 @@
 #      `DRAFT` marker. The 1.11.0 notes were drafted on main ahead of the cut
 #      with TODOs in HTML comments (#4468); a comment does not render, so an
 #      unfinished draft would publish silently as the Release body.
+#   7. END-TO-END PROOF FOR EVERY CLOSED BUG (advisory until the 1.12.0
+#      backfill lands; hard with PREFLIGHT_E2E_PROOF_MODE=enforce): every
+#      closed type:bug issue in the milestone has a tier wired into the
+#      release gate that COVERS it, a suite, or an exemption
+#      (scripts/ci/check-e2e-proof.py milestone). Rationale at the check.
+#   8. NIGHTLY FULL GATE RESULT (advisory, never blocks): the
+#      `release-gate/nightly` status nightly-release-gate.yml wrote on this
+#      commit, or on the commit it differs from only in release bookkeeping
+#      (#6075). Red or missing warns and names the newest nightly-green
+#      commit to cut from instead.
 #
 # Exit-code contract (mirrors scripts/ci/check-migration-ledger.sh):
 #   0  ready       -- no blocking problem found.
@@ -394,21 +404,167 @@ else
   # Select the run for THIS commit, never "the latest run" (#3338): recency
   # is a proxy that diverges when main has moved, a publish is in flight, or
   # the list API answers stalely -- and the divergence produced a blocking
-  # false red on the v1.7.2 cut. head_sha resolves to at most one run and
-  # needs no new machinery.
-  if ! run_info="$(gh api "repos/$REPO/actions/workflows/docker-publish.yml/runs?head_sha=$head_sha&per_page=1" \
-                    --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"' 2>/dev/null)"; then
+  # false red on the v1.7.2 cut.
+  #
+  # head_sha alone is NOT one run, though (#6168). release-promote.yml
+  # dispatches docker-publish.yml in PROMOTE mode on main, and a dispatch's
+  # head_sha is main's tip at that moment, so the promote of an older
+  # certified commit lands on HEAD's sha too. PROMOTE builds and scans
+  # nothing while its re-tag job is green; "the newest run for the sha" read
+  # it as HEAD's build and failed preflight permanently on e808fdac after the
+  # 1.11.14 promote (run 44116256357 over push run 44080746556).
+  #
+  # So: among the sha's runs ON THE AUDITED BRANCH, newest first by run id,
+  # the first run that BUILT decides, red or green; a run still in flight
+  # ABOVE it blocks (it cannot be classified until it ends), except a
+  # dispatch that has already skipped every image build job, which can build
+  # nothing and is passed over like a completed PROMOTE (#6166). Runs older than
+  # the deciding build do not matter, in flight or not. A completed dispatch "built nothing"
+  # when it lists no jobs (cancelled before starting) or when Security Scan
+  # skipped and no job failed (PROMOTE). Security Scan is also skipped when an
+  # earlier build job fails, and that failed build stays the verdict. A push
+  # run is always the commit's build: a branch push gets one run per commit.
+  # On main that run can be REPLACED while it waits (cancelled, zero jobs:
+  # main pushes coalesce, #6242); it then decides red here until it is
+  # re-run, which the Release Candidate does before dispatching this
+  # preflight (`gh run rerun <id>` by hand otherwise).
+  #
+  # The branch: PREFLIGHT_BRANCH, else a branch-shaped PREFLIGHT_REF. The
+  # Release Candidate passes the commit sha as PREFLIGHT_REF
+  # (release-candidate.yml, "Dispatch the Release Preflight"), and a detached
+  # checkout says HEAD; then the branch is the one the sha's push runs are
+  # on, and runs on several branches are INFRA (set PREFLIGHT_BRANCH) rather
+  # than a guess. The same sha pushed to another branch or tagged is another
+  # build that publishes other tags.
+  #
+  # `event=push` alone is not the fix: resolve-candidate-publish-run.sh
+  # documents how that filter deadlocked a re-tagged release (#3640).
+  # shellcheck disable=SC2016 # jq programs, not shell
+  if ! runs="$(gh api "repos/$REPO/actions/workflows/docker-publish.yml/runs?head_sha=$head_sha&per_page=50" \
+                 --jq '.workflow_runs[] | select(.event != "schedule") | "\(.id) \(.status) \(.event) \(.head_branch)"' 2>/dev/null)"; then
     # gh is present but the query failed (auth, network, API). We could not
     # measure, so we must not render a readiness verdict either way.
     echo "INFRA: could not query Docker Publish runs for $head_sha" >&2
     infra_exit
+  fi
+  # Newest first by run id, not by the API's answer order.
+  runs="$(sort -k1,1nr <<< "$runs")"
+  audit_branch="${PREFLIGHT_BRANCH:-${AUDIT_REF#refs/tags/}}"
+  audit_branch="${audit_branch#refs/heads/}"
+  sec_of() { # <run id> -> the Security Scan conclusion, "?" when unreadable
+    gh run view "$1" --repo "$REPO" --json jobs \
+      --jq '[.jobs[]|select(.name=="Security Scan")|(.conclusion//"?")]|first//"?"' 2>/dev/null || echo '?'
+  }
+  man_of() { # <run id> -> the backend manifest conclusion, "?" when unreadable
+    gh run view "$1" --repo "$REPO" --json jobs \
+      --jq '[.jobs[]|select(.name|test("Backend Multi-Arch Manifest"))|(.conclusion//"skipped")]|first//"?"' 2>/dev/null || echo '?'
+  }
+  green() { [[ "$(sec_of "$1")" == success && "$(man_of "$1")" == success ]]; }
+  # built | nothing | ?. A run BUILT when an image build job ran: "Backend (",
+  # "Backend Alpine (", "OpenSCAP (" or "Scanner Adapter (" with a conclusion
+  # other than skipped (a failed build counts). PROMOTE skips all of them,
+  # so a promote that fails in a re-tag job still built nothing. No jobs at
+  # all (cancelled before starting) is "nothing"; jobs but none of those
+  # names is a shape we don't know: "?" (INFRA), never a guess.
+  kind_of() {
+    local k
+    # shellcheck disable=SC2016 # a jq program, not shell
+    k="$(gh run view "$1" --repo "$REPO" --json jobs --jq '
+          if (.jobs | length) == 0 then "nothing" else
+          [.jobs[] | select(.name | test("^(Backend|Backend Alpine|OpenSCAP|Scanner Adapter) \\("))] as $b
+          | if ($b | length) == 0 then "?"
+            elif any($b[]; .conclusion != "skipped") then "built"
+            else "nothing" end
+          end' 2>/dev/null)" || k='?'
+    echo "${k:-?}"
+  }
+  # An IN-FLIGHT dispatch that has already skipped every image build job
+  # (#6166). A PROMOTE or floating-tag dispatch skips them the moment its
+  # publish-preflight job ends (run 44116256357: 36 s in, then ~2 min of
+  # re-tag jobs), and a skipped job never runs, so the run can build nothing
+  # whatever happens next. "nothing" only then: no build job listed yet
+  # (publish-preflight still running), any build job not completed-skipped,
+  # or an unreadable answer all keep the run blocking as before.
+  inflight_built_nothing() {
+    local k
+    # shellcheck disable=SC2016 # a jq program, not shell
+    k="$(gh run view "$1" --repo "$REPO" --json jobs --jq '
+          [.jobs[] | select(.name | test("^(Backend|Backend Alpine|OpenSCAP|Scanner Adapter) \\("))] as $b
+          | if ($b | length) > 0 and all($b[]; .status == "completed" and .conclusion == "skipped")
+            then "nothing" else "pending" end' 2>/dev/null)" || k=pending
+    [[ "$k" == nothing ]]
+  }
+  PICK=""
+  pick() { # stdin: runs on ONE branch, newest first -> PICK="<id> <status>" or ""
+    local c_id c_status c_event
+    PICK=""
+    while read -r c_id c_status c_event _; do
+      [[ -n "$c_id" ]] || continue
+      if [[ "$c_status" != "completed" ]]; then
+        # In flight: no verdict yet. Blocks below, unless it is a dispatch
+        # that has already skipped every build job (#6166): a PROMOTE or
+        # floating-tag run on HEAD's sha, which hid the push run's verdict
+        # for its two minutes (candidate 44116177519, preflight 44116420573).
+        # A push run in flight is always this commit's build and blocks.
+        if [[ "$c_event" != push ]] && inflight_built_nothing "$c_id"; then
+          note "run $c_id ($c_event, $c_status) has skipped every image build (a PROMOTE or re-tag run in flight); not this commit's build"
+          continue
+        fi
+        PICK="$c_id $c_status"; return
+      fi
+      if [[ "$c_event" != push ]]; then
+        case "$(kind_of "$c_id")" in
+          '?') echo "INFRA: could not read job conclusions from run $c_id" >&2
+               infra_exit ;;
+          nothing) note "run $c_id ($c_event) built nothing (a PROMOTE or re-tag run, or cancelled before any build); not this commit's build"
+                   continue ;;
+        esac
+      fi
+      note "run $c_id ($c_event) is the newest build of this sha${1:+ on $1}"
+      PICK="$c_id $c_status"; return
+    done
+  }
+  run_info=""
+  if [[ -z "$audit_branch" || "$audit_branch" == '?' || "$audit_branch" == HEAD || "$audit_branch" =~ ^[0-9a-f]{7,40}$ ]]; then
+    # No branch named. Branches from the push runs; with none (dispatches
+    # only), from all the runs.
+    inferred="$(awk '$3 == "push" { print $4 }' <<< "$runs" | sort -u)"
+    [[ -n "$inferred" ]] || inferred="$(awk 'NF { print $4 }' <<< "$runs" | sort -u)"
+    if [[ "$(grep -c . <<< "$inferred")" -le 1 ]]; then
+      audit_branch="$inferred"
+      [[ -z "$audit_branch" ]] || note "branch not named (ref '${AUDIT_REF}'); the sha's runs are on ${audit_branch}"
+    else
+      # Built on several branches (e.g. right after a release line is cut
+      # from this commit). Fail closed without guessing: READY only if the
+      # newest build on EVERY branch is green; otherwise the first one that
+      # is not decides. PREFLIGHT_BRANCH (workflow input `branch`) audits one.
+      note "branch not named (ref '${AUDIT_REF}') and the sha was built on several branches: $(tr '\n' ' ' <<< "$inferred")"
+      note "  -> every branch's newest build must be green; set PREFLIGHT_BRANCH to audit one branch"
+      first_bad=""
+      while read -r b; do
+        pick "$b" <<< "$(awk -v b="$b" '$4 == b' <<< "$runs")"
+        [[ -n "$PICK" ]] || continue
+        read -r i s <<< "$PICK"
+        if [[ "$s" != completed ]] || ! green "$i"; then first_bad="${first_bad:-$PICK}"; fi
+        run_info="${run_info:-$PICK}"
+      done <<< "$inferred"
+      [[ -z "$first_bad" ]] || run_info="$first_bad"
+      audit_branch="(several)"
+    fi
+  fi
+  if [[ "$audit_branch" != "(several)" ]]; then
+    if [[ -n "$audit_branch" ]]; then
+      runs="$(awk -v b="$audit_branch" '$4 == b' <<< "$runs")"
+    fi
+    pick "$audit_branch" <<< "$runs"
+    run_info="$PICK"
   fi
   if [[ -z "$run_info" ]]; then
     # A fourth outcome, distinct from "ran and failed" (#3338): the query
     # succeeded and there is NO run for this commit. The images a tag cut
     # would pin do not exist, so resolve-candidate-digest has nothing to
     # resolve. Not a pass; also not an infra retry.
-    bad "no Docker Publish run exists for HEAD ($(git rev-parse --short HEAD)) -- the images for this commit have NOT been built."
+    bad "no Docker Publish run built HEAD ($(git rev-parse --short HEAD)) -- the images for this commit have NOT been built."
     note "  -> a tag cut from this commit has no manifest to resolve a digest from."
     note "  -> docker-publish.yml skips a commit that touches only markdown other"
     note "     than CHANGELOG.md, or only .beads/** or LICENSE (#3629). A"
@@ -427,11 +583,18 @@ else
       bad "Docker Publish for HEAD is still '$run_status' (run $run_id) -- its verdict does not exist yet."
       note "  -> run: $(printf '%s/actions/runs/%s' "https://github.com/$REPO" "$run_id")"
       note "  -> wait for it to complete, then re-run preflight. Do not tag ahead of the gate."
+    elif [[ "$(gh run view "$run_id" --repo "$REPO" --json jobs --jq '.jobs | length' 2>/dev/null)" == 0 ]]; then
+      # The commit's push run never started a job: replaced while pending by
+      # a newer main push (main pushes coalesce, #6242) or cancelled before
+      # a runner took it. Not a failed build and not unmeasurable: there are
+      # simply no images yet, and re-running that run builds them.
+      bad "Docker Publish for HEAD was cancelled before it built anything (run $run_id) -- this commit has no images."
+      note "  -> run: $(printf '%s/actions/runs/%s' "https://github.com/$REPO" "$run_id")"
+      note "  -> re-run it (gh run rerun $run_id; a re-run is never replaced again), wait for it, then re-run preflight."
+      note "     The Release Candidate does this itself before it dispatches this preflight."
     else
-      sec="$(gh run view "$run_id" --repo "$REPO" --json jobs \
-              --jq '[.jobs[]|select(.name=="Security Scan")|(.conclusion//"?")]|first//"?"' 2>/dev/null || echo '?')"
-      man="$(gh run view "$run_id" --repo "$REPO" --json jobs \
-              --jq '[.jobs[]|select(.name|test("Backend Multi-Arch Manifest"))|(.conclusion//"skipped")]|first//"?"' 2>/dev/null || echo '?')"
+      sec="$(sec_of "$run_id")"
+      man="$(man_of "$run_id")"
       note "run $run_id: Security Scan=$sec, Backend Multi-Arch Manifest=$man"
       if [[ "$sec" == "?" || "$man" == "?" ]]; then
         echo "INFRA: could not read job conclusions from run $run_id" >&2
@@ -846,13 +1009,80 @@ else
       note "     shape), or its lead reference is wrong."
     fi
 
+    # -- a PR and its full revert, both in range, cancel out (#6363) --------
+    # Neither one ships: the tree at HEAD is as if both never merged, so
+    # neither can carry an entry, and every cut that held such a pair used to
+    # need a hand-written citation PR (#6251 for 1.12.2). A pair cancels only
+    # when the revert is the EXACT inverse of the reverted PR's diff, checked
+    # with `git patch-id`, so a partial back-out (#6235 shape) still needs its
+    # own entry. Candidates are the commit `git revert` names ("This reverts
+    # commit <sha>.") and, for a `Revert "..."` subject or a body that says
+    # revert / back out, every in-range PR number the commit cites.
+    #   cancelled: `<pr> <partner pr>` per line, both directions. A PR is in at
+    #   most one pair.
+    cancelled=""
+    patch_id() { # <from> <to>: the stable patch-id of `git diff <from> <to>`
+      git diff "$1" "$2" 2>/dev/null | git patch-id --stable 2>/dev/null | cut -d' ' -f1
+    }
+    while IFS= read -r rline; do
+      [[ -z "$rline" ]] && continue
+      rsha="${rline%% *}"
+      rsubj="${rline#* }"
+      [[ "$rsubj" =~ \(#([0-9]+)\)$ ]] || continue
+      rpr="${BASH_REMATCH[1]}"
+      rbody="$(git log -1 --format=%b "$rsha" 2>/dev/null || true)"
+      targets=""
+      while IFS= read -r tsha; do
+        [[ -z "$tsha" ]] && continue
+        tline="$(printf '%s\n' "$range_log" | grep -m1 "^${tsha}" || true)"
+        [[ -n "$tline" ]] && targets+="${tline%% *}"$'\n'
+      done < <(printf '%s\n' "$rbody" | grep -oE 'This reverts commit [0-9a-f]{7,40}' | awk '{print $4}')
+      # loud: the commit says it is a revert or back-out, so a near miss is
+      # worth reporting. A body that merely mentions a revert is checked, but
+      # a mismatch there is silent.
+      loud=0
+      if [[ -n "$targets" ]] || printf '%s\n' "$rsubj" | grep -qiE '^revert "|revert|back(ed|s|ing)?[ -]?out'; then
+        loud=1
+      fi
+      if [[ "$loud" -eq 1 ]] || printf '%s\n' "$rbody" | grep -qiE 'revert|back(ed|s|ing)?[ -]?out'; then
+        while IFS= read -r tpr; do
+          [[ -z "$tpr" || "$tpr" == "$rpr" ]] && continue
+          tline="$(printf '%s\n' "$range_log" | grep -m1 -E "\\(#${tpr}\\)\$" || true)"
+          [[ -n "$tline" ]] && targets+="${tline%% *}"$'\n'
+        done < <(printf '%s\n%s\n' "${rsubj% (#*}" "$rbody" | grep -oE '#[0-9]{2,6}' | tr -d '#' | sort -u)
+      fi
+      while IFS= read -r tsha; do
+        [[ -z "$tsha" || "$tsha" == "$rsha" ]] && continue
+        tsubj="$(printf '%s\n' "$range_log" | grep -m1 "^${tsha} " | cut -d' ' -f2-)"
+        [[ "$tsubj" =~ \(#([0-9]+)\)$ ]] || continue
+        tpr="${BASH_REMATCH[1]}"
+        fwd="$(patch_id "${tsha}^" "$tsha")"
+        inv="$(patch_id "$rsha" "${rsha}^")"
+        if [[ -n "$fwd" && "$fwd" == "$inv" ]]; then
+          # A PR pairs at most once. The log is newest first, so a reapply
+          # (a revert of the revert) pairs with the revert, and the original
+          # PR, whose change ships again, still needs its entry.
+          if printf '%s' "$cancelled" | grep -qE "^(${tpr}|${rpr}) "; then
+            continue
+          fi
+          cancelled+="${tpr} ${rpr}"$'\n'"${rpr} ${tpr}"$'\n'
+        elif [[ "$loud" -eq 1 ]]; then
+          note "  ! #${rpr} backs out #${tpr} only in part (its diff is not the exact inverse),"
+          note "    so both still need an entry."
+        fi
+      done < <(printf '%s' "$targets" | sort -u)
+    done <<< "$range_log"
+
     # -- backward: commits in the range that the section does not mention ----
     undocumented=0
     exempted=0
+    backed_out=0
     while IFS= read -r p; do
       [[ -z "$p" ]] && continue
-      subj="$(printf '%s\n' "$subjects" | grep -m1 -F "(#${p})" || true)"
-      sha="$(printf '%s\n' "$range_log" | grep -m1 -F "(#${p})" | cut -d' ' -f1 || true)"
+      # Anchored at the end: a revert's subject also holds the reverted PR's
+      # `(#N)` (`Revert "x (#107)" (#108)`), and must not be taken for #107.
+      subj="$(printf '%s\n' "$subjects" | grep -m1 -E "\\(#${p}\\)\$" || true)"
+      sha="$(printf '%s\n' "$range_log" | grep -m1 -E "\\(#${p}\\)\$" | cut -d' ' -f1 || true)"
       # Deliberately narrow, and identical to the release-branch gate's path C
       # (#3829): a release prep, a changelog-only commit, a dependency bump or
       # a CI/workflow-only commit -- each confined to its own path set -- are
@@ -866,6 +1096,22 @@ else
       # it. Writing one produces another such commit, and so on. The exemption
       # is safe for the same reason `chore(release):` is: the commit's content
       # IS the bookkeeping, so there is nothing it could omit.
+      partner="$(printf '%s' "$cancelled" | awk -v p="$p" '$1 == p { print $2; exit }')"
+      if [[ -n "$partner" ]]; then
+        backed_out=$((backed_out + 1))
+        note "  ~ #$p cancels out with #${partner} (a full revert, both in range; neither ships): $(printf '%s' "$subj" | cut -c1-60)"
+        # Not a failure: an entry for a change that does not ship is worth a
+        # look, but a hand-written note about the back-out is legitimate.
+        for candidate in "$p" $(printf '%s\n' "$closes_map" | grep -m1 "^${p}:" | cut -d: -f2 | tr ',' ' '); do
+          [[ -z "$candidate" ]] && continue
+          if printf '%s\n' "$primary_refs" | grep -qx "$candidate"; then
+            note "    ! warning: a pending entry still leads with #${candidate}, but #$p was backed out"
+            note "      in this range; drop the entry unless it describes the back-out."
+            break
+          fi
+        done
+        continue
+      fi
       exempt_detail=""
       if [[ -n "$sha" ]]; then
         # The verdict comes back in globals, never through a command
@@ -911,7 +1157,7 @@ else
     fi
 
     if [[ -z "$unresolved" && "$undocumented" -eq 0 ]]; then
-      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt)"
+      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt, $backed_out backed out)"
     fi
   fi
 fi
@@ -947,6 +1193,195 @@ else
       note "  -> resolve each TODO/DRAFT (an HTML comment hides it from readers, not from this check)."
     else
       ok "${notes_file} has no TODO or DRAFT markers"
+    fi
+  fi
+fi
+echo
+
+# --- check 7: every closed bug in the milestone has an end-to-end proof ------
+#
+# Every bug fix must land with an end-to-end proof in artifact-keeper-test, or
+# an exemption that says why it cannot (CONTRIBUTING.md, "End-to-end proof for
+# bug fixes"). The PR-time check (require-e2e-proof.yml) can be satisfied
+# before the tier is wired, and a fix may merge before its test PR, so this is
+# the backstop: scripts/ci/check-e2e-proof.py milestone lists every closed
+# type:bug issue in the milestone named by the Cargo.toml version and needs,
+# for each, a tier that COVERS it and is wired into the release gate at the
+# tests ref, a suite its closing PR names, a row in
+# scripts/ci/e2e-exemptions.tsv, or an exemption on the closing PR. An issue
+# still labelled needs-e2e-test (deferred at PR time) blocks.
+#
+# The tests ref is the same-named artifact-keeper-test branch: main for main,
+# release/X.Y.x for a maintenance line (the line's gate runs that branch).
+#
+# ADVISORY BY DEFAULT while the 1.12.0 backfill lands: PREFLIGHT_E2E_PROOF_MODE
+#   advisory (default)  report the findings as [warn]; never blocks, never INFRA
+#   enforce             missing proof -> blocking (exit 1); could not
+#                       measure -> INFRA (exit 2), the same contract as 3-5
+# To make it blocking, change the default below to `enforce` (or set the
+# variable in release-preflight.yml).
+# Other overrides: PREFLIGHT_SKIP_E2E_PROOF=1 (do not run), PREFLIGHT_E2E_MILESTONE
+# (default: Cargo.toml version without a pre-release suffix), PREFLIGHT_TESTS_REF,
+# PREFLIGHT_TESTS_DIR (a local artifact-keeper-test checkout instead of a fetch),
+# PREFLIGHT_E2E_PROOF_CMD (the script; the self-test replaces it).
+echo "7) every closed bug in the milestone has an end-to-end proof (artifact-keeper-test)"
+e2e_mode="${PREFLIGHT_E2E_PROOF_MODE:-advisory}"
+e2e_cmd="${PREFLIGHT_E2E_PROOF_CMD:-scripts/ci/check-e2e-proof.py}"
+e2e_milestone="${PREFLIGHT_E2E_MILESTONE:-${cargo_ver%%-*}}"
+if is_release_branch_ref; then e2e_tests_ref_default="$AUDIT_REF"; else e2e_tests_ref_default="main"; fi
+e2e_tests_ref="${PREFLIGHT_TESTS_REF:-$e2e_tests_ref_default}"
+# Report one finding at the strength the mode allows.
+e2e_finding() { if [[ "$e2e_mode" == "enforce" ]]; then bad "$@"; else warn "$* (advisory; PREFLIGHT_E2E_PROOF_MODE=enforce blocks)"; fi; }
+if [[ "${PREFLIGHT_SKIP_E2E_PROOF:-0}" == "1" ]]; then
+  note "PREFLIGHT_SKIP_E2E_PROOF=1; skipped."
+elif [[ "$e2e_mode" != "advisory" && "$e2e_mode" != "enforce" ]]; then
+  bad "PREFLIGHT_E2E_PROOF_MODE='$e2e_mode' is neither advisory nor enforce"
+elif [[ -z "$e2e_milestone" ]]; then
+  note "no Cargo.toml version to name the milestone (check 2 reported it); skipped."
+elif [[ ! -f "$e2e_cmd" ]] || ! command -v python3 >/dev/null 2>&1; then
+  if [[ "$e2e_mode" == "enforce" ]]; then
+    echo "INFRA: ${e2e_cmd} or python3 is missing; check 7 cannot list the milestone's bugs" >&2
+    infra_exit
+  fi
+  warn "${e2e_cmd} or python3 is missing; check 7 not measured (advisory)"
+else
+  e2e_args=(milestone --milestone "$e2e_milestone" --repo "$REPO")
+  if [[ -n "${PREFLIGHT_TESTS_DIR:-}" ]]; then
+    e2e_args+=(--tests-dir "$PREFLIGHT_TESTS_DIR" --tests-ref "$e2e_tests_ref")
+  else
+    e2e_args+=(--tests-ref "$e2e_tests_ref")
+  fi
+  note "milestone ${e2e_milestone}, tests at artifact-keeper-test@${e2e_tests_ref}, mode ${e2e_mode}"
+  e2e_rc=0
+  e2e_out="$(python3 "$e2e_cmd" "${e2e_args[@]}" 2>&1)" || e2e_rc=$?
+  case "$e2e_rc" in
+    0)
+      ok "every closed bug in ${e2e_milestone} has an end-to-end proof or an exemption"
+      ;;
+    1)
+      e2e_finding "closed bugs in ${e2e_milestone} without an end-to-end proof in the gate:"
+      printf '%s\n' "$e2e_out" | grep -E '^  #[0-9]+ +(MISSING|DEFERRED|UNWIRED) ' | head -200 | cut -c1-150 | sed 's/^/  /' || true
+      printf '%s\n' "$e2e_out" | grep -E '^  totals:' | sed 's/^/  /' || true
+      note "  -> add a tier (COVERS=\"N\", a FIX #N case, wired into release-gate.yml), or a reviewed"
+      note "     row in scripts/ci/e2e-exemptions.tsv. CONTRIBUTING.md has the rules."
+      ;;
+    *)
+      if [[ "$e2e_mode" == "enforce" ]]; then
+        printf '%s\n' "$e2e_out" | tail -5 >&2
+        echo "INFRA: check 7 could not list the milestone's bugs or read artifact-keeper-test@${e2e_tests_ref}" >&2
+        infra_exit
+      fi
+      warn "check 7 could not be measured (advisory): $(printf '%s\n' "$e2e_out" | grep -m1 INFRA | cut -c1-120 || true)"
+      ;;
+  esac
+fi
+echo
+# --- check 8: the nightly full gate's result for this commit (advisory) -----
+#
+# A Release Candidate used to be the first time the commit met the full gate,
+# so a candidate often went red on drift and each retry cost a full 1.5-3 h
+# run (#6075; 8 of 10 candidates on 2026-11-15/16). The nightly gate
+# (nightly-release-gate.yml, #6073) now runs the same gate every night on
+# main and each active release/X.Y.x and writes the commit status
+# `release-gate/nightly` (success/failure) on the commit it tested. Cut from
+# a commit it measured green.
+#
+# A release prep is never the commit the nightly tested: it lands after the
+# fact. So a commit counts as covered when it differs from a commit the
+# nightly measured only in release BOOKKEEPING: CHANGELOG.md,
+# .github/release-notes/, changes/unreleased/, docker/*/VERSION (the release
+# prep's path set, release-commit-exemptions.sh), and version-only line changes
+# in Cargo.toml, Cargo.lock and backend/src/api/openapi.rs. The walk goes back
+# along first parents while every commit is bookkeeping-only; the first
+# commit with a nightly result decides. Past the first non-bookkeeping commit,
+# nothing older vouches for HEAD.
+#
+# ADVISORY by design (#6075 asks for a warning): the nightly is advisory, a
+# candidate still runs the full gate, and a fresh commit legitimately has no
+# nightly result yet. Every outcome is ok or warn, never FAIL or INFRA. When
+# HEAD is not covered, the newest nightly-green commit within the last
+# PREFLIGHT_NIGHTLY_LOOKBACK (default 30) first-parent commits is named as
+# the one to cut from.
+#
+# Env: PREFLIGHT_SKIP_NIGHTLY_GATE=1 skips it; PREFLIGHT_NIGHTLY_LOOKBACK.
+echo "8) nightly full gate result for the commit being cut (advisory)"
+NIGHTLY_CONTEXT="release-gate/nightly"
+
+# Prints "<state> <target_url>" of the newest release-gate/nightly status on
+# a commit, "none" when it has none. Non-zero exit when the API failed.
+nightly_status() {
+  local out
+  out="$(gh api "repos/${REPO}/commits/$1/statuses?per_page=100" \
+    --jq "[.[] | select(.context == \"${NIGHTLY_CONTEXT}\")][0] // empty | \"\(.state) \(.target_url)\"" 2>/dev/null)" || return 1
+  printf '%s\n' "${out:-none}"
+}
+
+# True when commit $1 changes only release bookkeeping relative to its first
+# parent. A root commit or an unreadable diff is not bookkeeping.
+bookkeeping_only_commit() {
+  local c="$1" f changed
+  git rev-parse -q --verify "${c}^" >/dev/null 2>&1 || return 1
+  changed="$(git diff --name-only "${c}^" "$c" 2>/dev/null)" || return 1
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      CHANGELOG.md|.github/release-notes/*|changes/unreleased/*|docker/*/VERSION) ;;
+      Cargo.toml|Cargo.lock|backend/src/api/openapi.rs)
+        # Every changed line must be a version line (the X.Y.Z bump).
+        if git diff -U0 "${c}^" "$c" -- "$f" | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' \
+             | grep -qvE '^[+-][[:space:]]*version[[:space:]]*[:=]'; then
+          return 1
+        fi ;;
+      *) return 1 ;;
+    esac
+  done <<<"$changed"
+  return 0
+}
+
+if [[ "${PREFLIGHT_SKIP_NIGHTLY_GATE:-0}" == "1" ]]; then
+  note "PREFLIGHT_SKIP_NIGHTLY_GATE=1; skipped."
+elif ! command -v gh >/dev/null 2>&1; then
+  note "NOT MEASURED (gh not on PATH)."
+else
+  nightly_head="$(git rev-parse HEAD 2>/dev/null || true)"
+  lookback="${PREFLIGHT_NIGHTLY_LOOKBACK:-30}"
+  nightly_verdict=""; nightly_at=""; nightly_url=""; nightly_err=0
+  c="$nightly_head"
+  while [[ -n "$c" ]]; do
+    if ! s="$(nightly_status "$c")"; then nightly_err=1; break; fi
+    if [[ "$s" != none ]]; then
+      nightly_verdict="${s%% *}"; nightly_url="${s#* }"; nightly_at="$c"; break
+    fi
+    bookkeeping_only_commit "$c" || break
+    c="$(git rev-parse -q --verify "${c}^" 2>/dev/null || true)"
+  done
+  if [[ "$nightly_err" -eq 1 ]]; then
+    warn "could not read the ${NIGHTLY_CONTEXT} status (gh api failed); check 8 not measured (advisory)"
+  elif [[ "$nightly_verdict" == success ]]; then
+    if [[ "$nightly_at" == "$nightly_head" ]]; then
+      ok "the nightly full gate was green on this commit (${nightly_url})"
+    else
+      ok "the nightly full gate was green on ${nightly_at:0:7}; this commit differs from it only in release bookkeeping (${nightly_url})"
+    fi
+  else
+    if [[ -n "$nightly_verdict" ]]; then
+      warn "the nightly full gate was ${nightly_verdict^^} on ${nightly_at:0:7}$([[ "$nightly_at" != "$nightly_head" ]] && echo ', which this commit differs from only in bookkeeping') (${nightly_url})"
+      note "  -> its tracking issues: label release-gate, title 'Nightly gate [...]'. A candidate on this commit will most likely go red on the same tiers."
+    else
+      warn "no nightly full gate result for this commit or for any commit it differs from only in release bookkeeping"
+    fi
+    # Name the commit to cut from instead.
+    green=""
+    while read -r cand; do
+      [[ -z "$cand" || "$cand" == "$nightly_at" ]] && continue
+      s="$(nightly_status "$cand" 2>/dev/null)" || break
+      if [[ "${s%% *}" == success ]]; then green="$cand"; break; fi
+    done < <(git rev-list --first-parent -n "$lookback" HEAD 2>/dev/null)
+    if [[ -n "$green" ]]; then
+      note "  -> the newest nightly-green commit on ${AUDIT_REF} is ${green:0:7} ($(git log -1 --format=%s "$green" | cut -c1-70))."
+      note "     Cut from it: base the release prep on it, so the prep adds only bookkeeping (RELEASING.md, 'Cut from a nightly-green commit')."
+    else
+      note "  -> no nightly-green commit in the last ${lookback} first-parent commits of ${AUDIT_REF}. Cutting anyway means the candidate is the first full-gate run of this tree."
     fi
   fi
 fi

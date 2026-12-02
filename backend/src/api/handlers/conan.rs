@@ -528,6 +528,10 @@ struct SearchQuery {
 /// for both the non-virtual fast path and for virtual fan-out across hosted
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
+///
+/// The pattern matches the name, `name/version` or the full reference, as on
+/// a Remote and on conan_server, so `conan list "name/*"` and
+/// `conan list name/version` find a hosted recipe (#6501)
 async fn search_recipes_for_repo(
     db: &PgPool,
     repository_id: uuid::Uuid,
@@ -556,7 +560,13 @@ async fn search_recipes_for_repo(
           AND a.is_deleted = false
           AND am.format = 'conan'
           AND am.metadata->>'pending' IS NULL
-          AND a.name LIKE $2
+          AND (
+            a.name LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0') LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
+               || '@' || COALESCE(am.metadata->>'user', '_')
+               || '/' || COALESCE(am.metadata->>'channel', '_') LIKE $2
+          )
         ORDER BY a.name, a.version
         "#,
     )
@@ -2050,7 +2060,14 @@ async fn recipe_file_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "File not found").into_response());
 
     let artifact = match artifact {
@@ -3538,7 +3555,14 @@ async fn package_file_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "File not found").into_response());
 
     let artifact = match artifact {
@@ -3963,12 +3987,14 @@ impl RemoveTarget<'_> {
 
 /// Soft-delete every artifact `target` covers in one statement, returning how
 /// many were removed. The rows go the way every other delete path sends them
-/// (`is_deleted = true`), so storage GC reclaims their bytes.
+/// (`is_deleted = true`), so storage GC reclaims their bytes, and get the
+/// per-artifact delete's peer, audit, event and search steps (#6489).
 async fn soft_delete_conan_artifacts(
-    db: &PgPool,
+    state: &SharedState,
     repository_id: uuid::Uuid,
     target: &RemoveTarget<'_>,
 ) -> Result<u64, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
@@ -3999,8 +4025,16 @@ async fn soft_delete_conan_artifacts(
     .bind(target.packages_only || target.package_id.is_some())
     .bind(target.package_id)
     .bind(target.pkg_revision)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let deleted_at =
+        crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repository_id).await?;
+    tx.commit().await?;
+    crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at).await;
     Ok(result.rows_affected())
 }
 
@@ -4048,7 +4082,7 @@ async fn conan_remove(
             .into_response());
     }
 
-    let removed = soft_delete_conan_artifacts(&state.db, repo.id, &target)
+    let removed = soft_delete_conan_artifacts(state, repo.id, &target)
         .await
         .map_err(map_db_err)?;
     if removed == 0 {
@@ -5426,7 +5460,7 @@ mod tests {
         /// running). All DB-backed tests start with
         /// `let Some(pool) = try_pool().await else { return; };` so the suite
         /// is a no-op in environments without Postgres.
-        pub async fn try_pool() -> Option<PgPool> {
+        pub(crate) async fn try_pool() -> Option<PgPool> {
             // Skip only when no DB is configured/reachable AND not required; a
             // connect failure under AK_TESTS_REQUIRE_DB panics (no fiction-green,
             // #2924).
@@ -5439,6 +5473,11 @@ mod tests {
 
         fn test_config(storage_path: &str) -> Config {
             Config {
+                scan_worker_enabled: true,
+                scan_queue_enabled: false,
+                scan_worker_concurrency: None,
+                scan_worker_trivy_adapter_url: None,
+                scan_rescan_max_per_day: 0,
                 database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
                 bind_address: "127.0.0.1:0".into(),
                 log_level: "error".into(),
@@ -5465,6 +5504,7 @@ mod tests {
                 trivy_url: None,
                 trivy_adapter_url: None,
                 incus_scanner_enabled: true,
+                trivy_ignore_embedded_pom_declarations: false,
                 openscap_url: None,
                 openscap_profile: "standard".into(),
                 opensearch_url: None,
@@ -5515,12 +5555,18 @@ mod tests {
                 totp_policy: None,
                 api_token_expiry_policy: None,
                 max_upload_size_bytes: 10_737_418_240,
+                quotas: Default::default(),
                 metrics_port: None,
                 grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 database_max_connections: 20,
                 database_min_connections: 5,
                 database_acquire_timeout_secs: 30,
+                database_request_acquire_wait_ms: None,
+                database_probe_connections: 1,
+                database_request_concurrency: None,
+                database_request_credentialed_reserve_percent: 25,
+                database_request_client_share_percent: 25,
                 database_idle_timeout_secs: 600,
                 database_max_lifetime_secs: 1800,
                 database_tcp_keepalives: true,
@@ -5642,7 +5688,7 @@ mod tests {
         /// Insert a test user with a bcrypt-hashed password (cost=4 for speed).
         /// Returns `(user_id, username, password)`. Username is UUID-suffixed
         /// so parallel tests on the same DB do not collide.
-        pub async fn create_user(pool: &PgPool) -> (Uuid, String, String) {
+        pub(crate) async fn create_user(pool: &PgPool) -> (Uuid, String, String) {
             let id = Uuid::new_v4();
             let username = format!("conan-test-u-{}", id);
             let password = "conan-test-pw".to_string();
@@ -5672,7 +5718,10 @@ mod tests {
         /// Insert a test Conan repository. Returns `(repo_id, repo_key, storage_dir)`.
         /// `repo_type` is `"local"` | `"remote"` | `"virtual"`. The repo key is
         /// UUID-suffixed so parallel tests on the same DB do not collide.
-        pub async fn create_conan_repo(pool: &PgPool, repo_type: &str) -> (Uuid, String, PathBuf) {
+        pub(crate) async fn create_conan_repo(
+            pool: &PgPool,
+            repo_type: &str,
+        ) -> (Uuid, String, PathBuf) {
             let id = Uuid::new_v4();
             let key = format!("conan-test-{}", id);
             let storage_dir = std::env::temp_dir().join(format!("conan-test-{}", id));
@@ -5763,7 +5812,7 @@ mod tests {
         }
 
         /// Dispatch a request through the router and collect the full body.
-        pub async fn send(app: Router, req: Request<Body>) -> (StatusCode, Bytes) {
+        pub(crate) async fn send(app: Router, req: Request<Body>) -> (StatusCode, Bytes) {
             let resp = app.oneshot(req).await.expect("router oneshot failed");
             let status = resp.status();
             let body = to_bytes(resp.into_body(), 16 * 1024 * 1024)
@@ -5778,7 +5827,7 @@ mod tests {
 
         /// PUT a recipe file through the router and return the status code.
         #[allow(clippy::too_many_arguments)]
-        pub async fn upload_recipe_file(
+        pub(crate) async fn upload_recipe_file(
             state: &SharedState,
             auth: &AuthExtension,
             repo_key: &str,
@@ -5807,7 +5856,7 @@ mod tests {
 
         /// PUT a package file through the router and return the status code.
         #[allow(clippy::too_many_arguments)]
-        pub async fn upload_package_file(
+        pub(crate) async fn upload_package_file(
             state: &SharedState,
             auth: &AuthExtension,
             repo_key: &str,
@@ -5853,7 +5902,7 @@ mod tests {
         // ------------------------------------------------------------------
 
         #[allow(clippy::too_many_arguments)]
-        pub async fn seed_recipe_row(
+        pub(crate) async fn seed_recipe_row(
             pool: &PgPool,
             repo_id: Uuid,
             name: &str,
@@ -5934,7 +5983,7 @@ mod tests {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub async fn seed_package_row(
+        pub(crate) async fn seed_package_row(
             pool: &PgPool,
             repo_id: Uuid,
             name: &str,
@@ -6051,7 +6100,7 @@ mod tests {
 
         /// Delete all test rows in FK-order: artifact_metadata → artifacts →
         /// repositories → users.
-        pub async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
+        pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
             let _ = sqlx::query(
                 "DELETE FROM artifact_metadata WHERE artifact_id IN \
                  (SELECT id FROM artifacts WHERE repository_id = $1)",
@@ -6096,7 +6145,7 @@ mod tests {
         impl TestFixture {
             /// Create a full test environment: pool, user, repo, state, auth.
             /// Returns `None` when `DATABASE_URL` is absent (the test skips).
-            pub async fn setup(repo_type: &str) -> Option<Self> {
+            pub(crate) async fn setup(repo_type: &str) -> Option<Self> {
                 let pool = try_pool().await?;
                 let (user_id, username, _pw) = create_user(&pool).await;
                 let (repo_id, repo_key, storage_dir) = create_conan_repo(&pool, repo_type).await;
@@ -6115,7 +6164,7 @@ mod tests {
             }
 
             /// Clean up all test data and remove the storage directory.
-            pub async fn teardown(&self) {
+            pub(crate) async fn teardown(&self) {
                 cleanup(&self.pool, self.repo_id, self.user_id).await;
                 let _ = std::fs::remove_dir_all(&self.storage_dir);
             }
@@ -6126,7 +6175,7 @@ mod tests {
             }
 
             /// Shorthand: GET request with basic auth, returns (status, body).
-            pub async fn get(&self, uri: String) -> (StatusCode, Bytes) {
+            pub(crate) async fn get(&self, uri: String) -> (StatusCode, Bytes) {
                 let app = self.router();
                 let req = Request::builder()
                     .method("GET")
@@ -7007,6 +7056,53 @@ mod tests {
             );
 
             f.teardown().await;
+        }
+
+        /// #6501: `conan list "name/*"` and `conan list name/version` send the
+        /// reference, not the bare name, and found nothing on a hosted repo
+        #[tokio::test]
+        async fn search_matches_the_reference_pattern_6501() {
+            let Some(f) = TestFixture::setup("local").await else {
+                return;
+            };
+
+            let _ = seed_recipe_row(
+                &f.pool,
+                f.repo_id,
+                "t17lib",
+                "0.1.0",
+                "_",
+                "_",
+                "rev1",
+                "conanfile.py",
+            )
+            .await;
+
+            let mut found = Vec::new();
+            for q in [
+                "t17lib/*",
+                "t17lib/0.1.0",
+                "t17lib/0.1.0@_/_",
+                "t17lib*",
+                "other/*",
+            ] {
+                let (status, body) = f
+                    .get(format!(
+                        "/{}/v2/conans/search?q={}",
+                        f.repo_key,
+                        q.replace('*', "%2A")
+                    ))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "q={q}");
+                found.push((q, parse_search_results(&body).await));
+            }
+            f.teardown().await;
+
+            let hit = vec!["t17lib/0.1.0@_/_".to_string()];
+            for (q, results) in &found[..4] {
+                assert_eq!(results, &hit, "q={q} must find the hosted recipe");
+            }
+            assert!(found[4].1.is_empty(), "control: another name finds nothing");
         }
     }
 
@@ -11788,6 +11884,70 @@ mod remove_4333 {
         .unwrap()
     }
 
+    /// #6489: a `conan remove` runs the per-artifact delete's remaining
+    /// steps, one `ARTIFACT_DELETED` audit row per removed row, and leaves no
+    /// pending fan-out behind
+    #[tokio::test]
+    async fn remove_recipe_revision_audits_each_removed_row_6489() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let app = router_with_auth(state.clone(), auth.clone());
+        let (status, body) = send(
+            app,
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        // A second remove matches nothing and must owe no fan-out
+        let (again, _) = send(
+            router_with_auth(state, auth),
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let live = live_rows(&pool, repo_id).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(live, 0, "the recipe revision and its binaries are removed");
+        assert_eq!(again, StatusCode::NOT_FOUND);
+        assert!(!ids.is_empty());
+        assert_eq!(
+            audited,
+            ids.len() as i64,
+            "one ARTIFACT_DELETED row per removed row"
+        );
+        assert_eq!(pending, 0, "the fan-out finished");
+    }
+
     #[tokio::test]
     async fn remove_package_revision_then_recipe_revision() {
         let Some(pool) = try_pool().await else {
@@ -12853,6 +13013,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

@@ -20,12 +20,17 @@
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::Router;
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -34,7 +39,10 @@ use sqlx::{PgPool, Row};
 use std::io::Write as IoWrite;
 use tracing::info;
 
-use crate::api::handlers::proxy_helpers::{self, RepoInfo, LARGE_METADATA_MAX_BYTES};
+use crate::api::handlers::cache_headers;
+use crate::api::handlers::proxy_helpers::{
+    self, RepoInfo, DEFAULT_METADATA_MAX_BYTES, LARGE_METADATA_MAX_BYTES,
+};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::rubygems::{RubygemsHandler, SpecEntry};
@@ -61,6 +69,11 @@ pub fn router() -> Router<SharedState> {
             "/:repo_key/prerelease_specs.4.8.gz",
             get(prerelease_specs_index),
         )
+        // Compact Index (Bundler's first choice). Served for Remote repos only,
+        // see `serve_compact_index`.
+        .route("/:repo_key/versions", get(compact_versions))
+        .route("/:repo_key/names", get(compact_names))
+        .route("/:repo_key/info/:name", get(compact_info))
         // Quick gemspec (Marshal 4.8, zlib-deflated). `gem install` fetches this
         // to resolve a gem's dependencies before downloading the .gem.
         .route("/:repo_key/quick/Marshal.4.8/:spec_file", get(quick_spec))
@@ -134,8 +147,10 @@ async fn gem_info(
     // present (RFC 9110 §8.4, #3260) and its own `Content-Type` is served
     // (#3281), with the JSON literal only as the fallback for a member that
     // declared none.
+    // #6426: a member that could not answer makes an empty walk the retryable
+    // 503, not a 404 `gem` reports as "not found" (#5504).
     if repo.repo_type == RepositoryType::Virtual {
-        return proxy_helpers::resolve_virtual_metadata(
+        return proxy_helpers::resolve_virtual_metadata_reporting_unavailable(
             &state.db,
             auth.as_ref(),
             state.proxy_service.as_deref(),
@@ -228,7 +243,9 @@ async fn download_gem(
     )?;
 
     let artifact =
-        match proxy_helpers::find_local_by_filename_suffix(&state.db, repo.id, filename).await? {
+        match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename)
+            .await?
+        {
             Some(a) => a,
             None => {
                 let upstream_path = format!("gems/{}", filename);
@@ -474,10 +491,12 @@ async fn push_gem(
     }
 
     // Extract gemspec from the .gem file
-    // #2561: permit-scoped decode, fast-fail 503 on saturation.
-    let gemspec = crate::util::bounded_archive::with_ingest_extraction(|| {
+    // #2561: permit-scoped decode; on saturation it waits briefly
+    // for a slot, then sheds 503 (#6230).
+    let gemspec = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
         RubygemsHandler::extract_gemspec(&body)
     })
+    .await
     .map_err(|e| e.into_response())?
     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid gem file: {}", e)).into_response())?;
 
@@ -843,7 +862,14 @@ async fn serve_specs_index(
     sql: &str,
 ) -> Result<Response, Response> {
     if repo.repo_type == RepositoryType::Remote {
-        return proxy_remote_index(state, repo, upstream_path).await;
+        return proxy_remote_document(
+            state,
+            repo,
+            upstream_path,
+            LARGE_METADATA_MAX_BYTES,
+            "application/gzip",
+        )
+        .await;
     }
     if repo.repo_type == RepositoryType::Virtual {
         return serve_virtual_specs_index(state, repo, auth, upstream_path, sql).await;
@@ -867,6 +893,11 @@ async fn serve_specs_index(
 /// its gems (#4192). A virtual with a single remote member and no hosted gems
 /// passes the upstream bytes through without decoding.
 ///
+/// Each member fetch reserves its buffered index against the RubyGems family's
+/// sub-budget inside a bounded wait (#5977). Members are fetched one at a time
+/// and each reservation is released before the next, so one merge needs no
+/// more than one reservation and cannot shed against itself.
+///
 /// The merge of a full rubygems.org index is ~1.7M entries and ~0.5 s of CPU,
 /// so the finished gzip is cached and built at most once per state: see
 /// [`MERGED_SPECS_CACHE`] and [`build_merged_specs`].
@@ -876,6 +907,26 @@ async fn serve_virtual_specs_index(
     auth: Option<&AuthExtension>,
     upstream_path: &str,
     sql: &str,
+) -> Result<Response, Response> {
+    serve_virtual_specs_index_in(
+        state,
+        repo,
+        auth,
+        upstream_path,
+        sql,
+        RemoteDocumentBudget::process(),
+    )
+    .await
+}
+
+/// [`serve_virtual_specs_index`] against the given metadata budget.
+async fn serve_virtual_specs_index_in(
+    state: &SharedState,
+    repo: &RepoInfo,
+    auth: Option<&AuthExtension>,
+    upstream_path: &str,
+    sql: &str,
+    budget: RemoteDocumentBudget,
 ) -> Result<Response, Response> {
     // Caller-authorized member walk (#3323): the spec index is content.
     let members = proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id).await?;
@@ -899,9 +950,10 @@ async fn serve_virtual_specs_index(
     let (hosted_count, hosted_latest) = hosted_fingerprint(&state.db, &members).await?;
     if let ([member], 0) = (remotes.as_slice(), hosted_count) {
         // Nothing to merge: the one upstream index, byte for byte.
-        let (content, content_type, _budget) = fetch_member_specs(proxy, member, upstream_path)
-            .await
-            .map_err(|e| e.to_response())?;
+        let (content, content_type, _budget) =
+            fetch_member_specs(proxy, member, upstream_path, budget)
+                .await
+                .map_err(|e| e.to_response())?;
         return Ok(index_bytes_response(content, content_type.as_deref()));
     }
 
@@ -918,7 +970,15 @@ async fn serve_virtual_specs_index(
     let gz = MERGED_SPECS_CACHE
         .try_get_with(
             key,
-            build_merged_specs(&state.db, proxy, repo.id, &members, upstream_path, sql),
+            build_merged_specs(
+                &state.db,
+                proxy,
+                repo.id,
+                &members,
+                upstream_path,
+                sql,
+                budget,
+            ),
         )
         .await
         .map_err(|e| e.to_response())?;
@@ -1052,7 +1112,7 @@ async fn hosted_fingerprint(
 /// are ever in memory at once and read load never sheds uploads. Decoding,
 /// merging, Marshal encoding and gzip run on the blocking pool, not the async
 /// executor. Each upstream body and its metadata-budget reservation are
-/// released as soon as that member is merged.
+/// released as soon as that member is merged (#5977).
 async fn build_merged_specs(
     db: &PgPool,
     proxy: &crate::services::proxy_service::ProxyService,
@@ -1060,6 +1120,7 @@ async fn build_merged_specs(
     members: &[Repository],
     upstream_path: &str,
     sql: &str,
+    budget: RemoteDocumentBudget,
 ) -> Result<Bytes, SpecsBuildError> {
     let _slot = crate::util::bounded_archive::acquire_registry_extraction().map_err(|e| {
         let message = e.to_string();
@@ -1087,8 +1148,8 @@ async fn build_merged_specs(
     drop(local);
 
     for member in members.iter().filter(|m| is_remote_with_upstream(m)) {
-        let (content, _content_type, budget) =
-            fetch_member_specs(proxy, member, upstream_path).await?;
+        let (content, _content_type, permit) =
+            fetch_member_specs(proxy, member, upstream_path, budget).await?;
         let member_key = member.key.clone();
         let path = upstream_path.to_string();
         merged = tokio::task::spawn_blocking(move || {
@@ -1100,7 +1161,7 @@ async fn build_merged_specs(
         })
         .await
         .map_err(build_task_failed)??;
-        drop(budget);
+        drop(permit);
     }
 
     tokio::task::spawn_blocking(move || {
@@ -1204,20 +1265,27 @@ fn decode_upstream_specs(body: &[u8]) -> Result<Vec<SpecEntry>, String> {
 
 /// Fetch one remote member's specs index. Any failure is the member's failure:
 /// 502 naming it (#4192), never a skip.
+///
+/// The buffered body reserves from the RubyGems family sub-budget with a
+/// bounded wait (#5977), the same accounting a Remote specs document uses. The
+/// caller must drop the returned permit before fetching the next member.
 async fn fetch_member_specs(
     proxy: &crate::services::proxy_service::ProxyService,
     member: &Repository,
     path: &str,
-) -> Result<(Bytes, Option<String>, tokio::sync::OwnedSemaphorePermit), SpecsBuildError> {
+    budget: RemoteDocumentBudget,
+) -> Result<(Bytes, Option<String>, proxy_helpers::FamilyMetadataPermit), SpecsBuildError> {
     let upstream = member.upstream_url.as_deref().unwrap_or_default();
-    proxy_helpers::proxy_fetch_capped_budgeted(
+    let fetched = proxy_helpers::proxy_fetch_capped_family_budgeted_in(
+        budget.shared,
+        budget.family,
+        budget.wait,
         proxy,
         member.id,
         &member.key,
         upstream,
         path,
         LARGE_METADATA_MAX_BYTES,
-        RepositoryFormat::Rubygems,
     )
     .await
     .map_err(|resp| {
@@ -1226,7 +1294,20 @@ async fn fetch_member_specs(
             path,
             &format!("upstream fetch failed with status {}", resp.status()),
         )
-    })
+    })?;
+    match fetched {
+        proxy_helpers::CappedMetadataGet::Buffered {
+            content,
+            content_type,
+            budget_permit,
+            ..
+        } => Ok((content, content_type, budget_permit)),
+        proxy_helpers::CappedMetadataGet::OverCap => Err(virtual_member_failure(
+            &member.key,
+            path,
+            &format!("upstream body exceeded {LARGE_METADATA_MAX_BYTES} bytes"),
+        )),
+    }
 }
 
 fn virtual_member_failure(member_key: &str, path: &str, reason: &str) -> SpecsBuildError {
@@ -1396,8 +1477,9 @@ async fn quick_spec(
         // re-declaring the member's `Content-Encoding` when present
         // (RFC 9110 §8.4, #3260) and serving the member's own `Content-Type`
         // (#3281), with the octet-stream literal only as the fallback for a
-        // member that declared none.
-        return proxy_helpers::resolve_virtual_metadata(
+        // member that declared none. An unavailable member is the 503, not a
+        // miss (#6426).
+        return proxy_helpers::resolve_virtual_metadata_reporting_unavailable(
             &state.db,
             auth.as_ref(),
             state.proxy_service.as_deref(),
@@ -1418,6 +1500,21 @@ async fn quick_spec(
 
     match find_local_quick_spec(&state.db, repo.id, full_name).await? {
         Some(spec) => quick_spec_response(&spec),
+        // A Remote repo has no local row for a gem it has not cached yet, so
+        // the spec comes from upstream (already zlib-deflated Marshal).
+        None if repo.repo_type == RepositoryType::Remote => {
+            if !is_safe_path_segment(&spec_file) {
+                return Err((StatusCode::NOT_FOUND, "Gemspec not found").into_response());
+            }
+            proxy_remote_document(
+                &state,
+                &repo,
+                &format!("quick/Marshal.4.8/{spec_file}"),
+                DEFAULT_METADATA_MAX_BYTES,
+                "application/octet-stream",
+            )
+            .await
+        }
         None => Err((StatusCode::NOT_FOUND, "Gemspec not found").into_response()),
     }
 }
@@ -1437,6 +1534,14 @@ async fn dependencies(
     Query(query): Query<DependencyQuery>,
 ) -> Result<Response, Response> {
     let repo = resolve_rubygems_repo(&state.db, &repo_key).await?;
+
+    // This endpoint answers from local rows only. For a Remote repo that meant
+    // `[]` for every gem it had not cached, which tells a client the gem has no
+    // versions. rubygems.org has retired the Dependency API (it answers 404),
+    // so a Remote repo answers 404 too and Bundler uses the Compact Index.
+    if repo.repo_type == RepositoryType::Remote {
+        return Err(dependency_api_not_served());
+    }
 
     let gem_names: Vec<&str> = query
         .gems
@@ -1531,14 +1636,136 @@ fn index_bytes_response(bytes: Bytes, content_type: Option<&str>) -> Response {
         .unwrap()
 }
 
-/// Pass a Remote repo's upstream specs index through verbatim (#4280).
+/// Pass a document from a Remote repo's upstream through verbatim.
 ///
-/// Specs indexes from rubygems.org exceed [`proxy_helpers::DEFAULT_METADATA_MAX_BYTES`]
-/// (8 MiB), so the fetch uses [`LARGE_METADATA_MAX_BYTES`].
-async fn proxy_remote_index(
+/// Used for the specs indexes (#4280), the Compact Index and the quick
+/// gemspecs (#5686). Specs indexes and the Compact Index `versions` file from
+/// rubygems.org exceed [`DEFAULT_METADATA_MAX_BYTES`] (8 MiB), so those
+/// fetches pass [`LARGE_METADATA_MAX_BYTES`].
+///
+/// The body is the upstream (or cached) bytes as they arrived, so the
+/// upstream `Content-Encoding` is re-declared when present (RFC 9110 §8.4,
+/// #3149/#3260): a mirror that serves `versions` or `info/*` with a coding
+/// must not reach Bundler labelled as plain bytes, or its MD5 check of the
+/// `info/{name}` body fails. A body served under the `stale-if-error` grace
+/// carries the stale markers (#4581), as the Virtual paths already do.
+///
+/// The buffered document is charged against the RubyGems family's sub-budget
+/// as well as the shared metadata budget, inside a bounded wait (#5973): see
+/// [`RemoteDocumentBudget`].
+async fn proxy_remote_document(
     state: &SharedState,
     repo: &RepoInfo,
     path: &str,
+    max_bytes: usize,
+    default_content_type: &str,
+) -> Result<Response, Response> {
+    proxy_remote_document_in(
+        state,
+        repo,
+        path,
+        max_bytes,
+        RemoteDocumentMode::Verbatim {
+            default_content_type,
+        },
+        RemoteDocumentBudget::process(),
+    )
+    .await
+}
+
+/// Compact Index variant of [`proxy_remote_document`] (#5974): same cached
+/// bytes and budget, but the response carries the upstream validator and
+/// honours the client's conditional and range headers. Only `/versions` is
+/// appended to by Bundler, so only that identity-encoded document with an
+/// upstream ETag advertises byte ranges.
+async fn proxy_compact_document(
+    state: &SharedState,
+    repo: &RepoInfo,
+    path: &str,
+    max_bytes: usize,
+    headers: &HeaderMap,
+) -> Result<Response, Response> {
+    proxy_remote_document_in(
+        state,
+        repo,
+        path,
+        max_bytes,
+        RemoteDocumentMode::CompactIndex(CompactIndexRequest {
+            default_content_type: "text/plain; charset=utf-8",
+            headers,
+            allow_ranges: path == "versions",
+        }),
+        RemoteDocumentBudget::process(),
+    )
+    .await
+}
+
+/// The client request inputs needed to build a Compact Index response.
+#[derive(Clone, Copy)]
+struct CompactIndexRequest<'a> {
+    default_content_type: &'a str,
+    headers: &'a HeaderMap,
+    allow_ranges: bool,
+}
+
+/// How a buffered Remote document is turned into a client response.
+#[derive(Clone, Copy)]
+enum RemoteDocumentMode<'a> {
+    Verbatim { default_content_type: &'a str },
+    CompactIndex(CompactIndexRequest<'a>),
+}
+
+/// Where RubyGems buffered metadata is accounted (#5973, #5977).
+///
+/// Used for both Remote documents and the member fetches of a Virtual specs
+/// merge: both are anonymously reachable and must not park every other format
+/// behind the same unbounded shared-budget queue.
+///
+/// Bundler fetches `/versions` (about 24 MB on rubygems.org) on every run, and
+/// the Remote routes are reachable anonymously on a public Remote. Each fetch
+/// of a cold or stale document reserves the full 128 MiB cap, so before #5973
+/// eight concurrent ones held the whole shared 1 GiB budget and every other
+/// format's metadata fetch queued behind them, without a bound.
+///
+/// * `family`: the [`MetadataBudgetFamily::RubygemsRemote`] sub-budget
+///   (a quarter of the shared budget by default), so RubyGems documents can
+///   never hold more of the shared budget than that share.
+/// * `wait`: how long a fetch queues for its reservation before it answers
+///   503 + `Retry-After`. A lone request reserves at most one cap, which the
+///   share always admits, so it never sheds against its own family.
+#[derive(Clone, Copy)]
+struct RemoteDocumentBudget {
+    shared: &'static proxy_helpers::ProxyMetadataBudget,
+    family: &'static proxy_helpers::MetadataSubBudget,
+    wait: std::time::Duration,
+}
+
+/// Longest a Remote document fetch queues for its share of the
+/// buffered-metadata budget before shedding (#5973). Longer than the VS Code
+/// gallery's 5 s, since the request it queues behind may be a cold fetch of a
+/// ~24 MB `/versions` from a slow upstream.
+const REMOTE_DOCUMENT_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl RemoteDocumentBudget {
+    fn process() -> Self {
+        Self {
+            shared: proxy_helpers::proxy_metadata_budget(),
+            family: proxy_helpers::metadata_sub_budget(
+                proxy_helpers::MetadataBudgetFamily::RubygemsRemote,
+            ),
+            wait: REMOTE_DOCUMENT_BUDGET_WAIT,
+        }
+    }
+}
+
+/// [`proxy_remote_document`] against the given budgets.
+async fn proxy_remote_document_in(
+    state: &SharedState,
+    repo: &RepoInfo,
+    path: &str,
+    max_bytes: usize,
+    mode: RemoteDocumentMode<'_>,
+    budget: RemoteDocumentBudget,
 ) -> Result<Response, Response> {
     let (Some(proxy), Some(upstream)) =
         (state.proxy_service.as_deref(), repo.upstream_url.as_deref())
@@ -1549,23 +1776,734 @@ async fn proxy_remote_index(
         )
             .into_response());
     };
-    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_capped_budgeted(
+    match proxy_helpers::proxy_fetch_capped_family_budgeted_in(
+        budget.shared,
+        budget.family,
+        budget.wait,
         proxy,
         repo.id,
         &repo.key,
         upstream,
         path,
-        LARGE_METADATA_MAX_BYTES,
-        RepositoryFormat::Rubygems,
+        max_bytes,
     )
-    .await?;
-    Ok(index_bytes_response(content, content_type.as_deref()))
+    .await?
+    {
+        // `_budget_permit` stays held until the response is built, as the
+        // pre-#5686 `proxy_fetch_capped_budgeted` permit did.
+        proxy_helpers::CappedMetadataGet::Buffered {
+            content,
+            content_type,
+            content_encoding,
+            upstream_etag,
+            stale_since,
+            budget_permit: _budget_permit,
+        } => Ok(match mode {
+            RemoteDocumentMode::Verbatim {
+                default_content_type,
+            } => proxy_helpers::forward_verbatim_metadata(
+                content,
+                content_type,
+                default_content_type,
+                content_encoding,
+                stale_since,
+            ),
+            RemoteDocumentMode::CompactIndex(request) => forward_compact_index(
+                content,
+                content_type,
+                content_encoding,
+                upstream_etag.as_deref(),
+                stale_since,
+                &request,
+            ),
+        }),
+        // No streaming fallback for these documents: the same 502 the
+        // buffered helper rendered for an over-cap document.
+        proxy_helpers::CappedMetadataGet::OverCap => {
+            Err((StatusCode::BAD_GATEWAY, "Failed to fetch from upstream").into_response())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /gems/{repo_key}/versions, /names, /info/{name} — Compact Index
+// ---------------------------------------------------------------------------
+
+async fn compact_versions(
+    State(state): State<SharedState>,
+    Path(repo_key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    serve_compact_index(
+        &state,
+        &repo_key,
+        "versions",
+        LARGE_METADATA_MAX_BYTES,
+        &headers,
+    )
+    .await
+}
+
+async fn compact_names(
+    State(state): State<SharedState>,
+    Path(repo_key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    serve_compact_index(
+        &state,
+        &repo_key,
+        "names",
+        LARGE_METADATA_MAX_BYTES,
+        &headers,
+    )
+    .await
+}
+
+async fn compact_info(
+    State(state): State<SharedState>,
+    Path((repo_key, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    if !is_safe_path_segment(&name) {
+        return Err(compact_index_not_served());
+    }
+    serve_compact_index(
+        &state,
+        &repo_key,
+        &format!("info/{name}"),
+        DEFAULT_METADATA_MAX_BYTES,
+        &headers,
+    )
+    .await
+}
+
+/// Serve a Compact Index document.
+///
+/// * Remote: the upstream document, byte for byte. Bundler checks each
+///   `info/{name}` body against the MD5 the `versions` file lists for it, so
+///   neither document may be rewritten.
+/// * Hosted and Virtual: 404, so Bundler falls back to the Marshal specs
+///   indexes and quick gemspecs (#4272 review). Generating a conformant
+///   Compact Index from local rows is separate work.
+async fn serve_compact_index(
+    state: &SharedState,
+    repo_key: &str,
+    path: &str,
+    max_bytes: usize,
+    headers: &HeaderMap,
+) -> Result<Response, Response> {
+    let repo = resolve_rubygems_repo(&state.db, repo_key).await?;
+    if repo.repo_type != RepositoryType::Remote {
+        return Err(compact_index_not_served());
+    }
+    proxy_compact_document(state, &repo, path, max_bytes, headers).await
+}
+
+fn compact_index_not_served() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Compact Index is served for Remote RubyGems repositories only",
+    )
+        .into_response()
+}
+
+fn dependency_api_not_served() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Dependency API is not served for Remote RubyGems repositories; use the Compact Index",
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Compact Index conditional requests (#5974)
+// ---------------------------------------------------------------------------
+
+/// A single `bytes=` range. Bundler sends one open-ended range per request to
+/// extend its local `/versions` copy; multi-range requests are ignored and get
+/// the full document rather than a synthetic multipart body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    From(usize),
+    Between(usize, usize),
+    Suffix(usize),
+}
+
+fn parse_single_byte_range(value: &str) -> Option<ByteRange> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse().ok()?;
+        return (suffix > 0).then_some(ByteRange::Suffix(suffix));
+    }
+    let start = start.parse().ok()?;
+    if end.is_empty() {
+        return Some(ByteRange::From(start));
+    }
+    let end = end.parse().ok()?;
+    (end >= start).then_some(ByteRange::Between(start, end))
+}
+
+fn resolve_byte_range(range: ByteRange, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    match range {
+        ByteRange::From(start) => (start < len).then_some((start, len - 1)),
+        ByteRange::Between(start, end) => (start < len).then_some((start, end.min(len - 1))),
+        ByteRange::Suffix(suffix) => {
+            let start = len.saturating_sub(suffix.min(len));
+            Some((start, len - 1))
+        }
+    }
+}
+
+fn is_identity_content_encoding(content_encoding: Option<&str>) -> bool {
+    content_encoding.is_none_or(|value| {
+        let value = value.trim();
+        value.is_empty() || value.eq_ignore_ascii_case("identity")
+    })
+}
+
+fn strip_weak_prefix(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag)
+}
+
+/// `If-None-Match` uses weak comparison (RFC 9110 §13.1.2).
+fn weak_etag_eq(left: &str, right: &str) -> bool {
+    strip_weak_prefix(left) == strip_weak_prefix(right)
+}
+
+fn if_none_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value == "*"
+                || value
+                    .split(',')
+                    .any(|candidate| weak_etag_eq(candidate.trim(), etag))
+        })
+}
+
+/// `If-Range` uses strong comparison: a weak validator must never authorize a
+/// 206 against a document the client may have cached with different bytes.
+fn if_range_matches(value: Option<&HeaderValue>, etag: &str) -> bool {
+    match value {
+        None => true,
+        Some(value) => value
+            .to_str()
+            .is_ok_and(|candidate| !candidate.starts_with("W/") && candidate == etag),
+    }
+}
+
+/// Bundler <= 2.4 reads the Compact Index `ETag` as the MD5 of the whole
+/// document and verifies appended ranges against it. Without an upstream
+/// validator there is no safe value to replay, so serve no `ETag` at all, as
+/// `main` does, and disable conditional and range handling for that body.
+fn compact_index_etag(upstream_etag: Option<&str>) -> Option<String> {
+    upstream_etag
+        .map(str::trim)
+        .filter(|etag| !etag.is_empty())
+        .map(str::to_string)
+}
+
+/// `Repr-Digest` over the bytes we actually serve. The proxy caches the
+/// selected representation (including its content coding), so the same hash
+/// stays correct for a full serve and for a 206 slice of it. RFC 9530 uses
+/// byte-sequence syntax, which Bundler 2.5+ expects on the Compact Index.
+/// Callers invoke it only when a body is sent, so 304 and 416 answers do not
+/// hash the ~24 MB `/versions` document.
+fn compact_index_repr_digest(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    format!("sha-256=:{}:", BASE64_STANDARD.encode(digest))
+}
+
+struct CompactIndexResponse {
+    content: Bytes,
+    content_type: String,
+    content_encoding: Option<String>,
+    stale_since: Option<chrono::DateTime<chrono::Utc>>,
+    etag: Option<String>,
+    cache_control: &'static str,
+    allow_ranges: bool,
+}
+
+impl CompactIndexResponse {
+    fn new(
+        content: Bytes,
+        content_type: Option<String>,
+        content_encoding: Option<String>,
+        upstream_etag: Option<&str>,
+        stale_since: Option<chrono::DateTime<chrono::Utc>>,
+        request: &CompactIndexRequest<'_>,
+    ) -> Self {
+        let etag = compact_index_etag(upstream_etag);
+        let allow_ranges = request.allow_ranges
+            && etag.is_some()
+            && is_identity_content_encoding(content_encoding.as_deref());
+        Self {
+            content,
+            content_type: content_type.unwrap_or_else(|| request.default_content_type.to_string()),
+            content_encoding,
+            stale_since,
+            allow_ranges,
+            etag,
+            cache_control: cache_headers::negotiated_cache_control(request.headers),
+        }
+    }
+
+    fn base(&self, status: StatusCode) -> axum::http::response::Builder {
+        let mut builder = Response::builder()
+            .status(status)
+            .header(CACHE_CONTROL, self.cache_control);
+        if let Some(etag) = &self.etag {
+            builder = builder.header(ETAG, etag);
+        }
+        if self.allow_ranges {
+            builder = builder.header(ACCEPT_RANGES, "bytes");
+        }
+        builder
+    }
+
+    fn not_modified(&self) -> Response {
+        self.base(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn full(&self) -> Response {
+        let mut builder = self
+            .base(StatusCode::OK)
+            .header("repr-digest", compact_index_repr_digest(&self.content))
+            .header(CONTENT_TYPE, &self.content_type)
+            .header(CONTENT_LENGTH, self.content.len().to_string());
+        if let Some(encoding) = &self.content_encoding {
+            builder = builder.header(CONTENT_ENCODING, encoding);
+        }
+        proxy_helpers::apply_stale_markers(builder, self.stale_since)
+            .body(Body::from(self.content.clone()))
+            .unwrap()
+    }
+
+    fn partial(&self, start: usize, end: usize) -> Response {
+        let slice = self.content.slice(start..=end);
+        let total = self.content.len();
+        let mut builder = self
+            .base(StatusCode::PARTIAL_CONTENT)
+            .header("repr-digest", compact_index_repr_digest(&self.content))
+            .header(CONTENT_TYPE, &self.content_type)
+            .header(CONTENT_LENGTH, slice.len().to_string())
+            .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
+        if let Some(encoding) = &self.content_encoding {
+            builder = builder.header(CONTENT_ENCODING, encoding);
+        }
+        proxy_helpers::apply_stale_markers(builder, self.stale_since)
+            .body(Body::from(slice))
+            .unwrap()
+    }
+
+    fn unsatisfiable(&self) -> Response {
+        self.base(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{}", self.content.len()))
+            .body(Body::empty())
+            .unwrap()
+    }
+}
+
+/// Build a Compact Index response that reuses the cached upstream validator
+/// and serves ranges of identity-encoded cached bytes. `If-None-Match` wins
+/// over `Range`, `If-Range` guards the 206, and an unusable range falls back
+/// to the full document rather than an error.
+fn forward_compact_index(
+    content: Bytes,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    upstream_etag: Option<&str>,
+    stale_since: Option<chrono::DateTime<chrono::Utc>>,
+    request: &CompactIndexRequest<'_>,
+) -> Response {
+    let response = CompactIndexResponse::new(
+        content,
+        content_type,
+        content_encoding,
+        upstream_etag,
+        stale_since,
+        request,
+    );
+    if response
+        .etag
+        .as_deref()
+        .is_some_and(|etag| if_none_matches(request.headers, etag))
+    {
+        return response.not_modified();
+    }
+    if response.allow_ranges {
+        let Some(etag) = response.etag.as_deref() else {
+            return response.full();
+        };
+        let range = request
+            .headers
+            .get(RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_single_byte_range);
+        let Some(range) = range else {
+            return response.full();
+        };
+        if !if_range_matches(request.headers.get(IF_RANGE), etag) {
+            return response.full();
+        }
+        return match resolve_byte_range(range, response.content.len()) {
+            Some((start, end)) => response.partial(start, end),
+            None => response.unsatisfiable(),
+        };
+    }
+    response.full()
+}
+
+/// True when `segment` can be appended to an upstream URL as one path
+/// segment: gem names and `{name}-{version}[-{platform}].gemspec.rz` file
+/// names only use these characters.
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_safe_path_segment() {
+        for ok in [
+            "rexml",
+            "net-http",
+            "aws_sdk",
+            "rexml-3.4.4.gemspec.rz",
+            "Ab9",
+        ] {
+            assert!(is_safe_path_segment(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../versions",
+            "a/b",
+            "a?b",
+            "a%2Fb",
+            "a b",
+        ] {
+            assert!(!is_safe_path_segment(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_parse_single_byte_range() {
+        assert_eq!(
+            parse_single_byte_range("bytes=0-9"),
+            Some(ByteRange::Between(0, 9))
+        );
+        assert_eq!(
+            parse_single_byte_range(" bytes=10- "),
+            Some(ByteRange::From(10))
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-5"),
+            Some(ByteRange::Suffix(5))
+        );
+        assert_eq!(parse_single_byte_range("bytes=0-1,3-4"), None);
+        assert_eq!(parse_single_byte_range("bytes=5-3"), None);
+        assert_eq!(parse_single_byte_range("bytes=-0"), None);
+        assert_eq!(parse_single_byte_range("items=0-9"), None);
+        assert_eq!(parse_single_byte_range("bytes=abc"), None);
+    }
+
+    #[test]
+    fn test_resolve_byte_range() {
+        assert_eq!(
+            resolve_byte_range(ByteRange::Between(2, 100), 10),
+            Some((2, 9))
+        );
+        assert_eq!(resolve_byte_range(ByteRange::From(9), 10), Some((9, 9)));
+        assert_eq!(resolve_byte_range(ByteRange::From(10), 10), None);
+        assert_eq!(resolve_byte_range(ByteRange::Suffix(4), 10), Some((6, 9)));
+        assert_eq!(resolve_byte_range(ByteRange::Suffix(40), 10), Some((0, 9)));
+        assert_eq!(resolve_byte_range(ByteRange::From(0), 0), None);
+    }
+
+    #[test]
+    fn test_compact_index_validators() {
+        assert_eq!(
+            compact_index_etag(Some("\"upstream-v1\"")),
+            Some("\"upstream-v1\"".to_string())
+        );
+        assert_eq!(compact_index_etag(Some("  ")), None);
+        assert_eq!(compact_index_etag(None), None);
+        assert_eq!(
+            compact_index_repr_digest(b"abc"),
+            "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_omits_validator_without_upstream_etag() {
+        let fallback = crate::api::handlers::cache_headers::compute_etag(b"versions body");
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&fallback).unwrap());
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+        headers.insert(IF_RANGE, HeaderValue::from_str(&fallback).unwrap());
+
+        let response = forward_compact_index(
+            Bytes::from_static(b"versions body"),
+            None,
+            None,
+            None,
+            None,
+            &compact_request(&headers, true),
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(ETAG).is_none());
+        assert!(response.headers().get(ACCEPT_RANGES).is_none());
+        assert_eq!(
+            response_body(response).await,
+            Bytes::from_static(b"versions body")
+        );
+    }
+
+    #[test]
+    fn test_is_identity_content_encoding() {
+        assert!(is_identity_content_encoding(None));
+        assert!(is_identity_content_encoding(Some(" identity ")));
+        assert!(!is_identity_content_encoding(Some("gzip")));
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_ignores_range_for_coded_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+        headers.insert(IF_RANGE, HeaderValue::from_static("\"v1\""));
+
+        let response = forward_compact_index(
+            Bytes::from_static(b"gzip bytes"),
+            None,
+            Some("gzip".to_string()),
+            Some("\"v1\""),
+            None,
+            &compact_request(&headers, true),
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(ACCEPT_RANGES).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_ENCODING)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "gzip"
+        );
+        assert_eq!(
+            response_body(response).await,
+            Bytes::from_static(b"gzip bytes")
+        );
+    }
+
+    #[test]
+    fn test_compact_index_conditional_predicates() {
+        let etag = "\"v1\"";
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("W/\"v0\", \"v1\""));
+        assert!(if_none_matches(&headers, etag));
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_matches(&headers, etag));
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("\"v2\""));
+        assert!(!if_none_matches(&headers, etag));
+
+        assert!(if_range_matches(None, etag));
+        assert!(if_range_matches(
+            Some(&HeaderValue::from_static("\"v1\"")),
+            etag
+        ));
+        assert!(!if_range_matches(
+            Some(&HeaderValue::from_static("W/\"v1\"")),
+            etag
+        ));
+        assert!(!if_range_matches(
+            Some(&HeaderValue::from_static("\"v2\"")),
+            etag
+        ));
+    }
+
+    #[allow(clippy::disallowed_methods)] // STREAMING-EXEMPT: test-only bounded read of a small synthetic response body.
+    async fn response_body(response: Response) -> Bytes {
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("buffer compact index response")
+    }
+
+    fn compact_request(headers: &HeaderMap, allow_ranges: bool) -> CompactIndexRequest<'_> {
+        CompactIndexRequest {
+            default_content_type: "text/plain; charset=utf-8",
+            headers,
+            allow_ranges,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_answers_304_for_matching_etag() {
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("\"v1\""));
+        let response = forward_compact_index(
+            Bytes::from_static(b"versions body"),
+            Some("text/plain; charset=utf-8".to_string()),
+            None,
+            Some("\"v1\""),
+            None,
+            &compact_request(&headers, true),
+        );
+
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            response.headers().get(ETAG).unwrap().to_str().unwrap(),
+            "\"v1\""
+        );
+        assert!(response.headers().get("repr-digest").is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCEPT_RANGES)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes"
+        );
+        assert!(response_body(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_answers_206_for_single_range() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=2-5"));
+        headers.insert(IF_RANGE, HeaderValue::from_static("\"v1\""));
+        let response = forward_compact_index(
+            Bytes::from_static(b"0123456789"),
+            None,
+            None,
+            Some("\"v1\""),
+            None,
+            &compact_request(&headers, true),
+        );
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes 2-5/10"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("repr-digest")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            compact_index_repr_digest(b"0123456789")
+        );
+        assert_eq!(response_body(response).await, Bytes::from_static(b"2345"));
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_falls_back_to_full_document() {
+        for (range, if_range) in [("bytes=0-1,3-4", None), ("bytes=0-1", Some("\"stale\""))] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RANGE, HeaderValue::from_str(range).unwrap());
+            if let Some(if_range) = if_range {
+                headers.insert(IF_RANGE, HeaderValue::from_str(if_range).unwrap());
+            }
+            let response = forward_compact_index(
+                Bytes::from_static(b"versions body"),
+                None,
+                None,
+                Some("\"v1\""),
+                None,
+                &compact_request(&headers, true),
+            );
+
+            assert_eq!(response.status(), StatusCode::OK, "{range} {if_range:?}");
+            assert_eq!(
+                response_body(response).await,
+                Bytes::from_static(b"versions body")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_ignores_range_when_not_allowed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+        headers.insert(IF_RANGE, HeaderValue::from_static("\"v1\""));
+        let response = forward_compact_index(
+            Bytes::from_static(b"names body"),
+            None,
+            None,
+            Some("\"v1\""),
+            None,
+            &compact_request(&headers, false),
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(ACCEPT_RANGES).is_none());
+        assert_eq!(
+            response.headers().get(ETAG).unwrap().to_str().unwrap(),
+            "\"v1\""
+        );
+        assert_eq!(
+            response_body(response).await,
+            Bytes::from_static(b"names body")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forward_compact_index_answers_416_for_unsatisfiable_range() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, HeaderValue::from_static("bytes=99-"));
+        let response = forward_compact_index(
+            Bytes::from_static(b"short"),
+            None,
+            None,
+            Some("\"v1\""),
+            None,
+            &compact_request(&headers, true),
+        );
+
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes */5"
+        );
+        assert!(response.headers().get("repr-digest").is_none());
+        assert!(response_body(response).await.is_empty());
+    }
 
     #[test]
     fn test_push_artifact_path_traversal_rejected() {
@@ -2556,6 +3494,36 @@ mod tests {
         f.teardown().await;
         assert!(row.is_some(), "a gem push must write a packages row");
     }
+
+    /// #6230: a gem push whose repository's ingest bucket is full waits for a
+    /// permit instead of shedding 503 at once, and succeeds once one frees.
+    #[tokio::test]
+    async fn test_rubygems_push_waits_for_ingest_permit_6230() {
+        let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        let gem = build_test_gem("queuedgem", "1.0.0");
+        let app = f.router_with_auth(super::router());
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{}/api/v1/gems", f.repo_key))
+            .body(axum::body::Body::from(gem))
+            .unwrap();
+        let ((status, body), queued) =
+            crate::util::bounded_archive::test_support::run_queued_behind_full_tenant(
+                crate::util::bounded_archive::TenantKey::Repo(f.repo_id),
+                tdh::send(app, req),
+            )
+            .await;
+        f.teardown().await;
+        assert!(queued, "the push must have waited for a permit");
+        assert!(
+            status.is_success(),
+            "a queued gem push must succeed once a permit frees: {} {:?}",
+            status,
+            String::from_utf8_lossy(&body[..])
+        );
+    }
 }
 
 #[cfg(ak_test_shard = "handlers-2")]
@@ -2687,6 +3655,469 @@ mod db_cov_tests {
             &body[..],
             RUBY_SPECS_GZ,
             "virtual specs must be upstream Marshal gzip, not a reconstructed index"
+        );
+    }
+
+    /// Mount `body` at the exact upstream `path` of `server`.
+    async fn mount_doc(server: &wiremock::MockServer, path: &str, ct: &str, body: &[u8]) {
+        use wiremock::matchers::{method, path as exact_path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(exact_path(path))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body.to_vec())
+                    .insert_header("content-type", ct),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// As [`mount_doc`], with the upstream validator the Compact Index now
+    /// stores and replays (#5974).
+    async fn mount_doc_with_etag(
+        server: &wiremock::MockServer,
+        path: &str,
+        ct: &str,
+        body: &[u8],
+        etag: &str,
+    ) {
+        use wiremock::matchers::{method, path as exact_path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(exact_path(path))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body.to_vec())
+                    .insert_header("content-type", ct)
+                    .insert_header("etag", etag),
+            )
+            .mount(server)
+            .await;
+    }
+
+    fn get_with_headers(
+        uri: String,
+        headers: &[(&'static str, &str)],
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut request = tdh::get(uri);
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                *name,
+                axum::http::HeaderValue::from_str(value).expect("valid header value"),
+            );
+        }
+        request
+    }
+
+    async fn expire_mutable_paths(pool: &sqlx::PgPool, repo_id: uuid::Uuid) {
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '0')",
+        )
+        .bind(repo_id)
+        .execute(pool)
+        .await
+        .expect("set cache_ttl_secs");
+    }
+
+    struct VersionsFixture {
+        fx: tdh::Fixture,
+        upstream: wiremock::MockServer,
+        state: crate::api::SharedState,
+        _cache_dir: tempfile::TempDir,
+        uri: String,
+    }
+
+    async fn remote_versions(etag: Option<&str>, body: &[u8]) -> Option<VersionsFixture> {
+        let fx = tdh::Fixture::setup("remote", "rubygems").await?;
+        let upstream = wiremock::MockServer::start().await;
+        match etag {
+            Some(etag) => {
+                mount_doc_with_etag(
+                    &upstream,
+                    "/versions",
+                    "text/plain; charset=utf-8",
+                    body,
+                    etag,
+                )
+                .await;
+            }
+            None => {
+                mount_doc(&upstream, "/versions", "text/plain; charset=utf-8", body).await;
+            }
+        }
+        let (state, cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let uri = format!("/{}/versions", fx.repo_key);
+        Some(VersionsFixture {
+            fx,
+            upstream,
+            state,
+            _cache_dir: cache_dir,
+            uri,
+        })
+    }
+
+    const VERSIONS_DOC: &[u8] =
+        b"created_at: 2026-11-01T00:00:04Z\n---\nrexml 3.4.3,3.4.4 0123456789abcdef0123456789abcdef\n";
+    const NAMES_DOC: &[u8] = b"---\nrake\nrexml\n";
+    const INFO_DOC: &[u8] = b"---\n3.4.4 |checksum:abc,ruby:>= 2.5.0\n";
+    const QUICK_SPEC: &[u8] = b"x\x9c\x01\x02\x03 not-really-deflate";
+
+    /// A Remote repo had no Compact Index routes (404), its Dependency API
+    /// answered `[]` from local rows, and its quick gemspec only looked
+    /// locally (404), so Bundler could not resolve anything through
+    /// `/gems/{remote}`. The Compact Index and quick gemspecs now pass the
+    /// upstream through byte for byte, and the Dependency API answers 404 like
+    /// rubygems.org so Bundler does not read "no versions" from it.
+    #[tokio::test]
+    async fn test_rubygems_remote_serves_bundler_endpoints_from_upstream() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let upstream = wiremock::MockServer::start().await;
+        let text = "text/plain; charset=utf-8";
+        mount_doc(&upstream, "/versions", text, VERSIONS_DOC).await;
+        mount_doc(&upstream, "/names", text, NAMES_DOC).await;
+        mount_doc(&upstream, "/info/rexml", text, INFO_DOC).await;
+        mount_doc(
+            &upstream,
+            "/quick/Marshal.4.8/rexml-3.4.4.gemspec.rz",
+            "application/octet-stream",
+            QUICK_SPEC,
+        )
+        .await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+
+        let k = fx.repo_key.clone();
+        let cases: Vec<(String, &[u8])> = vec![
+            (format!("/{k}/versions"), VERSIONS_DOC),
+            (format!("/{k}/names"), NAMES_DOC),
+            (format!("/{k}/info/rexml"), INFO_DOC),
+            (
+                format!("/{k}/quick/Marshal.4.8/rexml-3.4.4.gemspec.rz"),
+                QUICK_SPEC,
+            ),
+        ];
+        let mut got = Vec::new();
+        for (uri, _) in &cases {
+            let app = tdh::router_anon(super::router(), state.clone());
+            got.push(tdh::send(app, tdh::get(uri.clone())).await);
+        }
+        let mut refused = Vec::new();
+        for uri in [
+            format!("/{k}/api/v1/dependencies?gems=rexml"),
+            format!("/{k}/info/.rexml"),
+            format!("/{k}/info/..%2Fversions"),
+            format!("/{k}/quick/Marshal.4.8/..%2Fversions"),
+        ] {
+            let app = tdh::router_anon(super::router(), state.clone());
+            refused.push((uri.clone(), tdh::send(app, tdh::get(uri)).await.0));
+        }
+        fx.teardown().await;
+
+        for ((uri, want), (status, body)) in cases.iter().zip(got) {
+            assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+            assert_eq!(&body[..], *want, "{uri} must be the upstream bytes");
+        }
+        for (uri, status) in refused {
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    /// #5974: Bundler revalidates its local `/versions` copy with the ETag the
+    /// upstream gave us. A hit must be a bodyless 304, not another 24 MB.
+    #[tokio::test]
+    async fn test_rubygems_compact_index_answers_304_for_matching_etag() {
+        let Some(fixture) = remote_versions(Some("\"v1\""), VERSIONS_DOC).await else {
+            return;
+        };
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, _, headers) = tdh::send_with_headers(app, tdh::get(fixture.uri.clone())).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let etag = headers
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, "\"v1\"");
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, body, headers) = tdh::send_with_headers(
+            app,
+            get_with_headers(fixture.uri, &[("if-none-match", &etag)]),
+        )
+        .await;
+        fixture.fx.teardown().await;
+
+        assert_eq!(status, axum::http::StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty(), "304 must not carry the versions body");
+        assert_eq!(
+            headers
+                .get(axum::http::header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            etag
+        );
+        assert!(headers.get("repr-digest").is_none());
+    }
+
+    /// Bundler <= 2.4 reads the `ETag` as the MD5 of the local `versions`
+    /// file. An upstream without an ETag must not get a generated validator
+    /// or a partial response it cannot verify (#5974).
+    #[tokio::test]
+    async fn test_rubygems_compact_index_without_upstream_etag_serves_full_body() {
+        let Some(fixture) = remote_versions(None, VERSIONS_DOC).await else {
+            return;
+        };
+        let fallback = crate::api::handlers::cache_headers::compute_etag(VERSIONS_DOC);
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, body, headers) = tdh::send_with_headers(
+            app,
+            get_with_headers(
+                fixture.uri,
+                &[("if-none-match", &fallback), ("range", "bytes=0-9")],
+            ),
+        )
+        .await;
+        fixture.fx.teardown().await;
+
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body[..], VERSIONS_DOC);
+        assert!(headers.get(axum::http::header::ETAG).is_none());
+        assert!(headers.get(axum::http::header::ACCEPT_RANGES).is_none());
+    }
+
+    /// #5974: Bundler appends to its local `/versions` copy with a single
+    /// open-ended byte range guarded by the ETag it already has.
+    #[tokio::test]
+    async fn test_rubygems_compact_index_answers_206_for_range_on_versions() {
+        let Some(fixture) = remote_versions(Some("\"v1\""), VERSIONS_DOC).await else {
+            return;
+        };
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, body, headers) = tdh::send_with_headers(
+            app,
+            get_with_headers(
+                fixture.uri,
+                &[("range", "bytes=0-9"), ("if-range", "\"v1\"")],
+            ),
+        )
+        .await;
+        fixture.fx.teardown().await;
+
+        assert_eq!(status, axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &VERSIONS_DOC[..10]);
+        assert_eq!(
+            headers
+                .get(axum::http::header::CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("bytes 0-9/{}", VERSIONS_DOC.len())
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::ACCEPT_RANGES)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes"
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "\"v1\""
+        );
+    }
+
+    /// #5974: a stale cached copy revalidated against a changed upstream must
+    /// answer the full 200 with the new bytes and validator, not a 304 against
+    /// the client's now-stale ETag.
+    #[tokio::test]
+    async fn test_rubygems_compact_index_full_200_when_cached_copy_changed() {
+        let Some(fixture) = remote_versions(Some("\"v1\""), VERSIONS_DOC).await else {
+            return;
+        };
+        expire_mutable_paths(&fixture.fx.pool, fixture.fx.repo_id).await;
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, _, headers) = tdh::send_with_headers(app, tdh::get(fixture.uri.clone())).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let old_etag = headers
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        const CHANGED_DOC: &[u8] =
+            b"created_at: 2026-11-22T00:00:04Z\n---\nrexml 3.4.5,3.4.6 abcdef0123456789abcdef01234567\n";
+        use wiremock::matchers::{method, path as exact_path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(exact_path("/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(CHANGED_DOC.to_vec())
+                    .insert_header("content-type", "text/plain; charset=utf-8")
+                    .insert_header("etag", "\"v2\""),
+            )
+            .with_priority(1)
+            .mount(&fixture.upstream)
+            .await;
+
+        let app = tdh::router_anon(super::router(), fixture.state.clone());
+        let (status, body, headers) = tdh::send_with_headers(
+            app,
+            get_with_headers(fixture.uri, &[("if-none-match", &old_etag)]),
+        )
+        .await;
+        fixture.fx.teardown().await;
+
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body[..], CHANGED_DOC);
+        assert_eq!(
+            headers
+                .get(axum::http::header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "\"v2\""
+        );
+    }
+
+    /// The Compact Index is only proxied: a hosted repo still answers 404 on
+    /// every Compact Index path so Bundler falls back to the Marshal indexes.
+    #[tokio::test]
+    async fn test_rubygems_hosted_compact_index_stays_not_found() {
+        let Some(fx) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        let k = fx.repo_key.clone();
+        let mut got = Vec::new();
+        for uri in [
+            format!("/{k}/versions"),
+            format!("/{k}/names"),
+            format!("/{k}/info/rexml"),
+        ] {
+            let app = fx.router_with_auth(super::router());
+            got.push((uri.clone(), tdh::send(app, tdh::get(uri)).await.0));
+        }
+        fx.teardown().await;
+        for (uri, status) in got {
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    /// A Remote passes its upstream bytes through without decoding them, so
+    /// an upstream `Content-Encoding` must be re-declared (#3149, #3260). A
+    /// mirror that serves `info/{name}` gzip-coded would otherwise reach
+    /// Bundler as plain bytes, and its MD5 check against `versions` fails.
+    /// The same holds for every document `proxy_remote_document` forwards:
+    /// the Compact Index, the quick gemspecs and the specs indexes.
+    #[tokio::test]
+    async fn test_rubygems_remote_documents_keep_upstream_content_encoding() {
+        use wiremock::matchers::{method, path as exact_path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let upstream = wiremock::MockServer::start().await;
+        let coded_info = super::gzip_compress(INFO_DOC).expect("gzip info");
+        let coded_versions = super::gzip_compress(VERSIONS_DOC).expect("gzip versions");
+        let coded_spec = super::gzip_compress(QUICK_SPEC).expect("gzip spec");
+        let coded_specs_index = super::gzip_compress(b"\x04\x08[\x00").expect("gzip index");
+        let coded: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "/info/rexml",
+                "text/plain; charset=utf-8",
+                coded_info.clone(),
+            ),
+            (
+                "/versions",
+                "text/plain; charset=utf-8",
+                coded_versions.clone(),
+            ),
+            (
+                "/quick/Marshal.4.8/rexml-3.4.4.gemspec.rz",
+                "application/octet-stream",
+                coded_spec.clone(),
+            ),
+            (
+                "/specs.4.8.gz",
+                "application/octet-stream",
+                coded_specs_index.clone(),
+            ),
+        ];
+        for (p, ct, body) in &coded {
+            Mock::given(method("GET"))
+                .and(exact_path(*p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(body.clone())
+                        .insert_header("content-type", *ct)
+                        .insert_header("content-encoding", "gzip"),
+                )
+                .mount(&upstream)
+                .await;
+        }
+        // A plain upstream document must not gain a coding it never had.
+        mount_doc(&upstream, "/names", "text/plain; charset=utf-8", NAMES_DOC).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+
+        let k = fx.repo_key.clone();
+        let mut got = Vec::new();
+        for (p, ct, body) in &coded {
+            let uri = format!("/{k}{p}");
+            let app = tdh::router_anon(super::router(), state.clone());
+            let resp = tdh::send_with_headers(app, tdh::get(uri.clone())).await;
+            got.push((uri, *ct, body.clone(), resp));
+        }
+        let app = tdh::router_anon(super::router(), state.clone());
+        let plain = tdh::send_with_headers(app, tdh::get(format!("/{k}/names"))).await;
+        fx.teardown().await;
+
+        for (uri, ct, want, (status, body, headers)) in got {
+            assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+            assert_eq!(
+                &body[..],
+                &want[..],
+                "{uri} must be the coded upstream bytes"
+            );
+            assert_eq!(
+                headers
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "{uri} must re-declare the upstream Content-Encoding"
+            );
+            assert_eq!(
+                headers.get("content-length").and_then(|v| v.to_str().ok()),
+                Some(want.len().to_string().as_str()),
+                "{uri}: Content-Length is the coded length"
+            );
+            assert_eq!(
+                headers.get("content-type").and_then(|v| v.to_str().ok()),
+                Some(ct),
+                "{uri} keeps the upstream Content-Type"
+            );
+        }
+        let (status, body, headers) = plain;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body[..], NAMES_DOC);
+        assert!(
+            headers.get("content-encoding").is_none(),
+            "a plain upstream document must not be labelled as coded"
         );
     }
 
@@ -3053,6 +4484,49 @@ mod db_cov_tests {
         assert!(decode_body(&body).contains(&"private-gem 1.0.0 ruby".to_string()));
     }
 
+    /// #6426: through a Virtual, the gem info and quick spec walks answer a
+    /// member that could not answer (here its upstream is unreachable) with
+    /// 503 + `Retry-After`, and a member whose upstream does not have the gem
+    /// with 404. Both answered 404 before.
+    #[tokio::test]
+    async fn test_virtual_gem_metadata_walks_answer_member_outage_with_503_6426() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let missing = wiremock::MockServer::start().await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &missing.uri()).await;
+        let (dead_id, _, dead_virt, dead_key) =
+            tdh::create_remote_and_virtual(&fx.pool, "rubygems", "http://127.0.0.1:1").await;
+        let (miss_id, _, miss_virt, miss_key) =
+            tdh::create_remote_and_virtual(&fx.pool, "rubygems", &missing.uri()).await;
+        let mut got = Vec::new();
+        for (key, down) in [(&dead_key, true), (&miss_key, false)] {
+            for uri in [
+                format!("/{key}/api/v1/gems/nogem6426.json"),
+                format!("/{key}/quick/Marshal.4.8/nogem6426-1.0.0.gemspec.rz"),
+            ] {
+                let app = tdh::router_anon(super::router(), state.clone());
+                let (status, _, headers) = tdh::send_with_headers(app, tdh::get(uri.clone())).await;
+                got.push((uri, down, status, headers.contains_key("retry-after")));
+            }
+        }
+        for id in [dead_virt, dead_id, miss_virt, miss_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+        for (uri, down, status, retry_after) in got {
+            if down {
+                assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+                assert!(retry_after, "{uri}: Retry-After");
+            } else {
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+            }
+        }
+    }
+
     /// #3260: the Virtual arms of `gem_info` and `quick_spec` forward the
     /// member upstream's body VERBATIM through `resolve_virtual_metadata`
     /// (the `quick_spec` comment literally says "verbatim" — the payload is
@@ -3328,6 +4802,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -3373,5 +4848,606 @@ mod duplicate_entry_tests {
             check(&single).1,
             ProxyScanIdentity::Established(_)
         ));
+    }
+}
+
+/// #5973 / #5977: RubyGems Remote documents and Virtual specs member fetches
+/// draw on a family sub-budget of the shared buffered-metadata budget, wait for
+/// it within a bound, and reserve a cached document's own size rather than the
+/// full cap.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod rubygems_metadata_budget_tests {
+    use super::*;
+    use crate::api::handlers::proxy_helpers::{
+        metadata_sub_budget_bytes, MetadataBudgetFamily, MetadataSubBudget, ProxyMetadataBudget,
+        DEFAULT_PROXY_METADATA_BUDGET_BYTES,
+    };
+    use crate::api::handlers::test_db_helpers as tdh;
+    use std::time::Duration;
+
+    const VERSIONS_DOC: &[u8] =
+        b"created_at: 2026-11-01T00:00:04Z\n---\nrexml 3.4.3,3.4.4 0123456789abcdef0123456789abcdef\n";
+
+    /// A private shared budget of `total` bytes and a RubyGems sub-budget of
+    /// its default share, so the process-wide budgets other tests use are
+    /// never held.
+    fn budget_with_total(total: usize, wait: Duration) -> RemoteDocumentBudget {
+        let family = MetadataBudgetFamily::RubygemsRemote;
+        RemoteDocumentBudget {
+            shared: Box::leak(Box::new(ProxyMetadataBudget::new(total))),
+            family: Box::leak(Box::new(MetadataSubBudget::new(
+                family,
+                metadata_sub_budget_bytes(family, None, total),
+            ))),
+            wait,
+        }
+    }
+
+    fn default_sized_budget(wait: Duration) -> RemoteDocumentBudget {
+        budget_with_total(DEFAULT_PROXY_METADATA_BUDGET_BYTES, wait)
+    }
+
+    /// Mount `body` at `path`, answered after `delay` (a slow upstream).
+    async fn mount_slow(server: &wiremock::MockServer, path: &str, body: &[u8], delay: Duration) {
+        use wiremock::matchers::{method, path as exact_path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(exact_path(path))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body.to_vec())
+                    .insert_header("content-type", "text/plain; charset=utf-8")
+                    .set_delay(delay),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Start `n` concurrent fetches of the Remote's `path` against `budget`.
+    fn spawn_fetches(
+        n: usize,
+        state: &SharedState,
+        repo: &RepoInfo,
+        path: &'static str,
+        budget: RemoteDocumentBudget,
+    ) -> Vec<tokio::task::JoinHandle<Result<Response, Response>>> {
+        (0..n)
+            .map(|_| {
+                let (state, repo) = (state.clone(), repo.clone());
+                tokio::spawn(async move {
+                    proxy_remote_document_in(
+                        &state,
+                        &repo,
+                        path,
+                        LARGE_METADATA_MAX_BYTES,
+                        RemoteDocumentMode::Verbatim {
+                            default_content_type: "text/plain; charset=utf-8",
+                        },
+                        budget,
+                    )
+                    .await
+                })
+            })
+            .collect()
+    }
+
+    async fn statuses(
+        fetches: Vec<tokio::task::JoinHandle<Result<Response, Response>>>,
+    ) -> Vec<Response> {
+        let mut out = Vec::new();
+        for fetch in fetches {
+            out.push(match fetch.await.expect("fetch task") {
+                Ok(resp) | Err(resp) => resp,
+            });
+        }
+        out
+    }
+
+    /// The #5973 failure scenario: eight concurrent `/versions` fetches on a
+    /// cold cache with a slow upstream. Each reserves the 128 MiB cap, so
+    /// without the family sub-budget they held the whole 1 GiB and another
+    /// format's metadata fetch (npm, Maven, PyPI reserve the cap from the
+    /// shared budget and wait without a bound) queued behind them until the
+    /// upstream answered. With the sub-budget the burst holds at most its
+    /// share and the other format's fetch is admitted at once.
+    #[tokio::test]
+    async fn test_rubygems_remote_versions_burst_cannot_starve_other_formats_5973() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let upstream = wiremock::MockServer::start().await;
+        mount_slow(&upstream, "/versions", VERSIONS_DOC, Duration::from_secs(3)).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap_or_else(|_| panic!("remote repo resolves"));
+        let budget = default_sized_budget(Duration::from_secs(30));
+
+        let burst = spawn_fetches(8, &state, &repo, "versions", budget);
+        // Let the burst take every reservation it can while upstream stalls.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let share = budget.family.budget().total_bytes();
+        let held = budget.shared.total_bytes() - budget.shared.available_bytes();
+        let other_format = tokio::time::timeout(
+            Duration::from_secs(1),
+            budget.shared.reserve(LARGE_METADATA_MAX_BYTES),
+        )
+        .await;
+        let other_format_admitted = other_format.is_ok();
+        drop(other_format);
+        let responses = statuses(burst).await;
+        fx.teardown().await;
+
+        assert!(
+            held <= share,
+            "the /versions burst held {held} bytes of the shared budget, more than its \
+             {share}-byte family share"
+        );
+        assert!(
+            other_format_admitted,
+            "another format's 128 MiB metadata reservation must not queue behind a \
+             RubyGems /versions burst"
+        );
+        for resp in responses {
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "with a long enough wait every fetch of the burst is served"
+            );
+        }
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+        assert_eq!(budget.family.saturation(), 0.0);
+    }
+
+    /// A fetch that cannot be admitted to the family share within the wait
+    /// answers 503 with `Retry-After` instead of queueing without a bound,
+    /// while the fetches the share admitted are served normally.
+    #[tokio::test]
+    async fn test_rubygems_remote_versions_sheds_with_retry_after_5973() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let upstream = wiremock::MockServer::start().await;
+        mount_slow(&upstream, "/versions", VERSIONS_DOC, Duration::from_secs(2)).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap_or_else(|_| panic!("remote repo resolves"));
+        let budget = default_sized_budget(Duration::from_millis(300));
+        // The default share admits two cold fetches at the full cap.
+        assert_eq!(
+            budget.family.budget().total_bytes(),
+            2 * LARGE_METADATA_MAX_BYTES
+        );
+
+        let responses = statuses(spawn_fetches(4, &state, &repo, "versions", budget)).await;
+        fx.teardown().await;
+
+        let (mut served, mut shed) = (0, 0);
+        for resp in responses {
+            match resp.status() {
+                StatusCode::OK => served += 1,
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+                    shed += 1;
+                }
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!((served, shed), (2, 2));
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+    }
+
+    /// Fetch `path` through the family fetch with an up-front reservation of
+    /// `reserved` bytes, as a stale size lookup would choose it.
+    async fn fetch_reserving(
+        state: &SharedState,
+        repo: &RepoInfo,
+        budget: RemoteDocumentBudget,
+        path: &str,
+        reserved: usize,
+    ) -> Result<proxy_helpers::CappedMetadataGet<proxy_helpers::FamilyMetadataPermit>, Response>
+    {
+        proxy_helpers::proxy_fetch_capped_family_reserved_in(
+            budget.shared,
+            budget.family,
+            budget.wait,
+            state.proxy_service.as_deref().expect("proxy service"),
+            repo.id,
+            &repo.key,
+            repo.upstream_url.as_deref().expect("upstream"),
+            path,
+            LARGE_METADATA_MAX_BYTES,
+            reserved,
+        )
+        .await
+    }
+
+    fn reserved_bytes(budget: &proxy_helpers::ProxyMetadataBudget) -> usize {
+        budget.total_bytes() - budget.available_bytes()
+    }
+
+    /// A body larger than its up-front reservation (the cached entry grew
+    /// between the size lookup and the read) is topped up, so the reservation
+    /// covers every buffered byte while the body is held.
+    #[tokio::test]
+    async fn test_rubygems_remote_body_larger_than_its_reservation_is_topped_up_5973() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let doc = vec![b'v'; 64 * 1024];
+        let upstream = wiremock::MockServer::start().await;
+        mount_slow(&upstream, "/versions", &doc, Duration::ZERO).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap_or_else(|_| panic!("remote repo resolves"));
+        let budget = default_sized_budget(Duration::from_secs(10));
+
+        let fetched = fetch_reserving(&state, &repo, budget, "versions", 4096).await;
+        let held = (
+            reserved_bytes(budget.shared),
+            reserved_bytes(budget.family.budget()),
+        );
+        let served = matches!(
+            &fetched,
+            Ok(proxy_helpers::CappedMetadataGet::Buffered { content, .. }) if content.len() == doc.len()
+        );
+        drop(fetched);
+        fx.teardown().await;
+
+        assert!(served, "the grown body is served");
+        assert_eq!(
+            held,
+            (doc.len(), doc.len()),
+            "4 KiB reserved up front plus the 60 KiB top-up cover the 64 KiB body"
+        );
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+        assert_eq!(budget.family.saturation(), 0.0);
+    }
+
+    /// The top-up never waits on the request's own reservation: with a share
+    /// smaller than the document, the up-front reservation is clamped to the
+    /// whole share, so a blocking top-up could only be satisfied by this
+    /// request letting go. It used to wait out the 10 s bound and answer 503
+    /// for a body already fetched; it is now served at once, over-committed.
+    #[tokio::test]
+    async fn test_rubygems_remote_top_up_never_waits_on_its_own_reservation_5973() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let doc = vec![b'v'; 64 * 1024];
+        let upstream = wiremock::MockServer::start().await;
+        mount_slow(&upstream, "/versions", &doc, Duration::ZERO).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap_or_else(|_| panic!("remote repo resolves"));
+        let wait = Duration::from_secs(10);
+        let budget = RemoteDocumentBudget {
+            family: Box::leak(Box::new(MetadataSubBudget::new(
+                MetadataBudgetFamily::RubygemsRemote,
+                16 * 1024,
+            ))),
+            ..default_sized_budget(wait)
+        };
+
+        let started = std::time::Instant::now();
+        let fetched = fetch_reserving(&state, &repo, budget, "versions", 32 * 1024).await;
+        let elapsed = started.elapsed();
+        let share_held = budget.family.saturation();
+        let served = matches!(
+            &fetched,
+            Ok(proxy_helpers::CappedMetadataGet::Buffered { content, .. }) if content.len() == doc.len()
+        );
+        drop(fetched);
+        fx.teardown().await;
+
+        assert!(
+            served,
+            "a body this request already fetched is served, not shed"
+        );
+        assert!(
+            elapsed < wait / 2,
+            "the top-up waited {elapsed:?} on the request's own reservation"
+        );
+        assert_eq!(
+            share_held, 1.0,
+            "the up-front reservation took the whole share"
+        );
+        assert_eq!(budget.family.saturation(), 0.0);
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+    }
+
+    /// A fresh cached document reserves its own size, not the 128 MiB cap: with
+    /// all but 1 MiB of the family share held elsewhere, a cached `/versions`
+    /// is still served, while a document that is not cached yet (which must
+    /// reserve the cap) sheds.
+    #[tokio::test]
+    async fn test_rubygems_remote_cached_document_reserves_its_size_5973() {
+        let Some(fx) = tdh::Fixture::setup("remote", "rubygems").await else {
+            return;
+        };
+        let upstream = wiremock::MockServer::start().await;
+        mount_slow(&upstream, "/versions", VERSIONS_DOC, Duration::ZERO).await;
+        mount_slow(&upstream, "/names", b"---\nrexml\n", Duration::ZERO).await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap_or_else(|_| panic!("remote repo resolves"));
+        let budget = default_sized_budget(Duration::from_millis(300));
+
+        let fetch = |path: &'static str| {
+            let (state, repo) = (state.clone(), repo.clone());
+            async move {
+                match proxy_remote_document_in(
+                    &state,
+                    &repo,
+                    path,
+                    LARGE_METADATA_MAX_BYTES,
+                    RemoteDocumentMode::Verbatim {
+                        default_content_type: "text/plain; charset=utf-8",
+                    },
+                    budget,
+                )
+                .await
+                {
+                    Ok(resp) | Err(resp) => resp,
+                }
+            }
+        };
+        let cold = fetch("versions").await;
+        let share = budget.family.budget().total_bytes();
+        let elsewhere = budget
+            .family
+            .budget()
+            .try_reserve(share - 1024 * 1024)
+            .expect("the family share is idle");
+        let cached = fetch("versions").await;
+        let uncached = fetch("names").await;
+        drop(elsewhere);
+        fx.teardown().await;
+
+        assert_eq!(cold.status(), StatusCode::OK);
+        let cached_status = cached.status();
+        let body = http_body_util::BodyExt::collect(cached.into_body())
+            .await
+            .expect("cached body")
+            .to_bytes();
+        assert_eq!(
+            cached_status,
+            StatusCode::OK,
+            "a cached /versions reserves its size and fits the remaining 1 MiB"
+        );
+        assert_eq!(&body[..], VERSIONS_DOC);
+        assert_eq!(
+            uncached.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an uncached document reserves the full cap"
+        );
+    }
+
+    fn specs_gz(member: usize) -> Vec<u8> {
+        let name = format!("virtual-member-{member}");
+        let marshal =
+            crate::formats::rubygems::marshal_specs_index(&[(name.as_str(), "1.0.0", "ruby")]);
+        super::gzip_compress(&marshal).expect("gzip specs")
+    }
+
+    fn variant_specs_path(variant: usize) -> String {
+        if variant == 0 {
+            "specs.4.8.gz".to_string()
+        } else {
+            format!("specs-{variant}.4.8.gz")
+        }
+    }
+
+    /// A public Virtual with `members` public Remote members on one delayable
+    /// upstream. `path_variants` gives the slow builds distinct cache paths so
+    /// they all hold cold reservations instead of sharing one proxy cache hit.
+    struct VirtualSpecsRig {
+        fx: tdh::Fixture,
+        state: SharedState,
+        virtual_id: uuid::Uuid,
+        virtual_key: String,
+        repos: Vec<(uuid::Uuid, std::path::PathBuf)>,
+        _upstream: wiremock::MockServer,
+        _cache_dir: tempfile::TempDir,
+    }
+
+    impl VirtualSpecsRig {
+        async fn new(members: usize, path_variants: usize, delay: Duration) -> Self {
+            let fx = tdh::Fixture::setup("remote", "rubygems")
+                .await
+                .expect("fixture");
+            let upstream = wiremock::MockServer::start().await;
+            use wiremock::matchers::{method, path as exact_path};
+            use wiremock::{Mock, ResponseTemplate};
+
+            for member in 0..members {
+                for variant in 0..path_variants {
+                    let file = variant_specs_path(variant);
+                    Mock::given(method("GET"))
+                        .and(exact_path(format!("/m{member}/{file}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .set_body_bytes(specs_gz(member))
+                                .insert_header("content-type", "application/gzip")
+                                .set_delay(delay),
+                        )
+                        .mount(&upstream)
+                        .await;
+                }
+            }
+
+            let (state, cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+            let (virtual_id, virtual_key, virtual_dir) =
+                tdh::create_repo(&fx.pool, "virtual", "rubygems").await;
+            tdh::publish_repo(&fx.pool, virtual_id).await;
+            let mut repos = vec![(virtual_id, virtual_dir)];
+            for member in 0..members {
+                let (id, _, dir) = tdh::create_repo(&fx.pool, "remote", "rubygems").await;
+                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                    .bind(format!("{}/m{member}", upstream.uri()))
+                    .bind(id)
+                    .execute(&fx.pool)
+                    .await
+                    .expect("point virtual member at upstream");
+                tdh::link_virtual_member(&fx.pool, virtual_id, id, member as i32).await;
+                tdh::publish_repo(&fx.pool, id).await;
+                repos.push((id, dir));
+            }
+
+            Self {
+                fx,
+                state,
+                virtual_id,
+                virtual_key,
+                repos,
+                _upstream: upstream,
+                _cache_dir: cache_dir,
+            }
+        }
+
+        async fn teardown(self) {
+            for (id, _) in &self.repos {
+                let _ = sqlx::query(
+                    "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 \
+                     OR member_repo_id = $1",
+                )
+                .bind(id)
+                .execute(&self.fx.pool)
+                .await;
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(id)
+                    .execute(&self.fx.pool)
+                    .await;
+            }
+            for (_, dir) in &self.repos {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            self.fx.teardown().await;
+        }
+    }
+
+    /// #5977: several concurrent Virtual merges over N Remote members may hold
+    /// at most the family's share of the shared budget, so another format's
+    /// metadata reservation is admitted while they are in flight. Each merge
+    /// is still served: the bounded wait is long enough for the queue to drain.
+    #[tokio::test]
+    async fn test_virtual_specs_merge_cannot_starve_other_formats_5977() {
+        const MEMBERS: usize = 3;
+        const MERGES: usize = 3;
+        let rig = VirtualSpecsRig::new(MEMBERS, MERGES, Duration::from_millis(800)).await;
+        let cap = LARGE_METADATA_MAX_BYTES;
+        let budget = budget_with_total(MERGES * cap, Duration::from_secs(30));
+        let proxy = rig.state.proxy_service.as_ref().expect("proxy").clone();
+        let members =
+            proxy_helpers::authorized_virtual_members(&rig.state.db, None, rig.virtual_id)
+                .await
+                .expect("public virtual members");
+        let builds = (0..MERGES)
+            .map(|variant| {
+                let (state, proxy, members) = (rig.state.clone(), proxy.clone(), members.clone());
+                let path = variant_specs_path(variant);
+                tokio::spawn(async move {
+                    super::build_merged_specs(
+                        &state.db,
+                        &proxy,
+                        uuid::Uuid::new_v4(),
+                        &members,
+                        &path,
+                        super::SPECS_QUERY,
+                        budget,
+                    )
+                    .await
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Let the cold builds take every reservation they can while upstream
+        // stalls, then ask for one cap as another format would.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = reserved_bytes(budget.shared);
+        let other_format =
+            tokio::time::timeout(Duration::from_millis(500), budget.shared.reserve(cap)).await;
+        let other_format_admitted = other_format.is_ok();
+        drop(other_format);
+        let results = futures::future::join_all(builds).await;
+        rig.teardown().await;
+
+        let share = budget.family.budget().total_bytes();
+        assert_eq!(
+            share, cap,
+            "a three-cap shared budget leaves one cap per family"
+        );
+        assert!(
+            held <= share,
+            "the Virtual merges held {held} bytes of the shared budget, more than their \
+             {share}-byte family share"
+        );
+        assert!(
+            other_format_admitted,
+            "another format's metadata reservation must not queue behind Virtual specs merges"
+        );
+        for result in results {
+            let built = result.expect("merge task");
+            assert!(
+                built.is_ok(),
+                "every merge is served once its turn in the family share comes: {:?}",
+                built.err()
+            );
+        }
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+        assert_eq!(budget.family.saturation(), 0.0);
+    }
+
+    /// #5977: one merge fetches its members one at a time, so even a share
+    /// floored at one cap and an almost-immediate wait never sheds against the
+    /// merge's own later members.
+    #[tokio::test]
+    async fn test_virtual_specs_merge_never_sheds_against_itself_5977() {
+        const MEMBERS: usize = 4;
+        let rig = VirtualSpecsRig::new(MEMBERS, 1, Duration::from_millis(300)).await;
+        let cap = LARGE_METADATA_MAX_BYTES;
+        let budget = budget_with_total(2 * cap, Duration::from_millis(100));
+        let repo = super::resolve_rubygems_repo(&rig.state.db, &rig.virtual_key)
+            .await
+            .expect("virtual repo resolves");
+
+        let response = super::serve_virtual_specs_index_in(
+            &rig.state,
+            &repo,
+            None,
+            "specs.4.8.gz",
+            super::SPECS_QUERY,
+            budget,
+        )
+        .await
+        .unwrap_or_else(|resp| resp);
+        let status = response.status();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("merged body")
+            .to_bytes();
+        rig.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        let names = super::decode_upstream_specs(&body)
+            .expect("merged index is gzipped Marshal")
+            .into_iter()
+            .map(|(name, _, _)| name.to_string())
+            .collect::<Vec<_>>();
+        for member in 0..MEMBERS {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name == &format!("virtual-member-{member}")),
+                "the merge must carry every member: {names:?}"
+            );
+        }
+        assert_eq!(budget.shared.available_bytes(), budget.shared.total_bytes());
+        assert_eq!(budget.family.saturation(), 0.0);
     }
 }

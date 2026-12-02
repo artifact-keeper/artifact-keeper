@@ -566,6 +566,7 @@ pub mod metadata_epoch;
 #[cfg(test)]
 pub(crate) mod test_db_helpers;
 
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 pub(crate) mod mcp_shadow_fixtures;
 
@@ -623,8 +624,10 @@ pub mod ci_auth;
 pub mod ci_auth_admin;
 pub mod cocoapods;
 pub mod composer;
+pub mod composer_upstream_search;
 pub mod conan;
 pub mod conda;
+pub mod conda_warm;
 pub mod cran;
 pub mod curation;
 pub mod debian;
@@ -678,6 +681,7 @@ pub mod promotion;
 pub mod promotion_rules;
 pub mod protobuf;
 pub mod protobuf_bsr;
+pub mod protobuf_wire;
 pub mod proxy_cache_cap;
 pub mod proxy_helpers;
 pub(crate) mod proxy_scan_archive;
@@ -704,6 +708,7 @@ pub mod signing;
 pub mod smtp;
 pub mod sso;
 pub mod sso_admin;
+pub mod sso_binding;
 pub mod storage_gc;
 pub mod storage_integrity;
 pub mod swift;
@@ -724,7 +729,7 @@ pub mod webhooks;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,7 +1582,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod like_pattern_escape_class_tests {
     // ---------------------------------------------------------------------------
@@ -2621,7 +2626,7 @@ mod like_pattern_escape_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod raw_error_body_class_tests {
     // ---------------------------------------------------------------------------
@@ -2809,6 +2814,21 @@ mod raw_error_body_class_tests {
             "operator config",
         ),
         ("health.rs", "Failed to dump profile", "operator config"),
+        (
+            "health.rs",
+            "Failed to encode CPU profile",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to start CPU profiler",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to build CPU profile",
+            "operator config",
+        ),
         ("health.rs", "Failed to read profile", "operator config"),
         ("migration.rs", "Failed to create client", "operator config"),
         (
@@ -3287,7 +3307,7 @@ mod raw_error_body_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod replication_peer_identity_gate_5455 {
     // -----------------------------------------------------------------------

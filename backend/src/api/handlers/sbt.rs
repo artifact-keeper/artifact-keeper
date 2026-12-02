@@ -195,9 +195,10 @@ async fn serve_scanned_sbt_virtual(
     };
     // sbt's resolver path records no hosted download today (unlike Maven's,
     // #4268), so the walk keeps that: `record` is `None`.
-    let resolve_run = |run: Vec<crate::models::repository::Repository>| {
+    let resolve_run = |run: Vec<crate::models::repository::Repository>, fallback| {
         proxy_helpers::resolve_unscanned_member_run(
             run,
+            fallback,
             Some(proxy),
             request_path,
             &local_fetch,
@@ -230,8 +231,11 @@ async fn serve_scanned_sbt_virtual(
     {
         return served;
     }
+    // #5810: no member scans; the virtual's member-fallback policy.
+    let fallback = proxy_helpers::virtual_member_fallback(&state.db, virtual_id).await;
     let result = proxy_helpers::resolve_virtual_download_from_members(
         members,
+        fallback,
         Some(proxy),
         request_path,
         Some(ctx),
@@ -325,6 +329,13 @@ async fn download_by_path(
     .fetch_optional(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?;
 
     let artifact = match artifact {
         Some(a) => a,
@@ -452,6 +463,7 @@ async fn download_by_path(
         artifact_path,
         &artifact.storage_key,
         artifact.id,
+        artifact.size_bytes,
         &ctx,
     )
     .await
@@ -1734,6 +1746,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

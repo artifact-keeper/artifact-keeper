@@ -79,7 +79,19 @@ fn extract_manifest_from_zip(zip_bytes: &[u8]) -> Option<String> {
 /// Reader-generic core of [`extract_manifest_from_zip`]. The publish path hands
 /// it the staged scratch FILE so the uploaded archive is never held in memory
 /// (#1608); the serve path hands it a cursor over bytes it already has.
-fn extract_manifest_from_reader<R: std::io::Read + std::io::Seek>(reader: R) -> Option<String> {
+fn extract_manifest_from_reader<R: std::io::Read + std::io::Seek>(mut reader: R) -> Option<String> {
+    // Defence-in-depth entry-count cap (#2556, #5526): the per-entry byte cap
+    // already bounds memory, but reject entry-count bombs before parsing the
+    // central directory as well as before walking the parsed archive.
+    let max_entries = crate::util::bounded_archive::max_ingest_archive_entries();
+    if let Err(e) = crate::util::bounded_archive::check_declared_zip_entry_count_limited(
+        &mut reader,
+        max_entries,
+    ) {
+        tracing::debug!(error = %e, "swift manifest extraction: too many zip entries");
+        return None;
+    }
+
     let mut archive = match zip::ZipArchive::new(reader) {
         Ok(a) => a,
         Err(e) => {
@@ -88,9 +100,6 @@ fn extract_manifest_from_reader<R: std::io::Read + std::io::Seek>(reader: R) -> 
         }
     };
 
-    // Defence-in-depth entry-count cap (#2556): the per-entry byte cap already
-    // bounds memory, but reject entry-count bombs before walking the archive.
-    let max_entries = crate::util::bounded_archive::max_ingest_archive_entries();
     if archive.len() as u64 > max_entries {
         tracing::debug!(
             entries = archive.len(),
@@ -707,6 +716,13 @@ async fn download_archive(
             crate::api::handlers::db_err_message(&e),
         )
     })?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?;
 
     let artifact = match artifact {
         Some(a) => a,
@@ -987,16 +1003,26 @@ async fn fetch_manifest(
                     crate::api::handlers::db_err_message(&e),
                 )
             })?;
+            // #6433: the archive of a proxy-cache row is read only after its
+            // cache sidecar is checked.
+            let storage_key =
+                proxy_helpers::vouched_row(&state, owner_id, Some(storage_key), |k| {
+                    proxy_helpers::ServedRowRef::new(k, None)
+                })
+                .await?
+                .ok_or_else(|| swift_error_response(StatusCode::NOT_FOUND, "Package not found"))?;
             let storage = state
                 .storage_for_repo(&owner_location)
                 .map_err(|e| e.into_response())?;
             let zip_bytes = storage.get(&storage_key).await.map_err(|e| {
                 crate::api::handlers::storage_err_response(&e, swift_error_response)
             })?;
-            // #2561: permit-scoped decode, fast-fail 503 on saturation.
-            crate::util::bounded_archive::with_ingest_extraction(|| {
+            // #2561: permit-scoped decode; on saturation it waits briefly
+            // for a slot, then sheds 503 (#6230).
+            crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
                 extract_manifest_from_zip(&zip_bytes)
             })
+            .await
             .map_err(|e| e.into_response())?
             .ok_or_else(|| {
                 swift_error_response(StatusCode::NOT_FOUND, "Manifest not found for this release")
@@ -1292,7 +1318,8 @@ async fn publish_release(
         .map(|s| s.to_string())
     {
         Some(m) => Some(m),
-        // #2561: permit-scoped decode, fast-fail 503 on saturation. Only taken
+        // #2561: permit-scoped decode; on saturation it waits briefly
+        // for a slot, then sheds 503 (#6221). Only taken
         // when the header fallback actually needs to decode the uploaded zip.
         None => {
             let local =
@@ -3003,6 +3030,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

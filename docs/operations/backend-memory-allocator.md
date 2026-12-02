@@ -60,8 +60,8 @@ Other images and builds:
 
 * **Compose builds from this repository** use `docker/Dockerfile.backend` and
   inherit the default.
-* **Linux release tarballs.** `.github/workflows/release.yml` and
-  `publish-binaries.yml` build the Linux binaries with
+* **Linux release tarballs.** `.github/workflows/release.yml` builds the
+  Linux binaries with
   `--features vendored-openssl,jemalloc`, and `release-cli-caches.yml` warms
   the same feature set. The aarch64 leg is cross-compiled on a 4 KiB-page
   runner, so it sets `JEMALLOC_SYS_WITH_LG_PAGE=16`; the tarball starts on
@@ -72,8 +72,9 @@ Other images and builds:
   ```sh
   cargo build --release --features jemalloc
   ```
-  `--features profiling` implies `jemalloc` and adds heap profiling; see
-  `backend/src/main.rs`.
+  `--features profiling` implies `jemalloc` and adds heap profiling and an
+  admin-only CPU profile endpoint; see `backend/src/main.rs` and [CPU
+  profiling](cpu-profiling.md).
 * **arm64.** jemalloc fixes its page size when it is compiled, and refuses to
   start on a kernel with larger pages (`<jemalloc>: Unsupported system page
   size`). The Dockerfile builds it for 64 KiB pages on aarch64, which also

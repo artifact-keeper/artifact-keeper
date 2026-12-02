@@ -94,6 +94,12 @@ pub struct CreateSessionRequest {
     /// is opened as usual (#3427).
     #[serde(default)]
     pub skip_if_present: bool,
+    /// Peer replication only (#6527): when the source artifact entered its
+    /// index (CEP 47 `indexed_timestamp`), RFC 3339. A trusted peer's value
+    /// is kept on the replicated row so both peers serve the same time;
+    /// anyone else's is ignored.
+    #[serde(default)]
+    pub indexed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -311,18 +317,20 @@ async fn create_session(
     // `max_upload_size` cap inside `create_session` still applies in that case.
     // Only a TRUSTED replication session (an authenticated peer,
     // `trusted_peer_replication`) is exempt: the header alone is client-set.
-    if !is_replication {
-        let denied_by = state
+    //
+    // The instance-wide storage quota has no replication exemption: a peer
+    // pushing into an instance at its quota is refused like any upload.
+    let denied_by = if is_replication {
+        crate::services::quota::storage::instance_denial(&state.db, req.total_size).await
+    } else {
+        state
             .create_repository_service()
             .quota_preflight(repo_id, req.total_size)
             .await
-            .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        if let Some(scope) = denied_by {
-            return Err(map_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                scope.exceeded_message(),
-            ));
-        }
+    }
+    .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Some(denial) = denied_by {
+        return Err(denial.into_error().into_response());
     }
 
     let session = UploadService::create_session(upload_service::CreateSessionParams {
@@ -339,6 +347,7 @@ async fn create_session(
         package_description: replication_metadata.package_description,
         package_metadata: replication_metadata.package_metadata,
         is_replication,
+        indexed_at: replication_metadata.indexed_at,
         total_size: req.total_size,
         max_upload_size: state.config.max_upload_size_bytes,
         chunk_size: req.chunk_size,
@@ -1090,6 +1099,17 @@ async fn complete_session_commit(
                 return Err(map_err(StatusCode::BAD_REQUEST, reason));
             }
         }
+        if let Err(rejection) = format_finalize::ensure_unique_nuget(
+            &state.db,
+            repo.id,
+            &session.artifact_path,
+            staged_native.as_ref(),
+        )
+        .await
+        {
+            UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await;
+            return Err(rejection.into_response());
+        }
     }
 
     if stream_assembly {
@@ -1132,6 +1152,20 @@ async fn complete_session_commit(
                     UploadService::fail_committing(&state.db, &session, &reason).await;
                     return Err(map_err(StatusCode::BAD_REQUEST, reason));
                 }
+            }
+            if let Err(rejection) = format_finalize::ensure_unique_nuget(
+                &state.db,
+                repo.id,
+                &session.artifact_path,
+                staged_native.as_ref(),
+            )
+            .await
+            {
+                if let Some(staged_key) = &staged_key {
+                    let _ = storage.delete(staged_key).await;
+                }
+                UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await;
+                return Err(rejection.into_response());
             }
         }
         if let Some(staged_key) = staged_key {
@@ -1225,6 +1259,23 @@ async fn complete_session_commit(
     // commit (or an ambiguous commit error): a retry would then hit the
     // immutability gate on the path this session already wrote.
     //
+    // #6525: a hosted conda package's upload hold, applied in the row's own
+    // transaction below. Only read for a conda repository.
+    let conda_hold_until = if matches!(
+        repo.format,
+        crate::models::repository::RepositoryFormat::Conda
+            | crate::models::repository::RepositoryFormat::CondaNative
+    ) {
+        Some(
+            crate::services::quarantine_service::upload_hold_until(
+                &state.db,
+                session.repository_id,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     // #4980: the transaction opens behind the storage GC commit guard, so the
     // object written or deduplicated above cannot be collected before this
     // row commits. Both refusals are retryable and release the lease: while a
@@ -1255,11 +1306,22 @@ async fn complete_session_commit(
         }
         Err(e) => return Err(release_after_precommit_failure(&state.db, &session, e).await),
     };
-    // Only a TRUSTED replication session keeps the exemption: the replication
-    // header alone is client-set.
-    if !replication_trusted {
-        let admission =
-            match crate::services::repository_service::RepositoryService::new(state.db.clone())
+    // Only a TRUSTED replication session keeps the exemption from the
+    // repository quota (the replication header alone is client-set); the
+    // instance storage quota applies to it too.
+    {
+        let admission = if replication_trusted {
+            crate::services::quota::storage::instance_denial(&state.db, session.total_size)
+                .await
+                .map(
+                    |denied_by| crate::services::repository_service::QuotaAdmission {
+                        allowed: denied_by.is_none(),
+                        denied_by,
+                        base_usage: None,
+                    },
+                )
+        } else {
+            crate::services::repository_service::RepositoryService::new(state.db.clone())
                 .check_quota_locked(
                     &mut tx,
                     session.repository_id,
@@ -1267,14 +1329,15 @@ async fn complete_session_commit(
                     session.total_size,
                 )
                 .await
-            {
-                Ok(admission) => admission,
-                Err(e) => {
-                    drop(tx);
-                    return Err(release_after_precommit_failure(&state.db, &session, e).await);
-                }
-            };
-        if let Some(scope) = admission.denied_by {
+        };
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(e) => {
+                drop(tx);
+                return Err(release_after_precommit_failure(&state.db, &session, e).await);
+            }
+        };
+        if let Some(denial) = admission.denied_by {
             // Drop `tx` (rolls back). The stored blob is content-addressed;
             // when this completion wrote it, hand it to storage GC's
             // candidate sweep (#4990), which deletes it unless a row
@@ -1286,9 +1349,9 @@ async fn complete_session_commit(
                     .journal_unreferenced_upload_object(session.repository_id, &storage_key)
                     .await;
             }
-            let message = scope.exceeded_message();
+            let message = denial.exceeded_message();
             UploadService::fail_committing(&state.db, &session, &message.to_lowercase()).await;
-            return Err(map_err(StatusCode::INSUFFICIENT_STORAGE, message));
+            return Err(denial.into_error().into_response());
         }
     }
     // #4832: the `WHERE` is the live-overwrite rule of the
@@ -1345,7 +1408,11 @@ async fn complete_session_commit(
             ON CONFLICT (repository_id, path) DO UPDATE SET
                 name = $3, version = $4, size_bytes = $5, checksum_sha256 = $6,
                 content_type = $7, storage_key = $8, uploaded_by = $9,
-                updated_at = NOW(), is_deleted = false
+                updated_at = NOW(), is_deleted = false,
+                indexed_at = CASE
+                    WHEN LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
+                    THEN artifacts.indexed_at END,
+                index_pending = false
             WHERE (artifacts.is_deleted
                 OR $10
                 OR artifacts.version IS DISTINCT FROM EXCLUDED.version
@@ -1411,6 +1478,28 @@ async fn complete_session_commit(
             &mut tx, &repo, &old_key,
         )
         .await
+        {
+            drop(tx);
+            return Err(release_after_precommit_failure(&state.db, &session, e).await);
+        }
+    }
+    // #6525: a hosted conda package's hold and indexing time, decided with
+    // the row, as on the conda upload route.
+    if let Some(hold_until) = conda_hold_until {
+        if let Err(e) =
+            crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until).await
+        {
+            drop(tx);
+            return Err(release_after_precommit_failure(&state.db, &session, e).await);
+        }
+    }
+    // #6527: a trusted peer's replication carries when the source row entered
+    // its index; keep it, in the row's own transaction, so this peer serves
+    // the same CEP-47 `indexed_timestamp` (an untrusted session's value was
+    // dropped with its other replication fields).
+    if let Some(at) = session.indexed_at {
+        if let Err(e) =
+            crate::services::index_time::adopt_replicated(&mut tx, artifact_id, at).await
         {
             drop(tx);
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
@@ -2345,6 +2434,12 @@ fn completed_package_catalog_entry(
     // chunked Maven uploads that carry their coordinates only in the path.
     let metadata = replicated_maven_artifact_metadata(session);
     let maven_layout = matches!(format, RepositoryFormat::Maven | RepositoryFormat::Gradle);
+    // #6271: without replicated POM metadata the path is the only coordinate,
+    // and a file outside the GAV layout is not a package
+    if maven_layout && metadata.is_none() {
+        return crate::services::package_service::maven_catalog_coordinates(&session.artifact_path)
+            .map(|(name, version, _)| (name, version));
+    }
     let version = if maven_layout {
         metadata
             .and_then(|m| m.get("version"))
@@ -2401,6 +2496,7 @@ fn without_untrusted_replication_metadata(
         session.artifact_metadata_properties = None;
         session.package_description = None;
         session.package_metadata = None;
+        session.indexed_at = None;
     }
     session
 }
@@ -2580,6 +2676,7 @@ struct ReplicationSessionMetadata<'a> {
     artifact_metadata_properties: Option<&'a serde_json::Value>,
     package_description: Option<&'a str>,
     package_metadata: Option<&'a serde_json::Value>,
+    indexed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn replication_session_metadata_from_request(
@@ -2593,6 +2690,7 @@ fn replication_session_metadata_from_request(
             artifact_metadata_properties: None,
             package_description: None,
             package_metadata: None,
+            indexed_at: None,
         };
     }
 
@@ -2602,6 +2700,7 @@ fn replication_session_metadata_from_request(
         artifact_metadata_properties: req.artifact_metadata_properties.as_ref(),
         package_description: req.package_description.as_deref(),
         package_metadata: req.package_metadata.as_ref(),
+        indexed_at: req.indexed_at,
     }
 }
 
@@ -3078,6 +3177,7 @@ mod tests {
             package_description: None,
             package_metadata: None,
             is_replication: false,
+            indexed_at: None,
             content_type: "application/octet-stream".to_string(),
             total_size: 1,
             chunk_size: 1_048_576,
@@ -3177,6 +3277,21 @@ mod tests {
             completed_package_catalog_entry(&session, &RepositoryFormat::Generic),
             None
         );
+    }
+
+    #[test]
+    fn test_completed_package_catalog_entry_skips_non_gav_maven_files_6271() {
+        for path in [
+            "com/myDomain/notes.txt",
+            "com/acme/widget/1.2.3/_remote.repositories",
+        ] {
+            let session = test_upload_session(path, Some("com"), Some("myDomain"));
+            assert_eq!(
+                completed_package_catalog_entry(&session, &RepositoryFormat::Maven),
+                None,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -3375,6 +3490,7 @@ mod tests {
             chunk_size: None,
             content_type: None,
             skip_if_present: false,
+            indexed_at: None,
         }
     }
 
@@ -3948,6 +4064,7 @@ mod tests {
             chunk_size: None,
             content_type: None,
             skip_if_present: false,
+            indexed_at: None,
         };
         let debug = format!("{:?}", req);
         assert!(debug.contains("CreateSessionRequest"));
@@ -4396,7 +4513,7 @@ mod tests {
             .execute(&f.pool)
             .await;
 
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("Project storage quota exceeded"), "{body}");
     }
@@ -6243,7 +6360,7 @@ mod tests {
 
     /// #3916 with #2516: on the streaming path the locked quota admission
     /// still runs in the transaction that inserts the row, so a completion
-    /// over the repository quota answers 507, publishes no row, fails the
+    /// over the repository quota answers 403, publishes no row, fails the
     /// session and leaves no staging object behind.
     #[tokio::test]
     async fn complete_streaming_quota_denial_publishes_no_row() {
@@ -6269,7 +6386,7 @@ mod tests {
         let (status, body) = tdh::send(app, complete_req(session_id)).await;
         assert_eq!(
             status,
-            StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::FORBIDDEN,
             "body: {}",
             String::from_utf8_lossy(&body)
         );
@@ -6685,14 +6802,7 @@ mod tests {
         let app = upload_router_with_auth(f.state.clone(), auth);
         let (status, _body) = tdh::send(app, complete_req(session_id)).await;
 
-        let drop_trg = format!("DROP TRIGGER IF EXISTS {trigger} ON artifacts");
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_trg))
-            .execute(&f.pool)
-            .await;
-        let drop_fn = format!("DROP FUNCTION IF EXISTS {func}()");
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_fn))
-            .execute(&f.pool)
-            .await;
+        tdh::drop_test_trigger(&f.pool, "artifacts", &trigger, &func).await;
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let (state, token, deadline) = lease_state(&f, session_id).await;
@@ -7627,7 +7737,7 @@ mod tests {
         .await;
         assert_eq!(
             status,
-            StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::FORBIDDEN,
             "an untrusted replication header must not skip the locked quota admission: {}",
             String::from_utf8_lossy(&body)
         );
@@ -7636,7 +7746,7 @@ mod tests {
         let (status, _) = create_session_as(&f, &user, "quota/early.bin", payload, true).await;
         assert_eq!(
             status,
-            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::FORBIDDEN,
             "an untrusted replication header must not skip the create-time quota check"
         );
         // #5455: nor a service account's.
@@ -7646,7 +7756,7 @@ mod tests {
             create_session_as(&f, &service_account, "quota/sa.bin", payload, true).await;
         assert_eq!(
             status,
-            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::FORBIDDEN,
             "a service account's replication header must not skip the quota"
         );
         let admin = tdh::admin_auth(f.user_id, &f.username);
@@ -7699,7 +7809,7 @@ mod tests {
             complete_req(session.parse().unwrap()),
         )
         .await;
-        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let key = crate::services::artifact_service::ArtifactService::storage_key_from_checksum(&{
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&payload))

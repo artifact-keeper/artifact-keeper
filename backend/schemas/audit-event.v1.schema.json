@@ -207,6 +207,18 @@
             "previous_upstream_mode": { "type": "string", "enum": ["online", "cache_only"] },
             "upstream_mode": { "type": "string", "enum": ["online", "cache_only"] }
           }
+        },
+        "upstream_limits_change": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["previous_max_object_bytes", "max_object_bytes", "previous_bytes_per_day", "bytes_per_day"],
+          "description": "Present when PUT /api/v1/repositories/{key}/upstream-limits replaced a Remote's upstream limits (#6400); null is no limit.",
+          "properties": {
+            "previous_max_object_bytes": { "type": ["integer", "null"], "minimum": 1 },
+            "max_object_bytes": { "type": ["integer", "null"], "minimum": 1 },
+            "previous_bytes_per_day": { "type": ["integer", "null"], "minimum": 1 },
+            "bytes_per_day": { "type": ["integer", "null"], "minimum": 1 }
+          }
         }
       }
     },

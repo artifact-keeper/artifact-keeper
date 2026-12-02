@@ -46,7 +46,12 @@ pub struct LifecycleApiDoc;
 /// The lifecycle service with the proxy cache attached, so a run can evict
 /// Remote repositories' cached objects (#3734).
 fn lifecycle_service(state: &SharedState) -> LifecycleService {
-    LifecycleService::new(state.db.clone()).with_proxy_service(state.proxy_service.clone())
+    LifecycleService::new(state.db.clone())
+        .with_proxy_service(state.proxy_service.clone())
+        .with_npm_packument_cache(state.npm_packument_cache.clone())
+        .with_derived_state(
+            crate::services::lifecycle_service::SweepDerivedState::from_state(state),
+        )
 }
 
 pub fn router() -> Router<SharedState> {
@@ -357,7 +362,7 @@ pub async fn execute_all_policies(
     Ok(Json(results))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -537,6 +537,9 @@ pub async fn backfill_debian_packages(
     )
     .await;
     let outcome = DebianBackfillService::new(state.db.clone(), state.storage_registry.clone())
+        .with_derived_state(
+            crate::services::lifecycle_service::SweepDerivedState::from_state(&state),
+        )
         .backfill(&repo, payload.dry_run, limit, payload.after)
         .await;
 

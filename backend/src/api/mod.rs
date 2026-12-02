@@ -187,6 +187,12 @@ pub const BUILTIN_ADMIN_USERNAME: &str = "admin";
 pub struct AppState {
     pub config: Config,
     pub db: PgPool,
+    /// The separate pool `/health` and `/readyz` read the database through
+    /// (#4182), so a request pool saturated by a burst does not fail the
+    /// probes of a replica that is busy, not broken. `None` (tests, or
+    /// `DATABASE_PROBE_CONNECTIONS=0`): the probes use [`Self::db`]. Read it
+    /// through [`Self::probe_db`].
+    pub probe_pool: Option<PgPool>,
     pub storage: Arc<dyn StorageBackend>,
     pub storage_registry: Arc<StorageRegistry>,
     pub plugin_registry: Option<Arc<PluginRegistry>>,
@@ -261,6 +267,19 @@ pub struct AppState {
     /// refreshed with the written value on write, closed when unreadable. Every consumer of "is anonymous access allowed"
     /// asks this instead of `config.guest_access_enabled`.
     pub guest_access_policy: Arc<crate::services::guest_access_policy::GuestAccessPolicy>,
+    /// This replica's view of the monthly download transfer counter
+    /// (`TRANSFER_QUOTA_BYTES`, see [`crate::services::quota`]).
+    pub transfer_meter: Arc<crate::services::quota::TransferMeter>,
+    /// Cancelled when the process shuts down. Work spawned from a request
+    /// that outlives it (migration jobs) runs under a child of this token.
+    pub shutdown_token: tokio_util::sync::CancellationToken,
+}
+
+/// The quota handles every `AppState` constructor installs: the process-wide
+/// storage-quota settings, and this state's transfer meter.
+fn build_quota_state(db: &PgPool, config: &Config) -> Arc<crate::services::quota::TransferMeter> {
+    crate::services::quota::storage::install(&config.quotas);
+    crate::services::quota::TransferMeter::new(db.clone(), &config.quotas)
 }
 
 /// Build an auth-concurrency semaphore from a config value, or `None` when
@@ -311,9 +330,11 @@ impl AppState {
         let npm_packument_cache = NpmPackumentCache::from_config(&config);
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
+        let transfer_meter = build_quota_state(&db, &config);
         Self {
             config,
             db,
+            probe_pool: None,
             storage,
             storage_registry,
             plugin_registry: None,
@@ -340,6 +361,8 @@ impl AppState {
             rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
             auth_semaphore,
             guest_access_policy,
+            transfer_meter,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -363,9 +386,11 @@ impl AppState {
         let npm_packument_cache = NpmPackumentCache::from_config(&config);
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
+        let transfer_meter = build_quota_state(&db, &config);
         Self {
             config,
             db,
+            probe_pool: None,
             storage,
             storage_registry,
             plugin_registry: Some(plugin_registry),
@@ -392,7 +417,15 @@ impl AppState {
             rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
             auth_semaphore,
             guest_access_policy,
+            transfer_meter,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// The pool health and readiness probes query: the dedicated probe pool
+    /// when there is one, else the request pool.
+    pub fn probe_db(&self) -> &PgPool {
+        self.probe_pool.as_ref().unwrap_or(&self.db)
     }
 
     /// Return whether initial setup (the forced admin password change) is
@@ -495,6 +528,7 @@ impl AppState {
 
     /// Set the scanner service for security scanning.
     pub fn set_scanner_service(&mut self, scanner_service: Arc<ScannerService>) {
+        scanner_service.set_scan_queue_enabled(self.config.scan_queue_enabled);
         self.scanner_service = Some(scanner_service);
     }
 
