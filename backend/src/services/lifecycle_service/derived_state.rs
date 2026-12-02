@@ -438,6 +438,16 @@ async fn run_fanout(
             e
         ),
     }
+    // #5244: each swept artifact published `artifact.deleted` above, which the
+    // score refresher acts on, but the broadcast bus drops events for a slow
+    // subscriber on a big sweep. Recalculate once here, also for a resumed
+    // one, in the background: a Helm or Conan delete runs this fan-out inside
+    // its request
+    let refresh_db = db.clone();
+    tokio::spawn(async move {
+        crate::services::scan_result_service::refresh_existing_score(&refresh_db, repository_id)
+            .await;
+    });
     tracing::info!(
         repository_id = %repository_id,
         artifacts = out.artifacts,
