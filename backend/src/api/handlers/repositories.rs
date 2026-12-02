@@ -9259,10 +9259,9 @@ fn maven_cached_identity(format: &RepositoryFormat, path: &str) -> Option<(Strin
 /// Map a `proxy_cache_artifacts` catalog row to the listing's
 /// [`ArtifactResponse`], mirroring [`build_cached_artifact_response`]'s
 /// sidecar mapping: same deterministic synthetic id, `analyzable: false`,
-/// and the `application/octet-stream` content-type default. A transient
-/// placeholder row awaiting its tee refresh (see
-/// `proxy_catalog::record_proxy_download`) surfaces with size 0 and an empty
-/// checksum until the authoritative upsert lands.
+/// and the `application/octet-stream` content-type default. The catalog
+/// query skips placeholder rows (see `proxy_catalog::record_proxy_download`,
+/// #6580), so a row here always names a cached object.
 fn build_catalog_artifact_response(
     row: &crate::services::proxy_catalog::ProxyCacheBrowseRow,
     repo_key: &str,
