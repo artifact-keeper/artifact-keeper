@@ -13689,11 +13689,7 @@ pub async fn replicate_oci_blob(
     let size_bytes = staged.size_bytes();
     let storage_key = blob_storage_key(&digest);
     if let Err(e) = storage.put_file(&storage_key, staged.path()).await {
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+        return oci_internal_error(crate::api::handlers::storage_err_message(&e));
     }
 
     // Commit the `oci_blobs` row on a transaction whose quota admission is the
