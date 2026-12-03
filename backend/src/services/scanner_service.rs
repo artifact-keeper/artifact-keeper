@@ -34228,6 +34228,7 @@ tonic-build = "0.12"
                     scan_completeness: ScanCompleteness::Complete,
                     cataloged: Some(Vec::new()),
                     vuln_db: None,
+                    advisory_excluded: 0,
                 })
             }
         }
@@ -34323,6 +34324,7 @@ tonic-build = "0.12"
                         version: "1.3.0".to_string(),
                     }]),
                     vuln_db: None,
+                    advisory_excluded: 0,
                 })
             }
         }
