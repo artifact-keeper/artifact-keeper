@@ -218,6 +218,11 @@ pub struct Claims {
     pub email: String,
     /// Is admin
     pub is_admin: bool,
+    /// Whether this subject is a service account. Carried so registry rate
+    /// limiting can honor the service-account exemption without an extra users
+    /// lookup on every verified OCI request (#6401 review).
+    #[serde(default)]
+    pub is_service_account: bool,
     /// Repository IDs this token is restricted to (None = unrestricted).
     ///
     /// Stamped on refresh tokens too, so a refresh re-mints the access token
@@ -1073,26 +1078,28 @@ pub(crate) async fn is_token_invalidated_replica_safe(
     }
 }
 
-/// Read the live server-side admin role for a user from the DB.
+/// Live authorization flags read from the DB for an active user.
 ///
-/// The JWT `is_admin` claim is client-supplied (modulo the HMAC signature) and
-/// must never be the authorization source of truth. Every admin gate consumes
-/// the validated `Claims`, so re-deriving `is_admin` here — at the validation
-/// chokepoint — makes the claim advisory and the DB role authoritative for all
-/// downstream consumers (HTTP middleware, OCI registry, gRPC) at once.
+/// `is_admin` is re-derived so a forged/stale JWT claim cannot grant admin.
+/// `is_service_account` is carried so registry rate limiting can honor the
+/// service-account exemption without a second users lookup (#6401 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveUserAuthz {
+    pub is_admin: bool,
+    pub is_service_account: bool,
+}
+
+/// Read live server-side authorization flags for a user from the DB.
 ///
-/// Returns:
-///   * `Ok(Some(is_admin))` — the live `users.is_admin` for an active user.
-///   * `Ok(None)`           — no active user row (deleted / deactivated). The
-///     caller MUST treat this as a failed authentication, never as admin.
-///
-/// Runtime `query_scalar` (not the `query!` macro) so this does not require
-/// regenerating the offline `.sqlx` cache. The lookup is an indexed primary-key
-/// read.
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    let row = sqlx::query_scalar::<_, bool>(
+/// Returns `Ok(None)` when no active user row exists (deleted/deactivated).
+/// Callers MUST treat `None` as failed authentication.
+pub(crate) async fn fetch_live_user_authz(
+    db: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<LiveUserAuthz>> {
+    let row = sqlx::query_as::<_, (bool, bool)>(
         r#"
-        SELECT is_admin
+        SELECT is_admin, is_service_account
         FROM users
         WHERE id = $1 AND is_active = true
         "#,
@@ -1102,7 +1109,19 @@ pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Op
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(row)
+    Ok(row.map(|(is_admin, is_service_account)| LiveUserAuthz {
+        is_admin,
+        is_service_account,
+    }))
+}
+
+/// Read the live server-side admin role for a user from the DB.
+///
+/// Compatibility wrapper around [`fetch_live_user_authz`].
+pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
+    Ok(fetch_live_user_authz(db, user_id)
+        .await?
+        .map(|authz| authz.is_admin))
 }
 
 /// Global record of users whose API-token cache entries have been forcibly
@@ -2490,6 +2509,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids,
             iat: access.iat_secs,
             iat_ms: Some(access.iat_ms),
@@ -2577,6 +2597,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: iat_secs,
             iat_ms: Some(now_ms),
@@ -2635,6 +2656,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now_ms),
@@ -2861,16 +2883,18 @@ impl AuthService {
         self.reject_if_session_family_revoked(&token_data.claims)
             .await?;
 
-        // Re-derive `is_admin` from the live server-side role. The JWT claim is
+        // Re-derive live authorization flags from the DB. JWT claims are
         // client-supplied and must not be the authorization source of truth; a
-        // validly-signed token forged for a real low-priv subject with
-        // `is_admin:true` must NOT be granted admin. Overwriting here makes the
-        // claim advisory and the DB role authoritative for every downstream
-        // consumer of these claims (HTTP middleware, OCI, gRPC). A missing
-        // active row (None) means the subject is gone/deactivated — fail
-        // authentication rather than trust the claim.
-        match fetch_live_is_admin(&self.db, token_data.claims.sub).await? {
-            Some(db_is_admin) => token_data.claims.is_admin = db_is_admin,
+        // forged/stale `is_admin:true` must not grant admin. Carrying
+        // `is_service_account` here lets registry rate limiting honor the
+        // service-account exemption without an extra users lookup per OCI
+        // request (#6401 review). A missing active row means the subject is
+        // gone/deactivated — fail authentication rather than trust the claim.
+        match fetch_live_user_authz(&self.db, token_data.claims.sub).await? {
+            Some(authz) => {
+                token_data.claims.is_admin = authz.is_admin;
+                token_data.claims.is_service_account = authz.is_service_account;
+            }
             None => {
                 return Err(AppError::Authentication(
                     "Token subject is no longer an active user".to_string(),
@@ -4730,6 +4754,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -4770,6 +4795,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -6310,6 +6336,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6326,6 +6353,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6498,6 +6526,7 @@ mod tests {
             username: "user".to_string(),
             email: "user@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6531,6 +6560,7 @@ mod tests {
             username: "expired".to_string(),
             email: "expired@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: (now - Duration::hours(2)).timestamp(),
             iat_ms: None,
@@ -6565,6 +6595,7 @@ mod tests {
                 username: "leeway".to_string(),
                 email: "leeway@test.com".to_string(),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: (now - Duration::minutes(5)).timestamp(),
                 iat_ms: None,
@@ -6599,6 +6630,7 @@ mod tests {
             username: "user".to_string(),
             email: "u@t.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6627,6 +6659,7 @@ mod tests {
             username: "test".to_string(),
             email: "test@x.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6657,6 +6690,7 @@ mod tests {
             username: "u".to_string(),
             email: "u@x.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -7703,6 +7737,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat,
             iat_ms: Some(iat_ms),
@@ -8004,6 +8039,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: iat_sec,
             iat_ms: None,
@@ -8496,6 +8532,7 @@ mod tests {
             username: "attacker".to_string(),
             email: "evil@test.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: Utc::now().timestamp(),
             iat_ms: None,
@@ -9776,6 +9813,7 @@ mod tests {
             username: "forged".to_string(),
             email: "forged@test.local".to_string(),
             is_admin: claim_is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),

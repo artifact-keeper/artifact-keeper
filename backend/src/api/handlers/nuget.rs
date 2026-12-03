@@ -5650,6 +5650,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now,
             iat_ms: Some(Utc::now().timestamp_millis()),

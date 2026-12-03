@@ -911,19 +911,7 @@ async fn verify_oci_credential(
             match auth_service.validate_access_token_async(&token).await {
                 Ok(claims) => {
                     let scopes = claims.scopes.clone();
-                    let is_service_account = match sqlx::query_scalar::<_, bool>(
-                        "SELECT is_service_account FROM users WHERE id = $1",
-                    )
-                    .bind(claims.sub)
-                    .fetch_one(db)
-                    .await
-                    {
-                        Ok(is_service_account) => is_service_account,
-                        Err(ref e) if unavailable(&AppError::Database(e.to_string())) => {
-                            return Err(OciAuthError::Unavailable)
-                        }
-                        Err(_) => return Err(OciAuthError::Invalid),
-                    };
+                    let is_service_account = claims.is_service_account;
                     return Ok((claims, scopes, is_service_account));
                 }
                 Err(e) if unavailable(&e) => return Err(OciAuthError::Unavailable),
@@ -17051,6 +17039,7 @@ mod tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
@@ -17099,6 +17088,7 @@ mod tests {
             username: "ci-bot".to_string(),
             email: "ci-bot@artifact-keeper.internal".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids,
             iat: 0,
             iat_ms: None,
@@ -19263,6 +19253,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -41724,6 +41715,7 @@ mod proxy_scan_block_tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
