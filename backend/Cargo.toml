@@ -289,9 +289,10 @@ windows-service = "0.8"
 # (#1966, services/iso_rootfs). Already in the tree transitively.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-# The linked OpenSSL's version for `/health` `crypto` (#6733): native-tls is
-# OpenSSL on Linux, and its version decides whether the outbound client can
-# offer ML-KEM. Already in the tree through native-tls.
+# The linked OpenSSL's version: native-tls is OpenSSL on Linux, and its
+# version decides whether the outbound client can offer ML-KEM (3.5+). Read
+# by `/health` `crypto` (#6733) and asserted by the handshake tests in
+# cli/tls_probe.rs (#6752). Already in the tree through native-tls.
 openssl = { workspace = true }
 
 [build-dependencies]
@@ -329,9 +330,3 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # hybrid-only and classical-only peers; `std` and `tls12` (also already on
 # in the normal graph) are for their TLS 1.2 classical peer.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-
-# The linked OpenSSL's version decides whether the outbound client can offer
-# ML-KEM (3.5+), which the handshake tests in cli/tls_probe.rs assert (#6752).
-# Linux only: native-tls is OpenSSL there. Already in the tree via native-tls.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-openssl = { workspace = true }
