@@ -2202,12 +2202,13 @@ async fn execute_oci_transfer(
                 // into a GET): name the redirect instead of reporting it as
                 // an ordinary refusal.
                 let redirect = status.is_redirection().then(|| {
-                    response
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("-")
-                        .to_string()
+                    redirect_location_for_log(
+                        &url,
+                        response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok()),
+                    )
                 });
                 let body = response
                     .text()
@@ -2253,6 +2254,32 @@ async fn execute_oci_transfer(
         task.id
     );
     Ok(())
+}
+
+/// Longest `Location` kept in a stored failure message.
+const MAX_LOGGED_LOCATION_CHARS: usize = 256;
+
+/// A peer's redirect target as it may be stored in `sync_tasks.error_message`
+/// (#6719): parsed as a URL with any user:password and query removed (a
+/// signed or token-bearing target must not land in the database), capped at
+/// 256 characters. A relative target is resolved against `request_url`.
+/// `-` when the header is missing; a value that does not parse is reported
+/// as unparseable rather than echoed.
+fn redirect_location_for_log(request_url: &str, location: Option<&str>) -> String {
+    let Some(raw) = location else {
+        return "-".to_string();
+    };
+    let Ok(mut url) = url::Url::parse(request_url).and_then(|base| base.join(raw)) else {
+        return "(unparseable)".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str()
+        .chars()
+        .take(MAX_LOGGED_LOCATION_CHARS)
+        .collect()
 }
 
 /// The failure message for `item` when its storage stream failed part-way
@@ -9599,6 +9626,36 @@ mod tests {
         );
         assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
         assert_eq!(puts, 1, "the redirect is not followed");
+    }
+
+    /// #6719: a redirect target is stored without credentials or query, and
+    /// bounded in length.
+    #[test]
+    fn redirect_location_is_stored_without_secrets_and_bounded_6719() {
+        let request = "http://hub-peer:8080/api/v1/repositories/r/oci/blobs/sha256:a";
+        assert_eq!(redirect_location_for_log(request, None), "-");
+        assert_eq!(
+            redirect_location_for_log(
+                request,
+                Some("https://user:secret@peer.example.com/api/v1/x?sig=abc&token=t#frag")
+            ),
+            "https://peer.example.com/api/v1/x"
+        );
+        assert_eq!(
+            redirect_location_for_log(request, Some("/elsewhere?token=t")),
+            "http://hub-peer:8080/elsewhere"
+        );
+        assert_eq!(
+            redirect_location_for_log("not a url", Some("/x")),
+            "(unparseable)"
+        );
+        let long = format!("https://peer.example.com/{}", "a".repeat(1000));
+        assert_eq!(
+            redirect_location_for_log(request, Some(&long))
+                .chars()
+                .count(),
+            MAX_LOGGED_LOCATION_CHARS
+        );
     }
 
     /// #6637 follow-up: the storage read error wins over whatever the peer
