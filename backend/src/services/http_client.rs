@@ -30,8 +30,12 @@ pub const DEFAULT_USER_AGENT: &str = concat!("artifact-keeper/", env!("CARGO_PKG
 /// plane) starts from it too, instead of `reqwest::Client::builder()`, so no
 /// outbound client goes without a User-Agent. A per-request `User-Agent`
 /// header, such as a repository's custom one, still takes precedence.
+///
+/// It also picks the TLS stack (#6731): reqwest's default (native-tls in this
+/// build) unless `AK_TLS_PROVIDER=aws-lc-rs` was installed, which moves every
+/// outbound client onto rustls with that provider and its key-exchange groups.
 pub fn plain_client_builder() -> ClientBuilder {
-    reqwest::Client::builder().user_agent(DEFAULT_USER_AGENT)
+    crate::tls_provider::apply_to_reqwest(reqwest::Client::builder().user_agent(DEFAULT_USER_AGENT))
 }
 
 /// Log detected proxy environment variables once at startup so operators can

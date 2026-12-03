@@ -63,10 +63,18 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("{USAGE}");
         return status;
     }
-    // Same as the server: rustls needs an explicit provider for a TLS
-    // DATABASE_URL because more than one is compiled in.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Same provider, settings and failure handling as the server (#6731).
+    // sqlx builds its own provider for Postgres, so this governs any other
+    // rustls client the migration opens.
+    let tls_selection = match crate::tls_provider::install_process_provider() {
+        Ok(selection) => selection,
+        Err(e) => {
+            eprintln!("db-migrate: TLS crypto provider: {e}");
+            return 1;
+        }
+    };
     let _otel_guard = crate::telemetry::init_tracing(None, "artifact-keeper");
+    crate::tls_provider::log_selection(tls_selection);
     exit_status(run_blocking(secret_or_env("DATABASE_URL")))
 }
 

@@ -27,8 +27,10 @@
 //! `opensearch`'s default `native-tls` feature turns on reqwest's, and
 //! reqwest 0.13.5 then defaults every `ClientBuilder` to native-tls
 //! (`tls.rs:621-635`): OpenSSL on Linux, Schannel on Windows,
-//! Security.framework on macOS. The installed rustls provider therefore
-//! governs Redis, not the upstream, webhook, SSO or replication clients;
+//! Security.framework on macOS. Under the default (ring) the installed
+//! rustls provider therefore governs Redis, not the upstream, webhook, SSO
+//! or replication clients; `AK_TLS_PROVIDER=aws-lc-rs` moves those onto
+//! rustls too (#6731, `tls_provider::apply_to_reqwest`).
 //! [`ReqwestTls::Rustls`] is the control that shows what rustls would offer.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -53,18 +55,21 @@ pub(crate) const MAIN_KX_GROUPS: &[NamedGroup] = &[
 ];
 
 /// Install the process-default rustls provider exactly as the backend's
-/// entry points do on main: `run_server` (`main.rs`) and the `db-migrate`
-/// subcommand (`cli/db_migrate.rs`) both install
-/// `rustls::crypto::ring::default_provider()`.
+/// entry points do with no TLS settings: every binary calls
+/// `tls_provider::install_process_provider`, which with `AK_TLS_PROVIDER` and
+/// `AK_TLS_PQ` unset installs ring's default provider (#6731). This calls the
+/// same `install(select(..))` with both unset, so it does not depend on the
+/// test process's environment.
 /// `crypto_regression_tests::provider::install_default_sites_are_the_ones_the_harness_mirrors`
-/// fails if those call sites change without this function changing with them.
+/// fails if the install path changes without this function changing with it.
 ///
 /// Idempotent: a second call keeps the first install. Returns the provider
 /// that is now the process default, which is what every rustls client built
 /// with `ClientConfig::builder()` (Redis) or `get_default()` (reqwest on its
 /// rustls backend) uses.
 pub(crate) fn install_main_provider() -> Arc<CryptoProvider> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls_provider::install(crate::tls_provider::select(None, None))
+        .expect("install the default TLS crypto provider");
     CryptoProvider::get_default()
         .expect("a process-default rustls provider after install")
         .clone()

@@ -108,13 +108,14 @@ async fn shutdown_signal() {
 /// Core server logic extracted so it can be called from both the normal entrypoint
 /// and the Windows Service entrypoint with an externally-managed shutdown token.
 pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()> {
-    // Install a rustls CryptoProvider before any TLS operations.
-    // Required by rustls 0.23+ when multiple providers (ring, aws-lc-rs)
-    // are compiled in via transitive dependencies (object_store, reqwest, sqlx).
-    // Without this, IRSA/STS credential fetches panic at startup.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls CryptoProvider");
+    // Install the process-wide rustls CryptoProvider before any TLS
+    // operation: ring by default, or what AK_TLS_PROVIDER / AK_TLS_PQ select
+    // (#6731). rustls 0.23 needs an explicit one because more than one is
+    // compiled in. Logged once tracing is up, below.
+    let tls_selection =
+        artifact_keeper_backend::tls_provider::install_process_provider().map_err(|e| {
+            artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}"))
+        })?;
 
     // Resolve the stop token early so background workers spawned during
     // startup share one cancellation source. If the caller did not pass one
@@ -159,6 +160,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         otel_endpoint.as_deref(),
         &otel_service_name,
     );
+
+    artifact_keeper_backend::tls_provider::log_selection(tls_selection);
 
     // Resolve LOG_PROBE_REQUESTS now so a typo warns at startup rather than on
     // the first probe request.
@@ -233,6 +236,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // to the hard limit before any listener or pool opens a descriptor.
     artifact_keeper_backend::services::fd_limit::raise_open_files_limit();
     metrics_service::publish_build_info();
+    artifact_keeper_backend::tls_provider::publish_metric(tls_selection);
     metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
 

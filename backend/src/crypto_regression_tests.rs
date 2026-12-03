@@ -109,19 +109,14 @@ mod provider {
             || name == "tls_test_support.rs"
     }
 
-    /// Production code that installs a process-default provider, by file,
-    /// and the provider each one installs. On main: `run_server` and
-    /// `db-migrate` install ring; the `ak-mcp-introspector` binary installs
-    /// nothing (its reqwest client is on native-tls like the server's, see
-    /// `loopback`, so today that changes nothing).
-    /// [`install_main_provider`] mirrors the two sites; change them and this
-    /// fails until the harness init changes with them.
+    /// Every production `.install_default()` call, by file. Since #6731 there
+    /// is exactly one, inside `tls_provider::install`, and every entry point
+    /// reaches it through `install_process_provider` (see
+    /// `every_entry_point_installs_through_the_one_selector`).
+    /// [`install_main_provider`] calls the same `install`; add a second
+    /// install site and this fails until the harness accounts for it.
     #[test]
     fn install_default_sites_are_the_ones_the_harness_mirrors() {
-        let install = regex::Regex::new(
-            r"([A-Za-z_][A-Za-z0-9_:]*)::default_provider\(\)\s*\.install_default\(\)",
-        )
-        .expect("regex");
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sites = Vec::new();
         let mut stack = vec![src.clone()];
@@ -142,51 +137,63 @@ mod provider {
                 }
                 let text = std::fs::read_to_string(&path).expect("read source");
                 let production = text.split("\n#[cfg(test)]").next().unwrap_or_default();
-                for call in install.captures_iter(production) {
-                    sites.push((rel.clone(), call[1].to_string()));
+                for _ in production.matches(".install_default()") {
+                    sites.push(rel.clone());
                 }
-                assert_eq!(
-                    install.find_iter(production).count(),
-                    production.matches(".install_default()").count(),
-                    "{rel}: an install_default() call this test cannot attribute"
-                );
             }
         }
-        sites.sort();
         assert_eq!(
             sites,
-            [
-                (
-                    "cli/db_migrate.rs".to_string(),
-                    "rustls::crypto::ring".to_string()
-                ),
-                ("main.rs".to_string(), "rustls::crypto::ring".to_string()),
-            ],
-            "the process-default provider install sites changed; update \
-             tls_test_support::install_main_provider to install what they do"
+            ["tls_provider.rs"],
+            "a process-default provider is installed outside tls_provider::install; \
+             route it through tls_provider::install_process_provider (#6731)"
         );
     }
 
     /// Every `[[bin]]` target, so a new binary cannot be added without
-    /// deciding how it gets its TLS provider (C routes all of them through
-    /// one function).
+    /// deciding how it gets its TLS provider.
     #[test]
     fn binary_targets_are_the_known_two() {
+        assert_eq!(
+            bin_sources(),
+            ["src/main.rs", "src/bin/mcp_introspector/main.rs"]
+        );
+    }
+
+    fn bin_sources() -> Vec<String> {
         let manifest = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
         )
         .expect("read Cargo.toml");
-        let bins: Vec<&str> = manifest
+        manifest
             .split("[[bin]]")
             .skip(1)
             .filter_map(|block| {
                 block
                     .lines()
                     .find_map(|l| l.trim().strip_prefix("path = "))
-                    .map(|p| p.trim_matches('"'))
+                    .map(|p| p.trim_matches('"').to_string())
             })
-            .collect();
-        assert_eq!(bins, ["src/main.rs", "src/bin/mcp_introspector/main.rs"]);
+            .collect()
+    }
+
+    /// Each binary, and the `db-migrate` subcommand of the server binary,
+    /// installs through `install_process_provider` in its production code,
+    /// so all of them honour AK_TLS_PROVIDER / AK_TLS_PQ the same way (#6731).
+    #[test]
+    fn every_entry_point_installs_through_the_one_selector() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut entry_points = bin_sources();
+        entry_points.push("src/cli/db_migrate.rs".to_string());
+        for rel in entry_points {
+            let text = std::fs::read_to_string(root.join(&rel)).expect("read entry point");
+            let production = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+            assert!(
+                production.contains("tls_provider::install_process_provider()"),
+                "{rel} does not install the TLS provider through \
+                 tls_provider::install_process_provider"
+            );
+        }
     }
 }
 
@@ -418,6 +425,123 @@ mod loopback {
         let (pong, seen) = redis(PeerSpec::hybrid_only()).await;
         pong.expect_err("ring offers no hybrid group, so the handshake must fail");
         assert_no_common_group(&seen);
+    }
+}
+
+/// The opt-in (#6731): `AK_TLS_PROVIDER=aws-lc-rs`, with `AK_TLS_PQ` on (the
+/// default for that provider) and off. Each test installs the selection the
+/// way `install_process_provider` does (one per nextest process), then uses
+/// the backend's clients exactly as built: reqwest moves onto rustls under
+/// aws-lc-rs, Redis takes the process default.
+mod opt_in {
+    use crate::tls_provider::{install, select, ProviderKind};
+    use crate::tls_test_support::{
+        backend_https_get, backend_redis_ping, spawn_peer, HandshakeOutcome, Negotiated, PeerApp,
+        PeerSpec, ReqwestTls,
+    };
+    use rustls::{NamedGroup, ProtocolVersion};
+
+    const PQ_ON: [NamedGroup; 4] = [
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+    const PQ_OFF: [NamedGroup; 3] = [
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+
+    fn opt_in(pq: Option<&str>) {
+        let selection = install(select(Some("aws-lc-rs"), pq)).expect("install aws-lc-rs");
+        assert_eq!(selection.kind, ProviderKind::AwsLcRs);
+    }
+
+    fn tls13(group: NamedGroup) -> Negotiated {
+        Negotiated {
+            group: Some(group),
+            version: Some(ProtocolVersion::TLSv1_3),
+        }
+    }
+
+    async fn https(spec: PeerSpec) -> (reqwest::Result<String>, HandshakeOutcome) {
+        let mut peer = spawn_peer(spec, PeerApp::Http).await;
+        let response = backend_https_get(&peer, ReqwestTls::AsBuilt).await;
+        (response, peer.outcome().await)
+    }
+
+    async fn https_settles_on(spec: PeerSpec, offered: &[NamedGroup], group: NamedGroup) {
+        let (response, seen) = https(spec).await;
+        assert_eq!(response.expect("HTTPS request"), "ok");
+        assert_eq!(seen.offered_groups, offered);
+        assert_eq!(seen.result, Ok(tls13(group)), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn pq_on_reqwest_reaches_hybrid_only_peer_with_the_hybrid() {
+        opt_in(None);
+        https_settles_on(PeerSpec::hybrid_only(), &PQ_ON, NamedGroup::X25519MLKEM768).await;
+    }
+
+    #[tokio::test]
+    async fn pq_on_reqwest_negotiates_the_hybrid_with_a_pq_capable_peer() {
+        opt_in(Some("on"));
+        https_settles_on(PeerSpec::pq_capable(), &PQ_ON, NamedGroup::X25519MLKEM768).await;
+    }
+
+    #[tokio::test]
+    async fn pq_on_reqwest_still_reaches_every_classical_peer() {
+        opt_in(None);
+        https_settles_on(PeerSpec::x25519_only(), &PQ_ON, NamedGroup::X25519).await;
+        https_settles_on(PeerSpec::p256_only(), &PQ_ON, NamedGroup::secp256r1).await;
+        https_settles_on(PeerSpec::p384_only(), &PQ_ON, NamedGroup::secp384r1).await;
+        let (response, seen) = https(PeerSpec::tls12_only()).await;
+        assert_eq!(response.expect("HTTPS request"), "ok");
+        assert_eq!(
+            seen.result,
+            Ok(Negotiated {
+                group: Some(NamedGroup::X25519),
+                version: Some(ProtocolVersion::TLSv1_2),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_off_reqwest_offers_no_mlkem_and_cannot_reach_hybrid_only_peer() {
+        opt_in(Some("off"));
+        let (response, seen) = https(PeerSpec::hybrid_only()).await;
+        response.expect_err("no common group, so the handshake must fail");
+        assert_eq!(seen.offered_groups, PQ_OFF);
+        let err = seen.result.expect_err("server must refuse");
+        assert!(err.contains("NoKxGroupsInCommon"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pq_off_reqwest_settles_on_x25519_with_a_pq_capable_peer() {
+        opt_in(Some("off"));
+        https_settles_on(PeerSpec::pq_capable(), &PQ_OFF, NamedGroup::X25519).await;
+        https_settles_on(PeerSpec::p384_only(), &PQ_OFF, NamedGroup::secp384r1).await;
+    }
+
+    #[tokio::test]
+    async fn pq_on_redis_reaches_hybrid_only_peer_with_the_hybrid() {
+        opt_in(None);
+        let mut peer = spawn_peer(PeerSpec::hybrid_only(), PeerApp::Resp).await;
+        assert_eq!(backend_redis_ping(&peer).await.expect("PING"), "PONG");
+        let seen = peer.outcome().await;
+        assert_eq!(seen.offered_groups, PQ_ON);
+        assert_eq!(seen.result, Ok(tls13(NamedGroup::X25519MLKEM768)));
+    }
+
+    #[tokio::test]
+    async fn pq_off_redis_offers_no_mlkem_and_reaches_a_classical_peer() {
+        opt_in(Some("off"));
+        let mut peer = spawn_peer(PeerSpec::pq_capable(), PeerApp::Resp).await;
+        assert_eq!(backend_redis_ping(&peer).await.expect("PING"), "PONG");
+        let seen = peer.outcome().await;
+        assert_eq!(seen.offered_groups, PQ_OFF);
+        assert_eq!(seen.result, Ok(tls13(NamedGroup::X25519)));
     }
 }
 
