@@ -7863,6 +7863,7 @@ fn schedule_presigned_repair_check(
             Ok(stream) => stream,
             Err(e) => {
                 warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned repair check could not read the stored blob: {}", e);
+                mark_presigned_repair_recently_checked(blob_id);
                 return;
             }
         };
@@ -7870,6 +7871,7 @@ fn schedule_presigned_repair_check(
             Ok(hash) => hash,
             Err(e) => {
                 warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned repair check could not hash the stored blob: {}", e);
+                mark_presigned_repair_recently_checked(blob_id);
                 return;
             }
         };
