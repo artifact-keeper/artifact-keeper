@@ -15153,7 +15153,8 @@ pub async fn delete_artifact(
                 &coords.artifact_id,
             )
             .await;
-            // And on every other replica, with the Virtual merges (#6606).
+            // Then drop the caches, the Virtual merges included, here and on
+            // every other replica (#6606).
             crate::api::handlers::maven::invalidate_maven_caches_after_delete(
                 &state.db,
                 repo.id,

@@ -158,8 +158,8 @@ fn maven_metadata_object_path(group_id: &str, artifact_id: &str) -> String {
 }
 
 /// Drop the *stored* `maven-metadata.xml` document (and its checksum sidecars)
-/// for a `(repo, group, artifact)` GAV, then invalidate the in-memory
-/// generation cache.
+/// for a `(repo, group, artifact)` GAV. The caller drops the in-memory caches
+/// with [`invalidate_maven_caches_after_delete`] (#6606).
 ///
 /// `mvn deploy` uploads a verbatim `maven-metadata.xml` alongside each artifact,
 /// and the download path serves that stored document in preference to dynamic
@@ -203,7 +203,12 @@ pub async fn clear_stored_maven_metadata(
 
 /// [`clear_stored_maven_metadata`] against an already-resolved storage
 /// backend, for callers without a [`SharedState`] such as the lifecycle
-/// sweep (#6469). `None` (storage unavailable) still drops the caches.
+/// sweep (#6469). `None` means the storage is unavailable.
+///
+/// This removes the stored documents only. The caller then drops the caches,
+/// on this replica and the others, with [`invalidate_maven_caches_after_delete`]
+/// (#6606); both delete paths do, after the documents are gone, so a read in
+/// between cannot re-cache the removed version.
 pub async fn clear_stored_maven_metadata_in(
     storage: Option<&dyn crate::storage::StorageBackend>,
     repo_id: Uuid,
@@ -211,12 +216,6 @@ pub async fn clear_stored_maven_metadata_in(
     group_id: &str,
     artifact_id: &str,
 ) {
-    // Always drop the generation cache, even if there is no stored object.
-    invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
-    // A deploy/delete can add or remove a groupId, so the repo's prefixes
-    // file may now be stale too (#3382 review finding 6/9).
-    invalidate_maven_prefixes_cache(repo_id).await;
-
     let Some(storage) = storage else {
         return;
     };
@@ -16861,6 +16860,12 @@ mod maven_prefix_reserved_tests {
             "demo",
         )
         .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
+        )
+        .await;
 
         // Now the served metadata is regenerated from the live rows: 2.0.0 is
         // gone and latest/release fall back to 1.0.0.
@@ -16900,6 +16905,12 @@ mod maven_prefix_reserved_tests {
             &repo_info.storage_location(),
             "com.example.del",
             "demo",
+        )
+        .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
         )
         .await;
         let (status, _) = get_meta(router.clone(), meta_url.clone()).await;
