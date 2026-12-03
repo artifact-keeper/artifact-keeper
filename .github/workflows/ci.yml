@@ -2253,8 +2253,10 @@ jobs:
     # critical path so it does not gate cargo jobs.
     # Cap wall-clock so a hung mock HTTP server (Python BaseHTTPRequestHandler
     # blocking in serve_forever) cannot pin a Tier 1 required check for the
-    # 6h GitHub default. The whole script runs in well under a minute.
-    timeout-minutes: 5
+    # 6h GitHub default. The job takes about 3-4 minutes (it runs some 90
+    # self-tests, among them the pre-push hook and scripts/dev/t against the
+    # real tree); 10 leaves room for a slow runner without hiding a hang.
+    timeout-minutes: 10
     steps:
       # `fetch-depth: 0` for the CHANGELOG-placement gate below (#3797): it
       # compares the bullets this branch ADDS against
