@@ -2424,9 +2424,19 @@ fn parse_registration_index(index: &serde_json::Value) -> RegistrationIndex {
     parsed
 }
 
-/// The proxy-cache key of a linked registration page: its URL is hashed, so a
-/// page that moves to another range never answers from another page's entry.
-fn registration_page_cache_path(package_id_lower: &str, page_url: &str) -> String {
+/// The proxy-cache key of a linked registration page. A page under the
+/// package's registration takes the key the registration route gives it
+/// (`proxy_v3_registration_subresource`), so a client's page request and this
+/// read share one entry. Any other URL is hashed, so a page that moves to
+/// another range never answers from another page's entry.
+fn registration_page_cache_path(reg_base: &str, package_id_lower: &str, page_url: &str) -> String {
+    let prefix = format!("{}/{}/", reg_base.trim_end_matches('/'), package_id_lower);
+    if let Some(subpath) = page_url
+        .strip_prefix(&prefix)
+        .filter(|subpath| parse_registration_subpath(subpath).is_ok())
+    {
+        return format!("v3/registration/{}/{}", package_id_lower, subpath);
+    }
     let digest = hex::encode(Sha256::digest(page_url.as_bytes()));
     format!(
         "v3/registration/{}/page-{}.json",
@@ -2501,7 +2511,7 @@ async fn registration_leaves(
             repo_key,
             upstream_url,
             page_url,
-            &registration_page_cache_path(package_id_lower, page_url),
+            &registration_page_cache_path(&reg_base, package_id_lower, page_url),
             proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
         )
         .await
@@ -14737,15 +14747,39 @@ mod registration_only_upstream_6645_tests {
 
     #[test]
     fn a_linked_page_is_cached_under_a_key_of_its_own_url() {
-        let first = registration_page_cache_path("demo.pkg", "https://f.example/a/1.json");
-        let again = registration_page_cache_path("demo.pkg", "https://f.example/a/1.json");
-        let other = registration_page_cache_path("demo.pkg", "https://f.example/a/2.json");
+        let reg = "https://f.example/metadata/";
+        let first = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/1.json");
+        let again = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/1.json");
+        let other = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/2.json");
         assert_eq!(first, again);
         assert_ne!(first, other);
         assert!(first.starts_with("v3/registration/demo.pkg/page-") && first.ends_with(".json"));
         assert!(
             !first.contains(".."),
             "the URL never reaches the key: {first}"
+        );
+        let dotted = registration_page_cache_path(
+            reg,
+            "demo.pkg",
+            "https://f.example/metadata/demo.pkg/../other/1.json",
+        );
+        assert!(
+            dotted.starts_with("v3/registration/demo.pkg/page-"),
+            "{dotted}"
+        );
+    }
+
+    #[test]
+    fn a_page_under_the_registration_shares_the_registration_route_key() {
+        let page = "https://f.example/metadata/demo.pkg/page/1.0.0/1.9.0.json";
+        let key = "v3/registration/demo.pkg/page/1.0.0/1.9.0.json";
+        assert_eq!(
+            registration_page_cache_path("https://f.example/metadata/", "demo.pkg", page),
+            key
+        );
+        assert_eq!(
+            registration_page_cache_path("https://f.example/metadata", "demo.pkg", page),
+            key
         );
     }
 
