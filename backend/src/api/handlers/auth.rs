@@ -285,6 +285,24 @@ pub async fn login(
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response> {
     let client_is_https = request_scheme_is_https(&headers);
+    let mut response = password_login(state, headers, pad_budget, payload).await?;
+    // #6505: a password login (TOTP challenges included) is a new sign-in
+    // in this browser, so an OIDC logout hint an earlier login left is
+    // dropped.
+    response
+        .headers_mut()
+        .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
+    Ok(response)
+}
+
+/// [`login`] without the logout-hint clearing.
+async fn password_login(
+    state: SharedState,
+    headers: HeaderMap,
+    pad_budget: Option<Extension<crate::api::middleware::rate_limit::LoginPadBudget>>,
+    payload: LoginRequest,
+) -> Result<Response> {
+    let client_is_https = request_scheme_is_https(&headers);
     // The bcrypt-bound auth-concurrency cap (#991, #1088) is enforced
     // inside `AuthService::verify_password` itself, so every entry point
     // that runs bcrypt (local login, API-token verify, basic-auth
@@ -469,13 +487,14 @@ fn presenting_session_family(
 #[derive(Debug, Default, Serialize, ToSchema)]
 pub struct LogoutResponse {
     /// Where to send the browser to end the identity provider's session too
-    /// (OIDC RP-initiated logout, #6505). Present only when the session was
+    /// (OIDC RP-initiated logout, #6505). Present only when this browser
     /// signed in through an OIDC provider whose `attribute_mapping` sets
-    /// `rp_initiated_logout: true` and whose discovery document advertises an
+    /// `rp_initiated_logout: true` (it then holds that login's id_token in an
+    /// HttpOnly cookie) and the provider's discovery document advertises an
     /// `end_session_endpoint`. It carries `client_id`, the login's
-    /// `id_token_hint` when this browser holds it, and the provider's
-    /// `post_logout_redirect_uri` when that URI is on an allowed origin. The
-    /// local session is already ended either way.
+    /// `id_token_hint`, and the provider's `post_logout_redirect_uri` when
+    /// that URI is on an allowed origin. Also answered when the access token
+    /// has already expired. The local session is ended either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_session_url: Option<String>,
 }
@@ -497,7 +516,7 @@ pub async fn logout(
     Extension(auth): Extension<Option<AuthExtension>>,
     body: Option<Json<RefreshTokenRequest>>,
 ) -> Result<Response> {
-    let mut end_session_url = None;
+    let mut signed_in = None;
     if let Some(auth) = auth {
         // Revoke the refresh-token family for THIS session so the presented
         // refresh token (and its rotation lineage) stop working after logout
@@ -542,23 +561,26 @@ pub async fn logout(
         )
         .await;
 
-        // #6505: end the IdP session too, when the provider opts in.
-        end_session_url = super::sso::oidc_end_session_url(
-            &state.db,
-            auth.user_id,
-            extract_cookie(&headers, OIDC_LOGOUT_HINT_COOKIE),
-            base_url.as_str(),
-        )
-        .await;
+        signed_in = Some(auth.user_id);
     }
+
+    // #6505: end the IdP session too, when the provider opts in. Driven by the
+    // hint cookie, so a session whose access token already expired (no
+    // `auth`) still signs out of the IdP.
+    let end_session_url = super::sso::oidc_end_session_url(
+        &state.db,
+        signed_in,
+        extract_cookie(&headers, OIDC_LOGOUT_HINT_COOKIE),
+        base_url.as_str(),
+    )
+    .await;
 
     let client_is_https = request_scheme_is_https(&headers);
     let mut response = Json(LogoutResponse { end_session_url }).into_response();
     clear_auth_cookies(response.headers_mut(), client_is_https);
-    response.headers_mut().append(
-        SET_COOKIE,
-        oidc_logout_hint_cookie_value("", 0, client_is_https),
-    );
+    response
+        .headers_mut()
+        .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
     Ok(response)
 }
 
@@ -867,12 +889,16 @@ pub(crate) fn set_auth_cookies(
 
 /// Cookie holding the id_token of this browser's OIDC login, sent back to the
 /// provider as `id_token_hint` on RP-initiated logout (#6505). HttpOnly and
-/// scoped to the logout endpoint, so no script and no other request carries
-/// it; set only for providers that enable RP-initiated logout.
+/// scoped to the logout endpoint, so script cannot read the cookie and no
+/// other request carries it; set only for providers that enable RP-initiated
+/// logout. The token does reach the web client once, inside the logout's
+/// `end_session_url`: front-channel logout sends it through the browser to
+/// the IdP by design. Every other browser login clears it, so a later user of
+/// the browser never inherits it.
 pub(crate) const OIDC_LOGOUT_HINT_COOKIE: &str = "ak_oidc_logout_hint";
 
-/// Browsers drop a cookie over about 4 KiB. A larger id_token is not stored
-/// and logout then names the client by `client_id` alone.
+/// Browsers drop a cookie over about 4 KiB. A larger id_token is not stored,
+/// and that session's logout does not reach the IdP.
 const MAX_OIDC_LOGOUT_HINT_BYTES: usize = 3800;
 
 fn oidc_logout_hint_cookie_value(
@@ -886,6 +912,12 @@ fn oidc_logout_hint_cookie_value(
     )
     .parse()
     .expect("a compact JWS is a valid cookie value")
+}
+
+/// The `Set-Cookie` value that removes the logout hint: every browser login
+/// that does not store a new one sends it.
+pub(crate) fn clear_oidc_logout_hint_cookie(client_is_https: bool) -> HeaderValue {
+    oidc_logout_hint_cookie_value("", 0, client_is_https)
 }
 
 /// The `Set-Cookie` value storing `id_token` as the logout hint, or `None`

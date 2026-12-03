@@ -23,7 +23,9 @@ use crate::api::extractors::{
     forwarded_headers_trusted, request_base_url_from_request, request_base_url_ignoring_forwarded,
     request_scheme_is_https, trusted_external_url, Json,
 };
-use crate::api::handlers::auth::{oidc_logout_hint_cookie, secure_flag, set_auth_cookies};
+use crate::api::handlers::auth::{
+    clear_oidc_logout_hint_cookie, oidc_logout_hint_cookie, secure_flag, set_auth_cookies,
+};
 use crate::api::handlers::sso_binding;
 use crate::api::validation::validate_outbound_sso_url;
 
@@ -952,13 +954,24 @@ async fn oidc_callback_inner(
 
     // 9. #6505: keep the id_token in this browser for the RP-initiated
     //    logout's `id_token_hint`, when the provider enables it.
+    //    Any other browser login replaces a hint an earlier login left.
+    //    A TOTP challenge (#5484) sets no cookie it does not have to: the
+    //    sign-in is not complete yet.
     if let FederatedHandoff::Callback { client_is_https } = handoff {
-        if rp_initiated_logout_enabled(attr) {
-            if let Some(cookie) = oidc_logout_hint_cookie(id_token, client_is_https) {
-                response
-                    .headers_mut()
-                    .append(axum::http::header::SET_COOKIE, cookie);
-            }
+        let signed_in = response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .any(|c| c.as_bytes().starts_with(b"ak_access_token="));
+        let hint = rp_initiated_logout_enabled(attr)
+            .then(|| oidc_logout_hint_cookie(id_token, client_is_https))
+            .flatten();
+        if let Some(cookie) =
+            hint.or_else(|| signed_in.then(|| clear_oidc_logout_hint_cookie(client_is_https)))
+        {
+            response
+                .headers_mut()
+                .append(axum::http::header::SET_COOKIE, cookie);
         }
     }
     Ok(response)
@@ -1043,9 +1056,10 @@ pub(crate) fn build_end_session_url(
     post_logout_redirect_uri: Option<&str>,
 ) -> Option<String> {
     let mut url = url::Url::parse(end_session_endpoint).ok()?;
+    let issuer_is_http = url::Url::parse(issuer_url).is_ok_and(|issuer| issuer.scheme() == "http");
     let scheme_ok = match url.scheme() {
         "https" => true,
-        "http" => issuer_url.starts_with("http://"),
+        "http" => issuer_is_http,
         _ => false,
     };
     if !scheme_ok || url.host_str().is_none() {
@@ -1064,37 +1078,92 @@ pub(crate) fn build_end_session_url(
     Some(url.into())
 }
 
-/// Where to send the browser to end `user_id`'s session at its OIDC provider
-/// (#6505), or `None` when the user did not sign in through an enabled OIDC
-/// provider that sets `rp_initiated_logout`, or the provider's discovery
-/// cannot be read or has no `end_session_endpoint`. Never an error: the
-/// local logout has already happened and must succeed regardless.
+/// The claims of the id_token kept as the logout hint, decoded without
+/// verifying its signature: it is only ever sent back to the IdP that issued
+/// it, and is matched against a configured provider (and the signed-in user)
+/// before that.
+pub(crate) fn logout_hint_claims(id_token: &str) -> Option<serde_json::Value> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let payload = id_token.split('.').nth(1)?;
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+}
+
+/// Whether the hint's `iss` is this provider's issuer and its `aud` names
+/// this provider's client.
+pub(crate) fn logout_hint_matches_provider(
+    claims: &serde_json::Value,
+    issuer_url: &str,
+    client_id: &str,
+) -> bool {
+    let issuer_matches = claims["iss"]
+        .as_str()
+        .is_some_and(|iss| iss.trim_end_matches('/') == issuer_url.trim_end_matches('/'));
+    let audience_matches = match &claims["aud"] {
+        serde_json::Value::String(aud) => aud == client_id,
+        serde_json::Value::Array(auds) => auds.iter().any(|a| a.as_str() == Some(client_id)),
+        _ => false,
+    };
+    issuer_matches && audience_matches
+}
+
+/// Where to send the browser to end its session at the OIDC provider (#6505),
+/// or `None`. Never an error: the local logout has already happened.
+///
+/// Driven by the `id_token_hint` this browser holds; without one nothing is
+/// fetched. The hint names the provider: an enabled OIDC provider with
+/// `rp_initiated_logout`, whose issuer is the hint's `iss` and whose client is
+/// in its `aud`. When the request is signed in (`user_id`), the hint must also
+/// be that user's own (same provider, `sub` = the user's `external_id`), so a
+/// hint left behind by an earlier user of the browser is never sent. When it
+/// is not (the access token already expired), the hint alone identifies the
+/// session, so an idle user's sign-out still reaches the IdP; the resulting
+/// URL carries nothing the caller did not already hold.
 pub(crate) async fn oidc_end_session_url(
     db: &sqlx::PgPool,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     id_token_hint: Option<&str>,
     base_url: &str,
 ) -> Option<String> {
-    let provider_id: Uuid = sqlx::query_scalar(
-        "SELECT auth_provider_id FROM users WHERE id = $1 AND auth_provider = 'oidc'",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await
-    .inspect_err(|e| tracing::warn!(error = %e, "RP-initiated logout: user lookup failed"))
-    .ok()
-    .flatten()
-    .flatten()?;
-    let row = match AuthConfigService::get_oidc_decrypted(db, provider_id).await {
-        Ok((row, _)) => row,
-        Err(e) => {
-            tracing::debug!(error = %e, %provider_id, "RP-initiated logout: provider not found");
+    let hint = id_token_hint.filter(|h| !h.is_empty())?;
+    let Some(claims) = logout_hint_claims(hint) else {
+        tracing::debug!("RP-initiated logout: the hint cookie is not a JWT; ignored");
+        return None;
+    };
+    let signed_in_as: Option<(Option<Uuid>, Option<String>)> = match user_id {
+        None => None,
+        Some(user_id) => Some(
+            sqlx::query_as(
+                "SELECT auth_provider_id, external_id FROM users \
+                 WHERE id = $1 AND auth_provider = 'oidc'",
+            )
+            .bind(user_id)
+            .fetch_optional(db)
+            .await
+            .inspect_err(|e| tracing::warn!(error = %e, "RP-initiated logout: user lookup failed"))
+            .ok()
+            .flatten()
+            .unwrap_or((None, None)),
+        ),
+    };
+    if let Some((_, external_id)) = &signed_in_as {
+        if external_id.is_none() || claims["sub"].as_str() != external_id.as_deref() {
+            tracing::debug!("RP-initiated logout: the hint is not the signed-in user's; ignored");
             return None;
         }
-    };
-    if !row.is_enabled || !rp_initiated_logout_enabled(&row.attribute_mapping) {
-        return None;
     }
+    let providers = AuthConfigService::list_oidc(db)
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "RP-initiated logout: provider lookup failed"))
+        .ok()?;
+    let row = providers.into_iter().find(|p| {
+        p.is_enabled
+            && rp_initiated_logout_enabled(&p.attribute_mapping)
+            && logout_hint_matches_provider(&claims, &p.issuer_url, &p.client_id)
+            && signed_in_as
+                .as_ref()
+                .is_none_or(|(provider_id, _)| *provider_id == Some(p.id))
+    })?;
     let discovery = match fetch_oidc_discovery(&row.issuer_url).await {
         Ok(discovery) => discovery,
         Err(e) => {
@@ -1117,7 +1186,7 @@ pub(crate) async fn oidc_end_session_url(
         endpoint,
         &row.issuer_url,
         &row.client_id,
-        id_token_hint,
+        Some(hint),
         allowed_post_logout_redirect(&row.attribute_mapping, &allowed),
     )
 }
@@ -1265,7 +1334,10 @@ pub async fn ldap_login(
             "totp_required": true,
             "totp_token": totp_token,
         });
-        return Ok(Json(body).into_response());
+        // #6505: a new sign-in in this browser drops an earlier OIDC logout hint.
+        let mut response = Json(body).into_response();
+        drop_oidc_logout_hint(&mut response, client_is_https);
+        return Ok(response);
     }
 
     audit_federated_login(
@@ -1295,6 +1367,7 @@ pub async fn ldap_login(
         tokens.expires_in,
         client_is_https,
     );
+    drop_oidc_logout_hint(&mut response, client_is_https);
     Ok(response)
 }
 
@@ -1649,13 +1722,24 @@ pub async fn sso_complete(
         chrono::Utc::now().timestamp(),
         (state.config.jwt_access_token_expiry_minutes.max(0) as u64) * 60,
     );
-    build_sso_callback_redirect(
+    let mut response = build_sso_callback_redirect(
         &build_frontend_callback_url(&query.code),
         &access_token,
         &refresh_token,
         expires_in,
         client_is_https,
-    )
+    )?;
+    // #6505: a SAML sign-in drops an earlier OIDC login's logout hint.
+    drop_oidc_logout_hint(&mut response, client_is_https);
+    Ok(response)
+}
+
+/// Append the `Set-Cookie` that removes the OIDC logout hint (#6505).
+fn drop_oidc_logout_hint(response: &mut Response, client_is_https: bool) {
+    response.headers_mut().append(
+        axum::http::header::SET_COOKIE,
+        clear_oidc_logout_hint_cookie(client_is_https),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4237,6 +4321,54 @@ mod tests {
                 usable,
                 "{endpoint} for issuer {issuer}"
             );
+        }
+    }
+
+    /// The hint names its provider by `iss` and `aud` (#6505 review).
+    #[test]
+    fn logout_hint_matches_only_its_own_provider_6505() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use serde_json::json;
+        let token = |claims: serde_json::Value| {
+            format!(
+                "e30.{}.sig",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            )
+        };
+        let claims = logout_hint_claims(&token(json!({
+            "iss": "https://idp.example.com/realms/ak",
+            "aud": "ak-client",
+            "sub": "u1",
+        })))
+        .expect("claims");
+        assert_eq!(claims["sub"], "u1");
+        // (issuer_url, client_id, matches)
+        for (issuer, client, matches) in [
+            ("https://idp.example.com/realms/ak", "ak-client", true),
+            ("https://idp.example.com/realms/ak/", "ak-client", true),
+            ("https://idp.example.com/realms/other", "ak-client", false),
+            ("https://idp.example.com/realms/ak", "other-client", false),
+        ] {
+            assert_eq!(
+                logout_hint_matches_provider(&claims, issuer, client),
+                matches,
+                "{issuer} / {client}"
+            );
+        }
+        let multi = json!({ "iss": "https://i", "aud": ["x", "ak-client"] });
+        assert!(logout_hint_matches_provider(
+            &multi,
+            "https://i",
+            "ak-client"
+        ));
+        assert!(!logout_hint_matches_provider(
+            &json!({ "iss": "https://i" }),
+            "https://i",
+            "ak-client"
+        ));
+        for not_a_jwt in ["", "abc", "a.!!!.c", "a.bm90IGpzb24.c"] {
+            assert!(logout_hint_claims(not_a_jwt).is_none(), "{not_a_jwt}");
         }
     }
 
