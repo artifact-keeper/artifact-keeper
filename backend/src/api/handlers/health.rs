@@ -3417,7 +3417,10 @@ mod tests {
             c.expose_detailed_health = true
         });
 
-        let (_, body) = call_health_json(&public).await;
+        let (status, body) = call_health_json(&public).await;
+        // Informational only: the crypto block never changes the verdict.
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
         let crypto = &body["crypto"];
         for key in ["rustls", "native_tls", "postgres"] {
             assert!(crypto[key].is_object(), "crypto.{key} missing: {crypto}");
@@ -3434,7 +3437,14 @@ mod tests {
             "the library version is detailed-only: {crypto}"
         );
 
-        let (_, body) = call_health_json(&detailed).await;
+        let (status, body) = call_health_json(&detailed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
+        assert!(
+            body["crypto"]["native_tls"].get("error").is_none(),
+            "{}",
+            body["crypto"]
+        );
         if cfg!(target_os = "linux") {
             assert!(
                 body["crypto"]["native_tls"]["version"]

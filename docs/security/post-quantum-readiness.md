@@ -124,12 +124,16 @@ listener inside the process. The Postgres entry is sqlx's provider.
 |---|---|
 | `library` | `ring` or `aws-lc-rs` for rustls; `OpenSSL`, `SChannel` or `Security.framework` for native-tls |
 | `version` | The linked library's version string (`OpenSSL 3.5.5 27 Jan 2026`). Only with `EXPOSE_DETAILED_HEALTH=true`, because it fingerprints the build |
-| `kx_groups` | The key exchange groups offered, in preference order. `null` if they could not be determined, with the reason in `error` |
-| `post_quantum` | Whether an ML-KEM group is offered. `null` if the groups are unknown |
+| `kx_groups` | The key exchange groups offered, in preference order, by their IANA names. `null` if they could not be determined (see `error`) |
+| `post_quantum` | Whether a group containing ML-KEM is offered, judged by codepoint (0x0200-0x0202, 0x11eb-0x11ed). `null` if the groups are unknown |
+| `error` | Present only when the groups could not be determined. A generic message unless `EXPOSE_DETAILED_HEALTH=true`; the full error is logged at warn |
 | `used_by` | The clients that use this path |
 
-The report is computed once, on the first `/health` request, and never
-changes `status`. All the settings it reflects (`AK_TLS_PROVIDER`,
+The report is built in the background at startup, so `/health` requests
+never wait for the measurement. It never changes `status`. A complete report
+is kept for the life of the process. If a path could not be measured, that
+result is served and the measurement is retried at most once every five
+minutes. All the settings it reflects (`AK_TLS_PROVIDER`,
 `AK_TLS_PQ`, `OPENSSL_CONF`) are read at startup, so restart the process after
 changing them.
 

@@ -250,6 +250,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     artifact_keeper_backend::tls_provider::publish_metric(tls_selection);
     metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
+    // #6733: build the `/health` `crypto` report now, off the request path.
+    // The rustls provider is installed above; the native-tls capture is a
+    // loopback handshake on the blocking pool.
+    artifact_keeper_backend::services::crypto_report::warm();
 
     // Connect to database
     let db_pool = db::create_pool(&config).await?;
