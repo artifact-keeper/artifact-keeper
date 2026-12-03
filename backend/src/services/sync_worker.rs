@@ -2011,8 +2011,11 @@ async fn execute_oci_transfer(
 
     let mut total_bytes: i64 = 0;
     for item in &plan {
-        let bytes = match storage.get(&item.storage_key).await {
-            Ok(b) => b.to_vec(),
+        // Streamed from storage into the request body (#6637): a layer is
+        // never held in memory whole, whatever its size. The receiver checks
+        // the bytes against the digest as they arrive.
+        let stream = match storage.get_stream(&item.storage_key).await {
+            Ok(stream) => stream,
             Err(e) => {
                 let msg = format!(
                     "Storage read error for {} ({}): {e}",
@@ -2022,7 +2025,7 @@ async fn execute_oci_transfer(
                 return Err(msg);
             }
         };
-        total_bytes = total_bytes.saturating_add(bytes.len() as i64);
+        let body = OciStreamedBody::new(stream);
         let (url, headers) = if item.is_manifest {
             // Only the top-level manifest carries the client's tag; a child
             // manifest transferred by digest is sent with its digest as the
@@ -2058,8 +2061,13 @@ async fn execute_oci_transfer(
             .fold(client.put(&url), |req, (name, value)| {
                 req.header(name, value)
             });
-        match request.body(bytes).send().await {
-            Ok(response) if response.status().is_success() => {}
+        let sent = body.sent_bytes();
+        let storage_error = body.storage_error();
+        match request.body(body.into_body()).send().await {
+            Ok(response) if response.status().is_success() => {
+                total_bytes = total_bytes
+                    .saturating_add(sent.load(std::sync::atomic::Ordering::Relaxed) as i64);
+            }
             Ok(response) => {
                 let status = response.status();
                 let body = response
@@ -2072,6 +2080,16 @@ async fn execute_oci_transfer(
                 return Err(msg);
             }
             Err(e) => {
+                // A read that failed part-way through the body surfaces as a
+                // send error; name it as the storage failure it is.
+                if let Some(read_error) = storage_error.lock().ok().and_then(|g| g.clone()) {
+                    let msg = format!(
+                        "Storage read error for {} ({}): {read_error}",
+                        item.digest, item.storage_key
+                    );
+                    handle_transfer_failure(db, task, &msg, retry_policy).await;
+                    return Err(msg);
+                }
                 let msg = format!("HTTP request failed: {e}");
                 let scope = failure_scope_for_send_error(&e);
                 handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
@@ -2090,6 +2108,57 @@ async fn execute_oci_transfer(
         task.id
     );
     Ok(())
+}
+
+/// A storage stream as an OCI replication request body (#6637), counting the
+/// bytes sent and keeping the first storage read error, so a failure
+/// part-way through is reported as a storage failure, not a send error.
+struct OciStreamedBody {
+    stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+    storage_error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl OciStreamedBody {
+    fn new(
+        stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+    ) -> Self {
+        Self {
+            stream,
+            sent: Arc::default(),
+            storage_error: Arc::default(),
+        }
+    }
+
+    fn sent_bytes(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.sent.clone()
+    }
+
+    fn storage_error(&self) -> Arc<std::sync::Mutex<Option<String>>> {
+        self.storage_error.clone()
+    }
+
+    fn into_body(self) -> reqwest::Body {
+        use futures::StreamExt;
+        let Self {
+            stream,
+            sent,
+            storage_error,
+        } = self;
+        reqwest::Body::wrap_stream(stream.map(move |chunk| match chunk {
+            Ok(bytes) => {
+                sent.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(bytes)
+            }
+            Err(e) => {
+                let text = e.to_string();
+                if let Ok(mut slot) = storage_error.lock() {
+                    slot.get_or_insert_with(|| text.clone());
+                }
+                Err(std::io::Error::other(text))
+            }
+        }))
+    }
 }
 
 /// Build the URL to replicate one blob to a peer.
@@ -8894,6 +8963,80 @@ mod tests {
                 .ends_with(image.top.trim_start_matches("sha256:")),
             "{:?}",
             requests[2].url
+        );
+    }
+
+    /// #6637: a layer is streamed from storage into the replication request,
+    /// never read into memory whole. The blob here is 4 MiB, sixteen times
+    /// the filesystem backend's 256 KiB read chunk. The peer must receive
+    /// every byte. No storage call may return the whole object, and the
+    /// largest buffer read must stay at the chunk size. Before, the sender
+    /// called `get` (one 4 MiB `Bytes`) and copied it into a `Vec`.
+    #[tokio::test]
+    async fn oci_blob_is_streamed_to_the_peer_in_bounded_chunks_6637() {
+        const BLOB_BYTES: usize = 4 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 256 * 1024;
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let image = oci_fixture(&f, true).await;
+        let storage_path: String =
+            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(f.repo_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("repo storage");
+        // A large layer under the blob's key (the sender does not re-hash).
+        let layer: Vec<u8> = (0..BLOB_BYTES).map(|i| (i % 251) as u8).collect();
+        let fs: Arc<dyn crate::storage::StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(&storage_path),
+        );
+        fs.put(
+            &format!("{OCI_BLOB_KEY_PREFIX}{}", image.blob),
+            Bytes::from(layer.clone()),
+        )
+        .await
+        .expect("store the large layer");
+        let recording = Arc::new(crate::storage::recording::RecordingStorage::new(fs));
+        let registry = StorageRegistry::new(
+            HashMap::from([(
+                "recording".to_string(),
+                recording.clone() as Arc<dyn crate::storage::StorageBackend>,
+            )]),
+            "filesystem".to_string(),
+        );
+        let server = accepting_peer("PUT").await;
+        let claimed = claim_one(&f).await;
+        let task = with_row(&claimed, |row| {
+            row.repository_storage_backend = "recording".into()
+        });
+        let result = execute_oci_transfer(
+            &f.pool,
+            &reqwest::Client::new(),
+            &registry,
+            &task,
+            &server.uri(),
+            "peer-key",
+            fast_retry_policy(),
+        )
+        .await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        let requests = server.received_requests().await.expect("requests");
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.0, "completed", "{state:?}");
+        let blob_put = requests
+            .iter()
+            .find(|r| r.url.path().contains("/blobs/"))
+            .expect("the layer was sent");
+        assert_eq!(blob_put.body.len(), BLOB_BYTES);
+        assert!(blob_put.body == layer, "the peer received the layer intact");
+        assert_eq!(recording.whole_object_calls(), 0, "no object is read whole");
+        assert!(
+            recording.largest_buffer() <= CHUNK_BYTES,
+            "largest buffer {} for a {BLOB_BYTES}-byte layer",
+            recording.largest_buffer()
         );
     }
 
