@@ -106,6 +106,7 @@ pub mod opensearch_service;
 pub mod package_analysis_service;
 pub mod package_service;
 pub mod password_expiry_service;
+pub mod password_pbkdf2;
 pub mod password_policy;
 pub mod peer_instance_label_service;
 pub mod peer_instance_service;
