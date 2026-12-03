@@ -1,55 +1,51 @@
 # TLS crypto provider and post-quantum key exchange
 
-Artifact Keeper 1.13.0 adds two startup settings that choose the TLS crypto
-provider for outbound connections and turn on hybrid post-quantum key exchange
-(X25519MLKEM768, FIPS 203 ML-KEM combined with X25519). Both are opt-in. With
-neither set, nothing changes from 1.12.
+From 1.13.0 the backend's rustls clients (today: Redis) use the aws-lc-rs crypto provider and
+offer hybrid post-quantum key exchange (X25519MLKEM768: FIPS 203 ML-KEM
+combined with X25519) first. Two startup settings turn it down or off.
 
 | Variable | Values | Default |
 |---|---|---|
-| `AK_TLS_PROVIDER` | `ring`, `aws-lc-rs` | `ring` |
-| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`) | `on` under `aws-lc-rs`; ignored under `ring` |
+| `AK_TLS_PROVIDER` | `aws-lc-rs`, `ring` | `aws-lc-rs` |
+| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`) | `on`; ignored, with a warning, under `ring` |
 
 Values are trimmed and case-insensitive. They are read once at startup by
 every entry point: the server, `artifact-keeper db-migrate` and
-`ak-mcp-introspector`.
+`ak-mcp-introspector`. An unknown value of either variable logs an error
+naming it and uses `ring`.
 
 ## What each setting offers
 
-| Setting | Key-exchange groups offered, in order |
-|---|---|
-| neither set, or `AK_TLS_PROVIDER=ring` | X25519, secp256r1, secp384r1 |
-| `AK_TLS_PROVIDER=aws-lc-rs` (`AK_TLS_PQ` unset or `on`) | X25519MLKEM768, X25519, secp256r1, secp384r1 |
-| `AK_TLS_PROVIDER=aws-lc-rs`, `AK_TLS_PQ=off` | X25519, secp256r1, secp384r1 (no ML-KEM group) |
+| Setting | Provider | Key-exchange groups offered, in order |
+|---|---|---|
+| neither set (default) | aws-lc-rs | X25519MLKEM768, X25519, secp256r1, secp384r1 |
+| `AK_TLS_PQ=off` | aws-lc-rs | X25519, secp256r1, secp384r1 (no ML-KEM group) |
+| `AK_TLS_PROVIDER=ring` | ring | X25519, secp256r1, secp384r1 (the 1.12 behaviour) |
 
-A server that supports the hybrid negotiates it; a server that does not
+A server that supports the hybrid negotiates it. A server that does not
 negotiates X25519 or one of the NIST curves, so classical-only servers keep
-working.
+working, and TLS 1.2-only servers too.
 
 ## What the setting reaches
 
-| Connection | Default (`ring`) | `aws-lc-rs` |
+| Connection | TLS stack | Follows these settings |
 |---|---|---|
-| Outbound HTTPS: remote repositories, peer replication, webhooks, SSO/OIDC, scanners, the MCP introspector | the platform TLS stack (OpenSSL on Linux, Schannel on Windows, Security.framework on macOS), as before | rustls with aws-lc-rs and the groups above |
-| Redis (`rediss://`) | rustls with ring | rustls with aws-lc-rs and the groups above |
-| S3 and STS (object_store) | the platform TLS stack | unchanged: the platform TLS stack |
-| PostgreSQL | rustls with ring (sqlx's own provider) | unchanged: ring |
-| LDAP, SMTP, OpenSearch | the platform TLS stack | unchanged |
+| Redis (`rediss://`) | rustls | yes |
+| PostgreSQL | rustls with ring (sqlx builds its own provider) | no: classical in 1.13.0 |
+| Outbound HTTPS: remote repositories, peer replication, webhooks, SSO/OIDC, scanners, the MCP introspector | native-tls: the linked OpenSSL on Linux, Schannel on Windows, Security.framework on macOS | no |
+| S3 and STS (object_store), OpenSearch, LDAP, SMTP | native-tls | no |
 
-Under the platform TLS stack the groups depend on the linked library: the
-release binaries and the Alpine image link OpenSSL 3.5, which already offers
-X25519MLKEM768 by default; older system OpenSSL versions do not.
-
-Moving outbound HTTPS onto rustls also changes what those connections accept:
-rustls does not speak TLS 1.0 or 1.1. Custom CA certificates
-(`CUSTOM_CA_CERT_PATH`) keep working.
+The native-tls connections offer whatever the linked TLS library offers.
+OpenSSL 3.5 (the release binaries and the Alpine image link it) offers
+X25519MLKEM768 by default; older system OpenSSL versions do not. Post-quantum
+key exchange on those paths is tracked in #6752.
 
 ## Checking what is in effect
 
 At startup the backend logs one line:
 
 ```text
-INFO TLS crypto provider installed tls_provider="aws-lc-rs" tls_pq=true tls_kx_groups=X25519MLKEM768,X25519,secp256r1,secp384r1 reqwest_tls="rustls"
+INFO rustls crypto provider installed (...) tls_provider="aws-lc-rs" tls_pq=true tls_kx_groups=X25519MLKEM768,X25519,secp256r1,secp384r1
 ```
 
 and exports a metric:
@@ -58,23 +54,20 @@ and exports a metric:
 ak_tls_crypto_provider_info{provider="aws-lc-rs",pq="on",kx_groups="X25519MLKEM768,X25519,secp256r1,secp384r1"} 1
 ```
 
-An unknown value of either variable logs an error naming it and falls back to
-`ring`. `AK_TLS_PQ` set while the provider is `ring` logs a warning and is
-ignored.
-
 ## Rolling back
 
 Both variables are rollback switches; neither needs a rebuild or a data
-change. After opting in, if a TLS connection fails:
+change. If a TLS connection from Redis fails after
+the upgrade:
 
 1. Set `AK_TLS_PQ=off` and restart. This removes every ML-KEM group and keeps
    aws-lc-rs.
-2. If that does not clear it, set `AK_TLS_PROVIDER=ring` (or unset it) and
-   restart. This is the 1.12 behaviour.
+2. If that does not clear it, set `AK_TLS_PROVIDER=ring` and restart. This is
+   the 1.12 provider and group list.
 
 ## What this is not
 
-Hybrid key exchange protects the confidentiality of outbound TLS sessions
-against later decryption. It does not make signatures post-quantum (JWT, OIDC,
+Hybrid key exchange protects the confidentiality of these TLS sessions against
+later decryption. It does not make signatures post-quantum (JWT, OIDC and
 artifact signing are classical), it does not change inbound TLS (terminated at
 your ingress or proxy), and it is not a FIPS 140-3 mode.

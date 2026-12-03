@@ -27,11 +27,11 @@
 //! `opensearch`'s default `native-tls` feature turns on reqwest's, and
 //! reqwest 0.13.5 then defaults every `ClientBuilder` to native-tls
 //! (`tls.rs:621-635`): OpenSSL on Linux, Schannel on Windows,
-//! Security.framework on macOS. Under the default (ring) the installed
-//! rustls provider therefore governs Redis, not the upstream, webhook, SSO
-//! or replication clients; `AK_TLS_PROVIDER=aws-lc-rs` moves those onto
-//! rustls too (#6731, `tls_provider::apply_to_reqwest`).
-//! [`ReqwestTls::Rustls`] is the control that shows what rustls would offer.
+//! Security.framework on macOS. The installed rustls provider therefore
+//! governs Redis and the rustls-only clients, not the upstream, webhook, SSO
+//! or replication clients, in every `AK_TLS_PROVIDER` mode (#6731); PQ on
+//! the OpenSSL path is #6752. [`ReqwestTls::Rustls`] is the control that
+//! shows what rustls would offer.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -46,9 +46,10 @@ use tokio::sync::oneshot;
 /// How long a test waits for a loopback handshake or request.
 pub(crate) const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The key-exchange groups ring offers, in order: what the provider `main`
-/// installs puts on the wire (rustls 0.23.46 `crypto/ring/mod.rs:177-181`).
-pub(crate) const MAIN_KX_GROUPS: &[NamedGroup] = &[
+/// The key-exchange groups the default provider offers, in order: aws-lc-rs
+/// with the X25519MLKEM768 hybrid first (#6731, `tls_provider::select`).
+pub(crate) const DEFAULT_KX_GROUPS: &[NamedGroup] = &[
+    NamedGroup::X25519MLKEM768,
     NamedGroup::X25519,
     NamedGroup::secp256r1,
     NamedGroup::secp384r1,
@@ -57,7 +58,8 @@ pub(crate) const MAIN_KX_GROUPS: &[NamedGroup] = &[
 /// Install the process-default rustls provider exactly as the backend's
 /// entry points do with no TLS settings: every binary calls
 /// `tls_provider::install_process_provider`, which with `AK_TLS_PROVIDER` and
-/// `AK_TLS_PQ` unset installs ring's default provider (#6731). This calls the
+/// `AK_TLS_PQ` unset installs aws-lc-rs with the X25519MLKEM768 hybrid first
+/// (#6731, [`DEFAULT_KX_GROUPS`]). This calls the
 /// same `install(select(..))` with both unset, so it does not depend on the
 /// test process's environment.
 /// `crypto_regression_tests::provider::install_default_sites_are_the_ones_the_harness_mirrors`

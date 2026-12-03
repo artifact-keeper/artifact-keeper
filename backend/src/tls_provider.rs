@@ -6,9 +6,9 @@
 //!
 //! | Setting | Provider | Key-exchange groups offered, in order |
 //! |---|---|---|
-//! | neither set, or `AK_TLS_PROVIDER=ring` | ring | X25519, secp256r1, secp384r1 (unchanged) |
-//! | `AK_TLS_PROVIDER=aws-lc-rs` (`AK_TLS_PQ` unset or `on`) | aws-lc-rs | X25519MLKEM768, X25519, secp256r1, secp384r1 |
-//! | `AK_TLS_PROVIDER=aws-lc-rs`, `AK_TLS_PQ=off` | aws-lc-rs | X25519, secp256r1, secp384r1 |
+//! | neither set (default), or `AK_TLS_PROVIDER=aws-lc-rs` | aws-lc-rs | X25519MLKEM768, X25519, secp256r1, secp384r1 |
+//! | `AK_TLS_PQ=off` | aws-lc-rs | X25519, secp256r1, secp384r1 |
+//! | `AK_TLS_PROVIDER=ring` | ring | X25519, secp256r1, secp384r1 (1.12 behaviour) |
 //!
 //! The aws-lc-rs lists are built here, not taken from rustls's defaults: in
 //! rustls 0.23.46 `aws_lc_rs::DEFAULT_KX_GROUPS` keeps X25519MLKEM768 in every
@@ -16,26 +16,24 @@
 //! `crypto/aws_lc_rs/mod.rs:254-262`), so only an explicit list can turn the
 //! hybrid off. `AK_TLS_PQ=off` therefore offers no ML-KEM group at all.
 //!
-//! What the choice reaches:
+//! What the choice reaches: rustls clients that take the process default,
+//! which today means Redis (`rediss://`).
+//! It does NOT reach reqwest: opensearch turns reqwest's `native-tls` feature
+//! on, which makes native-tls (OpenSSL on Linux) reqwest's default backend, so
+//! upstream, replication, webhook, SSO, object_store and introspector traffic
+//! follows the linked OpenSSL (#6752). Postgres stays on ring: sqlx builds its
+//! own provider.
 //!
-//! * rustls clients that take the process default: Redis (`rediss://`).
-//! * The backend's reqwest clients (`services::http_client`), which are on
-//!   native-tls by default (opensearch turns reqwest's `native-tls` on, and
-//!   that makes it reqwest's default backend). Under `aws-lc-rs` they are
-//!   moved onto rustls so the selected groups apply ([`apply_to_reqwest`]);
-//!   under the default they stay exactly where they were.
-//! * Not Postgres: sqlx builds its own provider (ring) and keeps it.
-//!
-//! The variables double as the rollback switches: the first response to a TLS
-//! problem after opting in is `AK_TLS_PQ=off`, then `AK_TLS_PROVIDER=ring` (or
-//! unsetting it). Neither needs a rebuild.
+//! The variables are the rollback switches: the first response to a TLS
+//! problem is `AK_TLS_PQ=off`, then `AK_TLS_PROVIDER=ring`. Neither needs a
+//! rebuild.
 
 use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::NamedGroup;
 
-/// Chooses the provider: `ring` (default) or `aws-lc-rs`.
+/// Chooses the provider: `aws-lc-rs` (default) or `ring` (the rollback).
 pub const ENV_PROVIDER: &str = "AK_TLS_PROVIDER";
 /// Under `aws-lc-rs`: `on` (default) offers the X25519MLKEM768 hybrid first,
 /// `off` offers no ML-KEM group. Ignored, with a warning, under `ring`.
@@ -140,18 +138,19 @@ fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
 /// Choose the provider for the raw values of [`ENV_PROVIDER`] and
 /// [`ENV_PQ`]. Pure: reads no environment and installs nothing.
 ///
-/// Values are trimmed and case-insensitive. An unknown value of either
-/// variable falls back to ring, the default, and is reported as a note.
+/// Values are trimmed and case-insensitive. Unset means aws-lc-rs with the
+/// hybrid on. An unknown value of either variable falls back to ring, the
+/// conservative choice for a mistyped rollback, and is reported as a note.
 pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
     let pq_raw = setting(pq);
     match setting(provider).as_deref() {
-        None | Some("ring") => {
+        Some("ring") => {
             let notes = pq_raw
                 .map(|v| vec![SelectionNote::PqIgnoredUnderRing(v)])
                 .unwrap_or_default();
             ring_selected(notes)
         }
-        Some("aws-lc-rs" | "aws_lc_rs") => {
+        None | Some("aws-lc-rs" | "aws_lc_rs") => {
             let pq_on = match pq_raw.as_deref() {
                 None => true,
                 Some(v) => match parse_pq(v) {
@@ -234,30 +233,12 @@ pub fn installed() -> Option<&'static TlsSelection> {
     INSTALLED.get()
 }
 
-/// Whether reqwest clients must be moved onto rustls for the installed
-/// selection to reach them: only under aws-lc-rs.
-pub fn reqwest_uses_rustls(selection: Option<&TlsSelection>) -> bool {
-    selection.is_some_and(|s| s.kind == ProviderKind::AwsLcRs)
-}
-
-/// Put `builder` on rustls when the installed selection is aws-lc-rs, so it
-/// takes the process-default provider. Under the default (ring, or nothing
-/// installed) the builder is returned untouched: it stays on reqwest's
-/// default backend, as before #6731.
-pub fn apply_to_reqwest(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    if reqwest_uses_rustls(installed()) {
-        builder.tls_backend_rustls()
-    } else {
-        builder
-    }
-}
-
 /// The log line for a note, and whether it is an error (else a warning).
 fn note_message(note: &SelectionNote) -> (bool, String) {
     match note {
         SelectionNote::UnknownProvider(v) => (
             true,
-            format!("{ENV_PROVIDER}={v:?} is not ring or aws-lc-rs; using ring"),
+            format!("{ENV_PROVIDER}={v:?} is not aws-lc-rs or ring; using ring"),
         ),
         SelectionNote::UnknownPq(v) => {
             (true, format!("{ENV_PQ}={v:?} is not on or off; using ring"))
@@ -265,8 +246,8 @@ fn note_message(note: &SelectionNote) -> (bool, String) {
         SelectionNote::PqIgnoredUnderRing(v) => (
             false,
             format!(
-                "{ENV_PQ}={v:?} is ignored: ring offers no post-quantum group; \
-                 set {ENV_PROVIDER}=aws-lc-rs to use it"
+                "{ENV_PQ}={v:?} is ignored: {ENV_PROVIDER}=ring offers no \
+                 post-quantum group"
             ),
         ),
     }
@@ -281,17 +262,12 @@ pub fn log_selection(selection: &TlsSelection) {
             (false, msg) => tracing::warn!("{msg}"),
         }
     }
-    let reqwest_tls = if reqwest_uses_rustls(Some(selection)) {
-        "rustls"
-    } else {
-        "default"
-    };
     tracing::info!(
         tls_provider = selection.kind.as_str(),
         tls_pq = selection.pq,
         tls_kx_groups = %selection.kx_groups_label(),
-        reqwest_tls,
-        "TLS crypto provider installed"
+        "rustls crypto provider installed (Redis and other rustls clients; \
+         Postgres keeps ring, outbound HTTPS uses the linked OpenSSL)"
     );
 }
 
@@ -341,9 +317,31 @@ mod tests {
         format!("{:?}", selected.provider.secure_random)
     }
 
+    /// The 1.13.0 default (#6728): aws-lc-rs with the hybrid first.
     #[test]
-    fn unset_is_ring_unchanged_from_main() {
-        for (p, q) in [(None, None), (Some(""), Some("  ")), (Some("ring"), None)] {
+    fn unset_is_aws_lc_rs_with_the_hybrid_first() {
+        for (p, q) in [(None, None), (Some(""), Some("  ")), (None, Some(""))] {
+            let s = select(p, q);
+            assert_eq!(s.selection.kind, ProviderKind::AwsLcRs);
+            assert!(s.selection.pq);
+            assert_eq!(backend(&s), "AwsLcRs");
+            assert_eq!(
+                groups(&s),
+                [
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1,
+                ]
+            );
+            assert!(s.selection.notes.is_empty());
+        }
+    }
+
+    /// The rollback: exactly what 1.12 installed.
+    #[test]
+    fn ring_is_the_1_12_provider_unchanged() {
+        for (p, q) in [(Some("ring"), None), (Some(" RING "), None)] {
             let s = select(p, q);
             assert_eq!(s.selection.kind, ProviderKind::Ring);
             assert!(!s.selection.pq);
@@ -416,7 +414,7 @@ mod tests {
 
     #[test]
     fn unknown_pq_value_uses_ring_with_an_error_note() {
-        let s = select(Some("aws-lc-rs"), Some("maybe"));
+        let s = select(None, Some("maybe"));
         assert_eq!(s.selection.kind, ProviderKind::Ring);
         assert_eq!(groups(&s), CLASSICAL);
         assert_eq!(
@@ -428,7 +426,7 @@ mod tests {
 
     #[test]
     fn pq_under_ring_is_ignored_with_a_warning() {
-        let s = select(None, Some("on"));
+        let s = select(Some("ring"), Some("on"));
         assert_eq!(s.selection.kind, ProviderKind::Ring);
         assert!(!s.selection.pq);
         assert_eq!(
@@ -437,7 +435,7 @@ mod tests {
         );
         let (error, msg) = note_message(&s.selection.notes[0]);
         assert!(!error, "logged at warn");
-        assert!(msg.contains("AK_TLS_PROVIDER=aws-lc-rs"), "{msg}");
+        assert!(msg.contains("AK_TLS_PROVIDER=ring"), "{msg}");
     }
 
     #[test]
@@ -449,22 +447,10 @@ mod tests {
         );
         assert_eq!(s.kind.as_str(), "aws-lc-rs");
         assert_eq!(
-            select(None, None).selection.kx_groups_label(),
+            select(Some("ring"), None).selection.kx_groups_label(),
             "X25519,secp256r1,secp384r1"
         );
         assert_eq!(ProviderKind::Ring.as_str(), "ring");
-    }
-
-    #[test]
-    fn reqwest_moves_to_rustls_only_under_aws_lc_rs() {
-        assert!(!reqwest_uses_rustls(None));
-        assert!(!reqwest_uses_rustls(Some(&select(None, None).selection)));
-        assert!(!reqwest_uses_rustls(Some(
-            &select(Some("bogus"), None).selection
-        )));
-        assert!(reqwest_uses_rustls(Some(
-            &select(Some("aws-lc-rs"), Some("off")).selection
-        )));
     }
 
     #[test]
@@ -474,9 +460,9 @@ mod tests {
         assert_eq!(installed(), Some(first));
         let again = install(select(Some("aws-lc-rs"), Some("off"))).expect("same again");
         assert_eq!(again, first);
-        let err = install(select(None, None)).expect_err("ring after aws-lc-rs");
+        let err = install(select(Some("ring"), None)).expect_err("ring after aws-lc-rs");
         assert!(err.contains("already installed"), "{err}");
-        let err = install(select(Some("aws-lc-rs"), Some("on"))).expect_err("pq on after off");
+        let err = install(select(None, None)).expect_err("pq on after off");
         assert!(err.contains("already installed"), "{err}");
     }
 

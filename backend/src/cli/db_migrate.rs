@@ -164,4 +164,23 @@ mod tests {
     async fn run_rejects_an_unparseable_url() {
         assert!(run("not a url").await.is_err());
     }
+
+    /// `db-migrate` end to end (#6731): it installs the default TLS provider
+    /// (aws-lc-rs, hybrid first) through the shared selector and migrates the
+    /// test database, which is already migrated, so the run is a no-op that
+    /// exits 0.
+    #[test]
+    fn db_migrate_smoke_installs_the_default_provider_and_migrates() {
+        if crate::testing::require_db_url().is_none() {
+            return;
+        }
+        assert_eq!(main(&args(&["artifact-keeper", "db-migrate"])), 0);
+        let installed = crate::tls_provider::installed().expect("a provider was installed");
+        assert_eq!(installed.kind, crate::tls_provider::ProviderKind::AwsLcRs);
+        assert!(installed.pq);
+        assert_eq!(
+            installed.kx_groups_label(),
+            "X25519MLKEM768,X25519,secp256r1,secp384r1"
+        );
+    }
 }
