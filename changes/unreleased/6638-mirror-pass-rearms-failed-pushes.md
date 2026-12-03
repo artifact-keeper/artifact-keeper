@@ -1,0 +1,5 @@
+---
+section: Fixed
+issues: [#6638]
+---
+- **Run-now and the scheduled `mirror` pass now re-deliver an artifact whose push task failed for good** (#6638). Both queue tasks with one statement, which skipped any artifact that already had a task for the peer, including a `failed` one. A push that had spent its attempts or been refused by the peer therefore stayed undelivered after the cause was fixed: run-now answered `tasks_queued: 0`. A pass now re-arms each `failed` task with a fresh retry budget and counts it in `tasks_queued`. Pending, in-progress and completed tasks are untouched, so repeating a pass re-arms nothing new. An artifact the peer keeps refusing is tried again once per pass.
