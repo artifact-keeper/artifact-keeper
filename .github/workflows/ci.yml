@@ -3592,6 +3592,20 @@ jobs:
           done
           if [ "$failed" = "true" ]; then exit 1; fi
 
+      # The test containers' output says a step failed; the backend's own log
+      # says why (an upstream 502 names the connect, TLS, timeout or upstream
+      # status behind it). Cleanup below runs `down -v`, so this is the last
+      # chance to read it (#6759).
+      - name: Dump service logs on failure
+        if: failure()
+        run: |
+          docker ps -a --filter "name=e2e-test" --format "table {{.Names}}\t{{.Status}}" || true
+          for container in e2e-test-backend e2e-test-db; do
+            echo "::group::${container} logs"
+            docker logs --timestamps "$container" 2>&1 || true
+            echo "::endgroup::"
+          done
+
       - name: Cleanup
         if: always()
         run: docker compose -f docker-compose.test.yml --profile smoke down -v --remove-orphans
