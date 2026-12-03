@@ -451,6 +451,17 @@ impl TrashService {
             );
         }
 
+        // #6604: the restored artifact's scans count toward its repository's
+        // security score again (a trashed one is left out, #6322), so the
+        // score is recalculated, as a delete recalculates it (#4336, #5244).
+        // Off the request path, since a large repository takes a while, and
+        // only for a repository that already has a score.
+        let db = self.db.clone();
+        let repository_id = candidate.row.repository_id;
+        tokio::spawn(async move {
+            crate::services::scan_result_service::refresh_existing_score(&db, repository_id).await;
+        });
+
         Ok(candidate.row.into_restored())
     }
 
@@ -944,6 +955,92 @@ pub(crate) mod tests {
             );
             assert_eq!(push, None, "restore must not push to a {label} peer");
         }
+    }
+
+    /// #6604: a trashed artifact's findings are left out of its repository's
+    /// score (#6322); restoring it must recalculate the score so they count
+    /// again, as the delete side recalculates it. Before the fix the score
+    /// kept leaving the restored artifact's critical finding out until
+    /// something else recalculated it.
+    #[tokio::test]
+    async fn restore_recalculates_the_repository_score_6604() {
+        use crate::models::security::{FindingClass, RawFinding, Severity};
+        use crate::services::scan_result_service::ScanResultService;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let scans = ScanResultService::new(fx.pool.clone());
+        let path = format!("generic/score-{}", Uuid::new_v4().simple());
+        let id = seed_trashed(&fx, &path, true).await;
+        let scan = scans
+            .create_scan_result(id, fx.repo_id, "grype")
+            .await
+            .expect("create scan");
+        scans
+            .create_findings(
+                scan.id,
+                id,
+                &[RawFinding {
+                    severity: Severity::Critical,
+                    title: "restored critical".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2026-6604".to_string()),
+                    affected_component: Some("lib".to_string()),
+                    affected_version: Some("1.0".to_string()),
+                    fixed_version: None,
+                    source: Some("grype".to_string()),
+                    source_url: None,
+                    finding_class: FindingClass::Vulnerability,
+                }],
+            )
+            .await
+            .expect("create findings");
+        scans
+            .complete_scan(
+                scan.id,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                Some("test"),
+                Utc::now(),
+                "complete",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("complete scan");
+        let trashed = scans
+            .recalculate_score(fx.repo_id)
+            .await
+            .expect("recalculate")
+            .critical_count;
+
+        service(&fx, 0).restore(id).await.expect("restore");
+        let mut restored = trashed;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            restored = scans
+                .get_score(fx.repo_id)
+                .await
+                .expect("get score")
+                .expect("score row")
+                .critical_count;
+            if restored == 1 {
+                break;
+            }
+        }
+        fx.teardown().await;
+
+        assert_eq!(trashed, 0, "a trashed artifact is not scored (#6322)");
+        assert_eq!(
+            restored, 1,
+            "the restore must recalculate the score so the restored artifact's finding counts"
+        );
     }
 
     #[tokio::test]
