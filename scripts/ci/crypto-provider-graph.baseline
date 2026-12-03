@@ -8,6 +8,7 @@
   rustls-webpki
 
 [provider aws-lc-rs] versions=1
+  artifact-keeper-backend
   jsonwebtoken
   object_store
   rustls
