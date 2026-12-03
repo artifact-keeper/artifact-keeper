@@ -68,7 +68,7 @@
    "api": 11
   },
   "services/ldap_basic_auth.rs": {
-   "api": 3
+   "api": 2
   },
   "services/ldap_sync_service.rs": {
    "api": 1
@@ -95,7 +95,7 @@
    "api": 2
   },
   "services/mcp_namespaces.rs": {
-   "api": 3
+   "api": 2
   },
   "services/mcp_packages.rs": {
    "api": 13
@@ -149,9 +149,6 @@
    "api": 6
   },
   "services/proxy_catalog.rs": {
-   "api": 1
-  },
-  "services/proxy_hydration.rs": {
    "api": 1
   },
   "services/proxy_service.rs": {
