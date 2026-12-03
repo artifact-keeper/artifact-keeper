@@ -1039,9 +1039,10 @@ fn take_first_line(s: &str) -> String {
 /// so the repo would freeze for existing clients with nothing alerting anyone.
 /// It does not follow that every content
 /// change moves the stamp forward — only writers that stamp `updated_at` do.
-/// `ArtifactService::delete_artifact` does; the retention/lifecycle sweeps in
-/// `lifecycle_service` and the Conan overwrite-supersede path do not, so those
-/// deletions change the index without advancing `Date:`. That is a fidelity gap
+/// `ArtifactService::delete_artifact` and the retention/lifecycle sweeps in
+/// `lifecycle_service` do (every sweep UPDATE sets `updated_at = NOW()`); the
+/// Conan overwrite-supersede path does not, so that deletion changes the index
+/// without advancing `Date:`. That is a fidelity gap
 /// in what `Date:` reports, not a signature hazard: both renders of a given
 /// state still agree, which is the invariant this function exists to hold.
 ///
