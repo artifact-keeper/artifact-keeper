@@ -828,7 +828,7 @@ async fn oidc_callback_inner(
         .unwrap_or(&sub)
         .to_string();
 
-    let display_name = claims["name"].as_str().map(|s| s.to_string());
+    let display_name = oidc_display_name(&claims, attr);
 
     let id_token_groups = extract_oidc_groups(&claims, &group_claim_candidates);
 
@@ -1935,6 +1935,38 @@ pub(crate) fn resolve_oidc_claim_name<'a>(
         .get(key)
         .and_then(|v| v.as_str())
         .unwrap_or(default)
+}
+
+/// The display name for an OIDC login (#6505).
+///
+/// The claim named by `attribute_mapping.display_name_claim` (what the admin
+/// UI writes and `OIDC_DISPLAY_NAME_CLAIM` seeds) wins. When it is unset, or
+/// the token does not carry it as a non-blank string, the standard claims
+/// follow: `name`, then `given_name` and `family_name` joined. `None` when
+/// none of them yields a name.
+pub(crate) fn oidc_display_name(
+    claims: &serde_json::Value,
+    attribute_mapping: &serde_json::Value,
+) -> Option<String> {
+    let claim = |key: &str| {
+        claims[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let configured = attribute_mapping
+        .get("display_name_claim")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(name) = configured.and_then(claim).or_else(|| claim("name")) {
+        return Some(name.to_string());
+    }
+    let parts: Vec<&str> = ["given_name", "family_name"]
+        .into_iter()
+        .filter_map(claim)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// The federated identity key of a verified id_token: its `sub`, which must be
@@ -3857,6 +3889,61 @@ mod tests {
             resolve_oidc_claim_name(&attr, "groups_claim", "groups"),
             "groups"
         );
+    }
+
+    /// #6505: the configured display-name claim wins; otherwise `name`,
+    /// then `given_name` + `family_name`; blank values never count.
+    #[test]
+    fn oidc_display_name_follows_the_configured_claim_then_falls_back_6505() {
+        use serde_json::json;
+        let full = json!({
+            "name": "Ada Lovelace",
+            "preferred_username": "ada",
+            "given_name": "Ada",
+            "family_name": "Lovelace",
+            "blank": "  ",
+        });
+        let names_only = json!({ "given_name": "Ada", "family_name": "Lovelace" });
+        let given_only = json!({ "given_name": "Ada" });
+        // (claims, attribute_mapping, expected)
+        for (claims, attr, expected) in [
+            (
+                &full,
+                json!({ "display_name_claim": "preferred_username" }),
+                Some("ada"),
+            ),
+            (&full, json!({}), Some("Ada Lovelace")),
+            (
+                &full,
+                json!({ "display_name_claim": "missing" }),
+                Some("Ada Lovelace"),
+            ),
+            (
+                &full,
+                json!({ "display_name_claim": "blank" }),
+                Some("Ada Lovelace"),
+            ),
+            (
+                &full,
+                json!({ "display_name_claim": "" }),
+                Some("Ada Lovelace"),
+            ),
+            (
+                &full,
+                json!({ "display_name_claim": 7 }),
+                Some("Ada Lovelace"),
+            ),
+            (&full, serde_json::Value::Null, Some("Ada Lovelace")),
+            (&names_only, json!({}), Some("Ada Lovelace")),
+            (&given_only, json!({}), Some("Ada")),
+            (&json!({ "sub": "x" }), json!({}), None),
+        ] {
+            assert_eq!(
+                oidc_display_name(claims, &attr).as_deref(),
+                expected,
+                "claims {claims} with mapping {attr}"
+            );
+        }
     }
 
     #[test]

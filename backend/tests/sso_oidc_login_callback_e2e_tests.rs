@@ -700,6 +700,58 @@ async fn test_oidc_callback_claim_key_mapping() {
     delete_provider(&pool, provider_id).await;
 }
 
+/// #6505: the display name comes from the claim the admin configured
+/// (`attribute_mapping.display_name_claim`), not from a hardcoded `name`, and
+/// is refreshed from it on every login.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_display_name_claim_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra: json!({ "display_name_claim": "preferred_username" }),
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
+    let external_id = format!("oidc-sub-displayname-{}", Uuid::new_v4().as_simple());
+
+    // (preferred_username in the token, display name stored afterwards)
+    for login in ["Display Name 6505", "Renamed 6505"] {
+        let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+        idp.mount_token_endpoint_once(
+            &nonce,
+            json!({
+                "sub": external_id,
+                "preferred_username": login,
+                "email": "display-6505@example.test",
+                // The default claim is present and must be ignored.
+                "name": "WRONG default name claim",
+            }),
+        )
+        .await;
+        let resp = do_callback_state(&pool, provider_id, &sso_state).await;
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let display_name: Option<String> =
+            sqlx::query_scalar("SELECT display_name FROM users WHERE external_id = $1")
+                .bind(&external_id)
+                .fetch_one(&pool)
+                .await
+                .expect("user provisioned");
+        assert_eq!(display_name.as_deref(), Some(login));
+    }
+
+    delete_user_by_sub(&pool, &external_id).await;
+    delete_provider(&pool, provider_id).await;
+}
+
 /// nonce mismatch: the ID token's `nonce` differs from the login nonce -> 401
 /// (`validate_id_token` nonce check). State-CSRF is covered separately; this
 /// pins the nonce leg.

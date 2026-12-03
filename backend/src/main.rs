@@ -2328,6 +2328,7 @@ fn build_oidc_bootstrap_request(
         redirect_uri: std::env::var("OIDC_REDIRECT_URI").ok(),
         username_claim: std::env::var("OIDC_USERNAME_CLAIM").ok(),
         email_claim: std::env::var("OIDC_EMAIL_CLAIM").ok(),
+        display_name_claim: std::env::var("OIDC_DISPLAY_NAME_CLAIM").ok(),
         map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
         auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
         pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
