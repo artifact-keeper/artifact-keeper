@@ -736,6 +736,13 @@ jobs:
       - name: Check the test quarantine
         run: python3 scripts/ci/quarantine.py check
 
+      # Layering ratchet (#6740): the lower layers (core, migrations,
+      # domain) may not reference a higher one (domain -> web: services ->
+      # api) more often than scripts/ci/layering-baseline.json records, per
+      # file. The coarse crate split needs these at zero. Pure text, ~2s.
+      - name: Check the layering ratchet
+        run: python3 scripts/ci/layering.py check
+
       # The one heavy rustc this job runs fills the hosted VM: 15 GiB of RAM
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
       # main's tip the lib-test rustc's peak RSS is 14.3-14.7 GiB in every
@@ -2704,6 +2711,9 @@ jobs:
 
       - name: Check the test quarantine refuses what it must
         run: bash scripts/ci/test-quarantine.sh
+
+      - name: Check the layering ratchet counts what it must
+        run: bash scripts/ci/test-layering.sh
 
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance
