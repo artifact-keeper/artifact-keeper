@@ -12581,8 +12581,16 @@ mod tests {
                 .expect("verify"));
         }
 
-        // A hash neither scheme can parse keeps bcrypt's error.
-        for stored in ["", "plaintext", "$2b$04$short", "pbkdf2-sha256$i=1000$a$b"] {
+        // A hash neither scheme can parse keeps bcrypt's error. The last two
+        // pin the routing: only a `$pbkdf2-` prefix goes to PBKDF2, so a
+        // string without the leading `$` or without the `-` stays on bcrypt.
+        for stored in [
+            "",
+            "plaintext",
+            "$2b$04$short",
+            "pbkdf2-sha256$i=1000$a$b",
+            "$pbkdf2$i=1000$a$b",
+        ] {
             let expected = bcrypt::verify("pw", stored).expect_err(stored).to_string();
             let err = AuthService::verify_password("pw", stored)
                 .await
