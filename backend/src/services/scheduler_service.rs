@@ -771,6 +771,51 @@ impl ScheduledJob for HealthLogRetentionJob {
     }
 }
 
+/// Metric snapshot retention (#6659): deletes daily `storage_metrics` and
+/// `repository_metrics` snapshots older than `METRICS_SNAPSHOT_RETENTION_DAYS`
+/// (default 400). The snapshot job adds one row a day, plus one per
+/// repository, so without this both tables grow for as long as the instance
+/// runs. One replica at a time; the lease is renewed for the whole pass and a
+/// lost lease stops it between batches.
+struct MetricsSnapshotRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    service: AnalyticsService,
+    days: i32,
+}
+
+impl ScheduledJob for MetricsSnapshotRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::analytics_service as analytics;
+        let (service, days) = (&self.service, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            analytics::METRICS_SNAPSHOT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the metric snapshot retention lease",
+            |lost| async move {
+                match service
+                    .cleanup_old_snapshots(
+                        days,
+                        analytics::METRICS_SNAPSHOT_RETENTION_BATCH_SIZE,
+                        Some(&lost),
+                    )
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        rows_deleted = n,
+                        "Metric snapshot retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Metric snapshot retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Lifecycle policy execution.
 ///
 /// Singleton lease (cluster_work): every replica evaluates the same due
@@ -1714,6 +1759,24 @@ pub fn spawn_all(
                 db: db.clone(),
                 lease_name: health::HEALTH_LOG_RETENTION_LEASE_NAME,
                 monitor: HealthMonitorService::new(db.clone(), MonitorConfig::default()),
+                days,
+            },
+        ));
+    }
+    // `METRICS_SNAPSHOT_RETENTION_DAYS` (default 400; zero or negative keeps
+    // every snapshot).
+    if let Some(days) =
+        crate::services::analytics_service::metrics_snapshot_retention_days_from_env()
+    {
+        use crate::services::analytics_service as analytics;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(600),
+            secs(analytics::METRICS_SNAPSHOT_RETENTION_INTERVAL_SECS),
+            Delay,
+            MetricsSnapshotRetentionJob {
+                db: db.clone(),
+                lease_name: analytics::METRICS_SNAPSHOT_RETENTION_LEASE_NAME,
+                service: AnalyticsService::new(db.clone()),
                 days,
             },
         ));
@@ -7113,7 +7176,8 @@ mod tests {
 
         // 26 unconditional jobs, plus scrub, password expiry and (unless the
         // environment turns them off) LDAP sync, the proxy re-catalog and the
-        // SSO session and exchange-code cleanups and the health log retention.
+        // SSO session and exchange-code cleanups, the health log retention and
+        // the metric snapshot retention.
         let started = metrics.num_alive_tasks() - before;
         assert!(started >= 28, "only {started} background jobs are running");
 
@@ -7387,6 +7451,77 @@ mod tests {
             .await;
         delete_lease(&pool, lease).await;
         assert_eq!(left, 1, "only the recent row is kept");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The metric snapshot retention job runs by default and not when
+    /// retention is turned off (#6659).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_metrics_snapshot_retention_job_unless_it_is_off() {
+        use crate::services::analytics_service::METRICS_SNAPSHOT_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes snapshots older than the period, keeps
+    /// the rest, and releases the lease; a pass on an unreachable database
+    /// skips.
+    #[tokio::test]
+    async fn metrics_snapshot_retention_job_deletes_old_snapshots_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        MetricsSnapshotRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-metrics-snapshot-unused",
+            service: AnalyticsService::new(closed_pool().await),
+            days: 400,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        // Older than every other test's snapshot (the proxy-backfill test
+        // seeds 1990-07-01, about 13,000 days ago): rows 20,000 days old and a
+        // 15,000-day period, so the pass deletes only rows this test owns.
+        for days_ago in [20000, 1] {
+            sqlx::query(
+                "INSERT INTO repository_metrics (repository_id, snapshot_date) \
+                 VALUES ($1, CURRENT_DATE - $2::int)",
+            )
+            .bind(repo_id)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed repository snapshot");
+        }
+        let lease = unique_lease("metrics-snapshot");
+        MetricsSnapshotRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            service: AnalyticsService::new(pool.clone()),
+            days: 15000,
+        }
+        .tick()
+        .await;
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM repository_metrics WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, 1, "only the recent snapshot is kept");
         assert_eq!(
             lease_live,
             Some(false),
