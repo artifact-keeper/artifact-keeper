@@ -4393,15 +4393,24 @@ async fn try_resolve_virtual_blob(
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
-        let local = match sqlx::query!(
-            "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-            member.id,
-            digest
+        let lookup_digest = canonical_blob_lookup_digest(digest);
+        let local = match sqlx::query(
+            "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
+        .bind(member.id)
+        .bind(&lookup_digest)
         .fetch_optional(&state.db)
         .await
         {
-            Ok(row) => row.map(|row| (row.size_bytes, row.storage_key)),
+            Ok(Some(row)) => {
+                use sqlx::Row;
+                Some((
+                    row.get::<Uuid, _>("id"),
+                    row.get::<i64, _>("size_bytes"),
+                    row.get::<String, _>("storage_key"),
+                ))
+            }
+            Ok(None) => None,
             Err(e) => {
                 warn!(member = %member.key, digest = %digest, "virtual blob lookup failed: {}", e);
                 lookup_failed.get_or_insert_with(|| oci_db_error(&e));
@@ -4411,10 +4420,11 @@ async fn try_resolve_virtual_blob(
         // #5793: a hosted member serves the blob only under an image that
         // holds it, exactly as a direct pull of the member.
         let local = match local {
-            Some(row) => {
+            Some((blob_id, size_bytes, storage_key)) => {
                 let member_repo = oci_repo_info_from_member(member, image_name);
                 match blob_scope_allows(state, &member_repo, digest).await {
-                    Ok(allowed) => allowed.then_some(row),
+                    Ok(true) => Some((blob_id, size_bytes, storage_key)),
+                    Ok(false) => None,
                     Err(e) => {
                         lookup_failed.get_or_insert_with(|| oci_db_error(&e));
                         None
@@ -4424,27 +4434,14 @@ async fn try_resolve_virtual_blob(
             None => None,
         };
 
-        let local_blob_id = if local.is_some() {
-            match sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-            )
-            .bind(member.id)
-            .bind(canonical_blob_lookup_digest(digest))
-            .fetch_optional(&state.db)
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    warn!(member = %member.key, digest = %digest, "virtual blob id lookup failed: {}", e);
-                    lookup_failed.get_or_insert_with(|| oci_db_error(&e));
-                    None
-                }
+        let (local_blob_resolution_row, local_blob_id) = match local {
+            Some((blob_id, size_bytes, storage_key)) => {
+                (Some((size_bytes, storage_key)), Some(blob_id))
             }
-        } else {
-            None
+            None => (None, None),
         };
 
-        if let Some(resolution) = local_blob_resolution(local, member) {
+        if let Some(resolution) = local_blob_resolution(local_blob_resolution_row, member) {
             return Ok(Some((resolution, local_blob_id)));
         }
 
