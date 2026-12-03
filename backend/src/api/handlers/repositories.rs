@@ -1271,12 +1271,15 @@ pub struct CreateRepositoryRequest {
     /// Generic Remote repositories only (#6563): the query parameter names
     /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
     /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
-    /// variant is cached on its own. Off by default (no query is forwarded);
-    /// an empty list turns it off again. Names are 1 to 64 characters of
-    /// `[A-Za-z0-9._-]`, at most 16; credentials and the route's own
-    /// parameters (`ticket`, `token`, `access_token`, `sig`, `signature`,
-    /// `X-Amz-*`, `version`) are refused. Stored in `repository_config` under
-    /// `generic_forwarded_query_params`. Refused (400) on any other repository.
+    /// variant is cached on its own, so name only parameters with a small
+    /// fixed set of values. Off by default (no query is forwarded); an empty
+    /// list turns it off again. Matching is exact and case-sensitive. Names
+    /// are 1 to 64 characters of `[A-Za-z0-9._-]`, at most 16; credentials
+    /// and the route's own parameters (`ticket`, `version`, `token`,
+    /// `access_token`, `api_key`, `apikey`, `key`, `auth`, `password`, `sig`,
+    /// `signature`, `sv`, `se`, `sp`, `X-Amz-*`, `X-Goog-*`) are refused.
+    /// Stored in `repository_config` under `generic_forwarded_query_params`.
+    /// Refused (400) on any other repository.
     pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Remote repositories only: the upstream mode the repository is born
     /// with (#5402), `online` (the default) or `cache_only`. The same value
@@ -1570,12 +1573,15 @@ pub struct UpdateRepositoryRequest {
     /// Generic Remote repositories only (#6563): the query parameter names
     /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
     /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
-    /// variant is cached on its own. Off by default (no query is forwarded);
-    /// an empty list turns it off again. Names are 1 to 64 characters of
-    /// `[A-Za-z0-9._-]`, at most 16; credentials and the route's own
-    /// parameters (`ticket`, `token`, `access_token`, `sig`, `signature`,
-    /// `X-Amz-*`, `version`) are refused. Stored in `repository_config` under
-    /// `generic_forwarded_query_params`. Refused (400) on any other repository.
+    /// variant is cached on its own, so name only parameters with a small
+    /// fixed set of values. Off by default (no query is forwarded); an empty
+    /// list turns it off again. Matching is exact and case-sensitive. Names
+    /// are 1 to 64 characters of `[A-Za-z0-9._-]`, at most 16; credentials
+    /// and the route's own parameters (`ticket`, `version`, `token`,
+    /// `access_token`, `api_key`, `apikey`, `key`, `auth`, `password`, `sig`,
+    /// `signature`, `sv`, `se`, `sp`, `X-Amz-*`, `X-Goog-*`) are refused.
+    /// Stored in `repository_config` under `generic_forwarded_query_params`.
+    /// Refused (400) on any other repository.
     pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Assign this repository to a project (#2472), or take it out of one
     /// (#4026). Three-way semantics via `Option<Option<Uuid>>`: omit the field
@@ -14685,16 +14691,20 @@ pub async fn download_artifact(
                     generic_remote_fetch_target(&state.db, &repo, &path).await?;
                 // #6563: a Generic Remote forwards the query parameters an
                 // administrator allow-listed for it (none by default); the
-                // forwarded query is part of the fetch path and cache key.
-                let fetch_path = if repo.format == RepositoryFormat::Generic {
-                    let allow = super::generic_query_forwarding::load(&state.db, repo.id).await;
-                    super::generic_query_forwarding::fetch_path_with_query(
-                        fetch_path,
-                        request.uri().query(),
-                        &allow,
-                    )
-                } else {
-                    fetch_path
+                // forwarded query is part of the fetch path and cache key. A
+                // request without a query forwards nothing, so it skips the
+                // allow-list read.
+                let query = request.uri().query().filter(|q| !q.is_empty());
+                let fetch_path = match query {
+                    Some(query) if repo.format == RepositoryFormat::Generic => {
+                        let allow = super::generic_query_forwarding::load(&state.db, repo.id).await;
+                        super::generic_query_forwarding::fetch_path_with_query(
+                            fetch_path,
+                            Some(query),
+                            &allow,
+                        )?
+                    }
+                    _ => fetch_path,
                 };
 
                 match proxy_helpers::proxy_fetch_streaming_with_format(
@@ -33809,6 +33819,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(leaked, 0, "a ticket must never be part of a cached path");
+        fx.teardown().await;
+    }
+
+    /// #6563: the reverse warm order. With the JSON variant cached first, the
+    /// bare path is still fetched on its own and serves the HTML, and each
+    /// variant is answered from its own cache entry afterwards.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_query_variant_warmed_first_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) = generic_remote_query_fixture_6563(&fx, Some("mode"), 1, 1).await;
+        let key = &fx.repo_key;
+        for (uri, want) in [
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
+            (format!("/{key}/download/dl/"), HTML_6563),
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
+            (format!("/{key}/download/dl/"), HTML_6563),
+        ] {
+            assert_eq!(get_body_6563(&router, uri.clone()).await, want, "{uri}");
+        }
+        server.verify().await;
         fx.teardown().await;
     }
 
