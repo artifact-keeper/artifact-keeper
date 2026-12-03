@@ -9,7 +9,7 @@
    "services": 1
   },
   "error.rs": {
-   "api": 2,
+   "api": 1,
    "services": 5,
    "storage": 7
   },
@@ -51,9 +51,6 @@
   },
   "services/debian_backfill_service.rs": {
    "api": 2
-  },
-  "services/download_event_dispatch.rs": {
-   "api": 1
   },
   "services/egress_proxy.rs": {
    "api": 2

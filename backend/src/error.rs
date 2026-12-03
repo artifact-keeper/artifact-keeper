@@ -356,7 +356,7 @@ impl AppError {
     /// is a no-op.
     pub(crate) fn is_db_unavailable(&self) -> bool {
         if self.is_transient_connection_error() {
-            crate::api::middleware::db_read_retry::note_transient_connection_error();
+            crate::util::request_context::note_transient_connection_error();
         }
         match self {
             Self::Sqlx(
