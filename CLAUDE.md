@@ -278,13 +278,53 @@ Every commit must pass these checks locally before pushing. Do NOT use "push and
 
 ```bash
 cargo fmt --check                                          # formatting
-cargo clippy -p artifact-keeper-backend --lib --bins -- -D warnings   # linting (library)
+python3 scripts/ci/layering.py check                       # layering ratchet (~2 s)
+# CI's clippy, pass 1 and 1b (Check Rust runs these exactly):
+cargo clippy --locked --workspace --lib --bins --examples --test "*" -- -D warnings
+cargo clippy --locked -p artifact-keeper-backend --lib --features profiling -- -D warnings
+# CI's pass 2 lints the unit-test code; per shard it fits a 32 GB machine:
+cargo clippy -p artifact-keeper-backend --lib --tests --features test-shard-<shard> -- -D warnings
 scripts/dev/t                                              # unit tests of what you changed
 ```
 
-`scripts/dev/t` runs `cargo nextest run --workspace --lib` style commands one
-shard at a time (CI's full clippy over `--all-targets` peaks at ~13 GiB; run
-it only on a machine with the memory for it, or let Check Rust do it).
+Check Rust's pass 2 is `cargo clippy --locked --workspace --all-targets -- -D
+warnings`: every shard's tests in one rustc, about 13 GiB. Run it only on a
+machine with the memory for it; the per-shard command above lints the test
+code of the shard you touched (`scripts/dev/t --print` names it).
+
+### Layering ratchet
+
+`scripts/ci/layering.py check` (Check Rust, the pre-push hook and
+`scripts/dev/t --check`) fails when production code in a lower layer
+references a higher one more often than `scripts/ci/layering-baseline.json`
+allows, per file: core (config, error, util, telemetry, ...) < migrations <
+domain (models, services, storage, formats) < web (api, grpc) < app (cli,
+main, bin). The coarse crate split (#6741) needs these at zero.
+
+When it fails, move what the lower layer needs down a layer (as
+`util::request_context` did for the request task-locals), or pass it in as an
+argument. **Never run `layering.py write` to make an increase pass.** Its only
+sanctioned uses:
+
+- absorbing a merged pending delta: when `check` warns that a pull request
+  covered by a `pending` entry has merged, a pull request runs `write` to move
+  that delta into `files` (never delete the pending entry by hand);
+- a rename or split that does not raise the total.
+
+A pull request that runs it says why in its description, and Check Rust shows
+every raised count on the pull request. A removal needs no `write`: the
+"can tighten" notice is enough, and leaving the JSON alone avoids churn across
+open pull requests.
+
+`pending` is frozen. Agents never add, widen or extend a pending entry; its
+`expires` date is advisory (past it, the delta still counts and `check` only
+warns).
+
+### Flaky tests
+
+Agents do not add or renew entries in `.config/quarantine.toml` unless a
+maintainer asks. A flaky test gets an issue; quarantining it is a maintainer
+decision (TESTING.md, "Flaky tests: the quarantine").
 
 **Use `cargo nextest`, not plain `cargo test`.** That is the runner the CI
 unit-test job invokes (`.github/workflows/ci.yml`), and the difference is

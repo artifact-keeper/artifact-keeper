@@ -244,7 +244,11 @@ def main(argv):
     elif not args.check and legs:
         notes.append("DATABASE_URL is not set: DB-backed tests skip and report PASS")
 
-    plan = [(None, ["cargo", "check", "-p", PACKAGE, "--lib", "--bins"])]
+    plan = []
+    if args.check:
+        # The layering ratchet (#6740): ~2 s, no cargo.
+        plan.append((None, [sys.executable, os.path.join(REPO, "scripts/ci/layering.py"), "check"]))
+    plan.append((None, ["cargo", "check", "-p", PACKAGE, "--lib", "--bins"]))
     for leg in sorted(legs):
         plan += commands(leg, legs[leg], ts, args.check, extra)
 

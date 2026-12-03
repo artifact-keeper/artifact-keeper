@@ -1,5 +1,5 @@
 {
- "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740).",
+ "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). pending: open pull requests' exact increases, allowed until they expire.",
  "files": {
   "config.rs": {
    "api": 4,
@@ -211,6 +211,59 @@
   },
   "telemetry/otel_metrics.rs": {
    "services": 2
+  }
+ },
+ "pending": {
+  "5783": {
+   "added": "2026-12-03",
+   "covers": [
+    5782,
+    5783
+   ],
+   "expires": "2027-01-14",
+   "files": {
+    "services/exception_queue.rs": {
+     "api": 1
+    }
+   },
+   "note": "exception queue stack, top #5783 (#5782 is its base)"
+  },
+  "6065": {
+   "added": "2026-12-03",
+   "covers": [
+    4788,
+    4823,
+    5841,
+    5903,
+    5906,
+    5917,
+    5926,
+    5928,
+    5930,
+    5931,
+    5939,
+    6058,
+    6065
+   ],
+   "expires": "2027-01-14",
+   "files": {
+    "services/iam_decision/decide.rs": {
+     "api": 1
+    },
+    "services/iam_decision/snapshot.rs": {
+     "api": 1
+    },
+    "services/iam_legacy_projection/intent.rs": {
+     "api": 1
+    },
+    "services/iam_legacy_projection/mapping.rs": {
+     "api": 1
+    },
+    "services/iam_legacy_projection/project.rs": {
+     "api": 1
+    }
+   },
+   "note": "IAM stack, top #6065: the largest delta any PR in it adds (each measured as merged onto main 2026-12-03)"
   }
  }
 }

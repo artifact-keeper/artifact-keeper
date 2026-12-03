@@ -5,6 +5,7 @@
 # Compile-checks what you are pushing, so a compile error is caught here
 # instead of in a red PR (#6738):
 #
+#   0. the layering ratchet (scripts/ci/layering.py check, ~2 s)
 #   1. cargo check -p artifact-keeper-backend --lib --bins
 #   2. for each test shard the pushed commits touch, that shard's tests
 #      (cargo check --lib --profile test --features test-shard-<shard>), and
@@ -72,7 +73,7 @@ if command -v python3 >/dev/null 2>&1 && [ -x "$devt" ]; then
     # shellcheck disable=SC2086 # two flags and two SHAs, no spaces
     if ! "$devt" --check $devt_args; then
         echo >&2
-        echo "Build failed. Fix the compile errors above before pushing." >&2
+        echo "pre-push checks failed (the layering ratchet or a compile error, above). Fix them before pushing." >&2
         echo "(Bypass with 'git push --no-verify' only if you know what you are doing.)" >&2
         exit 1
     fi
