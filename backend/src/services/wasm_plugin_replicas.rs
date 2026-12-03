@@ -13,7 +13,10 @@
 //!   only a local cache: a replica uses its file when the hash still matches
 //!   and otherwise loads the stored copy and rewrites the file.
 //! - A plugin installed before the module was stored is backfilled from the
-//!   file of whichever replica still has it, at its next start.
+//!   file of whichever replica still has it, at its next start, when the
+//!   file is under that replica's `PLUGINS_DIR`, is a valid component and
+//!   passes the install signature policy; a module already stored always
+//!   wins over a file.
 //! - Every install, enable, disable, reload and uninstall publishes
 //!   [`PLUGIN_CHANGED_CHANNEL`]; each replica then reconciles its registry
 //!   with the `plugins` table ([`WasmPluginService::reconcile_registry`]),
@@ -62,23 +65,36 @@ pub struct ReconcileReport {
     pub failed: u32,
 }
 
+/// Store `wasm` as the module of `plugin_id`, replacing any earlier one. Takes
+/// an executor so install and reload write it in the same transaction as the
+/// `plugins` row it belongs to.
+pub(crate) async fn upsert_module<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plugin_id: Uuid,
+    wasm: &[u8],
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO plugin_modules (plugin_id, sha256, size_bytes, wasm) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (plugin_id) DO UPDATE SET sha256 = EXCLUDED.sha256, \
+             size_bytes = EXCLUDED.size_bytes, wasm = EXCLUDED.wasm, updated_at = NOW()",
+    )
+    .bind(plugin_id)
+    .bind(module_sha256(wasm))
+    .bind(wasm.len() as i64)
+    .bind(wasm)
+    .execute(executor)
+    .await
+    .map_err(|e| AppError::Database(format!("Failed to store plugin module: {e}")))?;
+    Ok(())
+}
+
 impl WasmPluginService {
-    /// Store `wasm` as the module of `plugin_id`, replacing any earlier one.
+    /// Store `wasm` as the module of `plugin_id`, replacing any earlier one
+    /// (what a reload through another replica does).
+    #[cfg(test)]
     pub(crate) async fn store_plugin_module(&self, plugin_id: Uuid, wasm: &[u8]) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO plugin_modules (plugin_id, sha256, size_bytes, wasm) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (plugin_id) DO UPDATE SET sha256 = EXCLUDED.sha256, \
-                 size_bytes = EXCLUDED.size_bytes, wasm = EXCLUDED.wasm, updated_at = NOW()",
-        )
-        .bind(plugin_id)
-        .bind(module_sha256(wasm))
-        .bind(wasm.len() as i64)
-        .bind(wasm)
-        .execute(self.db())
-        .await
-        .map_err(|e| AppError::Database(format!("Failed to store plugin module: {e}")))?;
-        Ok(())
+        upsert_module(self.db(), plugin_id, wasm).await
     }
 
     /// The sha256 of the stored module of `plugin_id`, if one is stored.
@@ -92,34 +108,21 @@ impl WasmPluginService {
 
     /// The module bytes of `plugin`: this replica's cached file when its hash
     /// matches the stored module, else the stored module (verified, and
-    /// written back to the cache). A plugin installed before modules were
-    /// stored falls back to the local file, which is then stored for every
-    /// other replica.
+    /// written back to the cache). A plugin with no stored module is not
+    /// loaded: [`Self::backfill_plugin_modules`] is the only way a module
+    /// found on disk becomes one.
     pub(crate) async fn load_plugin_module(&self, plugin: &Plugin) -> Result<Vec<u8>> {
+        let Some(expected) = self.stored_module_sha256(plugin.id).await? else {
+            return Err(AppError::Internal(format!(
+                "Plugin {} has no stored module (installed before #6639 and not yet \
+                 stored from the installing replica's file)",
+                plugin.name
+            )));
+        };
         // This replica's cache: its own PLUGINS_DIR, whatever path the
         // installing replica recorded.
         let cache_path = self.wasm_path(&plugin.name);
-        let cached = tokio::fs::read(&cache_path).await;
-
-        let Some(expected) = self.stored_module_sha256(plugin.id).await? else {
-            let bytes = cached.map_err(|e| {
-                AppError::Internal(format!(
-                    "No stored module and no local file for plugin {}: {e}",
-                    plugin.name
-                ))
-            })?;
-            match self.store_plugin_module(plugin.id, &bytes).await {
-                Ok(()) => {
-                    info!(plugin = %plugin.name, "Stored local plugin module for other replicas")
-                }
-                Err(e) => {
-                    warn!(plugin = %plugin.name, error = %e, "Could not store local plugin module")
-                }
-            }
-            return Ok(bytes);
-        };
-
-        if let Ok(bytes) = cached {
+        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
             if module_sha256(&bytes) == expected {
                 return Ok(bytes);
             }
@@ -144,8 +147,15 @@ impl WasmPluginService {
     }
 
     /// Store the module of every plugin that has none yet from this
-    /// replica's file, when it has one (plugins installed before #6639).
-    /// Returns how many were stored.
+    /// replica's file (plugins installed before #6639). Returns how many this
+    /// replica stored.
+    ///
+    /// A file on one replica must never decide what every replica runs over
+    /// a module that is already stored, so the write is `DO NOTHING` on
+    /// conflict and the stored sha is read back. Before storing, the file
+    /// must lie under this replica's `PLUGINS_DIR` (after resolving links),
+    /// be a valid component, and pass [`WasmPluginService::verify_legacy_module`]
+    /// (the install signature policy).
     pub async fn backfill_plugin_modules(&self) -> Result<u64> {
         let missing: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
             "SELECT p.id, p.name, p.wasm_path FROM plugins p \
@@ -156,16 +166,64 @@ impl WasmPluginService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
         let mut stored = 0;
-        for (id, name, path) in missing {
-            let cache_path = self.wasm_path(&name);
-            let Ok(bytes) = read_local_file(&cache_path, path.as_deref()).await else {
+        for (id, name, recorded) in missing {
+            let Some((path, bytes)) = self.legacy_module_file(&name, recorded.as_deref()).await
+            else {
                 continue;
             };
-            self.store_plugin_module(id, &bytes).await?;
-            info!(plugin = %name, "Stored local plugin module for other replicas");
-            stored += 1;
+            if let Err(e) = self.registry().runtime().validate(&bytes) {
+                warn!(plugin = %name, error = %e, "Local plugin file is not a valid component; not stored");
+                continue;
+            }
+            if let Err(e) = self.verify_legacy_module(&path, &bytes).await {
+                warn!(plugin = %name, error = %e, "Local plugin file fails the signature policy; not stored");
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO plugin_modules (plugin_id, sha256, size_bytes, wasm) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (plugin_id) DO NOTHING",
+            )
+            .bind(id)
+            .bind(module_sha256(&bytes))
+            .bind(bytes.len() as i64)
+            .bind(&bytes)
+            .execute(self.db())
+            .await
+            .map_err(|e| AppError::Database(format!("Failed to store plugin module: {e}")))?;
+            if self.stored_module_sha256(id).await? == Some(module_sha256(&bytes)) {
+                info!(plugin = %name, "Stored local plugin module for other replicas");
+                stored += 1;
+            }
         }
         Ok(stored)
+    }
+
+    /// The legacy module file of plugin `name` on this replica, read from
+    /// its own cache path, else from the path recorded at install, and only
+    /// when that file resolves to a path under this replica's `PLUGINS_DIR`.
+    async fn legacy_module_file(
+        &self,
+        name: &str,
+        recorded: Option<&str>,
+    ) -> Option<(std::path::PathBuf, Vec<u8>)> {
+        let root = tokio::fs::canonicalize(self.plugins_dir()).await.ok()?;
+        let mut candidates = vec![self.wasm_path(name)];
+        if let Some(recorded) = recorded {
+            candidates.push(std::path::PathBuf::from(recorded));
+        }
+        for candidate in candidates {
+            let Ok(real) = tokio::fs::canonicalize(&candidate).await else {
+                continue;
+            };
+            if !real.starts_with(&root) {
+                warn!(plugin = %name, path = %candidate.display(), "Plugin file outside PLUGINS_DIR; not stored");
+                continue;
+            }
+            if let Ok(bytes) = tokio::fs::read(&real).await {
+                return Some((candidate, bytes));
+            }
+        }
+        None
     }
 
     /// Bring this replica's registry in line with the `plugins` table: load
@@ -231,21 +289,6 @@ impl WasmPluginService {
         {
             warn!(error = %e, "Could not notify other replicas of a plugin change");
         }
-    }
-}
-
-/// Read `cache_path`, falling back to `recorded` (the path stored at install,
-/// which differs when `PLUGINS_DIR` changed since).
-async fn read_local_file(
-    cache_path: &std::path::Path,
-    recorded: Option<&str>,
-) -> std::io::Result<Vec<u8>> {
-    match tokio::fs::read(cache_path).await {
-        Ok(bytes) => Ok(bytes),
-        Err(e) => match recorded.map(std::path::Path::new) {
-            Some(other) if other != cache_path => tokio::fs::read(other).await,
-            _ => Err(e),
-        },
     }
 }
 
@@ -382,6 +425,31 @@ mod tests {
 
     /// A plugin ZIP (plugin.toml + plugin.wasm) for `name` serving `name`.
     fn plugin_zip(name: &str, wasm: &[u8]) -> Vec<u8> {
+        plugin_zip_signed(name, wasm, None)
+    }
+
+    /// The test publisher key: (base64 verifying key, signing key).
+    fn publisher() -> (String, ed25519_dalek::SigningKey) {
+        use base64::Engine;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public =
+            base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+        (public, key)
+    }
+
+    /// The detached signature `plugin.wasm.sig` carries: base64 Ed25519.
+    fn sign(key: &ed25519_dalek::SigningKey, wasm: &[u8]) -> String {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+        base64::engine::general_purpose::STANDARD.encode(key.sign(wasm).to_bytes())
+    }
+
+    /// [`plugin_zip`], with `plugin.wasm.sig` when `key` is given.
+    fn plugin_zip_signed(
+        name: &str,
+        wasm: &[u8],
+        key: Option<&ed25519_dalek::SigningKey>,
+    ) -> Vec<u8> {
         use std::io::Write;
         let manifest = format!(
             "[plugin]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n\
@@ -394,6 +462,12 @@ mod tests {
         zip.write_all(manifest.as_bytes()).expect("manifest");
         zip.start_file("plugin.wasm", opts).expect("module entry");
         zip.write_all(wasm).expect("module");
+        if let Some(key) = key {
+            zip.start_file("plugin.wasm.sig", opts)
+                .expect("signature entry");
+            zip.write_all(sign(key, wasm).as_bytes())
+                .expect("signature");
+        }
         zip.finish().expect("zip");
         out.into_inner()
     }
@@ -407,6 +481,33 @@ mod tests {
             false,
             None,
         )
+    }
+
+    /// A replica enforcing `PLUGINS_REQUIRE_SIGNED` with the test publisher.
+    fn signed_replica(pool: &PgPool, dir: &Path) -> WasmPluginService {
+        WasmPluginService::new(
+            pool.clone(),
+            Arc::new(PluginRegistry::new().expect("registry")),
+            dir.to_path_buf(),
+            true,
+            Some(publisher().0),
+        )
+    }
+
+    async fn stored_sha(pool: &PgPool, id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT sha256 FROM plugin_modules WHERE plugin_id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .expect("stored sha")
+    }
+
+    async fn forget_module(pool: &PgPool, id: Uuid) {
+        sqlx::query("DELETE FROM plugin_modules WHERE plugin_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("drop stored module");
     }
 
     fn unique_name() -> String {
@@ -660,6 +761,125 @@ mod tests {
 
         stop.cancel();
         let _ = task.await;
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+    }
+
+    /// With `PLUGINS_REQUIRE_SIGNED`, a plugin installed through A with its
+    /// signature loads on B from the stored module, although B never had the
+    /// `.sig` file.
+    #[tokio::test]
+    async fn a_signed_plugin_loads_on_a_replica_without_its_signature_file() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (
+            signed_replica(&pool, dir_a.path()),
+            signed_replica(&pool, dir_b.path()),
+        );
+        let name = unique_name();
+        let wasm = component(b"signed");
+        let (_, key) = publisher();
+        let id = a
+            .install_from_zip(&plugin_zip_signed(&name, &wasm, Some(&key)))
+            .await
+            .expect("signed install on A")
+            .plugin_id;
+
+        b.reconcile_registry().await.expect("reconcile B");
+        assert!(registered(&b, id).await, "B loads the signed plugin");
+        assert!(
+            !dir_b.path().join(format!("{name}.wasm.sig")).exists(),
+            "B never had the signature file"
+        );
+
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+    }
+
+    /// The legacy backfill admits only what an install would: under
+    /// `PLUGINS_REQUIRE_SIGNED` an unsigned file is not stored, nor is a file
+    /// outside `PLUGINS_DIR` or one that is not a component; the same unsigned
+    /// file is stored by a replica that does not require signing.
+    #[tokio::test]
+    async fn the_legacy_backfill_admits_only_what_an_install_would() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = replica(&pool, dir_a.path());
+        let name = unique_name();
+        let wasm = component(b"legacy-unsigned");
+        let id = a
+            .install_from_zip(&plugin_zip(&name, &wasm))
+            .await
+            .expect("unsigned install")
+            .plugin_id;
+        forget_module(&pool, id).await;
+
+        // Unsigned, under a replica that requires signing: not stored.
+        assert_eq!(
+            signed_replica(&pool, dir_a.path())
+                .backfill_plugin_modules()
+                .await
+                .expect("backfill"),
+            0
+        );
+        assert_eq!(stored_sha(&pool, id).await, None);
+
+        // A recorded path outside this replica's PLUGINS_DIR: not stored.
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = outside.path().join(format!("{name}.wasm"));
+        std::fs::write(&elsewhere, &wasm).unwrap();
+        sqlx::query("UPDATE plugins SET wasm_path = $2 WHERE id = $1")
+            .bind(id)
+            .bind(elsewhere.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        replica(&pool, dir_b.path())
+            .backfill_plugin_modules()
+            .await
+            .expect("backfill");
+        assert_eq!(stored_sha(&pool, id).await, None, "outside PLUGINS_DIR");
+
+        // Not a component: not stored.
+        std::fs::write(dir_b.path().join(format!("{name}.wasm")), b"not wasm").unwrap();
+        replica(&pool, dir_b.path())
+            .backfill_plugin_modules()
+            .await
+            .expect("backfill");
+        assert_eq!(stored_sha(&pool, id).await, None, "not a component");
+
+        // The installing replica, not requiring signatures, stores it.
+        assert!(a.backfill_plugin_modules().await.expect("backfill") >= 1);
+        assert_eq!(stored_sha(&pool, id).await, Some(module_sha256(&wasm)));
+
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+    }
+
+    /// The replica that activated a module records its sha, so its own
+    /// reconcile (on its own change notification) does not compile it again.
+    #[tokio::test]
+    async fn a_replica_that_activated_a_module_does_not_reload_it_on_reconcile() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = replica(&pool, dir_a.path());
+        let name = unique_name();
+        let id = a
+            .install_from_zip(&plugin_zip(&name, &component(b"five")))
+            .await
+            .expect("install")
+            .plugin_id;
+        let before = a.registry().get_by_id(id).await.unwrap().internal_version;
+        let report = a.reconcile_registry().await.expect("reconcile");
+        assert_eq!(
+            a.registry().get_by_id(id).await.unwrap().internal_version,
+            before,
+            "the installing replica keeps the module it activated: {report:?}"
+        );
         a.uninstall_plugin(id, true).await.expect("uninstall");
     }
 }

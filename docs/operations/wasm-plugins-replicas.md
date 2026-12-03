@@ -22,9 +22,23 @@ Plugins work the same whichever replica you install them through (#6639).
 
 ## Upgrading
 
-Plugins installed before this change have no stored module yet. At its next
-start, each replica stores the module of every plugin whose file it still has,
-so restart the replica that installed them (or any replica with a shared
-`PLUGINS_DIR`) first. A plugin that an earlier version set to `error` because
-another replica lacked its file stays `error` until you enable it again
-(`POST /api/v1/plugins/{id}/enable`) once its module is stored.
+Plugins installed before this change have no stored module yet, and a
+replica does not load a plugin without one. At its next start, each replica
+stores the module of every such plugin from its own file, but only when:
+
+- the file resolves to a path under that replica's `PLUGINS_DIR`;
+- it is a valid WASM component;
+- it passes the install signature policy: with `PLUGINS_REQUIRE_SIGNED=true`
+  it needs a valid `plugin.wasm.sig` next to it, and without it a `.sig`
+  that is present must still verify against `PLUGINS_TRUSTED_PUBKEY`.
+
+A module that is already stored is never replaced by a file. So restart the
+replica that installed the plugins (or any replica with a shared
+`PLUGINS_DIR`) first. A plugin that an earlier version set to `error`
+because another replica lacked its file stays `error` until you enable it
+again (`POST /api/v1/plugins/{id}/enable`) once its module is stored; an
+unsigned legacy plugin under `PLUGINS_REQUIRE_SIGNED=true` must be
+reinstalled from a signed package.
+
+The stored sha256 detects a corrupted module, not a tampered one: verifying
+the publisher signature on every load is tracked in #6721.
