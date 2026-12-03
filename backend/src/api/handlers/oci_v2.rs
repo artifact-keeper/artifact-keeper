@@ -1049,7 +1049,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, None, false));
+                return Ok((claims, None, user.is_service_account));
             }
 
             // A JWT-shaped password: accept a valid AK access token as the
