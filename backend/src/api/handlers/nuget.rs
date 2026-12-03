@@ -3425,6 +3425,176 @@ async fn autocomplete_packages(
     Ok(autocomplete_response(total_hits, data))
 }
 
+/// Rows of one package a single backfill task reads, newest first (#6647).
+const DEPENDENCY_BACKFILL_MAX_ROWS: i64 = 500;
+
+/// Dependency backfills running at once, process-wide. A registration read
+/// that finds the limiter full skips the backfill; the next read retries.
+static DEPENDENCY_BACKFILL_LIMITER: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
+
+const DEPENDENCY_BACKFILL_SPOOL_PREFIX: &str = "nuget-deps-";
+
+/// Why a stored package's dependencies could not be read.
+enum DependencyReadError {
+    /// The row or its object can never yield them: recorded as none.
+    Permanent(String),
+    /// Worth another try on a later read.
+    Transient(String),
+}
+
+/// Record the dependencies of this package's rows stored before #6647 in the
+/// background, off the request: the registration serves what is stored now.
+/// Like `ProxyService::spawn_lazy_catalog_backfill`, skipped when the limiter
+/// is saturated.
+fn spawn_dependency_backfill(
+    state: &SharedState,
+    locations: Vec<(uuid::Uuid, StorageLocation)>,
+    package_id_lower: &str,
+) {
+    let Ok(permit) = std::sync::Arc::clone(&DEPENDENCY_BACKFILL_LIMITER).try_acquire_owned() else {
+        tracing::debug!(
+            package = %package_id_lower,
+            "skipping NuGet dependency backfill: limiter saturated"
+        );
+        return;
+    };
+    let state = state.clone();
+    let package_id_lower = package_id_lower.to_string();
+    tokio::spawn(async move {
+        let _permit = permit;
+        backfill_dependency_groups(&state, &locations, &package_id_lower).await;
+    });
+}
+
+/// Read and record the dependency groups of every live row of
+/// `package_id_lower` in `locations` whose metadata has no `dependencyGroups`.
+/// A row that can never be read is recorded with none, so it neither blocks
+/// the older rows nor is read again.
+async fn backfill_dependency_groups(
+    state: &SharedState,
+    locations: &[(uuid::Uuid, StorageLocation)],
+    package_id_lower: &str,
+) {
+    let repo_ids: Vec<uuid::Uuid> = locations.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(uuid::Uuid, uuid::Uuid, String, Option<String>, i64)> = match sqlx::query_as(
+        "SELECT a.id, a.repository_id, a.storage_key, a.checksum_sha256, a.size_bytes \
+         FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
+         WHERE a.repository_id = ANY($1) AND a.is_deleted = false AND LOWER(a.name) = $2 \
+           AND (am.metadata IS NULL OR NOT (am.metadata ? 'dependencyGroups')) \
+         ORDER BY a.created_at DESC LIMIT $3",
+    )
+    .bind(&repo_ids)
+    .bind(package_id_lower)
+    .bind(DEPENDENCY_BACKFILL_MAX_ROWS)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(package = %package_id_lower, error = %e, "NuGet dependency backfill lookup failed");
+            return;
+        }
+    };
+    for (id, repository_id, storage_key, checksum, size) in rows {
+        let Some(location) = locations
+            .iter()
+            .find(|(repo_id, _)| *repo_id == repository_id)
+            .map(|(_, location)| location)
+        else {
+            continue;
+        };
+        let groups = match read_stored_dependency_groups(
+            state,
+            location,
+            &storage_key,
+            checksum.as_deref(),
+            size,
+        )
+        .await
+        {
+            Ok(groups) => groups,
+            Err(DependencyReadError::Permanent(reason)) => {
+                warn!(artifact_id = %id, reason = %reason, "NuGet dependency backfill recorded no dependencies for an unreadable package");
+                Vec::new()
+            }
+            Err(DependencyReadError::Transient(reason)) => {
+                warn!(artifact_id = %id, reason = %reason, "NuGet dependency backfill skipped a package for now");
+                continue;
+            }
+        };
+        let stored = sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+             SELECT a.id, 'nuget', jsonb_build_object('dependencyGroups', $2::jsonb) \
+             FROM artifacts a WHERE a.id = $1 AND a.is_deleted = false \
+             ON CONFLICT (artifact_id) DO UPDATE \
+             SET metadata = artifact_metadata.metadata || EXCLUDED.metadata \
+             WHERE NOT (artifact_metadata.metadata ? 'dependencyGroups')",
+        )
+        .bind(id)
+        .bind(serde_json::json!(groups))
+        .execute(&state.db)
+        .await;
+        if let Err(e) = stored {
+            warn!(artifact_id = %id, error = %e, "NuGet dependency backfill write failed");
+        }
+    }
+}
+
+/// The dependency groups of one stored `.nupkg`, spooled to the staging
+/// directory (one chunk in memory) and verified against the row first.
+async fn read_stored_dependency_groups(
+    state: &SharedState,
+    location: &StorageLocation,
+    storage_key: &str,
+    checksum_sha256: Option<&str>,
+    size_bytes: i64,
+) -> Result<Vec<NuspecDependencyGroup>, DependencyReadError> {
+    use DependencyReadError::{Permanent, Transient};
+
+    let expected = checksum_sha256
+        .and_then(crate::storage::verify::parse_sha256_hex)
+        .ok_or_else(|| Permanent("row has no sha256".to_string()))?;
+    let storage = state
+        .storage_for_repo(location)
+        .map_err(|e| Transient(e.to_string()))?;
+    let stream = match storage.get_stream(storage_key).await {
+        Ok(stream) => stream,
+        Err(crate::error::AppError::NotFound(e)) => return Err(Permanent(e)),
+        Err(e) => return Err(Transient(e.to_string())),
+    };
+    let spool_dir = crate::api::handlers::incus::staging_root(&state.config.storage_path);
+    tokio::fs::create_dir_all(&spool_dir)
+        .await
+        .map_err(|e| Transient(format!("spool directory: {e}")))?;
+    let spool = tempfile::Builder::new()
+        .prefix(DEPENDENCY_BACKFILL_SPOOL_PREFIX)
+        .tempfile_in(&spool_dir)
+        .map_err(|e| Transient(format!("spool file: {e}")))?;
+    let (intact, _) = crate::storage::verify::spool_and_verify(
+        stream,
+        &spool,
+        &expected,
+        u64::try_from(size_bytes).ok(),
+    )
+    .await
+    .map_err(|e| Transient(e.to_string()))?;
+    if !intact {
+        return Err(Permanent(
+            "stored object does not match its row".to_string(),
+        ));
+    }
+    let path = spool.path().to_path_buf();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        parse_nuspec_from_reader(file)
+    })
+    .await
+    .map_err(|e| Transient(e.to_string()))?;
+    drop(spool);
+    parsed.map(|info| info.dependency_groups).map_err(Permanent)
+}
+
 // ---------------------------------------------------------------------------
 // GET /nuget/{repo_key}/v3/registration/{id}/index.json — Registration index
 // ---------------------------------------------------------------------------
@@ -3532,6 +3702,26 @@ async fn registration_index(
         .await,
         &package_id_lower,
     );
+
+    // #6647: rows stored before dependencies were recorded get them in the
+    // background, read from their `.nupkg`.
+    if artifacts
+        .iter()
+        .any(|a| stored_dependency_groups(a.metadata.as_ref()).is_none())
+    {
+        let locations: Vec<(uuid::Uuid, StorageLocation)> =
+            if repo.repo_type == RepositoryType::Virtual {
+                members
+                    .iter()
+                    .filter(|m| m.repo_type != RepositoryType::Remote)
+                    .map(|m| (m.id, m.storage_location()))
+                    .collect()
+            } else {
+                vec![(repo.id, repo.storage_location())]
+            };
+        spawn_dependency_backfill(&state, locations, &package_id_lower);
+    }
+
     let items: Vec<serde_json::Value> = artifacts
         .iter()
         .map(|a| {
@@ -3557,10 +3747,14 @@ async fn registration_index(
             // fragment identifies the inlined item and is stripped by the
             // client before the GET, so it resolves to `registration_index`
             // (200). This mirrors the page `@id` below (`index.json#page/0`).
-            serde_json::json!({
-                "@id": format!("{}/v3/registration/{}/index.json#{}", base, package_id_lower, version),
+            let entry_id = format!(
+                "{}/v3/registration/{}/index.json#{}",
+                base, package_id_lower, version
+            );
+            let mut leaf = serde_json::json!({
+                "@id": entry_id,
                 "catalogEntry": {
-                    "@id": format!("{}/v3/registration/{}/index.json#{}", base, package_id_lower, version),
+                    "@id": entry_id,
                     "id": display_id,
                     "version": version,
                     "description": description,
@@ -3575,7 +3769,13 @@ async fn registration_index(
                     "{}/v3/flatcontainer/{}/{}/{}.{}.nupkg",
                     base, package_id_lower, version, package_id_lower, version
                 ),
-            })
+            });
+            let groups = stored_dependency_groups(a.metadata.as_ref()).unwrap_or_default();
+            if !groups.is_empty() {
+                leaf["catalogEntry"]["dependencyGroups"] =
+                    serde_json::json!(registration_dependency_groups(&groups, &entry_id, &base));
+            }
+            leaf
         })
         .collect();
 
@@ -5478,6 +5678,215 @@ pub(crate) struct NuspecInfo {
     pub(crate) version: String,
     pub(crate) description: String,
     pub(crate) authors: String,
+    pub(crate) dependency_groups: Vec<NuspecDependencyGroup>,
+}
+
+/// One dependency group of a `.nuspec`, as stored under `dependencyGroups` in
+/// the package's `nuget` metadata document (#6647). The flat, group-less form
+/// is one group without a target framework.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NuspecDependencyGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_framework: Option<String>,
+    #[serde(default)]
+    pub(crate) dependencies: Vec<NuspecDependency>,
+}
+
+/// One `<dependency>`: its id and the version range exactly as declared.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NuspecDependency {
+    pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<String>,
+}
+
+/// Only the `<dependencies>` of a `.nuspec`: every other element is ignored,
+/// so a manifest the full [`NuSpec`](crate::formats::nuget::NuSpec) model
+/// rejects (`<requireLicenseAcceptance>False</...>`) still yields them.
+#[derive(serde::Deserialize)]
+struct NuspecDependenciesDocument {
+    metadata: NuspecDependenciesMetadata,
+}
+
+#[derive(serde::Deserialize)]
+struct NuspecDependenciesMetadata {
+    #[serde(default)]
+    dependencies: Option<crate::formats::nuget::NuSpecDependencies>,
+}
+
+/// The dependency groups a `.nuspec` declares. Grouped manifests win over the
+/// flat form, as in NuGet's own `NuspecReader`. A manifest whose dependencies
+/// cannot be read declares none: it does not fail the push.
+fn nuspec_dependency_groups(nuspec_xml: &str) -> Vec<NuspecDependencyGroup> {
+    let xml = nuspec_xml.trim_start_matches(|c: char| c != '<');
+    let dependencies = match quick_xml::de::from_str::<NuspecDependenciesDocument>(xml) {
+        Ok(document) => document.metadata.dependencies,
+        Err(e) => {
+            warn!(error = %e, "NuGet .nuspec dependencies could not be read; recording none");
+            return Vec::new();
+        }
+    };
+    let Some(dependencies) = dependencies else {
+        return Vec::new();
+    };
+    let dependency = |d: crate::formats::nuget::NuSpecDependency| {
+        (!d.id.trim().is_empty()).then(|| NuspecDependency {
+            id: d.id.trim().to_string(),
+            version: d
+                .version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        })
+    };
+    if !dependencies.groups.is_empty() {
+        return dependencies
+            .groups
+            .into_iter()
+            .map(|group| NuspecDependencyGroup {
+                target_framework: group
+                    .target_framework
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty()),
+                dependencies: group
+                    .dependencies
+                    .into_iter()
+                    .filter_map(dependency)
+                    .collect(),
+            })
+            .collect();
+    }
+    let flat: Vec<NuspecDependency> = dependencies
+        .dependencies
+        .into_iter()
+        .filter_map(dependency)
+        .collect();
+    if flat.is_empty() {
+        return Vec::new();
+    }
+    vec![NuspecDependencyGroup {
+        target_framework: None,
+        dependencies: flat,
+    }]
+}
+
+/// The dependency groups a stored `nuget` metadata document carries, `None`
+/// when it predates #6647 and has no `dependencyGroups` key at all.
+fn stored_dependency_groups(
+    metadata: Option<&serde_json::Value>,
+) -> Option<Vec<NuspecDependencyGroup>> {
+    let groups = metadata?.get("dependencyGroups")?;
+    Some(serde_json::from_value(groups.clone()).unwrap_or_default())
+}
+
+/// NuGet's normalized form of one range endpoint, with the release label's
+/// case as declared (`1.0-Beta` is `1.0.0-Beta`).
+fn normalized_range_endpoint(version: &str) -> Option<String> {
+    let normalized = crate::formats::nuget::NugetHandler::normalized_version(version)?;
+    let declared = version.trim();
+    let declared = declared.split_once('+').map_or(declared, |(v, _)| v);
+    Some(
+        match (normalized.split_once('-'), declared.split_once('-')) {
+            (Some((numbers, _)), Some((_, label))) => format!("{numbers}-{label}"),
+            _ => normalized,
+        },
+    )
+}
+
+/// The range a registration reports for a declared dependency version, the
+/// way nuget.org writes it: a bare version is a minimum (`4.3` is
+/// `[4.3.0, )`), an interval gets its endpoints normalized, and no version is
+/// any. `None` for a version that is not a NuGet range (`$version$`).
+fn nuget_dependency_range(version: Option<&str>) -> Option<String> {
+    let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some("(, )".to_string());
+    };
+    let open = version.chars().next()?;
+    if open != '[' && open != '(' {
+        return normalized_range_endpoint(version).map(|min| format!("[{min}, )"));
+    }
+    let close = version.chars().last()?;
+    if (close != ']' && close != ')') || version.len() < 2 {
+        return None;
+    }
+    let inner = &version[1..version.len() - 1];
+    let Some((min, max)) = inner.split_once(',') else {
+        // `[1.0]` is exactly 1.0.0, the only one-endpoint form.
+        if open != '[' || close != ']' {
+            return None;
+        }
+        return normalized_range_endpoint(inner).map(|exact| format!("[{exact}]"));
+    };
+    let endpoint = |v: &str| -> Option<Option<String>> {
+        let v = v.trim();
+        if v.is_empty() {
+            Some(None)
+        } else {
+            normalized_range_endpoint(v).map(Some)
+        }
+    };
+    let (min, max) = (endpoint(min)?, endpoint(max)?);
+    if min.is_none() && max.is_none() {
+        return Some("(, )".to_string());
+    }
+    Some(format!(
+        "{open}{}, {}{close}",
+        min.unwrap_or_default(),
+        max.unwrap_or_default()
+    ))
+}
+
+/// The V3 `dependencyGroups` of a registration catalog entry (#6647).
+/// `entry_id` is the catalog entry's `@id`, `base` the repository's NuGet base
+/// URL the dependency's own registration is linked under.
+fn registration_dependency_groups(
+    groups: &[NuspecDependencyGroup],
+    entry_id: &str,
+    base: &str,
+) -> Vec<serde_json::Value> {
+    groups
+        .iter()
+        .map(|group| {
+            let group_id = match &group.target_framework {
+                Some(tfm) => format!("{entry_id}/dependencygroup/{}", tfm.to_lowercase()),
+                None => format!("{entry_id}/dependencygroup"),
+            };
+            let dependencies: Vec<serde_json::Value> = group
+                .dependencies
+                .iter()
+                .map(|dep| {
+                    let id_lower = dep.id.to_lowercase();
+                    let range = nuget_dependency_range(dep.version.as_deref()).unwrap_or_else(|| {
+                        warn!(
+                            dependency = %dep.id,
+                            version = dep.version.as_deref().unwrap_or(""),
+                            "NuGet dependency version is not a valid range; reporting any version"
+                        );
+                        "(, )".to_string()
+                    });
+                    serde_json::json!({
+                        "@id": format!("{group_id}/{id_lower}"),
+                        "@type": "PackageDependency",
+                        "id": dep.id,
+                        "range": range,
+                        "registration": format!(
+                            "{base}/v3/registration/{}/index.json",
+                            urlencoding::encode(&id_lower)
+                        ),
+                    })
+                })
+                .collect();
+            let mut value = serde_json::json!({
+                "@id": group_id,
+                "@type": "PackageDependencyGroup",
+                "dependencies": dependencies,
+            });
+            if let Some(tfm) = &group.target_framework {
+                value["targetFramework"] = serde_json::json!(tfm);
+            }
+            value
+        })
+        .collect()
 }
 
 /// Parse the .nuspec XML from inside a .nupkg (ZIP) archive.
@@ -5510,12 +5919,14 @@ pub(crate) fn parse_nuspec_from_reader<R: std::io::Read + std::io::Seek>(
     let version = extract_xml_tag(&nuspec_xml, "version").unwrap_or_default();
     let description = extract_xml_tag(&nuspec_xml, "description").unwrap_or_default();
     let authors = extract_xml_tag(&nuspec_xml, "authors").unwrap_or_default();
+    let dependency_groups = nuspec_dependency_groups(&nuspec_xml);
 
     Ok(NuspecInfo {
         id,
         version,
         description,
         authors,
+        dependency_groups,
     })
 }
 
@@ -5572,6 +5983,7 @@ pub(crate) fn build_nuget_push_metadata(info: &NuspecInfo) -> serde_json::Value 
         "description": info.description,
         "authors": info.authors,
         "filename": build_nupkg_filename(&info.id.to_lowercase(), &info.version),
+        "dependencyGroups": info.dependency_groups,
     })
 }
 
@@ -6418,6 +6830,7 @@ mod tests {
             version: "2.0.0".to_string(),
             description: "A library".to_string(),
             authors: "Author Name".to_string(),
+            dependency_groups: Vec::new(),
         };
         assert_eq!(info.id, "TestPkg");
         assert_eq!(info.version, "2.0.0");
@@ -6657,6 +7070,7 @@ mod tests {
             version: "2.0.0".to_string(),
             description: "A test package".to_string(),
             authors: "Author".to_string(),
+            dependency_groups: Vec::new(),
         };
         let meta = build_nuget_push_metadata(&info);
         assert_eq!(meta["id"], "TestPackage");
@@ -6673,12 +7087,105 @@ mod tests {
             version: "13.0.1".to_string(),
             description: "JSON framework".to_string(),
             authors: "James NK".to_string(),
+            dependency_groups: Vec::new(),
         };
         let meta = build_nuget_push_metadata(&info);
         // id is preserved as-is (with original casing)
         assert_eq!(meta["id"], "Newtonsoft.Json");
         // filename is lowercased
         assert_eq!(meta["filename"], "newtonsoft.json.13.0.1.nupkg");
+    }
+
+    // #6647: the real Newtonsoft.Json manifest, groups without dependencies
+    // included, is recorded group for group.
+    #[test]
+    fn nuspec_dependency_groups_reads_a_real_world_manifest_6647() {
+        let groups = nuspec_dependency_groups(&crate::formats::nuget::real_world_nuspec());
+        assert_eq!(groups.len(), 9);
+        assert_eq!(
+            groups[0].target_framework.as_deref(),
+            Some(".NETFramework2.0")
+        );
+        assert!(groups[0].dependencies.is_empty());
+        assert_eq!(
+            groups[6].target_framework.as_deref(),
+            Some(".NETStandard1.0")
+        );
+        assert_eq!(groups[6].dependencies.len(), 4);
+        assert_eq!(groups[6].dependencies[0].id, "Microsoft.CSharp");
+        assert_eq!(groups[6].dependencies[0].version.as_deref(), Some("4.3.0"));
+    }
+
+    #[test]
+    fn nuspec_dependency_groups_reads_the_flat_form_and_no_dependencies_6647() {
+        let flat = nuspec_dependency_groups(
+            "<package><metadata><id>A</id><version>1.0.0</version><dependencies>\
+             <dependency id=\"B\" version=\"1.0\" /><dependency id=\"C\" />\
+             </dependencies></metadata></package>",
+        );
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].target_framework, None);
+        assert_eq!(flat[0].dependencies.len(), 2);
+        assert_eq!(flat[0].dependencies[1].version, None);
+        assert!(nuspec_dependency_groups(
+            "<package><metadata><id>A</id><version>1.0.0</version></metadata></package>"
+        )
+        .is_empty());
+    }
+
+    // #6647: a manifest the full nuspec model rejects (a capitalised boolean)
+    // still yields its dependencies.
+    #[test]
+    fn nuspec_dependency_groups_ignores_the_rest_of_the_manifest_6647() {
+        let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+             <package xmlns=\"http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd\">\
+             <metadata><id>A</id><version>1.0.0</version>\
+             <requireLicenseAcceptance>False</requireLicenseAcceptance>\
+             <dependencies><group targetFramework=\"net8.0\">\
+             <dependency id=\"B\" version=\"1.0\" /></group></dependencies>\
+             </metadata></package>";
+        assert!(crate::formats::nuget::NugetHandler::parse_nuspec(xml).is_err());
+        let groups = nuspec_dependency_groups(xml);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].dependencies[0].id, "B");
+    }
+
+    #[test]
+    fn nuget_dependency_range_follows_nuget_org_6647() {
+        let range = |v: Option<&str>| nuget_dependency_range(v);
+        assert_eq!(range(Some("4.3")).as_deref(), Some("[4.3.0, )"));
+        assert_eq!(range(Some("1.0.0-Beta")).as_deref(), Some("[1.0.0-Beta, )"));
+        assert_eq!(range(Some("[1.0,2.0)")).as_deref(), Some("[1.0.0, 2.0.0)"));
+        assert_eq!(range(Some("(, 3.0-RC1]")).as_deref(), Some("(, 3.0.0-RC1]"));
+        assert_eq!(range(Some("[1.2]")).as_deref(), Some("[1.2.0]"));
+        assert_eq!(range(Some("(,)")).as_deref(), Some("(, )"));
+        assert_eq!(range(None).as_deref(), Some("(, )"));
+        assert_eq!(range(Some("  ")).as_deref(), Some("(, )"));
+        for invalid in [
+            "$version$",
+            "[$version$, )",
+            "[1.0, x)",
+            "(1.0)",
+            "[1.0",
+            "1.0]",
+        ] {
+            assert_eq!(range(Some(invalid)), None, "{invalid}");
+        }
+    }
+
+    // #6647: an invalid declared range is reported as any version.
+    #[test]
+    fn registration_dependency_groups_reports_an_invalid_range_as_any_6647() {
+        let groups = vec![NuspecDependencyGroup {
+            target_framework: None,
+            dependencies: vec![NuspecDependency {
+                id: "Templated".to_string(),
+                version: Some("$version$".to_string()),
+            }],
+        }];
+        let rendered = registration_dependency_groups(&groups, "http://ak/x#1.0.0", "http://ak");
+        assert_eq!(rendered[0]["dependencies"][0]["range"], "(, )");
+        assert!(rendered[0].get("targetFramework").is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -9925,6 +10432,282 @@ mod read_db_tests {
             StatusCode::OK,
             "the advertised PackageBaseAddress version list ({flat_path}) must resolve, not 404"
         );
+    }
+
+    /// A `.nupkg` whose `.nuspec` carries `dependencies_xml` inside `<metadata>`.
+    fn build_nupkg_with_dependencies(id: &str, version: &str, dependencies_xml: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(
+            format!("{id}.nuspec"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let nuspec = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+             <package xmlns=\"http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd\">\r\n\
+             <metadata>\r\n<id>{id}</id>\r\n<version>{version}</version>\r\n\
+             <authors>Test Author</authors>\r\n<description>deps</description>\r\n\
+             {dependencies_xml}\r\n</metadata>\r\n</package>"
+        );
+        zip.write_all(nuspec.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    async fn push_nupkg_bytes(f: &tdh::Fixture, nupkg: Vec<u8>) {
+        let app = f.router_with_auth(super::router());
+        let req = tdh::put(
+            format!("/{}/api/v2/package", f.repo_key),
+            bytes::Bytes::from(nupkg),
+        );
+        let (status, body) = tdh::send(app, req).await;
+        assert!(
+            status.is_success(),
+            "push failed: {status} {:?}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    const GROUPED_6647: &str = "<dependencies>\
+         <group targetFramework=\".NETFramework4.5\" />\
+         <group targetFramework=\"net8.0\">\
+           <dependency id=\"Newtonsoft.Json\" version=\"13.0.1\" exclude=\"Build,Analyzers\" />\
+           <dependency id=\"Serilog\" version=\"[3.0,4.0)\" />\
+         </group>\
+         </dependencies>";
+
+    const FLAT_6647: &str = "<dependencies>\
+         <dependency id=\"Dapper\" version=\"2.1\" />\
+         <dependency id=\"Polly\" />\
+         </dependencies>";
+
+    /// The leaves of a single-page registration index, by version.
+    async fn registration_entries(
+        f: &tdh::Fixture,
+        repo_key: &str,
+        id: &str,
+    ) -> std::collections::HashMap<String, serde_json::Value> {
+        let (status, json) =
+            get_json(f, format!("/{repo_key}/v3/registration/{id}/index.json")).await;
+        assert_eq!(status, StatusCode::OK, "registration of {id}; body={json}");
+        json["items"][0]["items"]
+            .as_array()
+            .expect("leaves")
+            .iter()
+            .map(|leaf| {
+                let entry = leaf["catalogEntry"].clone();
+                (entry["version"].as_str().unwrap().to_string(), entry)
+            })
+            .collect()
+    }
+
+    async fn registration_entry(f: &tdh::Fixture, repo_key: &str, id: &str) -> serde_json::Value {
+        let entries = registration_entries(f, repo_key, id).await;
+        assert_eq!(entries.len(), 1);
+        entries.into_values().next().unwrap()
+    }
+
+    fn assert_grouped_dependencies_6647(entry: &serde_json::Value) {
+        let groups = entry["dependencyGroups"]
+            .as_array()
+            .unwrap_or_else(|| panic!("dependencyGroups missing: {entry}"));
+        assert_eq!(groups.len(), 2, "{entry}");
+        assert_eq!(groups[0]["targetFramework"], ".NETFramework4.5");
+        assert_eq!(groups[0]["@type"], "PackageDependencyGroup");
+        assert_eq!(groups[0]["dependencies"], serde_json::json!([]));
+        assert_eq!(groups[1]["targetFramework"], "net8.0");
+        let deps = groups[1]["dependencies"].as_array().expect("dependencies");
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0]["id"], "Newtonsoft.Json");
+        assert_eq!(deps[0]["range"], "[13.0.1, )");
+        assert_eq!(deps[0]["@type"], "PackageDependency");
+        assert!(deps[0]["registration"]
+            .as_str()
+            .unwrap()
+            .ends_with("/v3/registration/newtonsoft.json/index.json"));
+        assert_eq!(deps[1]["id"], "Serilog");
+        assert_eq!(deps[1]["range"], "[3.0.0, 4.0.0)");
+    }
+
+    /// Drop `dependencyGroups` from every row of `repo_id`, as a package
+    /// pushed before #6647 was stored.
+    async fn forget_dependencies(pool: &sqlx::PgPool, repo_id: Uuid) {
+        sqlx::query(
+            "UPDATE artifact_metadata SET metadata = metadata - 'dependencyGroups' \
+             WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
+        )
+        .bind(repo_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `dependencyGroups` of each row of `id` in `repo_id`, by version (`None`
+    /// when the key is absent).
+    async fn recorded_dependencies(
+        pool: &sqlx::PgPool,
+        repo_id: Uuid,
+        id: &str,
+    ) -> std::collections::HashMap<String, Option<serde_json::Value>> {
+        let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT a.version, am.metadata->'dependencyGroups' FROM artifacts a \
+             LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
+             WHERE a.repository_id = $1 AND LOWER(a.name) = $2",
+        )
+        .bind(repo_id)
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter().collect()
+    }
+
+    /// Read the registration until the background backfill has recorded
+    /// `expected` rows of `id` (each read retries a skipped backfill).
+    async fn await_backfill(f: &tdh::Fixture, repo_key: &str, id: &str, expected: usize) {
+        for _ in 0..100 {
+            let _ = registration_entries(f, repo_key, id).await;
+            let recorded = recorded_dependencies(&f.pool, f.repo_id, id).await;
+            if recorded.values().filter(|v| v.is_some()).count() >= expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!(
+            "backfill of {id} did not record {expected} rows: {:?}",
+            recorded_dependencies(&f.pool, f.repo_id, id).await
+        );
+    }
+
+    // #6647: the registration a V3 client (Visual Studio) shows dependencies
+    // from carried no `dependencyGroups` for a hosted package.
+    #[tokio::test]
+    async fn registration_reports_nuspec_dependencies_6647() {
+        let Some(f) = tdh::Fixture::setup("local", "nuget").await else {
+            return;
+        };
+        push_nupkg_bytes(
+            &f,
+            build_nupkg_with_dependencies("Qa.Grouped6647", "1.0.0", GROUPED_6647),
+        )
+        .await;
+        push_nupkg_bytes(
+            &f,
+            build_nupkg_with_dependencies("Qa.Flat6647", "1.0.0", FLAT_6647),
+        )
+        .await;
+        push_pkg(&f, &f.repo_key, "Qa.NoDeps6647", "1.0.0", "no deps").await;
+
+        let grouped = registration_entry(&f, &f.repo_key, "qa.grouped6647").await;
+        assert_grouped_dependencies_6647(&grouped);
+
+        let flat = registration_entry(&f, &f.repo_key, "qa.flat6647").await;
+        let groups = flat["dependencyGroups"]
+            .as_array()
+            .expect("flat dependencyGroups");
+        assert_eq!(groups.len(), 1, "{flat}");
+        assert!(groups[0].get("targetFramework").is_none(), "{flat}");
+        let deps = groups[0]["dependencies"].as_array().unwrap();
+        assert_eq!(deps[0]["id"], "Dapper");
+        assert_eq!(deps[0]["range"], "[2.1.0, )");
+        assert_eq!(deps[1]["id"], "Polly");
+        assert_eq!(deps[1]["range"], "(, )");
+
+        let none = registration_entry(&f, &f.repo_key, "qa.nodeps6647").await;
+        assert!(none.get("dependencyGroups").is_none(), "{none}");
+
+        f.teardown().await;
+    }
+
+    // #6647: packages pushed before dependencies were recorded get them from
+    // their stored `.nupkg` in the background. A row that can never be read
+    // (here: its object no longer matches its sha256) is recorded with none
+    // and does not stop the older rows; a deleted row is left alone.
+    #[tokio::test]
+    async fn registration_backfills_dependencies_of_older_packages_6647() {
+        let Some(f) = tdh::Fixture::setup("local", "nuget").await else {
+            return;
+        };
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            push_nupkg_bytes(
+                &f,
+                build_nupkg_with_dependencies("Qa.Old6647", version, GROUPED_6647),
+            )
+            .await;
+        }
+        forget_dependencies(&f.pool, f.repo_id).await;
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true \
+             WHERE repository_id = $1 AND LOWER(name) = 'qa.old6647' AND version = '2.0.0'",
+        )
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE artifacts SET checksum_sha256 = repeat('0', 64) \
+             WHERE repository_id = $1 AND LOWER(name) = 'qa.old6647' AND version = '3.0.0'",
+        )
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        await_backfill(&f, &f.repo_key, "qa.old6647", 2).await;
+        let recorded = recorded_dependencies(&f.pool, f.repo_id, "qa.old6647").await;
+        assert_eq!(
+            recorded["1.0.0"]
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(2),
+            "{recorded:?}"
+        );
+        assert_eq!(
+            recorded["3.0.0"],
+            Some(serde_json::json!([])),
+            "{recorded:?}"
+        );
+        assert_eq!(
+            recorded["2.0.0"], None,
+            "a deleted row is not touched: {recorded:?}"
+        );
+
+        let entries = registration_entries(&f, &f.repo_key, "qa.old6647").await;
+        assert_grouped_dependencies_6647(&entries["1.0.0"]);
+        assert!(entries["3.0.0"].get("dependencyGroups").is_none());
+
+        f.teardown().await;
+    }
+
+    // #6647: a virtual repository serves its hosted member's dependencies, and
+    // backfills an older member row through the member's own storage.
+    #[tokio::test]
+    async fn virtual_registration_reports_and_backfills_dependencies_6647() {
+        let Some(f) = tdh::Fixture::setup("local", "nuget").await else {
+            return;
+        };
+        push_nupkg_bytes(
+            &f,
+            build_nupkg_with_dependencies("Qa.Virt6647", "1.0.0", GROUPED_6647),
+        )
+        .await;
+        let (vid, vkey) = create_virtual_with_member(&f.pool, f.repo_id).await;
+
+        let entry = registration_entry(&f, &vkey, "qa.virt6647").await;
+        assert_grouped_dependencies_6647(&entry);
+
+        forget_dependencies(&f.pool, f.repo_id).await;
+        let entry = registration_entry(&f, &vkey, "qa.virt6647").await;
+        assert!(
+            entry.get("dependencyGroups").is_none(),
+            "served as stored: {entry}"
+        );
+        await_backfill(&f, &vkey, "qa.virt6647", 1).await;
+        let entry = registration_entry(&f, &vkey, "qa.virt6647").await;
+        assert_grouped_dependencies_6647(&entry);
+
+        drop_virtual(&f.pool, vid).await;
+        f.teardown().await;
     }
 }
 
