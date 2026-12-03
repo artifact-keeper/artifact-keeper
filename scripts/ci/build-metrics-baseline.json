@@ -1,0 +1,474 @@
+{
+ "generated": "2026-12-03T11:10:50Z",
+ "runs": 411,
+ "notes": [
+  "Window: the 7 days of completed ci.yml runs before #6736 landed (success and failure; cancelled runs left out).",
+  "Shard layout changed inside the window (handlers-3 split out of handlers-1, #6336): handlers-3 has fewer samples than the other legs.",
+  "No bins leg yet: #6737 moves --bins out of router. Expect router.build well under this baseline and no bins baseline until it is refreshed after #6737 lands.",
+  "check-rust.clippy includes the separate 'Check profiling feature' step that #6737 folds into the clippy step.",
+  "The main class changes population at #6171: main pushes stop being cancelled."
+ ],
+ "classes": {
+  "pr": {
+   "n": 86,
+   "last_rust_job": {
+    "router": 72,
+    "handlers-1": 12,
+    "check-rust": 1
+   },
+   "conclusions": {
+    "success": 72,
+    "failure": 14
+   },
+   "metrics": {
+    "check-rust.clippy": {
+     "n": 84,
+     "p50": 691.5,
+     "p90": 960.9
+    },
+    "check-rust.job": {
+     "n": 84,
+     "p50": 797.5,
+     "p90": 1056.7
+    },
+    "handlers-1.build": {
+     "n": 86,
+     "p50": 519.0,
+     "p90": 803.5
+    },
+    "handlers-1.job": {
+     "n": 86,
+     "p50": 934.5,
+     "p90": 1449.5
+    },
+    "handlers-1.test": {
+     "n": 86,
+     "p50": 300.0,
+     "p90": 484.0
+    },
+    "handlers-2.build": {
+     "n": 86,
+     "p50": 433.0,
+     "p90": 576.0
+    },
+    "handlers-2.job": {
+     "n": 84,
+     "p50": 749.0,
+     "p90": 1010.8
+    },
+    "handlers-2.test": {
+     "n": 84,
+     "p50": 209.5,
+     "p90": 350.0
+    },
+    "handlers-3.build": {
+     "n": 43,
+     "p50": 381.0,
+     "p90": 472.4
+    },
+    "handlers-3.job": {
+     "n": 43,
+     "p50": 673.0,
+     "p90": 861.4
+    },
+    "handlers-3.test": {
+     "n": 43,
+     "p50": 162.0,
+     "p90": 311.8
+    },
+    "router.build": {
+     "n": 86,
+     "p50": 979.5,
+     "p90": 1303.5
+    },
+    "router.job": {
+     "n": 85,
+     "p50": 1212.0,
+     "p90": 1570.8
+    },
+    "router.test": {
+     "n": 85,
+     "p50": 111.0,
+     "p90": 147.0
+    },
+    "services-1.build": {
+     "n": 86,
+     "p50": 339.5,
+     "p90": 476.5
+    },
+    "services-1.job": {
+     "n": 86,
+     "p50": 618.5,
+     "p90": 823.0
+    },
+    "services-1.test": {
+     "n": 86,
+     "p50": 155.5,
+     "p90": 266.5
+    },
+    "services-2.build": {
+     "n": 86,
+     "p50": 327.0,
+     "p90": 435.5
+    },
+    "services-2.job": {
+     "n": 85,
+     "p50": 782.0,
+     "p90": 975.2
+    },
+    "services-2.test": {
+     "n": 85,
+     "p50": 310.0,
+     "p90": 476.6
+    },
+    "wall": {
+     "n": 71,
+     "p50": 22.9,
+     "p90": 28.2
+    }
+   }
+  },
+  "push-other": {
+   "n": 6,
+   "last_rust_job": {
+    "router": 2,
+    "handlers-1": 4
+   },
+   "conclusions": {
+    "success": 5,
+    "failure": 1
+   },
+   "metrics": {
+    "check-rust.clippy": {
+     "n": 6,
+     "p50": 612.5,
+     "p90": 753.5
+    },
+    "check-rust.job": {
+     "n": 6,
+     "p50": 720.5,
+     "p90": 883.5
+    },
+    "handlers-1.build": {
+     "n": 6,
+     "p50": 667.5,
+     "p90": 840.5
+    },
+    "handlers-1.job": {
+     "n": 6,
+     "p50": 1148.0,
+     "p90": 1435.5
+    },
+    "handlers-1.test": {
+     "n": 6,
+     "p50": 364.0,
+     "p90": 478.5
+    },
+    "handlers-2.build": {
+     "n": 6,
+     "p50": 357.0,
+     "p90": 553.0
+    },
+    "handlers-2.job": {
+     "n": 6,
+     "p50": 681.5,
+     "p90": 1010.0
+    },
+    "handlers-2.test": {
+     "n": 6,
+     "p50": 201.5,
+     "p90": 365.5
+    },
+    "router.build": {
+     "n": 6,
+     "p50": 874.0,
+     "p90": 1178.0
+    },
+    "router.job": {
+     "n": 6,
+     "p50": 1088.5,
+     "p90": 1430.0
+    },
+    "router.test": {
+     "n": 6,
+     "p50": 104.0,
+     "p90": 123.5
+    },
+    "services-1.build": {
+     "n": 6,
+     "p50": 364.5,
+     "p90": 402.0
+    },
+    "services-1.job": {
+     "n": 6,
+     "p50": 659.0,
+     "p90": 696.5
+    },
+    "services-1.test": {
+     "n": 6,
+     "p50": 159.0,
+     "p90": 263.5
+    },
+    "services-2.build": {
+     "n": 6,
+     "p50": 294.0,
+     "p90": 406.5
+    },
+    "services-2.job": {
+     "n": 6,
+     "p50": 722.5,
+     "p90": 960.5
+    },
+    "services-2.test": {
+     "n": 6,
+     "p50": 340.5,
+     "p90": 466.0
+    },
+    "wall": {
+     "n": 5,
+     "p50": 34.7,
+     "p90": 43.0
+    }
+   }
+  },
+  "main": {
+   "n": 23,
+   "last_rust_job": {
+    "router": 21,
+    "check-rust": 1,
+    "handlers-1": 1
+   },
+   "conclusions": {
+    "success": 18,
+    "failure": 5
+   },
+   "metrics": {
+    "check-rust.clippy": {
+     "n": 23,
+     "p50": 696.0,
+     "p90": 905.2
+    },
+    "check-rust.job": {
+     "n": 23,
+     "p50": 796.0,
+     "p90": 1023.4
+    },
+    "handlers-1.build": {
+     "n": 23,
+     "p50": 445.0,
+     "p90": 677.4
+    },
+    "handlers-1.job": {
+     "n": 23,
+     "p50": 799.0,
+     "p90": 1149.4
+    },
+    "handlers-1.test": {
+     "n": 23,
+     "p50": 230.0,
+     "p90": 380.0
+    },
+    "handlers-2.build": {
+     "n": 23,
+     "p50": 425.0,
+     "p90": 591.2
+    },
+    "handlers-2.job": {
+     "n": 23,
+     "p50": 800.0,
+     "p90": 1013.4
+    },
+    "handlers-2.test": {
+     "n": 23,
+     "p50": 217.0,
+     "p90": 349.6
+    },
+    "handlers-3.build": {
+     "n": 14,
+     "p50": 344.5,
+     "p90": 479.3
+    },
+    "handlers-3.job": {
+     "n": 14,
+     "p50": 653.5,
+     "p90": 867.2
+    },
+    "handlers-3.test": {
+     "n": 14,
+     "p50": 157.5,
+     "p90": 286.8
+    },
+    "router.build": {
+     "n": 23,
+     "p50": 1053.0,
+     "p90": 1318.0
+    },
+    "router.job": {
+     "n": 23,
+     "p50": 1264.0,
+     "p90": 1564.6
+    },
+    "router.test": {
+     "n": 23,
+     "p50": 108.0,
+     "p90": 146.0
+    },
+    "services-1.build": {
+     "n": 23,
+     "p50": 329.0,
+     "p90": 438.8
+    },
+    "services-1.job": {
+     "n": 23,
+     "p50": 614.0,
+     "p90": 782.6
+    },
+    "services-1.test": {
+     "n": 23,
+     "p50": 165.0,
+     "p90": 265.0
+    },
+    "services-2.build": {
+     "n": 23,
+     "p50": 335.0,
+     "p90": 461.0
+    },
+    "services-2.job": {
+     "n": 23,
+     "p50": 790.0,
+     "p90": 1011.2
+    },
+    "services-2.test": {
+     "n": 23,
+     "p50": 365.0,
+     "p90": 479.6
+    },
+    "wall": {
+     "n": 18,
+     "p50": 28.8,
+     "p90": 32.6
+    }
+   }
+  },
+  "pr-fork": {
+   "n": 157,
+   "last_rust_job": {
+    "router": 43,
+    "handlers-2": 1,
+    "handlers-1": 13,
+    "check-rust": 1
+   },
+   "conclusions": {
+    "success": 105,
+    "failure": 52
+   },
+   "metrics": {
+    "check-rust.clippy": {
+     "n": 144,
+     "p50": 692.0,
+     "p90": 927.8
+    },
+    "check-rust.job": {
+     "n": 144,
+     "p50": 801.0,
+     "p90": 1017.7
+    },
+    "handlers-1.build": {
+     "n": 155,
+     "p50": 594.0,
+     "p90": 849.6
+    },
+    "handlers-1.job": {
+     "n": 154,
+     "p50": 1053.5,
+     "p90": 1511.2
+    },
+    "handlers-1.test": {
+     "n": 154,
+     "p50": 313.5,
+     "p90": 603.7
+    },
+    "handlers-2.build": {
+     "n": 155,
+     "p50": 404.0,
+     "p90": 526.2
+    },
+    "handlers-2.job": {
+     "n": 152,
+     "p50": 753.0,
+     "p90": 964.9
+    },
+    "handlers-2.test": {
+     "n": 152,
+     "p50": 217.5,
+     "p90": 353.9
+    },
+    "handlers-3.build": {
+     "n": 37,
+     "p50": 352.0,
+     "p90": 463.0
+    },
+    "handlers-3.job": {
+     "n": 37,
+     "p50": 667.0,
+     "p90": 839.4
+    },
+    "handlers-3.test": {
+     "n": 37,
+     "p50": 160.0,
+     "p90": 274.2
+    },
+    "router.build": {
+     "n": 154,
+     "p50": 978.5,
+     "p90": 1284.6
+    },
+    "router.job": {
+     "n": 147,
+     "p50": 1200.0,
+     "p90": 1525.6
+    },
+    "router.test": {
+     "n": 147,
+     "p50": 105.0,
+     "p90": 139.4
+    },
+    "services-1.build": {
+     "n": 155,
+     "p50": 306.0,
+     "p90": 390.6
+    },
+    "services-1.job": {
+     "n": 153,
+     "p50": 593.0,
+     "p90": 742.8
+    },
+    "services-1.test": {
+     "n": 153,
+     "p50": 156.0,
+     "p90": 261.6
+    },
+    "services-2.build": {
+     "n": 152,
+     "p50": 295.0,
+     "p90": 381.6
+    },
+    "services-2.job": {
+     "n": 140,
+     "p50": 738.0,
+     "p90": 946.2
+    },
+    "services-2.test": {
+     "n": 140,
+     "p50": 308.0,
+     "p90": 474.6
+    },
+    "wall": {
+     "n": 49,
+     "p50": 21.6,
+     "p90": 26.9
+    }
+   }
+  }
+ }
+}

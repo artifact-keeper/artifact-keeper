@@ -36,6 +36,11 @@
 #   a job red on its own. After the command it prints the cgroup's
 #   memory.peak and how often the limit throttled it (memory.events "high").
 #
+# Env (metrics, #6739): MEMCAP_METRICS, a file to append one JSON line to
+# (the step's wall time, exit status, memory.peak, memory.swap.peak and
+# throttle count; see leg-metrics.py), and MEMCAP_LABEL, the step's name in
+# it (default "build").
+#
 # Env (tests): MEMCAP_CGROUP_ROOT (default /sys/fs/cgroup), MEMCAP_MEMINFO
 # (default /proc/meminfo), MEMCAP_SUDO (default "sudo -n"; empty runs the
 # writes directly), MEMCAP_NAME (default ak-ci-memcap-<pid>).
@@ -103,15 +108,30 @@ else
   fi
 fi
 
+started="$(date +%s)"
 "$@"
 status=$?
+wall=$(( $(date +%s) - started ))
 
+peak=""; swap_peak=""; throttled=""
 if [[ "$capped" == true ]]; then
   peak="$(cat "${cg}/memory.peak" 2>/dev/null || echo "")"
   throttled="$(awk '$1 == "high" { print $2 }' "${cg}/memory.events" 2>/dev/null)"
   swap_peak="$(cat "${cg}/memory.swap.peak" 2>/dev/null || echo "")"
   fmt() { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$(gib "$1") GiB"; else echo "n/a"; fi; }
   echo "memory-cap: ${cg}: memory.peak $(fmt "$peak"), swap peak $(fmt "$swap_peak"), throttled ${throttled:-0} times at memory.high"
+fi
+
+# Per-step metrics (#6739): one JSON line per capped step for
+# leg-metrics.py, when the job asks for them. Never fails the step.
+if [[ -n "${MEMCAP_METRICS:-}" ]]; then
+  num() { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else echo null; fi; }
+  printf '{"name": "%s", "wall_s": %s, "status": %s, "capped": %s, "memory_peak": %s, "memory_swap_peak": %s, "throttled": %s}\n' \
+    "${MEMCAP_LABEL:-build}" "$wall" "$status" "$capped" "$(num "$peak")" "$(num "$swap_peak")" "$(num "${throttled:-}")" \
+    >> "$MEMCAP_METRICS" 2>/dev/null || true
+fi
+
+if [[ "$capped" == true ]]; then
   # Leave the cgroup and remove it, so a second capped step starts clean.
   # Best effort: a cgroup that still holds a process is simply left behind.
   write "$$" "${root}/cgroup.procs"

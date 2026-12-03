@@ -203,6 +203,26 @@ Tests run automatically via `.github/workflows/ci.yml`:
 7. **smoke-e2e** - Native client smoke tests
 8. **security-audit** - Dependency audit
 
+### Build and test time metrics
+
+Every Rust CI leg uploads a `build-metrics-<leg>` artifact: the build and test
+step walls, and `memory.peak` / `memory.swap.peak` of the build's cgroup and of
+the job (`scripts/ci/leg-metrics.py`). The nightly **Build Metrics** workflow
+(`.github/workflows/build-metrics.yml`) reports p50/p90 per leg over the last 7
+days from the Actions API, same-repo and fork pull requests apart, and fails
+when a p50 reaches 1.25x of `scripts/ci/build-metrics-baseline.json` (a warning
+from 1.10x). Refresh the baseline in a pull request after a change meant to move
+build times:
+
+```bash
+python3 scripts/ci/build-metrics-report.py --days 7 --write-baseline scripts/ci/build-metrics-baseline.json
+```
+
+The local loop has its own benchmark: `scripts/perf/loop-bench.sh` edits one
+line in a test body, re-runs a command (normally `scripts/dev/t <file>`) five
+times after a warm-up, and reports the median, optionally pinned to 4 CPUs and
+16 GiB (`--pin`, a hosted runner's shape).
+
 ### Test shards
 
 Every inline `#[cfg(test)]` test module in `backend/src` carries a shard

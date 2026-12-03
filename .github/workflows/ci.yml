@@ -821,6 +821,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
+          MEMCAP_METRICS: ${{ runner.temp }}/leg-metrics.jsonl
+          MEMCAP_LABEL: clippy
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
@@ -874,6 +876,22 @@ jobs:
           du -sh target 2>/dev/null || true
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
+
+      # Clippy's wall and memory, as the unit legs record theirs (#6739).
+      - name: Record build metrics
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci/leg-metrics.py emit "$RUNNER_TEMP/leg-metrics.jsonl" check-rust build-metrics.json
+
+      - name: Upload build metrics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-metrics-check-rust
+          path: build-metrics.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # WINDOWS CROSS-CHECK (#6022). Every other Rust job here compiles for
   # Linux only, so code that needs a Unix-only API without a cfg guard
@@ -1240,6 +1258,11 @@ jobs:
       - name: Build instrumented test binaries
         id: build
         timeout-minutes: 30
+        # memory-cap.sh appends this step's wall time, memory.peak and
+        # memory.swap.peak to the leg's metrics file (#6739).
+        env:
+          MEMCAP_METRICS: ${{ runner.temp }}/leg-metrics.jsonl
+          MEMCAP_LABEL: build
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
@@ -1311,13 +1334,14 @@ jobs:
         run: |
           source <(cargo llvm-cov show-env --sh)
           export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE%/*}/%32m.profraw"
+          metrics=(python3 scripts/ci/leg-metrics.py time "$RUNNER_TEMP/leg-metrics.jsonl" test --)
           if [ "${{ matrix.shard }}" = bins ]; then
             # No filter: every bin-target test runs here and nowhere else.
-            cargo nextest run --workspace --bins --features "test-shard-${BIN_SHARD}" --no-tests=fail --test-threads 8 --no-fail-fast --profile ci
+            "${metrics[@]}" cargo nextest run --workspace --bins --features "test-shard-${BIN_SHARD}" --no-tests=fail --test-threads 8 --no-fail-fast --profile ci
           else
             filter="$(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")"
             echo "nextest filter for this leg: ${filter}"
-            cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
+            "${metrics[@]}" cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
           fi
 
       # Report only: lists the leg's failed and flaky tests in the job
@@ -1372,6 +1396,25 @@ jobs:
           swapon --show
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
+
+      # Per-leg build and test metrics (#6739): the build and test walls, the
+      # build cgroup's memory.peak / memory.swap.peak and the job's. Report
+      # only; scheduled build-metrics.yml reads the API timings, and this
+      # artifact holds what the API does not (memory).
+      - name: Record build metrics
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci/leg-metrics.py emit "$RUNNER_TEMP/leg-metrics.jsonl" "${{ matrix.shard }}" build-metrics.json
+
+      - name: Upload build metrics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-metrics-${{ matrix.shard }}
+          path: build-metrics.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # INTEGRATION SUITES (backend/tests/), GitHub-hosted.
   #
@@ -2572,6 +2615,11 @@ jobs:
       # tests. A wrong map runs no tests or the wrong ones and still exits 0.
       - name: Check the local test loop picks the right shard and tests
         run: bash scripts/ci/test-dev-t.sh
+
+      # The build-time measurement (#6739): the nightly report's 1.10x /
+      # 1.25x gate, fork separation, and the per-leg metrics JSON.
+      - name: Check the build metrics report and per-leg metrics
+        run: bash scripts/ci/test-build-metrics.sh
 
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance
