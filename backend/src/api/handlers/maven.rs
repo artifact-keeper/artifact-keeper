@@ -2097,8 +2097,20 @@ async fn maven_filter_listing(
         }
     };
 
+    // #6599: a version this pass could not date (past the probe budget, or
+    // its POM unreadable) is withheld from the listing but gets no pending
+    // review here. Nothing says it is young, and a download of it dates it
+    // from its own POM and records a review when it is.
+    let not_dated: std::collections::HashSet<String> = match params.age_gate_mode {
+        AgeGateMode::UpstreamPublishTime => versions
+            .iter()
+            .filter(|(_, published)| published.is_none())
+            .map(|(version, _)| version.clone())
+            .collect(),
+        AgeGateMode::FirstSeen => std::collections::HashSet::new(),
+    };
     let blocked = svc
-        .evaluate_versions_batch(&params, &package, &versions)
+        .evaluate_versions_batch_except(&params, &package, &versions, &not_dated)
         .await
         .map_err(|e| e.into_response())?;
     let served = if blocked.is_empty() {
@@ -18985,6 +18997,70 @@ mod age_gate_4702_tests {
             .bind(id)
             .execute(pool)
             .await;
+    }
+
+    /// #6599: a listing that leaves versions undated (here a checksum
+    /// sidecar, which has no POM probe budget; past
+    /// `LISTING_MAX_POM_PROBES` on a metadata request alike) withholds them
+    /// but records no pending review for them. A download still dates the
+    /// version from its own POM: the young one is refused with the 451 and
+    /// its review carries the date, the old one is served without a review.
+    #[tokio::test]
+    async fn undated_listing_records_no_review_but_download_still_gates_6599() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = upstream(None).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = |version: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = $2",
+                )
+                .bind(id)
+                .bind(version)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        let listing = get(&state, &key, &format!("{G}/widget/maven-metadata.xml.sha1")).await;
+        let after_listing = (reviews(OLD).await, reviews(YOUNG).await);
+        let young = get(&state, &key, &file(YOUNG, "jar")).await;
+        let old = get(&state, &key, &file(OLD, "jar")).await;
+        let after_downloads = (reviews(OLD).await, reviews(YOUNG).await);
+        let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(listing.0, StatusCode::OK);
+        assert_eq!(
+            after_listing,
+            (vec![], vec![]),
+            "a listing that only failed to date versions records no review for them"
+        );
+        assert_eq!(
+            young.0,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "a young version the listing left undated is still refused on download: {}",
+            String::from_utf8_lossy(&young.1)
+        );
+        assert!(!young_jar_fetched, "the refused jar is not fetched");
+        assert_eq!(old.0, StatusCode::OK, "{}", String::from_utf8_lossy(&old.1));
+        assert_eq!(
+            after_downloads,
+            (vec![], vec![("pending".to_string(), true)]),
+            "the download records a dated review for the young version only"
+        );
     }
 
     /// A version younger than the gate is refused with the shared 451 on
