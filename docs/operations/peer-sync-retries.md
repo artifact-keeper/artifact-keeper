@@ -28,7 +28,15 @@ attempts per task per wait. A delivery resets the wait. An item rejection is
 never re-driven. A delete is re-driven only while its path is still gone on
 this instance and no push of that path to the peer has completed since the
 delete was queued, so a path re-published in the meantime is never removed
-from the peer.
+from the peer. The same push check runs again just before any delete is
+sent: a delete superseded by such a push completes without contacting the
+peer. "Since the delete was queued" counts from the task's first queueing; a
+re-queue of the same delete does not move it, so an older push can stop a
+re-queued delete from being re-driven or sent, and the peer keeps that copy.
+Re-delete the artifact to remove it.
+
+A peer that answers `401` no longer accepts this instance's API key. Re-drives
+keep failing until it does: re-register the peer with a valid key.
 
 Unreachable attempts are bounded in time, not in count. The first unreachable
 failure of a task stamps `sync_tasks.unreachable_since`. A delivery, an
@@ -67,5 +75,5 @@ instance cannot connect to a peer that is otherwise healthy.
 | `SYNC_TASK_MAX_RETRIES` | `3` | answered failed attempts before a task is failed for good |
 | `SYNC_TASK_RETRY_BACKOFF_BASE_SECS`, `SYNC_TASK_RETRY_BACKOFF_MAX_SECS` | `300`, `300` | peer backoff after a failed transfer |
 | `SYNC_TASK_UNREACHABLE_MAX_SECS` | `86400` | how long a task may keep failing to reach its peer |
-| `SYNC_TASK_REDRIVE_BASE_SECS` | `3600` | wait before the first re-drive of a task whose attempts ran out on answered errors (minimum `60`) |
-| `SYNC_TASK_REDRIVE_MAX_SECS` | `86400` | longest wait between re-drives of one task (at least the base) |
+| `SYNC_TASK_REDRIVE_BASE_SECS` | `3600` | wait before the first re-drive of a task whose attempts ran out on answered errors (`60` to `2592000`, 30 days) |
+| `SYNC_TASK_REDRIVE_MAX_SECS` | `86400` | longest wait between re-drives of one task (the base to `2592000`, 30 days) |
