@@ -2,9 +2,9 @@
 """scripts/dev/t: test what you changed, one shard build at a time.
 
 The backend's ~23k inline tests are split into CI shards (scripts/ci/test-shards.py).
-Building every shard's tests at once does not fit a 32 GB machine, and CI takes
-18-26 min, so this maps the files you changed to the shard that owns their
-tests and runs just those tests, uninstrumented and incremental:
+Building every shard's tests at once does not fit a 32 GB machine, and a CI
+round trip takes about 20-25 min, so this maps the files you changed to the
+shard that owns their tests and runs just those tests, uninstrumented:
 
     scripts/dev/t                     # files changed vs origin/main, plus the worktree
     scripts/dev/t backend/src/services/foo_service.rs
@@ -17,6 +17,18 @@ Each shard builds in a target dir of its own (target/t/<shard>), so going back
 to a shard you built before recompiles only what changed, and two shards can
 build at the same time. Expect one shard's first build to take as long as a CI
 leg; later edits recompile the backend crate once.
+
+Incremental compilation decides how long "once" is. Measured on greyhorn
+(docs/development/build-performance.md, n=5): after a one-line test edit,
+66 s with incremental, 370 s without. Cargo's dev and test profiles are
+incremental by default; this script also sets CARGO_PROFILE_DEV_INCREMENTAL
+and CARGO_PROFILE_TEST_INCREMENTAL, which win over a cargo config that turned
+it off and work under any rustc wrapper. It never sets CARGO_INCREMENTAL:
+sccache (0.19 and 0.20) refuses every rustc call once that variable asks for
+incremental, while it passes the profile's flag through. An exported
+CARGO_INCREMENTAL=0 (CI and akbuild set it) still wins; the script says so.
+An incremental shard target is about 13 GB (4.9 GB without); deleting one
+only costs that shard's next build.
 
 What a changed file maps to:
 
@@ -56,18 +68,39 @@ def load_shards():
     return mod
 
 
+BEHIND_WARN = 200  # commits between the merge base and the main ref
+MAX_LEGS = 2  # shard builds one run may plan without --force
+
+
 def git(*args):
-    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True,
-                          check=False).stdout
+    """git's stdout. Any failure stops the run: a git error read as "no
+    changed files" would test nothing and exit 0 (#6743 contributor dry run:
+    a safe.directory refusal did exactly that)."""
+    r = subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        sys.exit(f"t: git {' '.join(args)} failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout
 
 
-def default_base():
-    """Where this branch left main: the merge base with origin/main (or main)."""
-    for ref in ("origin/main", "main"):
-        mb = git("merge-base", "HEAD", ref).strip()
-        if mb:
+def has_ref(ref):
+    return subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "-q", ref + "^{commit}"],
+                          capture_output=True, check=False).returncode == 0
+
+
+def default_base(notes):
+    """Where this branch left main. upstream/main first: in a fork, origin is
+    the fork and its main may be months old, and every file since then would
+    count as changed. Warns when the base is far behind the main ref."""
+    for ref in ("upstream/main", "origin/main", "main"):
+        if has_ref(ref):
+            mb = git("merge-base", "HEAD", ref).strip()
+            behind = int(git("rev-list", "--count", f"{mb}..{ref}").strip() or 0)
+            if behind > BEHIND_WARN:
+                notes.append(f"the merge base with {ref} is {behind} commits behind it: fetch "
+                             f"and rebase (git fetch upstream; git rebase upstream/main), or "
+                             f"pass --base")
             return mb
-    return "HEAD"
+    sys.exit("t: no upstream/main, origin/main or main to diff against; pass --base <ref>")
 
 
 def changed_files(base, head=None):
@@ -218,6 +251,11 @@ def main(argv):
                    help="run every test in this shard (repeatable; 'bins' for the bin targets)")
     p.add_argument("--check", action="store_true",
                    help="compile-check the library and the touched shards' tests; run nothing")
+    p.add_argument("--lib-only", action="store_true",
+                   help="with --check: the library and bins only, no shard test checks "
+                   "(the pre-push hook's default; a shard's test check needs 16-19 GiB)")
+    p.add_argument("--force", action="store_true",
+                   help=f"run even when more than {MAX_LEGS} shard builds are planned")
     p.add_argument("--print", dest="dry", action="store_true",
                    help="print the commands and run nothing")
     args = p.parse_args(argv)
@@ -227,17 +265,41 @@ def main(argv):
         if s not in ts.LEGS:
             p.error(f"unknown shard {s!r}; one of {', '.join(ts.LEGS)}")
 
+    early = []
     if args.shard:
         legs, notes = {s: None for s in args.shard}, []
+    elif args.check and args.lib_only:
+        legs, notes = {}, []  # no shard work: skip the tree scan
     else:
-        files = args.files or changed_files(args.base or default_base(), args.head)
+        files = args.files or changed_files(args.base or default_base(early), args.head)
         files = [os.path.relpath(os.path.abspath(f), REPO) if os.path.exists(f) else f
                  for f in files]
         legs, notes = plan_for(files, ts)
+        notes = early + notes
+        shard_legs = [lg for lg in legs if not lg.startswith("test:")]
+        if len(shard_legs) > MAX_LEGS and not args.check and not args.force:
+            for n in notes:
+                print(f"t: {n}", file=sys.stderr)
+            sys.exit(f"t: {len(shard_legs)} shard builds planned ({', '.join(sorted(shard_legs))}), "
+                     f"each 5-10 min and 16-19 GiB. A change this wide is CI's job; if a stale "
+                     f"base made it look wide, fetch and rebase. --force runs them anyway.")
         if not files:
             notes.append("no changed files: nothing to test (pass a file or --shard)")
 
     os.environ.setdefault("SQLX_OFFLINE", "true")
+    # Incremental for this loop, through the profile variables only. Never
+    # CARGO_INCREMENTAL: sccache refuses every rustc call once that is set
+    # (0.19 always, 0.20 unless SCCACHE_ALLOW_INCREMENTAL=1), while the
+    # profile setting reaches rustc as an ordinary flag it passes through.
+    # These win over a ~/.cargo/config.toml that turned incremental off; an
+    # exported CARGO_INCREMENTAL=0 still wins over them (cargo's order), so
+    # say so rather than override the caller.
+    os.environ.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "true")
+    os.environ.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "true")
+    if os.environ.get("CARGO_INCREMENTAL") == "0":
+        print("t: CARGO_INCREMENTAL=0 in your environment turns incremental off: about 370 s "
+              "per edit instead of 66 s (docs/development/build-performance.md); unset it "
+              "for this loop", file=sys.stderr)
     if os.environ.get("DATABASE_URL"):
         os.environ.setdefault("AK_TESTS_REQUIRE_DB", "1")
         os.environ.setdefault("JWT_SECRET", "dev-t-secret-at-least-32-bytes-long-for-tests")
@@ -249,7 +311,7 @@ def main(argv):
         # The layering ratchet (#6740): ~2 s, no cargo.
         plan.append((None, [sys.executable, os.path.join(REPO, "scripts/ci/layering.py"), "check"]))
     plan.append((None, ["cargo", "check", "-p", PACKAGE, "--lib", "--bins"]))
-    for leg in sorted(legs):
+    for leg in sorted(legs) if not (args.check and args.lib_only) else []:
         plan += commands(leg, legs[leg], ts, args.check, extra)
 
     for n in notes:

@@ -68,6 +68,20 @@ its own runs the test modules that name it by path (`crate::services::foo`);
 run the bin-target tests. The first build of a shard costs about one CI leg's
 build; after that an edit recompiles the backend crate once.
 
+Resource cost, measured on greyhorn (docs/development/build-performance.md):
+
+- After a one-line test edit, about 66 s with incremental compilation and
+  about 370 s without it. `scripts/dev/t` asks for incremental through the
+  profile variables (they work under sccache too); an exported
+  `CARGO_INCREMENTAL=0` turns it off, and the script says so.
+- A shard's target dir is about 13 GB incremental (5 GB without), and each
+  worktree has its own. `rm -rf target/t/<shard>` is always safe; it only
+  costs that shard's next build.
+- One shard's test build peaks at 16-19 GiB. On a 16 GB machine, use
+  `scripts/dev/t --check --lib-only` (what the pre-push hook runs) and let CI
+  run the tests; for a test-heavy change, `scripts/dev/t --check` compiles
+  the touched shards' tests without running them.
+
 DB-backed tests skip and report PASS without `DATABASE_URL`. With it set,
 `scripts/dev/t` exports `AK_TESTS_REQUIRE_DB=1`, so an unreachable database
 fails instead:

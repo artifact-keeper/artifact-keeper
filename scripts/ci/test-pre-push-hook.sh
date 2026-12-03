@@ -31,7 +31,9 @@ ko() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-mkdir "$tmp/stub" "$tmp/empty"
+mkdir "$tmp/stub" "$tmp/empty" "$tmp/lsrc"
+printf 'pub fn f() {}\n' >"$tmp/lsrc/lib.rs"
+printf '{"files": {}, "pending": {}}\n' >"$tmp/lbase.json"
 cat >"$tmp/stub/cargo" <<'EOF'
 #!/bin/sh
 echo "$* | offline=${SQLX_OFFLINE:-} require_db=${AK_TESTS_REQUIRE_DB:-} jwt=${JWT_SECRET:-}" >>"$STUB_LOG"
@@ -74,7 +76,11 @@ run_hook() { # <stdin file> <VAR=value>... ; sets $status
   shift
   : >"$log"
   status=0
+  # The ratchet is the real script on a one-file tree: the hook only has to
+  # run it, and test-layering.sh covers what it counts (#6743 round 3: the
+  # full-tree scan made this self-test take 110 s).
   (cd "$ROOT" && env -u AK_PRE_PUSH_TESTS -u DATABASE_URL -u JWT_SECRET -u AK_TESTS_REQUIRE_DB -u SQLX_OFFLINE \
+    AK_LAYERING_SRC="$tmp/lsrc" AK_LAYERING_BASELINE="$tmp/lbase.json" \
     STUB_LOG="$log" PATH="$tmp/stub:$PATH" "$@" sh "$HOOK" <"$input" >"$out" 2>&1) || status=$?
 }
 
@@ -118,9 +124,9 @@ absent "default run no longer checks every shard's tests at once" "$log" "--all-
 mentions "default run says the tests were not run" "$out" "unit tests not run here"
 
 run_hook "$tmp/touch"
-expect "a pushed services-2 edit also checks that shard's tests" 0 2
-mentions "the touched shard is checked in test mode" "$log" \
-  "check -p artifact-keeper-backend --lib --profile test --features test-shard-services-2 | offline=true"
+expect "a pushed services-2 edit checks the library only by default" 0 1
+absent "the touched shard's tests are not compile-checked by default (16-19 GiB)" "$log" \
+  "--profile test"
 
 run_hook "$tmp/rebased"
 if grep -qF -- "--base $other_sha" "$out"; then
@@ -141,16 +147,16 @@ expect "no cargo skips the checks" 0 0
 
 # The opt-in run stops on what is missing, before spending a test build.
 run_hook "$tmp/touch" AK_PRE_PUSH_TESTS=1 STUB_NEXTEST_VERSION_RC=101 DATABASE_URL=postgresql://h/db
-expect "opt-in without nextest fails before testing" 1 2
+expect "opt-in without nextest fails before testing" 1 1
 mentions "opt-in without nextest says how to install it" "$out" "cargo install cargo-nextest"
 
 run_hook "$tmp/touch" AK_PRE_PUSH_TESTS=1
-expect "opt-in without a database fails before testing" 1 2
+expect "opt-in without a database fails before testing" 1 1
 mentions "opt-in without a database says how to get one" "$out" "./scripts/dev.sh start"
 
 # The opt-in run itself: the touched tests only, with CI's runner.
 run_hook "$tmp/touch" AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db
-expect "opt-in with its setup passes" 0 4
+expect "opt-in with its setup passes" 0 3
 mentions "opt-in runs the touched tests with CI's runner and fails on an unreachable database" "$log" \
   "nextest run -p artifact-keeper-backend --lib --features test-shard-services-2 -E test(/^services::fd_limit::tests::/) | offline=true require_db=1 jwt=pre-push-hook"
 
@@ -158,7 +164,7 @@ run_hook "$tmp/touch" AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db JWT_SEC
 mentions "opt-in keeps the caller's JWT_SECRET" "$log" "jwt=mine"
 
 run_hook "$tmp/touch" AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db STUB_NEXTEST_RC=100
-expect "a failing test blocks the push" 1 4
+expect "a failing test blocks the push" 1 3
 mentions "a failing test says so" "$out" "Unit tests failed"
 
 # The runner has to stay the one CI uses, and the docs have to say what the

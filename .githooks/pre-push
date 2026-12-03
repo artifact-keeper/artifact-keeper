@@ -7,16 +7,16 @@
 #
 #   0. the layering ratchet (scripts/ci/layering.py check, ~2 s)
 #   1. cargo check -p artifact-keeper-backend --lib --bins
-#   2. for each test shard the pushed commits touch, that shard's tests
-#      (cargo check --lib --profile test --features test-shard-<shard>), and
-#      any touched integration target (backend/tests/<name>.rs)
 #
-# scripts/dev/t works out step 2 from the diff (`--check`). SQLX_OFFLINE=true
+# (`scripts/dev/t --check --lib-only`). The touched shards' tests are not
+# compile-checked by default: one shard's test check peaks at 16-19 GiB,
+# more than the 16 GB laptops many contributors use. AK_PRE_PUSH_TESTS=1
+# (below) builds and runs them. SQLX_OFFLINE=true
 # matches CI and uses the committed .sqlx/ query cache. This needs cargo and
 # python3 and passes on a clean checkout; without python3 it runs step 1 only.
 #
 # It used to run `cargo check --workspace --all-targets`: every shard's
-# tests in one rustc, about 14.5 GiB, on every push.
+# tests in one rustc: 226 s and 18 GiB on greyhorn, on every push (#6736).
 #
 # The tests themselves are opt-in, and CI runs them on every PR either way:
 #
@@ -59,7 +59,17 @@ while read -r _lref lsha _rref rsha; do
         && git merge-base --is-ancestor "$rsha" "$lsha" 2>/dev/null; then
         base="$rsha"
     else
-        base="$(git merge-base "$lsha" origin/main 2>/dev/null || echo "")"
+        # upstream/main first: in a fork, origin/main may be far behind.
+        base=""
+        for ref in upstream/main origin/main; do
+            if git rev-parse --verify -q "$ref^{commit}" >/dev/null; then
+                base="$(git merge-base "$lsha" "$ref")" || {
+                    echo "pre-push: git merge-base $lsha $ref failed" >&2
+                    exit 1
+                }
+                break
+            fi
+        done
     fi
 done
 
@@ -69,9 +79,9 @@ if [ -n "$base" ] && [ -n "$head" ]; then
 fi
 
 if command -v python3 >/dev/null 2>&1 && [ -x "$devt" ]; then
-    echo "pre-push: scripts/dev/t --check $devt_args"
+    echo "pre-push: scripts/dev/t --check --lib-only $devt_args"
     # shellcheck disable=SC2086 # two flags and two SHAs, no spaces
-    if ! "$devt" --check $devt_args; then
+    if ! "$devt" --check --lib-only $devt_args; then
         echo >&2
         echo "pre-push checks failed (the layering ratchet or a compile error, above). Fix them before pushing." >&2
         echo "(Bypass with 'git push --no-verify' only if you know what you are doing.)" >&2
