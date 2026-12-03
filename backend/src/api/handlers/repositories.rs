@@ -1268,6 +1268,16 @@ pub struct CreateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
+    /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
+    /// variant is cached on its own. Off by default (no query is forwarded);
+    /// an empty list turns it off again. Names are 1 to 64 characters of
+    /// `[A-Za-z0-9._-]`, at most 16; credentials and the route's own
+    /// parameters (`ticket`, `token`, `access_token`, `sig`, `signature`,
+    /// `X-Amz-*`, `version`) are refused. Stored in `repository_config` under
+    /// `generic_forwarded_query_params`. Refused (400) on any other repository.
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Remote repositories only: the upstream mode the repository is born
     /// with (#5402), `online` (the default) or `cache_only`. The same value
     /// `PUT /api/v1/repositories/{key}/upstream-mode` sets, stored before any
@@ -1557,6 +1567,16 @@ pub struct UpdateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
+    /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
+    /// variant is cached on its own. Off by default (no query is forwarded);
+    /// an empty list turns it off again. Names are 1 to 64 characters of
+    /// `[A-Za-z0-9._-]`, at most 16; credentials and the route's own
+    /// parameters (`ticket`, `token`, `access_token`, `sig`, `signature`,
+    /// `X-Amz-*`, `version`) are refused. Stored in `repository_config` under
+    /// `generic_forwarded_query_params`. Refused (400) on any other repository.
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Assign this repository to a project (#2472), or take it out of one
     /// (#4026). Three-way semantics via `Option<Option<Uuid>>`: omit the field
     /// to leave the assignment unchanged; send `null` to clear it; send a
@@ -1824,6 +1844,13 @@ pub struct RepositoryResponse {
     /// repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream; see
+    /// `UpdateRepositoryRequest.generic_forwarded_query_params`. Always present
+    /// on a Generic Remote (empty when never set), omitted on every other
+    /// repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Custom User-Agent used for outbound HTTP requests to the upstream,
     /// read back from `repository_config`. `None` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2357,6 +2384,7 @@ fn repo_to_response(
         virtual_metadata_partial: None,
         virtual_member_fallback: None,
         composer_upstream_search: None,
+        generic_forwarded_query_params: None,
         custom_user_agent: None,
         apt_origin: None,
         apt_label: None,
@@ -2440,6 +2468,11 @@ async fn with_virtual_settings(
                 .await
                 .contains(&repo_id),
         );
+    }
+    // #6563: a Generic Remote's forwarded query parameters.
+    if super::generic_query_forwarding::applies_to(&response.repo_type, &response.format) {
+        response.generic_forwarded_query_params =
+            Some(super::generic_query_forwarding::load(db, repo_id).await);
     }
     response
 }
@@ -4874,20 +4907,29 @@ pub async fn list_repositories(
         std::collections::HashMap::new();
     // #6332: the Composer Remotes that forward search upstream.
     let mut upstream_search: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    // #6563: the Generic Remotes' forwarded query parameters.
+    let mut forwarded_query_params: std::collections::HashMap<Uuid, Vec<String>> =
+        std::collections::HashMap::new();
     if !repo_ids.is_empty() {
         for (id, key, value) in sqlx::query_as::<_, (Uuid, String, Option<String>)>(
             "SELECT repository_id, key, value FROM repository_config \
-             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4)",
+             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4, $5)",
         )
         .bind(&repo_ids)
         .bind(proxy_helpers::VIRTUAL_METADATA_PARTIAL_CONFIG_KEY)
         .bind(proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
         .bind(super::composer_upstream_search::CONFIG_KEY)
+        .bind(super::generic_query_forwarding::CONFIG_KEY)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         {
-            if key == super::composer_upstream_search::CONFIG_KEY {
+            if key == super::generic_query_forwarding::CONFIG_KEY {
+                forwarded_query_params.insert(
+                    id,
+                    super::generic_query_forwarding::from_stored(value.as_deref()),
+                );
+            } else if key == super::composer_upstream_search::CONFIG_KEY {
                 if super::composer_upstream_search::opted_in(value.as_deref()) {
                     upstream_search.insert(id);
                 }
@@ -4931,6 +4973,10 @@ pub async fn list_repositories(
             }
             if super::composer_upstream_search::applies_to(&resp.repo_type, &resp.format) {
                 resp.composer_upstream_search = Some(upstream_search.contains(&resp.id));
+            }
+            if super::generic_query_forwarding::applies_to(&resp.repo_type, &resp.format) {
+                resp.generic_forwarded_query_params =
+                    Some(forwarded_query_params.remove(&resp.id).unwrap_or_default());
             }
             resp
         })
@@ -6346,13 +6392,14 @@ pub async fn get_repository_storage_tree(
 /// `quarantine_enabled: true` had no upload hold until a `PATCH`. Both
 /// handlers now validate and persist them through this one type, so the two
 /// paths cannot drift apart again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SharedRepoConfigSettings {
     quarantine_enabled: Option<bool>,
     quarantine_duration_minutes: Option<i64>,
     virtual_metadata_partial: Option<bool>,
     virtual_member_fallback: Option<proxy_helpers::VirtualMemberFallback>,
     composer_upstream_search: Option<bool>,
+    generic_forwarded_query_params: Option<Vec<String>>,
 }
 
 impl SharedRepoConfigSettings {
@@ -6370,6 +6417,15 @@ impl SharedRepoConfigSettings {
                 "composer_upstream_search is only valid for Composer remote repositories"
                     .to_string(),
             ));
+        }
+        if let Some(names) = &self.generic_forwarded_query_params {
+            if *repo_type != RepositoryType::Remote || *format != RepositoryFormat::Generic {
+                return Err(AppError::Validation(
+                    "generic_forwarded_query_params is only valid for Generic remote repositories"
+                        .to_string(),
+                ));
+            }
+            super::generic_query_forwarding::normalize(names)?;
         }
         Ok(())
     }
@@ -6419,6 +6475,16 @@ impl SharedRepoConfigSettings {
             )
             .await?;
         }
+        if let Some(names) = &self.generic_forwarded_query_params {
+            let names = super::generic_query_forwarding::normalize(names)?;
+            upsert_repo_config(
+                db,
+                repo_id,
+                super::generic_query_forwarding::CONFIG_KEY,
+                &super::generic_query_forwarding::to_stored(&names),
+            )
+            .await?;
+        }
         if let Some(fallback) = self.virtual_member_fallback {
             upsert_repo_config(
                 db,
@@ -6454,6 +6520,7 @@ impl From<&UpdateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
 }
@@ -6466,6 +6533,7 @@ impl From<&CreateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
 }
@@ -14028,50 +14096,6 @@ fn generic_route_scan_refusal(repo_key: &str, path: &str, format: &RepositoryFor
     proxy_helpers::scan_on_proxy_route_required_response(download_filename(path), handler)
 }
 
-/// The client query a Generic Remote forwards to its upstream (#6563), or
-/// `None` when nothing is left to forward.
-///
-/// A Generic upstream can be anything, and some answer different content on
-/// one path by query (`go.dev/dl/` is HTML, `go.dev/dl/?mode=json` the JSON
-/// release index). Every parameter is forwarded in the client's order except
-/// `version`, which this route consumes itself (#2367). Each key and value is
-/// decoded and form-encoded again, so the forwarded query has one spelling
-/// and no `/`, `#` or stray `%` that [`check_upstream_fetch_path`] refuses;
-/// a bare `flag` stays a bare `flag`.
-///
-/// [`check_upstream_fetch_path`]: crate::services::proxy_service::check_upstream_fetch_path
-fn generic_remote_forwarded_query(raw: Option<&str>) -> Option<String> {
-    let encode = |bytes: &[u8]| url::form_urlencoded::byte_serialize(bytes).collect::<String>();
-    let pairs: Vec<String> = raw?
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter_map(|pair| {
-            let (key, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
-            if key == "version" {
-                return None;
-            }
-            Some(if pair.contains('=') {
-                format!("{}={}", encode(key.as_bytes()), encode(value.as_bytes()))
-            } else {
-                encode(key.as_bytes())
-            })
-        })
-        .collect();
-    (!pairs.is_empty()).then(|| pairs.join("&"))
-}
-
-/// `fetch_path` with the forwarded `query` appended (#6563). The query is part
-/// of the path the proxy fetches and keys its cache on, so each query variant
-/// is its own cache entry. A routing rule may rewrite to a target that already
-/// carries a query; the forwarded one is then added to it.
-fn with_forwarded_query(fetch_path: String, query: Option<&str>) -> String {
-    match query {
-        None => fetch_path,
-        Some(query) if fetch_path.contains('?') => format!("{fetch_path}&{query}"),
-        Some(query) => format!("{fetch_path}?{query}"),
-    }
-}
-
 /// The path the generic download route fetches a Remote's `path` under (and
 /// keys the proxy cache on), with the format the entry is classified under.
 /// Shared by the route's Remote miss and the cache seed (#5284), so a seeded
@@ -14659,12 +14683,15 @@ pub async fn download_artifact(
                 }
                 let (fetch_path, cache_format) =
                     generic_remote_fetch_target(&state.db, &repo, &path).await?;
-                // #6563: a Generic upstream may answer by query, so the
-                // client's query is forwarded and keys its own cache entry.
+                // #6563: a Generic Remote forwards the query parameters an
+                // administrator allow-listed for it (none by default); the
+                // forwarded query is part of the fetch path and cache key.
                 let fetch_path = if repo.format == RepositoryFormat::Generic {
-                    with_forwarded_query(
+                    let allow = super::generic_query_forwarding::load(&state.db, repo.id).await;
+                    super::generic_query_forwarding::fetch_path_with_query(
                         fetch_path,
-                        generic_remote_forwarded_query(request.uri().query()).as_deref(),
+                        request.uri().query(),
+                        &allow,
                     )
                 } else {
                     fetch_path
@@ -21041,6 +21068,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -21107,6 +21135,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -22560,6 +22589,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -33647,56 +33677,37 @@ mod tests {
         fx.teardown().await;
     }
 
-    /// #6563: the query a Generic Remote's client sends is forwarded (less
-    /// `version`, the route's own), canonically re-encoded.
-    #[test]
-    fn generic_remote_forwarded_query_drops_version_and_reencodes_6563() {
-        assert_eq!(generic_remote_forwarded_query(None), None);
-        assert_eq!(generic_remote_forwarded_query(Some("")), None);
-        assert_eq!(generic_remote_forwarded_query(Some("version=3")), None);
-        assert_eq!(
-            generic_remote_forwarded_query(Some("mode=json&include=all")).as_deref(),
-            Some("mode=json&include=all")
-        );
-        assert_eq!(
-            generic_remote_forwarded_query(Some("mode=json&version=latest&&flag")).as_deref(),
-            Some("mode=json&flag")
-        );
-        // A `/` or `#` in a value never leaves the query.
-        assert_eq!(
-            generic_remote_forwarded_query(Some("p=a/b%23c")).as_deref(),
-            Some("p=a%2Fb%23c")
-        );
-        assert_eq!(
-            with_forwarded_query("dl/".to_string(), Some("mode=json")),
-            "dl/?mode=json"
-        );
-        assert_eq!(
-            with_forwarded_query("x?a=1".to_string(), Some("b=2")),
-            "x?a=1&b=2"
-        );
-        assert_eq!(with_forwarded_query("x".to_string(), None), "x");
+    /// Every file and directory name under `dir`, recursively.
+    fn names_under_6563(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.path().is_dir() {
+                names_under_6563(&entry.path(), out);
+            }
+        }
     }
 
-    /// #6563: `dl/?mode=json` through a Generic Remote is fetched with its
-    /// query and cached apart from `dl/`, whichever is warmed first, and
-    /// `version` is not forwarded. Before the fix the query was dropped and
-    /// every variant was served the bare path's HTML.
-    #[tokio::test]
-    async fn test_download_artifact_generic_remote_forwards_query_6563() {
+    /// A Generic Remote whose upstream answers `dl/` with HTML and
+    /// `dl/?mode=json` with JSON, and fails any request carrying a parameter
+    /// that must never be forwarded. Returns the router and the server (kept
+    /// alive for its expectations).
+    async fn generic_remote_query_fixture_6563(
+        fx: &tdh::Fixture,
+        allow: Option<&str>,
+        expect_json: u64,
+        expect_html: u64,
+    ) -> (axum::Router, wiremock::MockServer) {
         use wiremock::matchers::{method, path, query_param, query_param_is_missing};
-        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
-            return;
-        };
-
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(method("GET"))
-            .and(path("/dl/"))
-            .and(query_param("version", "3"))
-            .respond_with(wiremock::ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&server)
-            .await;
+        for never in ["ticket", "version", "n", "t"] {
+            wiremock::Mock::given(method("GET"))
+                .and(wiremock::matchers::query_param_contains(never, ""))
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .expect(0)
+                .named(format!("{never} must never be forwarded"))
+                .mount(&server)
+                .await;
+        }
         wiremock::Mock::given(method("GET"))
             .and(path("/dl/"))
             .and(query_param("mode", "json"))
@@ -33705,7 +33716,8 @@ mod tests {
                     .set_body_bytes(b"[{\"version\":\"go1.23.3\"}]".as_ref())
                     .insert_header("content-type", "application/json"),
             )
-            .expect(1)
+            .expect(expect_json)
+            .named("json variant")
             .mount(&server)
             .await;
         wiremock::Mock::given(method("GET"))
@@ -33716,39 +33728,139 @@ mod tests {
                     .set_body_bytes(b"<html>downloads</html>".as_ref())
                     .insert_header("content-type", "text/html"),
             )
-            .expect(1)
+            .expect(expect_html)
+            .named("html variant")
             .mount(&server)
             .await;
 
         point_repo_at_upstream(&fx.pool, fx.repo_id, &server.uri()).await;
-
+        if let Some(allow) = allow {
+            upsert_repo_config(
+                &fx.pool,
+                fx.repo_id,
+                super::super::generic_query_forwarding::CONFIG_KEY,
+                allow,
+            )
+            .await
+            .expect("store the allow-list");
+        }
         let proxy =
             tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
         let state =
             tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
-        let router = tdh::router_anon(download_router(), state);
+        (tdh::router_anon(download_router(), state), server)
+    }
+
+    const HTML_6563: &str = "<html>downloads</html>";
+    const JSON_6563: &str = "[{\"version\":\"go1.23.3\"}]";
+
+    async fn get_body_6563(router: &axum::Router, uri: String) -> String {
+        let (status, body) = tdh::send(router.clone(), tdh::get(uri.clone())).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// #6563: with `mode` and `include` allow-listed, `dl/?mode=json` is
+    /// fetched with its query and cached apart from `dl/`, whichever is warmed
+    /// first. Parameters that are not allow-listed (`n`, `t`) and those never
+    /// forwarded (`ticket`, `version`) are dropped: they reach neither the
+    /// upstream nor the cache key, so a ticketed download is a cache hit.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_forwards_allow_listed_query_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) =
+            generic_remote_query_fixture_6563(&fx, Some("include,mode"), 1, 1).await;
         let key = &fx.repo_key;
 
-        // HTML warmed first, then JSON, then each again from the cache.
         for (uri, want) in [
-            (format!("/{key}/download/dl/"), "<html>downloads</html>"),
+            (format!("/{key}/download/dl/"), HTML_6563),
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
             (
-                format!("/{key}/download/dl/?mode=json"),
-                "[{\"version\":\"go1.23.3\"}]",
+                format!("/{key}/download/dl/?t=1&mode=json&ticket=abc&version=3"),
+                JSON_6563,
             ),
-            (
-                format!("/{key}/download/dl/?mode=json&version=3"),
-                "[{\"version\":\"go1.23.3\"}]",
-            ),
-            (format!("/{key}/download/dl/"), "<html>downloads</html>"),
+            (format!("/{key}/download/dl/?ticket=xyz"), HTML_6563),
+            (format!("/{key}/download/dl/?n=2"), HTML_6563),
         ] {
-            let (status, body) = tdh::send(router.clone(), tdh::get(uri.clone())).await;
-            assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
-            assert_eq!(std::str::from_utf8(&body).unwrap(), want, "{uri}");
+            assert_eq!(get_body_6563(&router, uri.clone()).await, want, "{uri}");
         }
 
         server.verify().await;
+        let mut names = Vec::new();
+        names_under_6563(&fx.storage_dir, &mut names);
+        assert!(
+            names.iter().any(|n| n == "?mode=json"),
+            "the JSON variant is its own cache entry: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("ticket") || n.contains("n=") || n.contains("t=")),
+            "no dropped parameter may reach the cache key: {names:?}"
+        );
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts \
+             WHERE repository_id = $1 AND path LIKE '%ticket%'",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0, "a ticket must never be part of a cached path");
         fx.teardown().await;
+    }
+
+    /// #6563: forwarding is opt-in. A Generic Remote without an allow-list
+    /// forwards no query, exactly as before: every variant is the bare path's
+    /// one upstream fetch and one cache entry.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_forwards_no_query_by_default_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) = generic_remote_query_fixture_6563(&fx, None, 0, 1).await;
+        let key = &fx.repo_key;
+        for uri in [
+            format!("/{key}/download/dl/?mode=json"),
+            format!("/{key}/download/dl/"),
+            format!("/{key}/download/dl/?ticket=abc"),
+        ] {
+            assert_eq!(
+                get_body_6563(&router, uri.clone()).await,
+                HTML_6563,
+                "{uri}"
+            );
+        }
+        server.verify().await;
+        fx.teardown().await;
+    }
+
+    /// #6563: the setting is accepted on a Generic Remote only, and its names
+    /// are validated before anything is stored.
+    #[test]
+    fn generic_forwarded_query_params_validation_6563() {
+        let settings = |names: &[&str]| SharedRepoConfigSettings {
+            generic_forwarded_query_params: Some(names.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let ok = settings(&["mode", "include"]);
+        assert!(ok
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_ok());
+        assert!(ok
+            .validate_for_format(&RepositoryType::Local, &RepositoryFormat::Generic)
+            .is_err());
+        assert!(ok
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Maven)
+            .is_err());
+        assert!(settings(&["ticket"])
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_err());
+        assert!(settings(&[])
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_ok());
     }
 
     #[tokio::test]
@@ -39061,6 +39173,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
