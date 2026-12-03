@@ -120,18 +120,9 @@ fn provider_library(provider: &rustls::crypto::CryptoProvider) -> String {
     }
 }
 
-/// Which stack reqwest-based outbound HTTP runs on. reqwest defaults to
-/// native-tls in this build (opensearch enables `reqwest/native-tls`).
-fn outbound_http_backend() -> &'static str {
-    "native-tls"
-}
-
 /// The rustls process-default path.
 fn rustls_path() -> TlsPath {
-    let mut used_by = vec!["redis", "sigstore/TUF"];
-    if outbound_http_backend() == "rustls" {
-        used_by.push("outbound HTTP");
-    }
+    let used_by = ["redis", "sigstore/TUF"];
     match rustls::crypto::CryptoProvider::get_default() {
         Some(provider) => TlsPath::from_groups(
             &provider_library(provider),
@@ -177,10 +168,16 @@ fn native_tls_version() -> Option<String> {
 
 /// The native-tls path, with its groups measured from a real ClientHello.
 fn native_tls_path() -> TlsPath {
-    let mut used_by = vec!["object storage", "OpenSearch", "LDAP", "SMTP"];
-    if outbound_http_backend() == "native-tls" {
-        used_by.insert(0, "outbound HTTP");
-    }
+    // reqwest runs on native-tls in every mode: opensearch enables
+    // `reqwest/native-tls`, and the rustls provider switch (#6731) does not
+    // move it.
+    let used_by = [
+        "outbound HTTP",
+        "object storage",
+        "OpenSearch",
+        "LDAP",
+        "SMTP",
+    ];
     let mut path =
         TlsPath::from_groups(native_tls_library(), capture_native_tls_groups(), &used_by);
     path.version = native_tls_version();

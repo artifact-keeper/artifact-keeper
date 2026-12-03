@@ -22,8 +22,8 @@ own.
 
 | Path | Used by | Hybrid key exchange | Controlled by |
 |---|---|---|---|
-| rustls, process-default provider | Redis, sigstore/TUF, and outbound HTTP when `AK_TLS_PROVIDER=aws-lc-rs` moves it onto rustls | Offered first under the `aws-lc-rs` provider; never under `ring` | `AK_TLS_PROVIDER`, `AK_TLS_PQ` ([TLS crypto provider](../operations/tls-crypto-provider.md)) |
-| native-tls (OpenSSL on Linux) | Outbound HTTP (upstream proxy fetches, peer sync, webhooks, SSO), object storage (S3, Azure, GCS), OpenSearch, LDAP, SMTP | Offered first when the linked OpenSSL is 3.5 or later and its configuration lists the group | The image's OpenSSL and `OPENSSL_CONF` ([outbound TLS key exchange](outbound-tls-key-exchange.md)) |
+| rustls, process-default provider | Redis, sigstore/TUF | **Yes, by default.** The default provider is `aws-lc-rs` with X25519MLKEM768 offered first. Opt out with `AK_TLS_PQ=off` (aws-lc-rs, classical groups) or `AK_TLS_PROVIDER=ring` (the pre-1.13.0 provider, classical) | `AK_TLS_PROVIDER`, `AK_TLS_PQ` ([TLS crypto provider](../operations/tls-crypto-provider.md)) |
+| native-tls (OpenSSL on Linux) | Outbound HTTP in every mode (upstream proxy fetches, peer sync, webhooks, SSO), object storage (S3, Azure, GCS), OpenSearch, LDAP, SMTP | Offered first when the linked OpenSSL is 3.5 or later and its configuration lists the group | The image's OpenSSL and `OPENSSL_CONF` ([outbound TLS key exchange](outbound-tls-key-exchange.md)) |
 | Postgres (sqlx) | The database connection | **No.** sqlx builds its own rustls configuration on the ring provider, which has no ML-KEM group. Classical in 1.13.0. | Not configurable in 1.13.0 |
 
 Inbound TLS (clients, package managers and browsers connecting to Artifact
@@ -40,7 +40,8 @@ client sends both an X25519MLKEM768 and an X25519 key share.
   or service mesh that offers hybrid key exchange).
 - **FIPS-enabled hosts.** The RHEL FIPS provider has no ML-KEM, so the UBI
   image on a FIPS-enabled host offers classical groups only on its OpenSSL
-  paths.
+  paths (P-256 and P-384; X25519 is not offered in FIPS mode either).
+  `/health` shows this as `post_quantum: false` on `native_tls`.
 - **Windows and macOS binaries.** native-tls is SChannel or
   Security.framework there, and what they offer depends on the OS version.
   Check with `/health` (below).
@@ -102,13 +103,13 @@ listener inside the process. The Postgres entry is sqlx's provider.
     "library": "aws-lc-rs",
     "kx_groups": ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"],
     "post_quantum": true,
-    "used_by": ["redis", "sigstore/TUF", "outbound HTTP"]
+    "used_by": ["redis", "sigstore/TUF"]
   },
   "native_tls": {
     "library": "OpenSSL",
     "kx_groups": ["X25519MLKEM768", "X25519", "secp256r1", "X448", "secp521r1", "secp384r1"],
     "post_quantum": true,
-    "used_by": ["object storage", "OpenSearch", "LDAP", "SMTP"]
+    "used_by": ["outbound HTTP", "object storage", "OpenSearch", "LDAP", "SMTP"]
   },
   "postgres": {
     "library": "ring",
@@ -139,7 +140,9 @@ given connection uses it also depends on the server at the other end.
 
 Each path has a rollback that needs no rebuild:
 
-- rustls: `AK_TLS_PQ=off` keeps the aws-lc-rs provider without ML-KEM, and
-  `AK_TLS_PROVIDER=ring` returns to the previous provider.
+- rustls: `AK_TLS_PQ=off` keeps the default aws-lc-rs provider but offers
+  no ML-KEM group, and `AK_TLS_PROVIDER=ring` returns to the provider used
+  before 1.13.0 (classical). Neither setting affects the native-tls or
+  Postgres paths.
 - native-tls on the UBI image: `OPENSSL_CONF=/etc/pki/tls/openssl.cnf`
   returns to the stock RHEL policy.
