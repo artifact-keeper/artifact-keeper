@@ -177,6 +177,14 @@ pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
 
 static INSTALLED: OnceLock<TlsSelection> = OnceLock::new();
 
+/// The crypto backend a provider's primitives come from: rustls debugs
+/// them as `Ring` or `AwsLcRs`. Two providers can offer the same groups
+/// (ring, and aws-lc-rs with `AK_TLS_PQ=off`), so the groups alone do not
+/// tell them apart.
+fn backend_name(provider: &CryptoProvider) -> String {
+    format!("{:?}", provider.secure_random)
+}
+
 /// Install `selected` as the process-default rustls provider.
 ///
 /// Idempotent for the same selection. Fails when a provider with a
@@ -188,15 +196,17 @@ pub fn install(selected: Selected) -> Result<&'static TlsSelection, String> {
         selection,
         provider,
     } = selected;
+    let wanted_backend = backend_name(&provider);
     let _ = provider.install_default();
     let installed: Arc<CryptoProvider> = CryptoProvider::get_default()
         .ok_or("no rustls crypto provider is installed")?
         .clone();
     let offered: Vec<NamedGroup> = installed.kx_groups.iter().map(|g| g.name()).collect();
-    if offered != selection.kx_groups {
+    if offered != selection.kx_groups || backend_name(&installed) != wanted_backend {
         return Err(format!(
-            "a different rustls crypto provider is already installed (it offers {offered:?}, \
-             {ENV_PROVIDER}={} needs {:?})",
+            "a different rustls crypto provider is already installed ({} offering {offered:?}; \
+             {ENV_PROVIDER}={} needs {wanted_backend} offering {:?})",
+            backend_name(&installed),
             selection.kind.as_str(),
             selection.kx_groups
         ));
