@@ -1039,6 +1039,19 @@ jobs:
           echo "scanner-adapter=${{ env.REGISTRY }}/${{ env.SCANNER_ADAPTER_IMAGE }}@sha256:${SCANNER_ADAPTER_DIGEST}" >> $GITHUB_OUTPUT
           # backend-alpine digest output skipped while alpine builds are suspended.
 
+      # Hybrid post-quantum key exchange on outbound TLS (#6752). The published
+      # amd64 image's own binary (`artifact-keeper tls-probe`, the client
+      # plain_client_builder builds) must reach a peer that accepts only
+      # X25519MLKEM768 and one that accepts only X25519/P-256/P-384, and must
+      # fail against the hybrid peer under the stock RHEL configuration (the
+      # documented rollback). Blocking: merge-* need this job, so no tag is
+      # published from an image that lost the hybrid offer.
+      - name: Verify outbound TLS offers X25519MLKEM768
+        run: |
+          docker pull -q "${{ steps.refs.outputs.backend }}"
+          bash scripts/ci/tls-pq-smoke.sh "${{ steps.refs.outputs.backend }}" \
+            --stock-conf /etc/pki/tls/openssl.cnf
+
       # --- Trivy CVE scanning ---
       # TWO PASSES PER IMAGE (#3122). This is the structure the comments here
       # have always described; until #3122 it did not actually exist, and the

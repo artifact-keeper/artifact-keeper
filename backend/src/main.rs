@@ -1919,6 +1919,17 @@ fn run_healthcheck_subcommand_if_requested() {
     }
 }
 
+/// `artifact-keeper tls-probe URL`: one HTTPS GET through the outbound HTTP
+/// client, to check which TLS key exchange the shipped binary offers (see
+/// `cli::tls_probe`, #6752). Exits the process when the subcommand is given.
+fn run_tls_probe_subcommand_if_requested() {
+    use artifact_keeper_backend::cli::tls_probe;
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(tls_probe::SUBCOMMAND) {
+        std::process::exit(tls_probe::run(&args[2..]));
+    }
+}
+
 /// `artifact-keeper db-migrate`: apply the schema migrations and exit (see
 /// `cli::db_migrate`). Exits the process when the subcommand is given.
 fn run_db_migrate_subcommand_if_requested() {
@@ -1932,6 +1943,7 @@ fn run_db_migrate_subcommand_if_requested() {
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
     run_healthcheck_subcommand_if_requested();
+    run_tls_probe_subcommand_if_requested();
     run_db_migrate_subcommand_if_requested();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1946,6 +1958,7 @@ fn main() -> Result<()> {
     use artifact_keeper_backend::error::AppError;
 
     run_healthcheck_subcommand_if_requested();
+    run_tls_probe_subcommand_if_requested();
     run_db_migrate_subcommand_if_requested();
     let args: Vec<String> = std::env::args().collect();
 
@@ -4976,10 +4989,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    /// The test harness's argv names neither subcommand, so both return.
+    /// The test harness's argv names none of the subcommands, so all return.
     #[test]
     fn subcommands_are_not_run_without_their_argument() {
         run_healthcheck_subcommand_if_requested();
+        run_tls_probe_subcommand_if_requested();
         run_db_migrate_subcommand_if_requested();
     }
 }
