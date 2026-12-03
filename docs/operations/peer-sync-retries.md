@@ -23,8 +23,15 @@ minimum `60`), the next attempt fails the task for good. Its `error_message`
 then starts with `peer unreachable for more than <N> s:`. This covers a peer
 that looks online but never accepts a connection from this instance: a
 one-way firewall, a certificate this side refuses, or an unreachable scored
-endpoint. Re-queue such a task by changing the artifact, re-evaluating its
-sync policy or re-registering the peer.
+endpoint.
+
+A task that has failed for good is re-armed with a fresh retry budget by the
+next whole-repository pass for its subscription: run-now
+(`POST /api/v1/peers/{id}/repositories/{repo_id}/sync`) or the scheduled pass
+of a `mirror` subscription (#6638). Fix the cause, then run one. Pending,
+in-progress and completed tasks are left as they are. An artifact the peer
+keeps refusing is tried again once per pass. Changing the artifact also
+re-queues its task.
 
 ## Metrics
 
