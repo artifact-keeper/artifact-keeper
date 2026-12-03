@@ -223,6 +223,20 @@ line in a test body, re-runs a command (normally `scripts/dev/t <file>`) five
 times after a warm-up, and reports the median, optionally pinned to 4 CPUs and
 16 GiB (`--pin`, a hosted runner's shape).
 
+### Flaky tests: the quarantine
+
+The blocking unit-test run never retries (`--profile ci`, `retries = 0`): past
+"flakes" were real races. A test that is flaky for a reason outside the change
+under review goes into `.config/quarantine.toml` with its issue, an owner and an
+expiry (format in the file's header). It then leaves the blocking run and runs
+in the non-blocking "Run quarantined tests" step of its leg, with the `nightly`
+profile's retries, after the leg's coverage report, so they add nothing to
+coverage. An entry past its `expires` date drops out of the filters (its test
+is blocking again) and `check` warns. `python3 scripts/ci/quarantine.py check`
+(Check Rust) fails on a malformed id, a security test (a best-effort name
+denylist), a lifetime over 30 days from the first quarantine, more
+than two renewals or ten entries, or a test that no longer exists.
+
 ### Test shards
 
 Every inline `#[cfg(test)]` test module in `backend/src` carries a shard

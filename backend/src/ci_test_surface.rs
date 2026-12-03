@@ -353,7 +353,9 @@ mod tests {
             if logical.contains("--no-run") {
                 continue;
             }
-            if !logical.contains("nextest run") {
+            // The non-blocking quarantine step (`--profile nightly`, #6172)
+            // runs a handful of tests at most; only blocking runs count.
+            if !logical.contains("nextest run") || logical.contains("--profile nightly") {
                 continue;
             }
             if logical.contains("--bins") {
