@@ -804,6 +804,15 @@ jobs:
         # command, so the lint coverage is exactly what it was -- finds all
         # of that fresh and runs only the lib-test and bin-test rustcs.
         #
+        # Between them, the library once more with `--features profiling`
+        # (the heap and CPU profile routes, compiled only with it). That was
+        # a `cargo check` step of its own after clippy (106-241 s, #6737); as
+        # a clippy pass it is linted with -D warnings too, and it runs under
+        # the same memory cap and timeout. It cannot share pass 1's rustc:
+        # cargo checks a crate in one feature set per invocation, and pass 1
+        # must lint the default one (health.rs has non-profiling stubs). It
+        # runs alone, so the two library rustcs never overlap either.
+        #
         # A STALL LEAVES EVIDENCE. Clippy gets 30 of the job's 45 minutes;
         # past that it is stopped here, and the sampler's summary, the top
         # processes and any kernel OOM lines are printed while the runner
@@ -828,6 +837,9 @@ jobs:
             set -e
             echo "::group::clippy pass 1: lib, bins, example, integration tests"
             cargo clippy --locked --workspace --lib --bins --examples --test "*" -- -D warnings
+            echo "::endgroup::"
+            echo "::group::clippy pass 1b: the library with --features profiling"
+            cargo clippy --locked -p artifact-keeper-backend --lib --features profiling -- -D warnings
             echo "::endgroup::"
             echo "clippy pass 2: the unit-test targets (all targets; the rest is fresh)"
             cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -862,13 +874,6 @@ jobs:
           du -sh target 2>/dev/null || true
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
-
-      # The heap and CPU profile routes are compiled only with `profiling`,
-      # which is not in any default clippy or test-shard build. Check the
-      # feature here so a change to those admin-only handlers cannot rot
-      # unnoticed until an operator builds it.
-      - name: Check profiling feature
-        run: cargo check -p artifact-keeper-backend --lib --features profiling
 
   # WINDOWS CROSS-CHECK (#6022). Every other Rust job here compiles for
   # Linux only, so code that needs a Unix-only API without a cfg guard
@@ -1036,9 +1041,16 @@ jobs:
       # `coverage-gates` needs all of them anyway.
       fail-fast: false
       matrix:
-        # Must equal `SHARDS` in scripts/ci/test-shards.py (its `check`
-        # compares them, and it runs in Check Rust).
-        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router]
+        # Must equal `LEGS` in scripts/ci/test-shards.py: every shard, then
+        # `bins` (its `check` compares them, and it runs in Check Rust).
+        #
+        # `bins` builds and runs only the bin-target tests (main.rs, bin/**).
+        # They used to ride on the router leg, which then compiled twice (the
+        # lib-test target, then the non-test library and main.rs's harness)
+        # and was the PR critical path: build step p50 993 s against 317-454 s
+        # on the other legs (29 runs, 2026-12-02/03, #6737). The bins leg
+        # compiles no lib-test target, so it never needs the 14-16 GiB rustc.
+        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router, bins]
     env:
       # Debuginfo off: coverage mapping comes from the instrumentation
       # (`__llvm_covmap`), not DWARF, and debuginfo is the largest peak-RSS
@@ -1051,9 +1063,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_NET_RETRY: "10"
       SQLX_OFFLINE: true
-      # The shard whose leg also builds and runs the bin-target tests
-      # (main.rs and bin/**; their test modules are gated to it, #6133).
-      # test-shards.py `check` fails if this is not the shard they carry.
+      # The shard the bin-target test modules (main.rs and bin/**) are
+      # gated to (#6133). The `bins` leg builds `--bins` with this shard's
+      # feature, so their test modules compile; every other leg builds
+      # `--lib` only. test-shards.py `check` fails if this is not the shard
+      # they carry.
       BIN_SHARD: router
     services:
       # DB-backed lib tests need it; one fresh database per leg also means
@@ -1197,12 +1211,13 @@ jobs:
       - name: Start the memory sampler
         run: ./scripts/ci/memory-watch.sh start "$RUNNER_TEMP/memory-watch.tsv" 5
 
-      # Only the BIN_SHARD leg has bin-target tests, so only it pays for the
-      # bins pass (the non-test library, instrumented, then main.rs's test
-      # harness). run-measured-build.sh records each pass's peak RSS in the
-      # job summary and retries only a SIGKILL, once (#3856); without sccache
-      # on this runner every rustc is a child of cargo, so the number it
-      # records is the compiler's own.
+      # One pass per leg. A shard leg builds its lib-test target; the `bins`
+      # leg builds the bin-target tests (the non-test library, instrumented,
+      # then main.rs's test harness) and no lib-test target (#6737).
+      # run-measured-build.sh records the pass's peak RSS in the job summary
+      # and retries only a SIGKILL, once (#3856); without sccache on this
+      # runner every rustc is a child of cargo, so the number it records is
+      # the compiler's own.
       #
       # UNDER A MEMORY CAP (#6242). Measured in a 16 GiB, 4-CPU, no-swap
       # container with these flags, the handlers-1 lib-test rustc needs
@@ -1218,7 +1233,8 @@ jobs:
       # cgroup with memory.high = MemTotal minus 2.75 GiB, so the kernel
       # swaps the compiler's pages, not the agent's or Postgres's.
       #
-      # 30 minutes (5-19 normally, the router leg's lib + bins the longest):
+      # 30 minutes (5-10 normally; 14-21 while the router leg also built
+      # the bins, before #6737):
       # a compile that the cap throttles into a crawl fails here with its
       # log, instead of running into the 60-minute job ceiling.
       - name: Build instrumented test binaries
@@ -1228,11 +1244,12 @@ jobs:
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
           ok=true
-          ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
-            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          if [ "$ok" = true ] && [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
+          if [ "${{ matrix.shard }}" = bins ]; then
             ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
-              cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
+              cargo nextest run --workspace --bins --no-run --features "test-shard-${BIN_SHARD}" || ok=false
+          else
+            ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
+              cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
           fi
           if [ "$ok" != true ]; then
             echo "::error title=Test BUILD failed — no test ran (shard ${{ matrix.shard }})::cargo could not build this shard's instrumented test binaries, so none of its tests or coverage ran. A genuine compile error also fails Check Rust on this commit. If the log shows 'signal: 9 (SIGKILL)', the build ran out of memory and was ALREADY retried once (#3856): read the peak RSS in the job summary."
@@ -1253,9 +1270,10 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           source <(cargo llvm-cov show-env --sh)
-          out="$(cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
-          if [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            out+=$'\n'"$(cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
+          if [ "${{ matrix.shard }}" = bins ]; then
+            out="$(cargo nextest run --workspace --bins --no-run --features "test-shard-${BIN_SHARD}" 2>&1)"
+          else
+            out="$(cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
           fi
           if grep -qE '^warning: `artifact-keeper[^`]*` \(.*\) generated [0-9]+ warnings?' <<<"$out"; then
             printf '%s\n' "$out" | grep -vE '^ *(Compiling|Finished|Executable|Blocking|Downloaded|Fresh) '
@@ -1293,11 +1311,12 @@ jobs:
         run: |
           source <(cargo llvm-cov show-env --sh)
           export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE%/*}/%32m.profraw"
-          filter="$(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")"
-          echo "nextest filter for this leg: ${filter}"
-          if [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            cargo nextest run --workspace --lib --bins --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
+          if [ "${{ matrix.shard }}" = bins ]; then
+            # No filter: every bin-target test runs here and nowhere else.
+            cargo nextest run --workspace --bins --features "test-shard-${BIN_SHARD}" --no-tests=fail --test-threads 8 --no-fail-fast --profile ci
           else
+            filter="$(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")"
+            echo "nextest filter for this leg: ${filter}"
             cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
           fi
 
@@ -1342,7 +1361,7 @@ jobs:
           if-no-files-found: error
 
       # A hosted runner has ~14 GB free; measured locally the instrumented
-      # target directory is ~3.5 GB per leg (4.3 GB on the BIN_SHARD leg).
+      # target directory is ~3.5 GB per leg (more on the bins leg, which also builds the non-test library).
       # Printed so a change in that margin is visible before it bites.
       - name: Disk usage
         if: always()
@@ -3103,7 +3122,7 @@ jobs:
           set -euo pipefail
           missing=""
           reports=()
-          for shard in $(python3 scripts/ci/test-shards.py shards); do
+          for shard in $(python3 scripts/ci/test-shards.py legs); do
             f="coverage-shards/lcov-shard-${shard}/lcov.info"
             if [ -s "$f" ]; then
               reports+=("$f")
