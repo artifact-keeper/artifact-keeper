@@ -26,6 +26,7 @@
   openssl
 
 [provider openssl] versions=1
+  artifact-keeper-backend
   native-tls
 
 [provider native-tls] versions=1
