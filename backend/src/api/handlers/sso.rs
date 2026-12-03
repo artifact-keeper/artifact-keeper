@@ -1334,10 +1334,7 @@ pub async fn ldap_login(
             "totp_required": true,
             "totp_token": totp_token,
         });
-        // #6505: a new sign-in in this browser drops an earlier OIDC logout hint.
-        let mut response = Json(body).into_response();
-        drop_oidc_logout_hint(&mut response, client_is_https);
-        return Ok(response);
+        return Ok(Json(body).into_response());
     }
 
     audit_federated_login(

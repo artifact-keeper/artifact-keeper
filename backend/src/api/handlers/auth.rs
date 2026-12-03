@@ -286,12 +286,20 @@ pub async fn login(
 ) -> Result<Response> {
     let client_is_https = request_scheme_is_https(&headers);
     let mut response = password_login(state, headers, pad_budget, payload).await?;
-    // #6505: a password login (TOTP challenges included) is a new sign-in
-    // in this browser, so an OIDC logout hint an earlier login left is
-    // dropped.
-    response
-        .headers_mut()
-        .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
+    // #6505: a completed password login is a new sign-in in this browser, so
+    // an OIDC logout hint an earlier login left is dropped. A TOTP challenge
+    // sets no cookie before the second factor (#5484); a hint it leaves is
+    // still never sent for this user (logout matches it to the user).
+    let signed_in = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .any(|c| c.as_bytes().starts_with(b"ak_access_token="));
+    if signed_in {
+        response
+            .headers_mut()
+            .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
+    }
     Ok(response)
 }
 
