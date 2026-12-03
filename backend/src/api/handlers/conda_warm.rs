@@ -1054,14 +1054,25 @@ async fn warm_item_with<O: WarmOps>(
                 let committed = ops.await_commit(remote, &cache_key, commit_wait).await;
                 if let Some(want) = expected.filter(|want| *want != sha) {
                     // Only evict once the commit is confirmed. If it is not,
-                    // the next lookup sees the mismatched entry and removes
-                    // it, so a late commit cannot escape the check (#6488).
+                    // keep this item pending so its own retry can evict the
+                    // late-committed entry on lookup (#6488). A rerun creates
+                    // new items with no recorded bytes, so a final mismatch here
+                    // would strand a client-uncached wrong entry.
                     let evicted = match &committed {
                         Ok(()) => match ops.evict(remote, &cache_key).await {
                             Ok(()) => "removed from the cache".to_string(),
                             Err(e) => format!("could not be removed from the cache: {e}"),
                         },
-                        Err(_) => "commit not confirmed; removed on the next lookup".to_string(),
+                        Err(e) => {
+                            return (
+                                ItemStatus::Pending,
+                                Some(remote.id),
+                                bytes,
+                                Some(format!(
+                                    "upstream sha256 {sha}, the lockfile pins {want}; commit not confirmed ({e}); retried"
+                                )),
+                            );
+                        }
                     };
                     return (
                         ItemStatus::ChecksumMismatch,
@@ -1482,7 +1493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_uncommitted_mismatch_is_not_evicted_early() {
+    async fn an_uncommitted_mismatch_is_retried_until_commit_is_confirmed() {
         let s = remote_scope();
         let id = s.candidates[0].id;
         let fake = Fake {
@@ -1491,9 +1502,52 @@ mod tests {
             ..Fake::default()
         };
         let out = run(&fake, &s, Some(SHA)).await;
-        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
-        assert!(out.3.unwrap().contains("next lookup"));
+        assert_eq!(out.0, ItemStatus::Pending);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("commit not confirmed"), "{detail}");
+        assert!(detail.contains("retried"), "{detail}");
         assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_uncommitted_mismatch_is_evicted_on_its_own_retry() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let cache_key = conda::conda_package_cache_key("linux-64", "a-1.0-h0_0.conda");
+        let pending = Fake {
+            fetch: [(id, ok(OTHER))].into(),
+            commit: Some(Err("no commit yet".into())),
+            ..Fake::default()
+        };
+        let first = run(&pending, &s, Some(SHA)).await;
+        assert_eq!(first.0, ItemStatus::Pending);
+        assert_eq!(first.2, Some(42));
+
+        // The commit lands late: the next lookup sees the wrong entry and the
+        // item has recorded bytes from this remote, so its own retry evicts it.
+        let retry = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        let out = warm_item_with(
+            &retry,
+            &s,
+            &item_from(URL, Some(SHA), 2, first.2, Some(id)),
+            T,
+            &job_bytes(),
+        )
+        .await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("removed from the cache"), "{detail}");
+        assert_eq!(retry.evicted.lock().unwrap().as_slice(), &[(id, cache_key)]);
     }
 
     #[tokio::test]
