@@ -1550,8 +1550,11 @@ async fn rearm_retriable_failed_tasks(
 /// attempt with an error that was not an item rejection (a 5xx, an auth
 /// failure, a timeout after the request was sent) until the retry budget was
 /// spent. Each gets a fresh budget once `redrive_after` has passed, for a
-/// peer that is online or syncing and out of backoff, with the same artifact
-/// conditions as [`rearm_retriable_failed_tasks`]. `redrive_count` is kept,
+/// peer that is online or syncing and out of backoff: a push while its
+/// artifact is live, a delete only while its path is still gone here and no
+/// push of that path to the peer has completed since the delete was queued
+/// (an exhausted delete no longer orders later pushes, so re-driving it
+/// after a re-publish would remove the live copy). `redrive_count` is kept,
 /// so the next exhaustion waits twice as long (up to
 /// `SYNC_TASK_REDRIVE_MAX_SECS`); a delivery resets it. One conditional
 /// UPDATE, so concurrent replicas re-arm a task at most once.
@@ -1570,16 +1573,52 @@ async fn redrive_exhausted_failed_tasks(
           AND redrive_after IS NOT NULL
           AND redrive_after <= NOW()
           AND (
-              EXISTS (
-                  SELECT 1
-                  FROM artifacts a
-                  WHERE a.id = sync_tasks.artifact_id
-                    AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
+              (
+                  sync_tasks.task_type <> 'delete'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM artifacts a
+                      WHERE a.id = sync_tasks.artifact_id
+                        AND a.is_deleted = false
+                  )
               )
+              -- A delete is re-driven only while what it removes is still
+              -- gone here. Unlike a retriable one, an exhausted delete does
+              -- not hold back a later push of the same path, so re-driving it
+              -- after the path was re-published and pushed would remove the
+              -- live artifact from the peer with nothing left to re-push it.
               OR (
                   sync_tasks.task_type = 'delete'
-                  AND sync_tasks.artifact_id IS NULL
                   AND sync_tasks.target_path IS NOT NULL
+                  AND (
+                      sync_tasks.artifact_id IS NULL
+                      OR EXISTS (
+                          SELECT 1
+                          FROM artifacts a
+                          WHERE a.id = sync_tasks.artifact_id
+                            AND a.is_deleted = true
+                      )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM artifacts live
+                      JOIN repositories lr ON lr.id = live.repository_id
+                      WHERE live.is_deleted = false
+                        AND lr.key = sync_tasks.target_repository_key
+                        AND live.path = sync_tasks.target_path
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM sync_tasks pushed
+                      JOIN artifacts pa ON pa.id = pushed.artifact_id
+                      JOIN repositories pr ON pr.id = pa.repository_id
+                      WHERE pushed.peer_instance_id = sync_tasks.peer_instance_id
+                        AND pushed.task_type = 'push'
+                        AND pushed.status = 'completed'
+                        AND pushed.completed_at > sync_tasks.created_at
+                        AND pr.key = sync_tasks.target_repository_key
+                        AND pa.path = sync_tasks.target_path
+                  )
               )
           )
           AND ($1::UUID IS NULL OR peer_instance_id = $1)
@@ -7152,6 +7191,132 @@ mod tests {
         assert!(matches!(redriven, Some(Ok(()))), "{redriven:?}");
         assert_eq!(delivered.0, "completed", "{delivered:?}");
         assert_eq!(reset, (0, None), "a delivery resets the re-drive state");
+    }
+
+    /// #6457 review: an exhausted delete no longer holds back a later push of
+    /// its path, so it may be re-driven only while what it removes is still
+    /// gone here. The sequence: the artifact is deleted, its delete to the
+    /// peer runs out of attempts, the path is re-published and the push of it
+    /// completes. The delete then comes due. Re-arming it would remove the
+    /// live artifact from the peer with nothing left to re-push it. Checked
+    /// for the same artifact row re-published, a new row at the path of a
+    /// purged one, and a path-only delete. A delete whose artifact is still gone, with
+    /// no later push, is re-driven.
+    #[tokio::test]
+    async fn exhausted_delete_is_not_redriven_after_the_path_is_republished_6457() {
+        for case in ["same row", "new row", "path only", "still deleted"] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let (artifact_id, path, repo_key): (Uuid, String, String) = sqlx::query_as(
+                "SELECT a.id, a.path, r.key FROM sync_tasks t \
+                 JOIN artifacts a ON a.id = t.artifact_id \
+                 JOIN repositories r ON r.id = a.repository_id WHERE t.id = $1",
+            )
+            .bind(f.task_ids[0])
+            .fetch_one(&f.pool)
+            .await
+            .expect("fixture artifact");
+            // The delete: queued two hours ago, out of attempts, due now.
+            let delete_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
+                     retry_count, max_retries, target_repository_id, target_repository_key, \
+                     target_path, created_at, completed_at, redrive_after) \
+                 VALUES ($1, $2, 'delete', 'failed', 3, 3, $3, $4, $5, \
+                         NOW() - INTERVAL '2 hours', NOW() - INTERVAL '90 minutes', \
+                         NOW() - INTERVAL '1 second') RETURNING id",
+            )
+            .bind(f.peer_id)
+            .bind((case != "path only").then_some(artifact_id))
+            .bind(f.repo_id)
+            .bind(&repo_key)
+            .bind(&path)
+            .fetch_one(&f.pool)
+            .await
+            .expect("exhausted delete");
+            match case {
+                // The same row came back and its push completed after the delete.
+                "same row" | "path only" => {
+                    sqlx::query(
+                        "UPDATE sync_tasks SET status = 'completed', \
+                             completed_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+                    )
+                    .bind(f.task_ids[0])
+                    .execute(&f.pool)
+                    .await
+                    .expect("push completed");
+                }
+                // The old row was purged (the delete keeps its path); a new
+                // row holds the path and its push completed.
+                "new row" => {
+                    sqlx::query("DELETE FROM artifacts WHERE id = $1")
+                        .bind(artifact_id)
+                        .execute(&f.pool)
+                        .await
+                        .expect("purge the old row");
+                    let fresh = crate::api::handlers::proxy_helpers::insert_artifact(
+                        &f.pool,
+                        crate::api::handlers::proxy_helpers::NewArtifact {
+                            repository_id: f.repo_id,
+                            path: &path,
+                            name: "republished-6457",
+                            version: "1.0.1",
+                            size_bytes: 3,
+                            checksum_sha256: "republished-6457",
+                            content_type: "application/octet-stream",
+                            storage_key: "republished-6457",
+                            uploaded_by: f.user_id,
+                        },
+                    )
+                    .await
+                    .expect("re-published row");
+                    sqlx::query(
+                        "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, \
+                             completed_at) VALUES ($1, $2, 'completed', NOW() - INTERVAL '1 hour')",
+                    )
+                    .bind(f.peer_id)
+                    .bind(fresh)
+                    .execute(&f.pool)
+                    .await
+                    .expect("push of the new row completed");
+                }
+                // Control: the artifact is still gone and nothing was pushed since.
+                _ => {
+                    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                        .bind(artifact_id)
+                        .execute(&f.pool)
+                        .await
+                        .expect("still deleted");
+                }
+            }
+            peer_looks_up_6134(&f).await;
+            let rearmed = redrive_exhausted_failed_tasks(&f.pool, Some(f.peer_id))
+                .await
+                .expect("redrive");
+            let status: String =
+                sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+                    .bind(delete_id)
+                    .fetch_one(&f.pool)
+                    .await
+                    .expect("delete state");
+            let _ = sqlx::query(
+                "DELETE FROM artifacts WHERE repository_id = $1 AND name = 'republished-6457'",
+            )
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await;
+            teardown_claim_fixture(&f).await;
+
+            if case == "still deleted" {
+                assert_eq!((rearmed, status.as_str()), (1, "pending"), "{case}");
+            } else {
+                assert_eq!(
+                    (rearmed, status.as_str()),
+                    (0, "failed"),
+                    "{case}: the delete must not remove the re-published artifact"
+                );
+            }
+        }
     }
 
     /// #6457: re-drives back off. A task re-driven once that is refused

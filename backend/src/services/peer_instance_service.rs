@@ -137,12 +137,14 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
 ///
 /// An artifact that already has a push task for that peer (the unique
 /// `(peer_instance_id, artifact_id, task_type)`) keeps it, unless the task is
-/// `failed`: that row is re-armed with a fresh retry budget (#6638). Without
-/// this, a task that failed for good (its attempts spent, an item rejection,
-/// or `SYNC_TASK_UNREACHABLE_MAX_SECS`) was never delivered, even once the
-/// cause was fixed. A pending, in-progress or completed task is left alone,
-/// so a second pass re-arms nothing new. An item the peer keeps refusing is
-/// tried again once per pass.
+/// `failed` for good (`retry_count >= max_retries`): that row is re-armed
+/// with a fresh retry budget and its scheduled re-drive cleared (#6638,
+/// #6457). Without this, a task that failed for good (its attempts spent, an
+/// item rejection, or `SYNC_TASK_UNREACHABLE_MAX_SECS`) was never delivered,
+/// even once the cause was fixed. A failed task with attempts left is the
+/// worker's to retry, and a pending, in-progress or completed task is left
+/// alone, so a second pass re-arms nothing new. An item the peer keeps
+/// refusing is tried again once per pass.
 const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
     WITH queued AS (
         INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority)
@@ -159,8 +161,11 @@ const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
             completed_at = NULL,
             claimed_by = NULL,
             claim_token = NULL,
-            claim_expires_at = NULL
+            claim_expires_at = NULL,
+            redrive_after = NULL,
+            redrive_count = 0
         WHERE sync_tasks.status = 'failed'
+          AND sync_tasks.retry_count >= sync_tasks.max_retries
         RETURNING id
     )
     SELECT COUNT(*)::bigint FROM queued
@@ -2001,10 +2006,13 @@ mod tests {
         let failed = insert_test_artifact(&pool, repo_id, "f.txt").await;
         let delivered = insert_test_artifact(&pool, repo_id, "done.txt").await;
         let waiting = insert_test_artifact(&pool, repo_id, "waiting.txt").await;
+        let retrying = insert_test_artifact(&pool, repo_id, "retrying.txt").await;
         for (artifact_id, status, retries) in [
             (failed, "failed", 3),
             (delivered, "completed", 0),
             (waiting, "pending", 1),
+            // Failed with attempts left: the worker retries it, not a pass.
+            (retrying, "failed", 1),
         ] {
             let failed_row = status == "failed";
             sqlx::query(
@@ -2025,6 +2033,16 @@ mod tests {
             .await
             .unwrap();
         }
+        // The exhausted task also has a re-drive scheduled (#6457).
+        sqlx::query(
+            "UPDATE sync_tasks SET redrive_count = 2, redrive_after = NOW() + INTERVAL '1 hour' \
+             WHERE peer_instance_id = $1 AND artifact_id = $2",
+        )
+        .bind(peer_id)
+        .bind(failed)
+        .execute(&pool)
+        .await
+        .unwrap();
         let task = |artifact_id: Uuid| {
             let pool = pool.clone();
             async move {
@@ -2054,6 +2072,22 @@ mod tests {
         assert_eq!(task(delivered).await.0, "completed");
         assert_eq!(task(waiting).await.0, "pending");
         assert_eq!(task(waiting).await.1, 1, "a pending task keeps its count");
+        let retrying_now = task(retrying).await;
+        assert_eq!(
+            (retrying_now.0.as_str(), retrying_now.1),
+            ("failed", 1),
+            "a failed task with attempts left is the worker's, not the pass's"
+        );
+        let redrive: (i32, bool) = sqlx::query_as(
+            "SELECT redrive_count, redrive_after IS NOT NULL FROM sync_tasks \
+             WHERE peer_instance_id = $1 AND artifact_id = $2",
+        )
+        .bind(peer_id)
+        .bind(failed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(redrive, (0, false), "a pass clears the scheduled re-drive");
 
         // Idempotent: nothing is failed any more, so a second pass queues none.
         assert_eq!(svc.run_subscription_now(peer_id, repo_id).await.unwrap(), 0);

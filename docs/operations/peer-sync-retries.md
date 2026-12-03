@@ -11,7 +11,9 @@ what failed.
 | No connection was made (refused, connect timeout, name resolution, TLS handshake) | no attempt (#6134), within `SYNC_TASK_UNREACHABLE_MAX_SECS` | backoff, `consecutive_failures`, demotion to `degraded` |
 
 A failed task with attempts left is retried once its peer is `online` (or
-`syncing`) and out of backoff.
+`syncing`) and out of backoff. A write made as its peer drops off the network
+therefore waits out the outage and is delivered after the heal, instead of
+spending its attempts before the peer is marked down.
 
 A task whose attempts ran out on answered errors (not an item rejection) is
 re-driven (#6457): this covers a peer whose heartbeat stays healthy while it
@@ -23,9 +25,10 @@ backoff, the task gets a fresh retry budget. Each further re-drive of the same
 task waits twice as long, up to `SYNC_TASK_REDRIVE_MAX_SECS` (default 24
 hours), so a peer that keeps refusing costs at most `SYNC_TASK_MAX_RETRIES`
 attempts per task per wait. A delivery resets the wait. An item rejection is
-never re-driven. A write made as its peer drops off the network
-therefore waits out the outage and is delivered after the heal, instead of
-spending its attempts before the peer is marked down.
+never re-driven. A delete is re-driven only while its path is still gone on
+this instance and no push of that path to the peer has completed since the
+delete was queued, so a path re-published in the meantime is never removed
+from the peer.
 
 Unreachable attempts are bounded in time, not in count. The first unreachable
 failure of a task stamps `sync_tasks.unreachable_since`. A delivery, an
@@ -37,11 +40,13 @@ that looks online but never accepts a connection from this instance: a
 one-way firewall, a certificate this side refuses, or an unreachable scored
 endpoint.
 
-A task that has failed for good is re-armed with a fresh retry budget by the
-next whole-repository pass for its subscription: run-now
-(`POST /api/v1/peers/{id}/repositories/{repo_id}/sync`) or the scheduled pass
-of a `mirror` subscription (#6638). Fix the cause, then run one. Pending,
-in-progress and completed tasks are left as they are. An artifact the peer
+A push task that has failed for good, its attempts spent, is re-armed at once
+with a fresh retry budget by the next whole-repository pass for its
+subscription: run-now (`POST /api/v1/peers/{id}/repositories/{repo_id}/sync`)
+or the scheduled pass of a `mirror` subscription (#6638). The pass also clears
+any re-drive scheduled for it. Fix the cause, then run one, rather than wait
+for the re-drive. A failed task with attempts left, and pending, in-progress
+and completed tasks are left as they are. An artifact the peer
 keeps refusing is tried again once per pass. Changing the artifact also
 re-queues its task.
 
