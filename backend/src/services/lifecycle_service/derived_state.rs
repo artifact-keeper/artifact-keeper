@@ -657,7 +657,7 @@ async fn clear_package_caches(
                 return (0, 0);
             }
             (
-                clear_maven(derived, repository_id, repo, &gas, &snapshot_dirs).await,
+                clear_maven(db, derived, repository_id, repo, &gas, &snapshot_dirs).await,
                 0,
             )
         }
@@ -753,6 +753,7 @@ fn audit_entries(
 /// Drop the stored Maven metadata documents of every swept GA and SNAPSHOT
 /// directory. Returns how many documents were cleared (attempted).
 async fn clear_maven(
+    db: &PgPool,
     derived: &SweepDerivedState,
     repository_id: Uuid,
     repo: &RepoRow,
@@ -785,6 +786,11 @@ async fn clear_maven(
         )
         .await;
     }
+    // The sweep runs on the replica holding the scheduler lease: drop the
+    // caches, the Virtual merges included, on every replica (#6606).
+    let gas: Vec<(String, String)> = gas.iter().cloned().collect();
+    crate::api::handlers::maven::invalidate_maven_caches_after_delete(db, repository_id, &gas)
+        .await;
     if let Some(storage) = storage.as_deref() {
         for artifact_path in snapshot_dirs.values() {
             crate::api::handlers::maven::clear_stored_snapshot_version_metadata_in(

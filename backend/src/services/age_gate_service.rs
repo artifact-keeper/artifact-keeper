@@ -788,7 +788,7 @@ pub fn forget_decision_memos(repository_id: Uuid, virtual_ids: Option<&[Uuid]>) 
 /// nested Virtuals (#3840), the reverse of the walk in
 /// `proxy_helpers::virtual_has_age_gated_member`. `None` when the lookup
 /// fails, which callers read as "every Virtual".
-async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
+pub(crate) async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
     sqlx::query_scalar::<_, Uuid>(
         "WITH RECURSIVE up(repo_id) AS ( \
             SELECT vrm.virtual_repo_id FROM virtual_repo_members vrm \
