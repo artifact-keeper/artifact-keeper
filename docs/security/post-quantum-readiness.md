@@ -89,6 +89,37 @@ openssl s_client -connect registry.example.com:443 -groups X25519MLKEM768 </dev/
 
 The handshake fails if the proxy does not offer the group.
 
+## Which clients get hybrid post-quantum key exchange today
+
+Measured on 2026-12-03 against a TLS server that accepts only
+X25519MLKEM768 ([full matrix](https://github.com/artifact-keeper/artifact-keeper/issues/6728#issuecomment-7384076613)).
+What decides it is the client's TLS library, not the package manager. Clients
+without it fall back to a classical group against a proxy that offers both.
+
+| Ecosystem | Works from | Known not to work |
+|---|---|---|
+| pip | Python built on OpenSSL 3.5+ (python:3.14-trixie) | bookworm-based Python images (OpenSSL 3.0) |
+| conda, mamba | current miniforge (conda-forge OpenSSL 3.6) | miniforge 24.3 (OpenSSL 3.2) |
+| npm, yarn | Node 22 and 24 (bundled OpenSSL 3.5) | Node 20 |
+| Maven, Gradle, sbt (JSSE) | JDK 27 early access only | every released JDK, 17 through 26 |
+| cargo | 1.89+ (vendored OpenSSL 3.5+) | 1.88 and older |
+| go, helm, docker, crane, skopeo | Go 1.24+ builds (helm 4, Docker Engine 29) | Go 1.23 and older (helm 3.12) |
+| NuGet (.NET) | images with system OpenSSL 3.5+ (Alpine) | SDK 8 and 10 default images (Debian 12, Ubuntu 24.04) |
+| apt | Debian 13 | Debian 12 (GnuTLS) |
+| dnf | EL10, Fedora; EL9 after `update-crypto-policies --set DEFAULT:PQ` on the client host | EL9 under the DEFAULT policy |
+| gem, composer, curl | OpenSSL 3.5+ builds (trixie, Alpine 3.24) | OpenSSL 3.0 builds; wget (GnuTLS, Debian 12 and 13) |
+
+In short, OpenSSL 3.0 distributions (Debian 12, and the default Ubuntu 22.04
+and 24.04 images) do not offer it, and neither does any released JDK.
+
+**Upstream registries.** Most registries Artifact Keeper proxies already
+negotiate X25519MLKEM768: PyPI, Maven Central, crates.io, the Go proxy, NuGet,
+conda, RubyGems, Debian, the Red Hat CDN, Terraform, Helm charts,
+registry.k8s.io, Packagist, gcr.io / Artifact Registry and ECR Public. These
+do not yet, and fall back to X25519: Docker Hub (registry and blob CDN), the
+ghcr.io and quay.io APIs (their blob CDNs do), registry.npmjs.org,
+plugins.gradle.org, mcr.microsoft.com and github.com.
+
 ## Checking a deployment: `/health` `crypto`
 
 `GET /health` includes a `crypto` block with one entry per outbound TLS path
