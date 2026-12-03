@@ -1259,6 +1259,34 @@ mod tests {
         assert_eq!(find_backup_code_index(&hashed, clean).await, Some(0));
     }
 
+    /// #6730: a backup code stored as PBKDF2 (as a FIPS build will write it)
+    /// verifies in every build, and a malformed PBKDF2 slot is skipped like
+    /// any other non-matching slot (`unwrap_or(false)`), not a hard failure.
+    #[tokio::test]
+    async fn test_find_backup_code_index_verifies_pbkdf2_slots_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let clean = "PBKDF2OK";
+        let sha256 = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[3u8; 16], clean);
+        let sha512 = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[4u8; 16], clean);
+        let malformed = sha256.replace("$i=1000$", "$i=999$");
+        let other = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[5u8; 16], "OTHERCDE");
+
+        let hashed = vec![
+            String::new(),
+            malformed.clone(),
+            other.clone(),
+            sha512.clone(),
+            sha256.clone(),
+        ];
+        assert_eq!(find_backup_code_index(&hashed, clean).await, Some(3));
+        assert_eq!(find_backup_code_index(&[sha256], clean).await, Some(0));
+        assert_eq!(
+            find_backup_code_index(&[malformed, other], clean).await,
+            None
+        );
+        assert_eq!(find_backup_code_index(&[sha512], "PBKDF2NO").await, None);
+    }
+
     // -----------------------------------------------------------------------
     // Backup codes JSON serialization/deserialization
     // -----------------------------------------------------------------------
@@ -1836,6 +1864,61 @@ mod totp_verify_hardening_tests {
         assert!(
             codes.iter().all(|c| c.is_empty()),
             "the consumed backup-code slot must be cleared"
+        );
+    }
+
+    /// #6730: `verify_totp` accepts a backup code whose stored hash is PBKDF2,
+    /// consumes exactly that slot, and leaves the other slots untouched.
+    #[tokio::test]
+    async fn backup_code_stored_as_pbkdf2_verifies_and_is_consumed_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let other = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[1u8; 16], "ZZZZ9999");
+        let mine = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[2u8; 16], "7KQ2M4PX");
+        let (user, state, _secret, pending, dir) =
+            setup_totp_user(&pool, &[other.clone(), mine]).await;
+        let user_id = user.id;
+
+        let wrong = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code: "7KQ2-M4PY".to_string(),
+            }),
+        )
+        .await;
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        let pending = svc.generate_totp_pending_token(&user).expect("pending");
+        let ok = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code: "7kq2-m4px".to_string(),
+            }),
+        )
+        .await;
+
+        let remaining: Option<String> =
+            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .ok()
+                .flatten();
+        cleanup(&pool, user_id, &dir).await;
+
+        assert!(wrong.is_err(), "a wrong backup code must be rejected");
+        assert!(ok.is_ok(), "PBKDF2 backup code must verify: {:?}", ok.err());
+        let codes: Vec<String> =
+            serde_json::from_str(&remaining.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(
+            codes,
+            vec![other, String::new()],
+            "only the used slot is cleared"
         );
     }
 }
