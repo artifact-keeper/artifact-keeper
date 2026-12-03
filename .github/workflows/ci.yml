@@ -2369,6 +2369,9 @@ jobs:
       - name: Check the crypto provider graph gate fails on every graph change
         run: bash scripts/ci/test-crypto-provider-graph.sh
 
+      - name: Check the TLS provider canary assertion fails on every mismatch
+        run: bash scripts/ci/test-assert-tls-crypto-provider.sh
+
       # Stock compose exposure (#4480): Postgres (fixed login), OpenSearch
       # (no security plugin), Trivy and OpenSCAP were published on 0.0.0.0.
       # Only Caddy may publish beyond loopback in the default stack. Pure
