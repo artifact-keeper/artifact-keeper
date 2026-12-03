@@ -252,10 +252,61 @@ RUN echo 'artifact:x:1001:0:Artifact Keeper:/home/artifact:/sbin/nologin' >> /mn
 # ---------- STIG hardening (applicable subset for ubi-micro) ----------
 # Derived from DISA STIG controls applied in registry.access.redhat.com/ubi9/ubi-stig
 
-# Crypto policy: FIPS-grade defaults for OpenSSL
-RUN if [ -f /mnt/rootfs/etc/pki/tls/openssl.cnf ]; then \
-      echo -e "\n[algorithm_sect]\ndefault_properties = fips=yes" >> /mnt/rootfs/etc/pki/tls/openssl.cnf; \
-    fi
+# Outbound TLS key exchange: hybrid post-quantum first (#6752).
+#
+# reqwest (upstream fetches, sync, webhooks, object_store, OpenSearch), LDAP
+# and SMTP run on native-tls, which here is the system OpenSSL (3.5.x, which
+# has ML-KEM). Its groups come from the RHEL crypto policy, and DEFAULT lists
+# no ML-KEM group, so the binary offered only classical key exchange. This
+# writes /etc/pki/tls/openssl-artifact-keeper.cnf, which includes the stock
+# openssl.cnf unchanged and then overrides only `Groups` in its
+# [crypto_policy] section (a later key replaces an earlier one in the same
+# section; crypto-policies' own local.d overrides rely on the same rule):
+#
+#   *?X25519MLKEM768 / <the DEFAULT policy's own Groups list>
+#
+# so X25519MLKEM768 is offered first, with a key share, and X25519, P-256,
+# P-384 and the rest of the policy's list stay as fallbacks (X25519 keeps its
+# key share, so a classical peer still costs no extra round trip). `?` makes
+# OpenSSL skip the group where it is unavailable: in FIPS mode (a FIPS-enabled
+# host) the RHEL FIPS provider has no ML-KEM, and the handshake falls back to
+# P-256/P-384. The runtime stage points OPENSSL_CONF at this file.
+#
+# Why not a crypto-policies subpolicy (`update-crypto-policies --set
+# DEFAULT:PQ`): the tool is Python (crypto-policies-scripts), which this
+# ubi-micro rootfs does not ship, and running the builder's copy against the
+# rootfs ties the result to the builder's policy version. PQ.pmod also turns on
+# ML-DSA signatures and rewrites every other back-end. An env var is also the
+# smaller rollback: OPENSSL_CONF=/etc/pki/tls/openssl.cnf at deploy time
+# restores the stock policy, no rebuild.
+#
+# The classical tail is read from the policy in the rootfs, not copied here, so
+# a Red Hat policy update carries through. The symlink in /etc/crypto-policies
+# is absolute, hence the path under /usr/share. scripts/ci/tls-pq-smoke.sh
+# checks the result in every built image.
+#
+# This replaces the `[algorithm_sect] default_properties = fips=yes` section
+# that used to be appended to openssl.cnf: nothing referenced it (openssl_init
+# names `alg_section = evp_properties`), so it was inert, and had anything
+# named it, every TLS context would have failed outside FIPS mode ("library has
+# no ciphers"). FIPS mode on this image follows the host, as on any RHEL.
+RUN set -eu; \
+    policy=/mnt/rootfs/usr/share/crypto-policies/DEFAULT/opensslcnf.txt; \
+    classical="$(sed -n 's/^Groups = //p' "$policy")"; \
+    if [ -z "$classical" ]; then echo "ERROR: no Groups line in $policy (#6752)" >&2; exit 1; fi; \
+    case "$classical" in \
+      *X25519MLKEM768*) groups="$classical" ;; \
+      *) groups="*?X25519MLKEM768/${classical}" ;; \
+    esac; \
+    printf '%s\n' \
+      '# Written by docker/Dockerfile.backend (#6752). The stock configuration,' \
+      '# with X25519MLKEM768 offered first in TLS key exchange.' \
+      '.include /etc/pki/tls/openssl.cnf' \
+      '[ crypto_policy ]' \
+      "Groups = ${groups}" \
+      > /mnt/rootfs/etc/pki/tls/openssl-artifact-keeper.cnf; \
+    chmod 0644 /mnt/rootfs/etc/pki/tls/openssl-artifact-keeper.cnf; \
+    cat /mnt/rootfs/etc/pki/tls/openssl-artifact-keeper.cnf
 
 # Disable core dumps (xccdf_org.ssgproject.content_rule_disable_users_coredumps)
 RUN mkdir -p /mnt/rootfs/etc/security/limits.d && \
@@ -1153,6 +1204,11 @@ ENV RUST_LOG=info \
     GRYPE_CHECK_FOR_APP_UPDATE=false \
     HOST=0.0.0.0 \
     PORT=8080
+
+# OpenSSL (native-tls) offers X25519MLKEM768 first on outbound TLS: see the
+# rootfs-builder note that writes this file (#6752). Set it back to
+# /etc/pki/tls/openssl.cnf to run on the stock RHEL crypto policy.
+ENV OPENSSL_CONF=/etc/pki/tls/openssl-artifact-keeper.cnf
 
 EXPOSE 8080 9090
 

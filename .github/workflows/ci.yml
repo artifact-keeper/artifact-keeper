@@ -3666,6 +3666,8 @@ jobs:
             # What makes the backend image build run on a pull request.
             docker:
               - 'docker/**'
+              # The image smoke the build job runs (#6752).
+              - 'scripts/ci/tls-pq-smoke.sh'
 
   build-backend-image:
     name: 🐳 Build Backend Image
@@ -3798,6 +3800,15 @@ jobs:
           sleep 2
           docker logs ak-test 2>&1 | head -20 || true
           docker rm -f ak-test 2>/dev/null || true
+
+      # Hybrid post-quantum key exchange on outbound TLS (#6752): the image's
+      # own binary (`artifact-keeper tls-probe`) against a peer that accepts
+      # only X25519MLKEM768 and one that accepts only X25519/P-256/P-384, plus
+      # the stock RHEL configuration as the negative control. See the script.
+      - name: Verify outbound TLS offers X25519MLKEM768
+        run: |
+          bash scripts/ci/tls-pq-smoke.sh artifact-keeper-backend:pr-test \
+            --stock-conf /etc/pki/tls/openssl.cnf
 
       - name: Image size
         run: |
