@@ -105,17 +105,35 @@ async fn shutdown_signal() {
     }
 }
 
+/// Load environment variables from `AK_ENV_FILE`, or `.env` in the working
+/// directory. Variables already in the process environment win.
+fn load_env_file() {
+    if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
+        dotenvy::from_path(&env_file).ok();
+    } else {
+        dotenvy::dotenv().ok();
+    }
+}
+
+/// [`load_env_file`], then install the TLS crypto provider the environment
+/// selects (#6731). Split out so the order is testable: a rollback set only in
+/// the env file must reach the install.
+fn load_env_and_install_tls_provider(
+) -> Result<&'static artifact_keeper_backend::tls_provider::TlsSelection> {
+    load_env_file();
+    artifact_keeper_backend::tls_provider::install_process_provider()
+        .map_err(|e| artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}")))
+}
+
 /// Core server logic extracted so it can be called from both the normal entrypoint
 /// and the Windows Service entrypoint with an externally-managed shutdown token.
 pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()> {
-    // Install the process-wide rustls CryptoProvider before any TLS
-    // operation: ring by default, or what AK_TLS_PROVIDER / AK_TLS_PQ select
-    // (#6731). rustls 0.23 needs an explicit one because more than one is
-    // compiled in. Logged once tracing is up, below.
-    let tls_selection =
-        artifact_keeper_backend::tls_provider::install_process_provider().map_err(|e| {
-            artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}"))
-        })?;
+    // Load `.env` / AK_ENV_FILE, then install the process-wide rustls
+    // CryptoProvider, before any TLS operation (#6731). The order matters:
+    // the AK_TLS_PROVIDER / AK_TLS_PQ rollbacks set in an env file (the
+    // Windows service's config\.env included) must be visible to the install.
+    // Logged once tracing is up, below.
+    let tls_selection = load_env_and_install_tls_provider()?;
 
     // Resolve the stop token early so background workers spawned during
     // startup share one cancellation source. If the caller did not pass one
@@ -142,13 +160,6 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     };
     let serve_token = CancellationToken::new();
-
-    // Load environment variables
-    if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
-        dotenvy::from_path(&env_file).ok();
-    } else {
-        dotenvy::dotenv().ok();
-    }
 
     // Initialize tracing (with optional OpenTelemetry OTLP export).
     // Read OTel config directly from env since Config::from_env() might fail
@@ -4007,6 +4018,29 @@ mod tests {
     // -----------------------------------------------------------------------
     // AK_ENV_FILE logic
     // -----------------------------------------------------------------------
+
+    /// A TLS rollback set only in AK_ENV_FILE reaches the provider install
+    /// (#6731): run_server loads the env file first.
+    #[test]
+    fn tls_rollback_in_ak_env_file_reaches_the_provider_install() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_file = dir.path().join("ak.env");
+        std::fs::write(&env_file, "AK_TLS_PQ=off\n").expect("write env file");
+        std::env::remove_var("AK_TLS_PQ");
+        std::env::remove_var("AK_TLS_PROVIDER");
+        std::env::set_var("AK_ENV_FILE", &env_file);
+
+        let selection = load_env_and_install_tls_provider().expect("install");
+        assert_eq!(
+            selection.kind,
+            artifact_keeper_backend::tls_provider::ProviderKind::AwsLcRs
+        );
+        assert!(!selection.pq, "AK_TLS_PQ=off from the env file was ignored");
+        assert_eq!(selection.kx_groups_label(), "X25519,secp256r1,secp384r1");
+
+        std::env::remove_var("AK_ENV_FILE");
+        std::env::remove_var("AK_TLS_PQ");
+    }
 
     #[test]
     fn test_ak_env_file_var_is_checked() {

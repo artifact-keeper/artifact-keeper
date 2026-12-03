@@ -9,10 +9,16 @@ combined with X25519) first. Two startup settings turn it down or off.
 | `AK_TLS_PROVIDER` | `aws-lc-rs`, `ring` | `aws-lc-rs` |
 | `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`) | `on`; ignored, with a warning, under `ring` |
 
-Values are trimmed and case-insensitive. They are read once at startup by
-every entry point: the server, `artifact-keeper db-migrate` and
-`ak-mcp-introspector`. An unknown value of either variable logs an error
-naming it and uses `ring`.
+Values are trimmed and case-insensitive. An unknown value of either variable
+logs an error naming it and uses `ring`.
+
+They are read once at startup, by every entry point:
+
+| Entry point | Reads the variables from |
+|---|---|
+| the server (`artifact-keeper`, including the Windows service) | the process environment, then the file named by `AK_ENV_FILE` (or `.env` in the working directory) for anything not already set; the Windows service reads its `config\.env` this way |
+| `artifact-keeper db-migrate` | the process environment only; it does not load `.env` |
+| `ak-mcp-introspector` | the process environment only |
 
 ## What each setting offers
 
@@ -57,8 +63,16 @@ ak_tls_crypto_provider_info{provider="aws-lc-rs",pq="on",kx_groups="X25519MLKEM7
 ## Rolling back
 
 Both variables are rollback switches; neither needs a rebuild or a data
-change. If a TLS connection from Redis fails after
-the upgrade:
+change.
+
+**Symptom to look for:** after the upgrade, a `rediss://` connection that
+times out or is reset during the handshake. With the hybrid on, the
+ClientHello carries an ML-KEM key share of about 1.2 KB, so it no longer fits
+in one TCP segment. A middlebox, proxy or managed Redis endpoint that cannot
+handle a ClientHello split across segments drops it, where a classical-only
+ClientHello used to get through. Set `AK_TLS_PQ=off` first.
+
+If a TLS connection from Redis fails after the upgrade:
 
 1. Set `AK_TLS_PQ=off` and restart. This removes every ML-KEM group and keeps
    aws-lc-rs.

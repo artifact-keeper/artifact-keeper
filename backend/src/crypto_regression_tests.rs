@@ -1,8 +1,8 @@
 //! Crypto regression harness (#6729, step A1 of the FIPS/PQC rollout, epic
 //! #6728). Test code only; it changes no product behaviour.
 //!
-//! Every later crypto change (B: PBKDF2 verifier, C: runtime provider switch
-//! and opt-in post-quantum key exchange, D: the FIPS preview build) is
+//! Every later crypto change (B: PBKDF2 verifier, C: aws-lc-rs with hybrid
+//! post-quantum key exchange as the default provider, D: the FIPS build) is
 //! measured against these tests. Since C (#6731) the default rustls provider
 //! is aws-lc-rs with the X25519MLKEM768 hybrid first; `AK_TLS_PQ=off` and
 //! `AK_TLS_PROVIDER=ring` are the rollbacks (`rollbacks` below):
