@@ -5887,8 +5887,7 @@ pub async fn create_repository(
     // Capture the `Location` target before `repo` is consumed by
     // `repo_to_display_response` below. A create answers 201 and points clients
     // at the new repository's GET endpoint (#5744).
-    let location = header::HeaderValue::from_str(&format!("/api/v1/repositories/{}", repo.key))
-        .map_err(|e| AppError::Internal(format!("invalid repository Location header: {e}")))?;
+    let location = format!("/api/v1/repositories/{}", repo.key);
     let response = repo_to_display_response(repo, storage);
     // Echo the stored quarantine settings (#5324), read back exactly as GET
     // and PATCH do.
@@ -5936,7 +5935,9 @@ pub async fn create_repository(
     let repo_admin = mcp_caller_is_repo_admin(&state, Some(&auth), repo_id, &response.format).await;
     let response = with_mcp_caller(response, auth.is_admin, repo_admin);
     let mut headers = HeaderMap::new();
-    headers.insert(header::LOCATION, location);
+    if let Ok(value) = header::HeaderValue::from_str(&location) {
+        headers.insert(header::LOCATION, value);
+    }
     Ok((StatusCode::CREATED, headers, Json(response)))
 }
 
