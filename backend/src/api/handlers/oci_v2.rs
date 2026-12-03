@@ -16889,7 +16889,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_auth_from_verified_claims_uses_the_user_id() {
-        let (state, claims) = rate_limit_test_state(true);
+        let (_state, claims) = rate_limit_test_state(true);
         let expected = claims.sub;
         let auth = registry_auth_from_claims(claims, false);
         assert_eq!(auth.user_id, expected);

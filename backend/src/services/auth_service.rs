@@ -1118,6 +1118,7 @@ pub(crate) async fn fetch_live_user_authz(
 /// Read the live server-side admin role for a user from the DB.
 ///
 /// Compatibility wrapper around [`fetch_live_user_authz`].
+#[allow(dead_code)]
 pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
     Ok(fetch_live_user_authz(db, user_id)
         .await?

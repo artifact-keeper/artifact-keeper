@@ -557,12 +557,14 @@ pub(crate) fn full_request_path(request: &Request) -> String {
 /// Request-rate limiter for native package-format routes and the OCI registry
 /// (#6401).
 ///
-/// Unlike [`rate_limit_middleware`], this layer checks a per-principal bucket
-/// AND a per-client-IP bucket. Checking both bounds a shared token that is
-/// fanned out across many source IPs, while the IP bucket still bounds
-/// anonymous clients that have no principal at all. When the second bucket
-/// refuses, the first bucket's reservation is refunded so a refusal cannot
-/// spend both budgets and starve a different client.
+/// Unlike [`rate_limit_middleware`], this layer uses a per-principal bucket for
+/// authenticated callers and a per-client-IP bucket for anonymous callers.
+/// Authenticated callers are also charged against the per-client-IP bucket only
+/// when `RATE_LIMIT_TRUSTED_PROXY_CIDRS` is configured, so deployments without
+/// trusted proxy attribution do not collapse all authenticated callers behind a
+/// shared ingress/NAT into one IP bucket. When the second bucket refuses, the
+/// first bucket's reservation is refunded so a refusal cannot spend both budgets
+/// and starve a different client.
 pub async fn registry_rate_limit_middleware(
     State(state): State<RegistryRateLimitState>,
     request: Request,
