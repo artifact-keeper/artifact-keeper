@@ -28,12 +28,11 @@ attempts per task per wait. A delivery resets the wait. An item rejection is
 never re-driven. A delete is re-driven only while its path is still gone on
 this instance and no push of that path to the peer has completed since the
 delete was queued, so a path re-published in the meantime is never removed
-from the peer. The same push check runs again just before any delete is
-sent: a delete superseded by such a push completes without contacting the
-peer. "Since the delete was queued" counts from the task's first queueing; a
-re-queue of the same delete does not move it, so an older push can stop a
-re-queued delete from being re-driven or sent, and the peer keeps that copy.
-Re-delete the artifact to remove it.
+from the peer. The same push check runs again just before a re-driven delete
+is sent: a re-driven delete superseded by such a push completes without
+contacting the peer. A delete queued again (a new trash, a purge, or a sync
+policy dropping the peer from the artifact's scope) starts over as a
+first-time delete and is always sent.
 
 A peer that answers `401` no longer accepts this instance's API key. Re-drives
 keep failing until it does: re-register the peer with a valid key.

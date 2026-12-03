@@ -2653,9 +2653,10 @@ async fn execute_delete(
             return Ok(());
         }
         Err(e) => {
-            // Not knowing is not a reason to delete: release the task to retry.
+            // Not knowing is not a reason to delete. The fault is local, so
+            // the peer is not charged: the task goes back to pending as it was.
             let msg = format!("Could not check whether the delete is superseded: {e}");
-            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            release_claim_uncharged(db, task).await;
             return Err(msg);
         }
     }
@@ -2700,18 +2701,18 @@ async fn execute_delete(
     }
 }
 
-/// Whether a push of this delete's path to the same peer is in flight or has
-/// completed since the delete was queued (#6457 follow-up). Sending the
-/// delete then would remove the newer copy from the peer, and nothing would
-/// re-push it. This closes the window between the re-drive's checks and the
-/// send. A delete queued ahead of a push of the same path (#5699) is not
-/// affected: that push waits for the delete, so it has neither started nor
-/// completed when the delete goes out.
+/// Whether a RE-DRIVEN delete (`redrive_count > 0`) has been superseded by a
+/// push of its path to the same peer that completed since the delete was
+/// queued (#6723). Sending it then would remove the newer copy from the
+/// peer, and nothing would re-push it. This closes the window between the
+/// re-drive's checks and the send.
 ///
-/// Measured from `created_at`, which a re-queue of the same delete row does
-/// not move. A push that completed between the first queueing and a later
-/// re-queue therefore also counts. The peer keeps a copy in that case, which
-/// is the safe way to fail.
+/// Only re-drives are checked. Every re-queue of a delete (a new trash, a
+/// policy-scope removal, a purge) resets `redrive_count` to 0, so such a
+/// delete is always sent even though `created_at` keeps the first queueing:
+/// a policy that drops a peer from a live artifact's scope must still remove
+/// it there. A delete queued ahead of a push of the same path (#5699) is sent
+/// too, since that push waits for it.
 async fn delete_superseded_by_push(db: &PgPool, task: &TaskRow) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         r#"
@@ -2724,13 +2725,12 @@ async fn delete_superseded_by_push(db: &PgPool, task: &TaskRow) -> Result<bool, 
             JOIN artifacts pa ON pa.id = pushed.artifact_id
             JOIN repositories pr ON pr.id = pa.repository_id
             WHERE d.id = $1
+              AND d.redrive_count > 0
               AND pr.key = $2
               AND pa.path = $3
               AND pa.is_deleted = false
-              AND (
-                  (pushed.status = 'completed' AND pushed.completed_at > d.created_at)
-                  OR (pushed.status = 'in_progress' AND pushed.started_at > d.created_at)
-              )
+              AND pushed.status = 'completed'
+              AND pushed.completed_at > d.created_at
         )
         "#,
     )
@@ -2755,8 +2755,23 @@ async fn complete_superseded_delete(db: &PgPool, task: &Claimed<TaskRow>) {
     .bind(task.claim_token())
     .execute(db)
     .await;
-    if !matches!(finalized, Ok(ref r) if r.rows_affected() == 1) {
-        return;
+    match finalized {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            tracing::warn!(
+                "Superseded delete task {} finished but its claim was lost (expired and \
+                 recovered); leaving it to the current owner",
+                task.id
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to mark superseded delete task {} completed: {e}",
+                task.id
+            );
+            return;
+        }
     }
     let _ = sqlx::query(
         "UPDATE peer_instances \
@@ -2771,6 +2786,34 @@ async fn complete_superseded_delete(db: &PgPool, task: &Claimed<TaskRow>) {
         task.artifact_path,
         task.id
     );
+}
+
+/// Put a claimed task back to `pending` as it was, without spending an
+/// attempt or charging the peer, and release its transfer slot (owner only).
+/// For a failure on this side before the peer was contacted.
+async fn release_claim_uncharged(db: &PgPool, task: &Claimed<TaskRow>) {
+    let released = sqlx::query(
+        "UPDATE sync_tasks \
+         SET status = 'pending', started_at = NULL, \
+             claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL \
+         WHERE id = $1 AND status = 'in_progress' AND claim_token = $2",
+    )
+    .bind(task.id)
+    .bind(task.claim_token())
+    .execute(db)
+    .await;
+    if !matches!(released, Ok(ref r) if r.rows_affected() == 1) {
+        tracing::warn!("Could not release the claim on sync task {}", task.id);
+        return;
+    }
+    let _ = sqlx::query(
+        "UPDATE peer_instances \
+         SET active_transfers = GREATEST(active_transfers - 1, 0), updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(task.peer_instance_id)
+    .execute(db)
+    .await;
 }
 
 fn storage_location_for_task(task: &TaskRow) -> StorageLocation {
@@ -7592,21 +7635,41 @@ mod tests {
         assert_eq!(second, 0, "a second call re-arms nothing");
     }
 
-    /// #6457 follow-up: a delete is not sent when a push of its path to the
-    /// same peer completed after the delete was queued. That push holds the
-    /// newer copy, and the delete would remove it. This covers the window
-    /// between the re-drive's checks and the send. The task completes
-    /// without contacting the peer. With no such push, the delete is sent,
-    /// which keeps a delete queued ahead of a push of the same path in order
-    /// (#5699).
+    /// #6723: a RE-DRIVEN delete is not sent when a push of its path to the
+    /// same peer completed after the delete was queued: that push holds the
+    /// newer copy, and the delete would remove it. Every other delete is
+    /// sent, which covers three cases:
+    /// - a re-queued delete (`redrive_count` 0), even with a newer push of a
+    ///   live artifact, as when a policy drops the peer from a live
+    ///   artifact's scope after a trash, restore and push;
+    /// - a delete whose push of the path is still held behind it (#5699);
+    /// - a re-driven delete whose newer push was of an artifact deleted again.
     #[tokio::test]
     async fn delete_superseded_by_a_later_push_is_not_sent_6457() {
-        for superseded in [true, false] {
+        // (case, delete redrive_count, push status, artifact deleted, sent)
+        for (case, redrives, push, deleted, expect_sent) in [
+            ("re-driven, newer push", 1, "completed", false, false),
+            (
+                "re-queued, newer push of a live artifact",
+                0,
+                "completed",
+                false,
+                true,
+            ),
+            ("re-driven, push held behind it", 1, "pending", false, true),
+            (
+                "re-driven, newer push, deleted again",
+                1,
+                "completed",
+                true,
+                true,
+            ),
+        ] {
             let Some(f) = setup_claim_fixture(1).await else {
                 return;
             };
-            let (path, repo_key): (String, String) = sqlx::query_as(
-                "SELECT a.path, r.key FROM sync_tasks t \
+            let (artifact_id, path, repo_key): (Uuid, String, String) = sqlx::query_as(
+                "SELECT a.id, a.path, r.key FROM sync_tasks t \
                  JOIN artifacts a ON a.id = t.artifact_id \
                  JOIN repositories r ON r.id = a.repository_id WHERE t.id = $1",
             )
@@ -7614,23 +7677,28 @@ mod tests {
             .fetch_one(&f.pool)
             .await
             .expect("fixture artifact");
-            // The push of the live artifact: completed after the delete was
-            // queued, or still pending (held behind the delete).
             sqlx::query(
                 "UPDATE sync_tasks SET status = $2::text::sync_status, \
                      completed_at = CASE WHEN $2 = 'completed' THEN NOW() END WHERE id = $1",
             )
             .bind(f.task_ids[0])
-            .bind(if superseded { "completed" } else { "failed" })
+            .bind(push)
             .execute(&f.pool)
             .await
             .expect("push state");
+            sqlx::query("UPDATE artifacts SET is_deleted = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(deleted)
+                .execute(&f.pool)
+                .await
+                .expect("artifact state");
             sqlx::query(
-                "INSERT INTO sync_tasks (peer_instance_id, task_type, status, \
+                "INSERT INTO sync_tasks (peer_instance_id, task_type, status, redrive_count, \
                      target_repository_id, target_repository_key, target_path, created_at) \
-                 VALUES ($1, 'delete', 'pending', $2, $3, $4, NOW() - INTERVAL '1 hour')",
+                 VALUES ($1, 'delete', 'pending', $2, $3, $4, $5, NOW() - INTERVAL '1 hour')",
             )
             .bind(f.peer_id)
+            .bind(redrives)
             .bind(f.repo_id)
             .bind(&repo_key)
             .bind(&path)
@@ -7651,18 +7719,135 @@ mod tests {
             let sent = methods_received(&server).await;
             teardown_claim_fixture(&f).await;
 
-            assert!(is_delete, "the delete is the claimable task");
-            assert!(result.is_ok(), "{superseded}: {result:?}");
-            assert_eq!(status, "completed", "{superseded}");
-            if superseded {
-                assert!(
-                    sent.is_empty(),
-                    "the superseded delete is not sent: {sent:?}"
-                );
+            assert!(is_delete, "{case}: the delete is the claimable task");
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(status, "completed", "{case}");
+            if expect_sent {
+                assert_eq!(sent, ["DELETE"], "{case}: the delete is sent");
             } else {
-                assert_eq!(sent, ["DELETE"], "an unsuperseded delete is sent");
+                assert!(sent.is_empty(), "{case}: not sent: {sent:?}");
             }
         }
+    }
+
+    /// #6723: a fault on this side while checking whether a delete is
+    /// superseded puts the task back to pending without spending an attempt
+    /// or backing off the peer, which was never contacted.
+    #[tokio::test]
+    async fn supersede_check_failure_releases_the_delete_uncharged_6723() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        // A push completed after the delete was queued, so the check has to
+        // read its artifact.
+        sqlx::query(
+            "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .expect("push done");
+        // A re-drive, so the supersede check runs.
+        sqlx::query(
+            "INSERT INTO sync_tasks (peer_instance_id, task_type, status, redrive_count, \
+                 target_repository_id, target_repository_key, target_path, created_at) \
+             VALUES ($1, 'delete', 'pending', 1, $2, 'k', 'p', NOW() - INTERVAL '1 hour')",
+        )
+        .bind(f.peer_id)
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .expect("queued delete");
+        peer_looks_up_6134(&f).await;
+        let task = claim_one(&f).await;
+        // Reads of `artifacts` time out on this pool. The check reaches them
+        // through the fixture's completed push, so it fails.
+        let outage = crate::api::handlers::test_db_helpers::TableQueryOutage::start(
+            &f.pool,
+            &["artifacts", "repositories"],
+        )
+        .await
+        .expect("outage pool");
+        let server = accepting_peer("DELETE").await;
+        let result = execute_transfer(
+            &outage.pool,
+            &reqwest::Client::new(),
+            fs_registry(),
+            &task,
+            &server.uri(),
+            "peer-key",
+            fast_retry_policy(),
+        )
+        .await;
+        outage.end().await;
+        let state = task_state(&f, task.id).await;
+        let (consecutive, backoff): (i32, bool) = sqlx::query_as(
+            "SELECT consecutive_failures, backoff_until IS NOT NULL FROM peer_instances \
+             WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("peer");
+        let sent = methods_received(&server).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("an unknown answer is not a delete");
+        assert!(err.starts_with("Could not check"), "{err}");
+        assert_eq!((state.0.as_str(), state.1), ("pending", 0), "{state:?}");
+        assert_eq!(
+            (consecutive, backoff),
+            (0, false),
+            "the peer is not charged"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// #6723: a transfer that cannot reach its peer clears a scheduled
+    /// re-drive; the unreachable run has its own time bound.
+    #[tokio::test]
+    async fn unreachable_failure_clears_a_scheduled_redrive_6723() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, false).await;
+        sqlx::query(
+            "UPDATE sync_tasks SET redrive_count = 1, \
+                 redrive_after = NOW() + INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .expect("scheduled re-drive");
+        peer_looks_up_6134(&f).await;
+        let policy = SyncRetryPolicy {
+            max_retries: 3,
+            backoff_base_secs: 1,
+            backoff_max_secs: 1,
+        };
+        let result = worker_round_6134(&f, &refusing_endpoint_6134(), policy).await;
+        let state = redrive_state_6457(&f).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(matches!(result, Some(Err(_))), "{result:?}");
+        assert_eq!(state.1, None, "the scheduled re-drive is cleared");
+    }
+
+    /// #6723: both re-drive settings are capped at 30 days.
+    #[test]
+    fn redrive_settings_are_capped_at_30_days_6723() {
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SYNC_TASK_REDRIVE_BASE_SECS", "999999999");
+        std::env::set_var("SYNC_TASK_REDRIVE_MAX_SECS", "999999999");
+        let (base, max) = (sync_task_redrive_base_secs(), sync_task_redrive_max_secs());
+        std::env::set_var("SYNC_TASK_REDRIVE_BASE_SECS", "5");
+        let floor = sync_task_redrive_base_secs();
+        std::env::remove_var("SYNC_TASK_REDRIVE_BASE_SECS");
+        std::env::remove_var("SYNC_TASK_REDRIVE_MAX_SECS");
+        assert_eq!(base, SYNC_TASK_REDRIVE_CEILING_SECS);
+        assert_eq!(max, SYNC_TASK_REDRIVE_CEILING_SECS);
+        assert_eq!(floor, 60);
+        assert_eq!(SYNC_TASK_REDRIVE_CEILING_SECS, 2_592_000);
     }
 
     /// #6457: re-drives back off. A task re-driven once that is refused
@@ -9348,15 +9533,37 @@ mod tests {
         .await
         .expect("open window");
 
+        // #6723: a stale re-drive on the filtered task is cleared with it.
+        sqlx::query(
+            "UPDATE sync_tasks SET redrive_count = 2, \
+                 redrive_after = NOW() + INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(f.task_ids[1])
+        .execute(&f.pool)
+        .await
+        .expect("stale re-drive");
+
         let spawned = dispatch_fixture_peer(&f).await;
         let delivered = task_state(&f, f.task_ids[0]).await;
         let filtered = task_state(&f, f.task_ids[1]).await;
+        let filtered_redrive: (i32, bool) = sqlx::query_as(
+            "SELECT redrive_count, redrive_after IS NOT NULL FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[1])
+        .fetch_one(&f.pool)
+        .await
+        .expect("filtered re-drive state");
         let puts = methods_received(&server).await;
         teardown_claim_fixture(&f).await;
 
         assert_eq!(spawned, 1, "only the unfiltered push is spawned");
         assert_eq!(delivered.0, "completed", "{delivered:?}");
         assert_eq!(filtered.0, "completed", "{filtered:?}");
+        assert_eq!(
+            filtered_redrive,
+            (0, false),
+            "the filter skip clears the re-drive"
+        );
         assert_eq!(puts, ["PUT"]);
     }
 

@@ -31,6 +31,8 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
         status = 'pending',
         priority = GREATEST(sync_tasks.priority, 0),
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
         unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
@@ -111,6 +113,8 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
     ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
         status = 'pending',
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
         unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
@@ -256,6 +260,8 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
     UPDATE sync_tasks st
     SET status = 'pending',
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
         unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
@@ -2098,6 +2104,36 @@ mod tests {
             .await
             .ok();
         cleanup_assign(&pool, peer_id, repo_id).await;
+    }
+
+    /// #6723: every re-queue of a sync task resets its re-drive state, so a
+    /// re-queued delete is never treated as a re-drive (which the sync worker
+    /// checks against newer pushes) and a re-queued push starts a fresh wait.
+    #[test]
+    fn every_requeue_resets_the_redrive_state_6723() {
+        for (name, sql) in [
+            ("QUEUE_RESTORED_PUSH_SQL", QUEUE_RESTORED_PUSH_SQL),
+            (
+                "QUEUE_REMOVAL_DELETE_TASKS_SQL",
+                QUEUE_REMOVAL_DELETE_TASKS_SQL,
+            ),
+            ("REARM_SUPERSEDED_PUSH_SQL", REARM_SUPERSEDED_PUSH_SQL),
+            (
+                "QUEUE_REPOSITORY_SYNC_TASKS_SQL",
+                QUEUE_REPOSITORY_SYNC_TASKS_SQL,
+            ),
+            (
+                "ENQUEUE_DELETE_SYNC_TASKS_SQL",
+                crate::services::artifact_service::ENQUEUE_DELETE_SYNC_TASKS_SQL,
+            ),
+            (
+                "ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL",
+                crate::services::artifact_service::ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL,
+            ),
+        ] {
+            assert!(sql.contains("redrive_count = 0"), "{name}");
+            assert!(sql.contains("redrive_after = NULL"), "{name}");
+        }
     }
 
     #[tokio::test]
