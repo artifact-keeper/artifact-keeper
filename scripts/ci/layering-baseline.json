@@ -1,0 +1,222 @@
+{
+ "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740).",
+ "files": {
+  "config.rs": {
+   "api": 4,
+   "services": 32
+  },
+  "db.rs": {
+   "services": 1
+  },
+  "error.rs": {
+   "api": 2,
+   "services": 5,
+   "storage": 7
+  },
+  "formats/alpine.rs": {
+   "api": 1
+  },
+  "services/age_gate_service.rs": {
+   "api": 5
+  },
+  "services/artifact_service.rs": {
+   "api": 9
+  },
+  "services/artifactory_client.rs": {
+   "api": 1
+  },
+  "services/audit_service.rs": {
+   "api": 12
+  },
+  "services/auth_config_service.rs": {
+   "api": 3
+  },
+  "services/auth_service.rs": {
+   "api": 1
+  },
+  "services/bundle/layout.rs": {
+   "api": 1
+  },
+  "services/cache_invalidation.rs": {
+   "api": 6
+  },
+  "services/ci_oidc_service.rs": {
+   "api": 5
+  },
+  "services/conda_identity.rs": {
+   "api": 1
+  },
+  "services/curation_service.rs": {
+   "api": 1
+  },
+  "services/debian_backfill_service.rs": {
+   "api": 2
+  },
+  "services/download_event_dispatch.rs": {
+   "api": 1
+  },
+  "services/egress_proxy.rs": {
+   "api": 2
+  },
+  "services/env_proxy_guard.rs": {
+   "api": 1
+  },
+  "services/health_monitor_service.rs": {
+   "api": 1
+  },
+  "services/http_client.rs": {
+   "api": 11
+  },
+  "services/ldap_basic_auth.rs": {
+   "api": 3
+  },
+  "services/ldap_sync_service.rs": {
+   "api": 1
+  },
+  "services/lifecycle_service.rs": {
+   "api": 4
+  },
+  "services/lifecycle_service/derived_state.rs": {
+   "api": 7
+  },
+  "services/manifest_blob_refs_backfill.rs": {
+   "api": 1
+  },
+  "services/mcp_capabilities.rs": {
+   "api": 2
+  },
+  "services/mcp_catalog.rs": {
+   "api": 4
+  },
+  "services/mcp_lint.rs": {
+   "api": 7
+  },
+  "services/mcp_namespace_proofs.rs": {
+   "api": 2
+  },
+  "services/mcp_namespaces.rs": {
+   "api": 3
+  },
+  "services/mcp_packages.rs": {
+   "api": 13
+  },
+  "services/mcp_remote.rs": {
+   "api": 8
+  },
+  "services/mcp_resolver.rs": {
+   "api": 9
+  },
+  "services/mcp_seed.rs": {
+   "api": 2
+  },
+  "services/mcp_virtual_serve.rs": {
+   "api": 4
+  },
+  "services/metrics_service.rs": {
+   "api": 1
+  },
+  "services/migration_service.rs": {
+   "api": 1
+  },
+  "services/migration_worker.rs": {
+   "api": 26
+  },
+  "services/oci_inspect.rs": {
+   "api": 1
+  },
+  "services/oci_manifest_refs_backfill.rs": {
+   "api": 1
+  },
+  "services/oci_manifests.rs": {
+   "api": 3
+  },
+  "services/oci_migration_reindex.rs": {
+   "api": 17
+  },
+  "services/oci_promotion.rs": {
+   "api": 2
+  },
+  "services/oci_referenced_content.rs": {
+   "api": 2
+  },
+  "services/oci_trusted_realms.rs": {
+   "api": 1
+  },
+  "services/package_service.rs": {
+   "api": 3
+  },
+  "services/permission_service.rs": {
+   "api": 6
+  },
+  "services/proxy_catalog.rs": {
+   "api": 1
+  },
+  "services/proxy_hydration.rs": {
+   "api": 1
+  },
+  "services/proxy_service.rs": {
+   "api": 14
+  },
+  "services/quota/http.rs": {
+   "api": 10
+  },
+  "services/quota/mod.rs": {
+   "api": 1
+  },
+  "services/repository_service.rs": {
+   "api": 2
+  },
+  "services/rpm_publish_service.rs": {
+   "api": 1
+  },
+  "services/rpm_repodata_builder.rs": {
+   "api": 4
+  },
+  "services/sbom_service.rs": {
+   "api": 4
+  },
+  "services/scan_result_service.rs": {
+   "api": 5
+  },
+  "services/scan_worker.rs": {
+   "api": 4
+  },
+  "services/scheduler_service.rs": {
+   "api": 7
+  },
+  "services/search_service.rs": {
+   "api": 3
+  },
+  "services/ssrf_dns.rs": {
+   "api": 4
+  },
+  "services/storage_reindex_service.rs": {
+   "api": 3
+  },
+  "services/token_scope_service.rs": {
+   "api": 2
+  },
+  "services/trash_service.rs": {
+   "api": 1
+  },
+  "services/upstream_feed.rs": {
+   "api": 1
+  },
+  "services/vuln_db_status.rs": {
+   "api": 3
+  },
+  "services/wasm_plugin_service.rs": {
+   "api": 1
+  },
+  "services/webhook_producer.rs": {
+   "api": 1
+  },
+  "telemetry.rs": {
+   "api": 5,
+   "services": 1
+  },
+  "telemetry/otel_metrics.rs": {
+   "services": 2
+  }
+ }
+}
