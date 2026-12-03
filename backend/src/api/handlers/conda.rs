@@ -1311,7 +1311,7 @@ fn is_conda_v2(filename: &str) -> bool {
     filename.ends_with(".conda")
 }
 
-fn is_conda_package(filename: &str) -> bool {
+pub(crate) fn is_conda_package(filename: &str) -> bool {
     filename.ends_with(".conda") || filename.ends_with(".tar.bz2")
 }
 
