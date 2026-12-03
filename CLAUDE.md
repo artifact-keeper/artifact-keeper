@@ -17,16 +17,38 @@ tests/
 
 ## Commands
 
-### Fast CI (Tier 1) - Every Push/PR
+### Local test loop (default for humans and agents)
+
 ```bash
-# Backend lint and unit tests
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace --lib --bins --test-threads 8
+scripts/dev/t                  # tests of the files changed vs origin/main
+scripts/dev/t <file.rs>...     # tests of these files
+scripts/dev/t --shard <name>   # one whole shard (handlers-1..3, services-1..2, router, bins)
+scripts/dev/t --print          # show the plan, run nothing
 ```
 
+Use this, not the full unit suite, while you work and before you push.
+It maps each changed file to the CI test shard that owns its tests and runs
+just those, uninstrumented and incremental, one target dir per shard
+(`target/t/<shard>`). The full suite in one build does not fit a 32 GB
+machine, and pushing to let CI run the tests costs 18-26 min a round trip.
+Details: "The local test loop" in TESTING.md.
+
+### Fast CI (Tier 1) - Every Push/PR
+```bash
+# Backend lint and unit tests (what CI runs; each leg builds one shard)
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace --lib --features test-shard-<shard> \
+  -E "$(python3 scripts/ci/test-shards.py filter <shard>)" --test-threads 8   # one leg per shard
+cargo nextest run --workspace --bins --features test-shard-router --test-threads 8   # the bins leg
+```
+
+To reproduce one leg locally, uninstrumented, run `scripts/dev/t --shard
+<shard>` (or `--shard bins`): it uses the same feature and filter.
+
 `--bins` is required: `backend/src/main.rs` is a second compilation target
-with its own tests, and plain `--lib` silently excludes them (#3494).
+with its own tests, and plain `--lib` silently excludes them (#3494). CI
+runs them in a leg of their own (`bins`, #6737).
 
 Tier 1 also runs every integration target whose tests are **not** `#[ignore]`d
 (workflow contract tests, security regression pins, the streaming-invariant
@@ -256,9 +278,13 @@ Every commit must pass these checks locally before pushing. Do NOT use "push and
 
 ```bash
 cargo fmt --check                                          # formatting
-cargo clippy --workspace --all-targets -- -D warnings      # linting
-cargo nextest run --workspace --lib --test-threads 8       # unit tests
+cargo clippy -p artifact-keeper-backend --lib --bins -- -D warnings   # linting (library)
+scripts/dev/t                                              # unit tests of what you changed
 ```
+
+`scripts/dev/t` runs `cargo nextest run --workspace --lib` style commands one
+shard at a time (CI's full clippy over `--all-targets` peaks at ~13 GiB; run
+it only on a machine with the memory for it, or let Check Rust do it).
 
 **Use `cargo nextest`, not plain `cargo test`.** That is the runner the CI
 unit-test job invokes (`.github/workflows/ci.yml`), and the difference is
@@ -281,7 +307,7 @@ export AK_TESTS_REQUIRE_DB=1  # a DB-backed test that cannot connect FAILS inste
 export SQLX_OFFLINE=true      # compile against the committed .sqlx query cache
 export JWT_SECRET=any-value-at-least-32-bytes-long-for-tests
 sqlx migrate run --source backend/migrations
-cargo nextest run --workspace --lib --test-threads 8
+scripts/dev/t        # sets AK_TESTS_REQUIRE_DB=1 itself when DATABASE_URL is set
 ```
 
 Without `AK_TESTS_REQUIRE_DB=1` a missing or unreachable database makes every
