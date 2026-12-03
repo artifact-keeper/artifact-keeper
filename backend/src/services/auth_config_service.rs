@@ -2085,14 +2085,32 @@ impl AuthConfigService {
         Ok(session)
     }
 
-    /// Remove all expired SSO sessions. Intended to be called periodically.
-    pub async fn cleanup_expired_sessions(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM sso_sessions WHERE expires_at < NOW()")
+    /// Remove expired SSO sessions: the login state of SSO flows that were
+    /// started but never completed (#6657). Deletes in batches of
+    /// `batch_size` rows, one short statement each, until none are left or
+    /// `lost` is cancelled. Returns the rows deleted.
+    pub async fn cleanup_expired_sessions(
+        pool: &PgPool,
+        batch_size: i64,
+        lost: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<u64> {
+        let mut deleted = 0;
+        while !lost.is_some_and(|t| t.is_cancelled()) {
+            let batch = sqlx::query(
+                "DELETE FROM sso_sessions WHERE id = ANY (ARRAY( \
+                     SELECT id FROM sso_sessions WHERE expires_at < NOW() LIMIT $1))",
+            )
+            .bind(batch_size)
             .execute(pool)
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to cleanup SSO sessions: {e}")))?;
-
-        Ok(result.rows_affected())
+            .map_err(|e| AppError::Internal(format!("Failed to cleanup SSO sessions: {e}")))?
+            .rows_affected();
+            deleted += batch;
+            if batch < batch_size as u64 {
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------
@@ -2392,6 +2410,41 @@ impl From<CreateLdapConfigRequest> for UpdateLdapConfigRequest {
             priority: c.priority,
         }
     }
+}
+
+/// Environment variable holding the interval, in seconds, between passes
+/// that delete expired SSO login sessions (#6657). Unset or not a number keeps
+/// [`DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS`]; `0` turns the pass off.
+pub const SSO_SESSION_CLEANUP_INTERVAL_ENV: &str = "SSO_SESSION_CLEANUP_INTERVAL_SECS";
+/// The interval used when none is configured.
+pub const DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS: u64 = 600;
+/// The shortest interval accepted; a smaller non-zero value is raised to it.
+pub const MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS: u64 = 10;
+/// Scheduler lease name; one replica runs a pass at a time.
+pub const SSO_SESSION_CLEANUP_LEASE_NAME: &str = "sso_session_cleanup";
+/// Lease TTL, renewed for as long as a pass runs.
+pub const SSO_SESSION_CLEANUP_LEASE_TTL_SECS: f64 = 300.0;
+/// Rows deleted per statement.
+pub const SSO_SESSION_CLEANUP_BATCH_SIZE: i64 = 5000;
+
+/// The pass interval an environment value configures: `None` (off) for `0`,
+/// the default when unset or not a number, otherwise the value (at least
+/// [`MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS`]).
+pub fn sso_session_cleanup_interval_from_value(value: Option<&str>) -> Option<u64> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(secs.max(MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS)),
+        None => Some(DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS),
+    }
+}
+
+/// The configured pass interval (`None`: the pass is off).
+pub fn sso_session_cleanup_interval_from_env() -> Option<u64> {
+    sso_session_cleanup_interval_from_value(
+        std::env::var(SSO_SESSION_CLEANUP_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -4752,5 +4805,81 @@ mod tests {
 
             cleanup_saml(&pool, created.id).await;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expired SSO session cleanup (#6657)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sso_session_cleanup_interval_default_off_switch_and_floor() {
+        assert_eq!(sso_session_cleanup_interval_from_value(None), Some(600));
+        assert_eq!(
+            sso_session_cleanup_interval_from_value(Some("x")),
+            Some(600)
+        );
+        assert_eq!(sso_session_cleanup_interval_from_value(Some(" 0 ")), None);
+        assert_eq!(sso_session_cleanup_interval_from_value(Some("1")), Some(10));
+        assert_eq!(
+            sso_session_cleanup_interval_from_value(Some("120")),
+            Some(120)
+        );
+    }
+
+    /// Expired sessions are deleted in batches, live ones are kept, and a
+    /// fired lease-loss token stops the pass before it deletes.
+    #[tokio::test]
+    async fn cleanup_expired_sessions_deletes_only_expired_sessions_in_batches() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let prefix = format!("cleanup-{}-", Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, -120.0), (2, -180.0), (3, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_sessions (provider_type, provider_id, state, expires_at) \
+                 VALUES ('oidc', gen_random_uuid(), $1, NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed session");
+        }
+        let left = || async {
+            let mut states: Vec<String> =
+                sqlx::query_scalar("SELECT state FROM sso_sessions WHERE state LIKE $1")
+                    .bind(format!("{prefix}%"))
+                    .fetch_all(&pool)
+                    .await
+                    .expect("read sessions");
+            states.sort();
+            states
+        };
+
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let none = AuthConfigService::cleanup_expired_sessions(&pool, 2, Some(&lost))
+            .await
+            .expect("interrupted pass");
+        assert_eq!(none, 0, "a lost lease deletes nothing");
+        assert_eq!(left().await.len(), 4);
+
+        let deleted = AuthConfigService::cleanup_expired_sessions(&pool, 2, None)
+            .await
+            .expect("pass");
+        assert!(
+            deleted >= 3,
+            "the three expired sessions go, in two batches"
+        );
+        assert_eq!(
+            left().await,
+            vec![format!("{prefix}3")],
+            "the live session stays"
+        );
+
+        let _ = sqlx::query("DELETE FROM sso_sessions WHERE state LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
     }
 }
