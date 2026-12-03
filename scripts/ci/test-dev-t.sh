@@ -87,6 +87,15 @@ has "--check checks the shard in test mode" \
   "CARGO_TARGET_DIR=target/t/services-2 cargo check -p artifact-keeper-backend --lib --profile test --features test-shard-services-2"
 lacks "--check runs no tests" "nextest"
 
+# The crate root: compile check only, not every test that names crate::.
+run backend/src/lib.rs
+has "lib.rs is a compile check only" "the crate root; compile check only"
+lacks "lib.rs runs no tests" "nextest"
+
+# --check runs the layering ratchet first (#6740).
+run --check backend/src/services/fd_limit.rs
+has "--check runs the layering ratchet" "scripts/ci/layering.py check"
+
 # Arguments after -- reach nextest.
 run backend/src/error.rs -- --no-capture
 has "args after -- reach nextest" "test(/^error::tests::/)' --no-capture"

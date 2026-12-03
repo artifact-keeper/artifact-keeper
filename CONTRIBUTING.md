@@ -14,6 +14,19 @@ Thanks for your interest in contributing! Here's how to get started.
 8. Commit and push to your fork
 9. Open a Pull Request against `main`, referencing an issue (`Closes #N`)
 
+## Layering ratchet
+
+The backend is being split into layered crates (#6736). Until then,
+`scripts/ci/layering.py check` keeps lower layers (core, migrations, domain:
+`config`, `error`, `util`, `models`, `services`, `storage`, `formats`, ...)
+from gaining references to higher ones (`api`, `grpc`, `cli`, `main`). If it
+fails on your change, move the item you need down a layer or pass it in as an
+argument; do not raise `scripts/ci/layering-baseline.json` to make it pass.
+The one sanctioned raise is absorbing a merged `pending` delta when `check`
+asks for it (`python3 scripts/ci/layering.py write`, never deleting the entry
+by hand); `pending` is otherwise frozen. CLAUDE.md, "Layering ratchet", has
+the details.
+
 ## Git hooks
 
 Run `./scripts/setup-hooks.sh` once after cloning (or `./scripts/dev.sh setup`). It points

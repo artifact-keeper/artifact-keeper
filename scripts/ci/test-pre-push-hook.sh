@@ -131,7 +131,7 @@ fi
 
 run_hook "$tmp/touch" STUB_CHECK_RC=1
 expect "a compile error blocks the push" 1 1
-mentions "a compile error says so" "$out" "Build failed"
+mentions "a failed check says so" "$out" "pre-push checks failed"
 
 # No cargo at all: not this hook's call to make.
 : >"$log"

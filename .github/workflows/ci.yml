@@ -613,6 +613,11 @@ jobs:
     # separately.
     timeout-minutes: 45
     needs: [changes, release-bump]
+    # pull-requests: read lets the layering ratchet see whether the pull
+    # requests a pending entry covers have merged (#6740).
+    permissions:
+      contents: read
+      pull-requests: read
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
     # `!= 'true'` fail open if either gate itself failed.
@@ -735,13 +740,6 @@ jobs:
       # still exists. Pure text, ~1s.
       - name: Check the test quarantine
         run: python3 scripts/ci/quarantine.py check
-
-      # Layering ratchet (#6740): the lower layers (core, migrations,
-      # domain) may not reference a higher one (domain -> web: services ->
-      # api) more often than scripts/ci/layering-baseline.json records, per
-      # file. The coarse crate split needs these at zero. Pure text, ~2s.
-      - name: Check the layering ratchet
-        run: python3 scripts/ci/layering.py check
 
       # The one heavy rustc this job runs fills the hosted VM: 15 GiB of RAM
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
@@ -874,6 +872,36 @@ jobs:
             sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom|killed process|hung_task' | tail -20 || true
           fi
           exit "$rc"
+
+      # Layering ratchet (#6740): the lower layers (core, migrations,
+      # domain) may not reference a higher one (domain -> web: services ->
+      # api) more often than scripts/ci/layering-baseline.json allows, per
+      # file and target. The coarse crate split needs these at zero. After
+      # clippy and run whatever clippy did, so one red step never hides the
+      # other's findings. Pure text, ~2s; AK_LAYERING_CHECK_PRS asks gh
+      # whether the pull requests a pending entry covers are still open.
+      - name: Check the layering ratchet
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        env:
+          AK_LAYERING_CHECK_PRS: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/layering.py check
+
+      # A pull request that raises a baseline count says so on the pull
+      # request (annotation and step summary), not only in the JSON diff.
+      - name: Report layering baseline raises
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::warning title=Layering raises not checked::could not fetch $BASE_REF"
+          elif git show FETCH_HEAD:scripts/ci/layering-baseline.json > "$RUNNER_TEMP/layering-base.json"; then
+            python3 scripts/ci/layering.py raises "$RUNNER_TEMP/layering-base.json"
+          else
+            echo "the base branch has no layering baseline yet"
+          fi
 
       # Memory and disk headroom on the hosted VM, recorded on every run so
       # a drift toward the 16 GB / free-disk ceilings shows before it fails
