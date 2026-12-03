@@ -101,8 +101,8 @@ http-body-util.workspace = true
 
 # TLS (explicit provider selection for rustls 0.23+)
 # `aws_lc_rs` is already on through reqwest; naming it here is what lets
-# `tls_provider` build the opt-in aws-lc-rs provider (#6731) without relying
-# on that. ring stays the default provider.
+# `tls_provider` build the default aws-lc-rs provider (#6731) without relying
+# on that. `ring` stays compiled in for the AK_TLS_PROVIDER=ring rollback.
 rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std"] }
 
 # Logging/Tracing
