@@ -1551,4 +1551,67 @@ mod tests {
             "the artifact row is not left locked"
         );
     }
+
+    /// #6606: a Maven sweep (the lifecycle path, `clear_maven`) tells the
+    /// other replicas to drop their caches of the swept GA, on the channel
+    /// older replicas do not listen on.
+    #[tokio::test]
+    async fn test_maven_sweep_publishes_the_cache_invalidation_6606() {
+        use crate::services::cache_invalidation::{
+            parse_invalidation_payload, InvalidationEvent, FORMAT_INDEX_INVALIDATION_CHANNEL,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let repo = fx.repo_id;
+        let group = format!("com.example.sw{}", Uuid::new_v4().simple());
+        let group_path = group.replace('.', "/");
+        for (version, days) in [("1.0.0", 30), ("2.0.0", 1)] {
+            insert_artifact(
+                &pool,
+                repo,
+                &format!("{group_path}/demo/{version}/demo-{version}.jar"),
+                "demo",
+                version,
+                days,
+            )
+            .await;
+        }
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        let service = LifecycleService::new(pool.clone())
+            .with_derived_state(SweepDerivedState::new(None, None, None, None));
+        let policy = max_age_policy(&service, repo).await;
+        let run = service.execute_policy(policy, false).await.expect("run");
+
+        let published = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated { repo_id, gas, .. }) =
+                    parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == repo {
+                        return gas;
+                    }
+                }
+            }
+        })
+        .await;
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(run.artifacts_removed, 1);
+        let gas = published.expect("the sweep published no Maven cache invalidation");
+        assert_eq!(gas, [(group, "demo".to_string())]);
+    }
 }

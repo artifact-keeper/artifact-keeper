@@ -84,6 +84,13 @@ pub const AGE_GATE_INVALIDATION_CHANNEL: &str = "ak_age_gate_invalidation_v1";
 /// know these kinds would flush its authorization caches on every Cargo or
 /// Maven delete during a rolling upgrade. Older replicas do not listen here
 /// and keep converging by their cache TTLs (300 s Cargo, 60 s Maven).
+///
+/// The same holds for every later kind: a new [`InvalidationEvent`] variant
+/// needs a channel of its own (with its `_v1` suffix, added to
+/// `connect_and_flush`), never an existing one. A replica on the previous
+/// release cannot parse the new kind and answers it with
+/// [`conservative_flush_all`], which flushes its authorization caches and
+/// re-runs bcrypt for every cached API token, on each event.
 pub const FORMAT_INDEX_INVALIDATION_CHANNEL: &str = "ak_format_index_invalidation_v1";
 
 /// Payload schema version expected inside each notification envelope.
@@ -464,36 +471,71 @@ fn chunked_payloads<T: Clone>(
     items: &[T],
     event_for: impl Fn(Vec<T>) -> InvalidationEvent,
 ) -> Vec<String> {
-    let serialize = |chunk: &[T]| {
-        serde_json::to_string(&InvalidationEnvelope {
-            v: CACHE_INVALIDATION_VERSION,
-            event: event_for(chunk.to_vec()),
-        })
-        .expect("invalidation envelope must serialize")
+    chunks_that_fit(items, &event_for)
+        .into_iter()
+        .map(|chunk| serialize_event(event_for(chunk)))
+        .collect()
+}
+
+fn serialize_event(event: InvalidationEvent) -> String {
+    serde_json::to_string(&InvalidationEnvelope {
+        v: CACHE_INVALIDATION_VERSION,
+        event,
+    })
+    .expect("invalidation envelope must serialize")
+}
+
+/// Split `items` into consecutive chunks whose `event_for(chunk)` payload
+/// fits under [`NOTIFY_PAYLOAD_SOFT_MAX_BYTES`]; a single item that does not
+/// fit on its own is a chunk alone.
+fn chunks_that_fit<T: Clone>(
+    items: &[T],
+    event_for: &impl Fn(Vec<T>) -> InvalidationEvent,
+) -> Vec<Vec<T>> {
+    let fits = |chunk: &[T]| {
+        serialize_event(event_for(chunk.to_vec())).len() <= NOTIFY_PAYLOAD_SOFT_MAX_BYTES
     };
-    let mut payloads = Vec::new();
+    let mut chunks = Vec::new();
     let mut chunk: Vec<T> = Vec::new();
     for item in items {
         chunk.push(item.clone());
-        if chunk.len() > 1 && serialize(&chunk).len() > NOTIFY_PAYLOAD_SOFT_MAX_BYTES {
+        if chunk.len() > 1 && !fits(&chunk) {
             let overflow = chunk.pop().expect("chunk has at least two entries");
-            payloads.push(serialize(&chunk));
-            chunk = vec![overflow];
+            chunks.push(std::mem::replace(&mut chunk, vec![overflow]));
         }
     }
     if !chunk.is_empty() {
-        payloads.push(serialize(&chunk));
+        chunks.push(chunk);
     }
-    payloads
+    chunks
 }
 
 /// Payloads of [`InvalidationEvent::CargoIndexInvalidated`] for `crates`
-/// under `repo_keys`, the crate list chunked to fit (#6606).
+/// under `repo_keys` (#6606). Both lists are chunked: the keys into groups
+/// that fit next to the longest crate name (a repository inside many
+/// Virtuals with long keys would not fit in one payload otherwise), then the
+/// crates within each group. Every (key, crate) pair is sent exactly once.
 pub fn cargo_index_invalidation_payloads(repo_keys: &[String], crates: &[String]) -> Vec<String> {
-    chunked_payloads(crates, |crates| InvalidationEvent::CargoIndexInvalidated {
-        repo_keys: repo_keys.to_vec(),
-        crates,
-    })
+    let longest = crates
+        .iter()
+        .max_by_key(|name| name.len())
+        .cloned()
+        .unwrap_or_default();
+    let key_groups = chunks_that_fit(repo_keys, &|keys| {
+        InvalidationEvent::CargoIndexInvalidated {
+            repo_keys: keys,
+            crates: vec![longest.clone()],
+        }
+    });
+    key_groups
+        .into_iter()
+        .flat_map(|keys| {
+            chunked_payloads(crates, |crates| InvalidationEvent::CargoIndexInvalidated {
+                repo_keys: keys.clone(),
+                crates,
+            })
+        })
+        .collect()
 }
 
 /// Payloads of [`InvalidationEvent::MavenMetadataInvalidated`] for `gas` of
@@ -1484,5 +1526,39 @@ mod tests {
             "replica B still serves the crate's index from its cache: {:?}",
             cache_b.read().await.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// #6606 follow-up: a repository inside many Virtuals with long keys
+    /// cannot share one payload with even a single crate. The keys are split
+    /// too, so every payload fits and every (key, crate) pair is sent once.
+    #[test]
+    fn cargo_payloads_split_long_repo_key_lists_6606() {
+        let keys: Vec<String> = (0..120)
+            .map(|i| format!("virtual-{i:03}-{}", "k".repeat(200)))
+            .collect();
+        let crates: Vec<String> = (0..60).map(|i| format!("crate-{i:02}")).collect();
+        let payloads = cargo_index_invalidation_payloads(&keys, &crates);
+        let mut pairs = Vec::new();
+        for p in &payloads {
+            assert!(p.len() <= NOTIFY_PAYLOAD_SOFT_MAX_BYTES, "{}", p.len());
+            match parse_invalidation_payload(p).expect("parses") {
+                InvalidationEvent::CargoIndexInvalidated { repo_keys, crates } => {
+                    for key in &repo_keys {
+                        for name in &crates {
+                            pairs.push((key.clone(), name.clone()));
+                        }
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let mut want: Vec<(String, String)> = keys
+            .iter()
+            .flat_map(|k| crates.iter().map(move |c| (k.clone(), c.clone())))
+            .collect();
+        want.sort();
+        pairs.sort();
+        assert_eq!(pairs, want, "every pair exactly once");
+        assert!(payloads.len() > 1);
     }
 }
