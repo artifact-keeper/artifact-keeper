@@ -1,6 +1,6 @@
 //! Request-scoped context that code below the web layer reads (#6740):
-//! the request's correlation ID (#2414) and its client IP in two trust
-//! grades (#3888).
+//! the request's correlation ID (#2414), its client IP in two trust grades
+//! (#3888), and the read-retry marker of what it did to the database (#5941).
 //!
 //! The HTTP middleware in `crate::api::middleware::tracing` and
 //! `crate::api::middleware::client_ip` resolves both once per request and
@@ -14,6 +14,8 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -200,4 +202,65 @@ pub async fn with_client_ip_context<F: Future>(
     CURRENT_CLIENT_IP
         .scope(ClientIpContext { best, verified }, fut)
         .await
+}
+
+/// What one request under [`db_read_retry`](crate::api::middleware::db_read_retry::db_read_retry) (#5941) did to the
+/// database. The middleware scopes one per request; the statement observer
+/// and the write and lost-connection notes below read it.
+#[derive(Default)]
+pub(crate) struct RequestDb {
+    /// A database error on this request was a lost connection.
+    pub(crate) lost: AtomicBool,
+    /// This request ran (or started) something other than a plain read.
+    pub(crate) wrote: AtomicBool,
+}
+
+tokio::task_local! {
+    pub(crate) static REQUEST_DB: Arc<RequestDb>;
+}
+
+pub(crate) fn current() -> Option<Arc<RequestDb>> {
+    REQUEST_DB.try_with(Arc::clone).ok()
+}
+
+/// Whether the current task runs a request under [`db_read_retry`](crate::api::middleware::db_read_retry::db_read_retry) that has
+/// not written yet: only then is a statement worth inspecting. Once a
+/// request has written, the verdict cannot change, so sqlx is no longer
+/// asked to render its later statements. No allocation, no reference count.
+pub(crate) fn observing() -> bool {
+    REQUEST_DB
+        .try_with(|db| !db.wrote.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Note that the current request lost its database connection. A no-op
+/// outside a request that runs under [`db_read_retry`](crate::api::middleware::db_read_retry::db_read_retry).
+pub(crate) fn note_transient_connection_error() {
+    if let Some(db) = current() {
+        db.lost.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Note that the current request did something that must not run twice (a
+/// queued download counter, an upstream cache fill). A no-op outside a
+/// request that runs under [`db_read_retry`](crate::api::middleware::db_read_retry::db_read_retry).
+pub(crate) fn note_write() {
+    if let Some(db) = current() {
+        db.wrote.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spawn `task`, a database write started by the current request, and count
+/// the request as having written, so it is never replayed. A task spawned
+/// with plain `tokio::spawn` runs outside the request's scope and its
+/// statements are not seen by the [`WriteObserver`](crate::api::middleware::db_read_retry::WriteObserver); use this for any
+/// spawned write that must not run twice. Outside a request under
+/// [`db_read_retry`](crate::api::middleware::db_read_retry::db_read_retry) it is `tokio::spawn`.
+pub fn spawn_write<F>(task: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    note_write();
+    tokio::spawn(task)
 }
