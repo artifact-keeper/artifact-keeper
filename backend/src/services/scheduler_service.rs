@@ -694,6 +694,43 @@ impl ScheduledJob for SsoSessionCleanupJob {
     }
 }
 
+/// Expired SSO exchange code cleanup (#6658): deletes exchange codes that were
+/// never redeemed, shortly after they expire. A code is removed when it is
+/// redeemed, so only abandoned logins leave one behind. One replica at a time;
+/// the lease is renewed for the whole pass and a lost lease stops it between
+/// batches.
+struct SsoExchangeCodeCleanupJob {
+    db: PgPool,
+    lease_name: &'static str,
+}
+
+impl ScheduledJob for SsoExchangeCodeCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_config_service::{self as auth_config, AuthConfigService};
+        let db = &self.db;
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            auth_config::SSO_EXCHANGE_CODE_CLEANUP_LEASE_TTL_SECS,
+            "Another replica owns the SSO exchange code cleanup lease",
+            |lost| async move {
+                match AuthConfigService::cleanup_expired_exchange_codes(
+                    db,
+                    auth_config::SSO_EXCHANGE_CODE_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO exchange codes"),
+                    Err(e) => tracing::warn!("Expired SSO exchange code cleanup failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Lifecycle policy execution.
 ///
 /// Singleton lease (cluster_work): every replica evaluates the same due
@@ -1604,6 +1641,25 @@ pub fn spawn_all(
                 lease_name: crate::services::auth_config_service::SSO_SESSION_CLEANUP_LEASE_NAME,
             },
         ));
+    }
+    // `SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS` (default 60; `0` turns it off).
+    if let Some(every) =
+        crate::services::auth_config_service::sso_exchange_code_cleanup_interval_from_env()
+    {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(30),
+            secs(every),
+            Delay,
+            SsoExchangeCodeCleanupJob {
+                db: db.clone(),
+                lease_name:
+                    crate::services::auth_config_service::SSO_EXCHANGE_CODE_CLEANUP_LEASE_NAME,
+            },
+        ));
+    } else {
+        tracing::warn!(
+            "SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS=0: expired SSO exchange codes are not deleted"
+        );
     }
     tokio::spawn(run_on_interval(
         jittered_startup_delay(60),
@@ -6999,7 +7055,8 @@ mod tests {
         }
 
         // 26 unconditional jobs, plus scrub, password expiry and (unless the
-        // environment turns them off) LDAP sync and the proxy re-catalog.
+        // environment turns them off) LDAP sync, the proxy re-catalog and the
+        // SSO session and exchange-code cleanups.
         let started = metrics.num_alive_tasks() - before;
         assert!(started >= 28, "only {started} background jobs are running");
 
@@ -7142,6 +7199,69 @@ mod tests {
             vec![format!("{prefix}1")],
             "only the live session stays"
         );
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The expired SSO exchange code cleanup runs by default and not when its
+    /// interval is set to `0` (#6658).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_sso_exchange_code_cleanup_unless_it_is_off() {
+        use crate::services::auth_config_service::SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes expired codes, keeps live ones, and
+    /// releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn sso_exchange_code_cleanup_job_deletes_expired_codes_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        SsoExchangeCodeCleanupJob {
+            db: closed_pool().await,
+            lease_name: "test-sso-exchange-code-unused",
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let prefix = format!("job{}", uuid::Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_exchange_codes (code, access_token, refresh_token, expires_at) \
+                 VALUES ($1, 'a', 'r', NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed exchange code");
+        }
+        let lease = unique_lease("sso-exchange-code");
+        SsoExchangeCodeCleanupJob {
+            db: pool.clone(),
+            lease_name: lease,
+        }
+        .tick()
+        .await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT code FROM sso_exchange_codes WHERE code LIKE $1")
+                .bind(format!("{prefix}%"))
+                .fetch_all(&pool)
+                .await
+                .expect("read codes");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM sso_exchange_codes WHERE code LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, vec![format!("{prefix}1")], "only the live code stays");
         assert_eq!(
             lease_live,
             Some(false),
