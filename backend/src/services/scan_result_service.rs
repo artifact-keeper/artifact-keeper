@@ -6180,6 +6180,15 @@ mod tests {
             assert_eq!(stored.vuln_db_version.as_deref(), Some("grype-db-v6.1.10"));
             assert_eq!(stored.vuln_db_published_at, Some(built));
             assert_eq!(stored.advisory_excluded, 7);
+            let (listed, _) = svc
+                .list_scans(None, Some(src_aid), None, None, 0, 10)
+                .await
+                .expect("list scans");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(
+                listed[0].advisory_excluded, 7,
+                "the scan listing must carry the skipped-lookup count"
+            );
 
             let malicious = FindingListFilter {
                 finding_class: Some("malicious"),
