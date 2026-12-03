@@ -4530,4 +4530,75 @@ mod password_audit_tests {
             "force_password_change must NOT emit PASSWORD_CHANGED (no password changed)"
         );
     }
+
+    /// #6730: a self password change verifies a current password stored as
+    /// PBKDF2, and the password-history check matches PBKDF2 rows (current
+    /// hash and history table) the same way it matches bcrypt ones.
+    #[tokio::test]
+    async fn pbkdf2_current_and_history_hashes_are_verified_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let current = "OldPass!2026";
+        let older = "OlderPass!2025";
+        let current_hash = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[8u8; 16], current);
+        let older_hash = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[9u8; 16], older);
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&current_hash)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed password hash");
+        sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(&older_hash)
+            .execute(&pool)
+            .await
+            .expect("seed password history");
+
+        let reuse_history =
+            check_password_history(&pool, user_id, older, 5, Some(&current_hash)).await;
+        let reuse_current =
+            check_password_history(&pool, user_id, current, 5, Some(&current_hash)).await;
+        let fresh =
+            check_password_history(&pool, user_id, "FreshPass!2027", 5, Some(&current_hash)).await;
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let change = |current_password: &str| {
+            change_password(
+                State(state.clone()),
+                Extension(tdh::make_auth(user_id, &username)),
+                Path(user_id),
+                Json(ChangePasswordRequest {
+                    current_password: Some(current_password.to_string()),
+                    new_password: "NewPass!2027x".to_string(),
+                }),
+            )
+        };
+        let wrong_current = change("NotMyPass!2026").await;
+        let changed = change(current).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        for (label, res) in [
+            ("history row", reuse_history),
+            ("current hash", reuse_current),
+        ] {
+            assert!(
+                matches!(&res, Err(AppError::Validation(m)) if m.contains("used recently")),
+                "{label}: PBKDF2 reuse not detected: {res:?}"
+            );
+        }
+        assert!(fresh.is_ok(), "a fresh password was refused: {fresh:?}");
+        assert!(
+            wrong_current.is_err(),
+            "a wrong current password was accepted"
+        );
+        assert!(
+            changed.is_ok(),
+            "change_password with a PBKDF2 current hash failed: {:?}",
+            changed.err()
+        );
+    }
 }
