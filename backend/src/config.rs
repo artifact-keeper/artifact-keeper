@@ -4474,9 +4474,11 @@ mod tests {
     /// #6218: with `codegen-units = 1` the 1.12 backend does not fit the
     /// 7 GiB macos-latest runner, which pages for most of the build and took
     /// 145-167 min per macOS leg. Both release workflows must raise the unit
-    /// count on macOS only, with the same value, before `Cache Cargo`
-    /// (rust-cache keys on CARGO_* variables, so a mismatch makes the tag
-    /// build miss the warmed cache). Linux and Windows keep the profile's 1.
+    /// count on macOS only, with the same value. release-cli-caches.yml must
+    /// do it before `Cache Cargo` (rust-cache keys on CARGO_* variables);
+    /// release.yml restores no cache at all (#6178, see
+    /// `release_restores_no_build_cache_6178`). Linux and Windows keep the
+    /// profile's 1.
     #[test]
     fn release_macos_legs_raise_codegen_units_6218() {
         let step = "      - name: Use 16 codegen units on the 7 GiB macOS runners\n        \
@@ -4499,15 +4501,16 @@ mod tests {
                      the 7 GiB macOS runners\" (#6218)"
                 )
             });
-            let cache = workflow
-                .find("      - name: Cache Cargo\n")
-                .unwrap_or_else(|| panic!("{name} has no `Cache Cargo` step"));
-            assert!(
-                at < cache,
-                "{name} must set the codegen-units override before `Cache \
-                 Cargo`, or the cache key differs between the warm-up and \
-                 the tag build (#6218)"
-            );
+            if name == "release-cli-caches.yml" {
+                let cache = workflow
+                    .find("      - name: Cache Cargo\n")
+                    .unwrap_or_else(|| panic!("{name} has no `Cache Cargo` step"));
+                assert!(
+                    at < cache,
+                    "{name} must set the codegen-units override before `Cache \
+                     Cargo`, or rust-cache keys it without the override (#6218)"
+                );
+            }
             assert_eq!(
                 workflow
                     .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
@@ -4515,6 +4518,41 @@ mod tests {
                 1,
                 "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
                  once, in the macOS-only step (#6218)"
+            );
+        }
+    }
+
+    /// #6178: release.yml restores no build cache. It used to restore the
+    /// `cli-<target>` rust-cache that release-cli-caches.yml saves in main's
+    /// scope and link it into the binaries it signs, but any job on main, and
+    /// any build script it compiles, can write any key in that scope, and
+    /// keys are first-writer-wins. Every release build compiles from source.
+    #[test]
+    fn release_restores_no_build_cache_6178() {
+        let workflow = include_str!("../../.github/workflows/release.yml");
+        let code: Vec<&str> = workflow
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        for marker in [
+            "Swatinem/rust-cache",
+            "actions/cache",
+            "cache-from",
+            "cache-to",
+            "shared-key",
+        ] {
+            assert!(
+                !code.iter().any(|line| line.contains(marker)),
+                "release.yml must not restore a build cache ({marker}): a \
+                 cache in main's scope can be written by any job on main and \
+                 would be linked into the signed binaries (#6178)"
+            );
+        }
+        for line in &code {
+            let t = line.trim_start();
+            assert!(
+                !(t.starts_with("cache:") || t.starts_with("cache-dependency-path:")),
+                "release.yml must not turn on a setup action's cache: {line} (#6178)"
             );
         }
     }
