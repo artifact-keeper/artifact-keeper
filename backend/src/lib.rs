@@ -61,6 +61,7 @@ pub mod models;
 pub mod services;
 pub mod storage;
 pub mod telemetry;
+pub mod tls_provider;
 // Test-harness plumbing (DB skip-vs-fail decision, #2924). Always compiled so
 // both the crate's `#[cfg(test)]` unit tests and the out-of-crate integration
 // tests under `backend/tests/` (which see the library without `cfg(test)`) can
