@@ -15153,6 +15153,13 @@ pub async fn delete_artifact(
                 &coords.artifact_id,
             )
             .await;
+            // And on every other replica, with the Virtual merges (#6606).
+            crate::api::handlers::maven::invalidate_maven_caches_after_delete(
+                &state.db,
+                repo.id,
+                &[(coords.group_id.clone(), coords.artifact_id.clone())],
+            )
+            .await;
         }
         // The version-level SNAPSHOT document names the newest build; drop it
         // too so it cannot keep pointing at the build just deleted (#5667).

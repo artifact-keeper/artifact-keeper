@@ -104,6 +104,48 @@ pub async fn invalidate_maven_metadata_cache(repo_id: Uuid, group_id: &str, arti
         .await;
 }
 
+/// Drop this process's Maven caches for the `gas` (group, artifact) of
+/// `repo_id` after a delete: the generation cache of each GA, the repository's
+/// prefixes file, and the Virtual GA merges of every Virtual that reaches the
+/// repository. Shared by the local delete paths and the cross-replica
+/// listener (#6606). `virtual_ids` of `None` drops every Virtual merge.
+pub async fn forget_maven_caches_after_delete(
+    repo_id: Uuid,
+    gas: &[(String, String)],
+    virtual_ids: Option<&[Uuid]>,
+) {
+    for (group_id, artifact_id) in gas {
+        invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
+    }
+    invalidate_maven_prefixes_cache(repo_id).await;
+    forget_virtual_metadata_merges(virtual_ids);
+}
+
+/// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
+/// replica and on every other one (#6606). The generation and Virtual merge
+/// caches live in each process, and a delete (REST, or a lifecycle sweep on
+/// the replica holding the scheduler lease) used to clear them on the
+/// handling replica only; the others kept listing the removed version for up
+/// to the 60 s TTL.
+pub async fn invalidate_maven_caches_after_delete(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    gas: &[(String, String)],
+) {
+    if gas.is_empty() {
+        return;
+    }
+    let virtual_ids = crate::services::age_gate_service::virtuals_reaching(db, repo_id).await;
+    forget_maven_caches_after_delete(repo_id, gas, virtual_ids.as_deref()).await;
+    crate::services::cache_invalidation::notify_maven_metadata_invalidated(
+        db,
+        repo_id,
+        gas,
+        virtual_ids,
+    )
+    .await;
+}
+
 /// Storage path (relative to the `maven/` format prefix) of the group/artifact
 /// `maven-metadata.xml` for one GAV, e.g.
 /// `com/example/my-lib/maven-metadata.xml`.
@@ -20059,6 +20101,7 @@ mod virtual_merge_gate_invalidation_6345_tests {
                 crate::services::permission_service::PermissionService::new(pool),
             ),
             npm_packument_cache: None,
+            cargo_index_cache: None,
         }
     }
 
@@ -20111,5 +20154,179 @@ mod virtual_merge_gate_invalidation_6345_tests {
             "a merge with no decision during its fan-out must be kept"
         );
         VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod maven_delete_cache_broadcast_6606_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::cache_invalidation::{
+        handle_notification_payload, maven_metadata_invalidation_payloads,
+        parse_invalidation_payload, CacheInvalidationHandles, InvalidationEvent,
+        FORMAT_INDEX_INVALIDATION_CHANNEL,
+    };
+
+    async fn warm_generation(repo_id: Uuid, group: &str, artifact: &str) {
+        MAVEN_METADATA_CACHE
+            .insert(
+                (repo_id, group.to_string(), artifact.to_string()),
+                Arc::new(MavenMetadataCacheEntry {
+                    versions: vec!["1.0.0".to_string(), "2.0.0".to_string()],
+                    last_updated_at: None,
+                }),
+            )
+            .await;
+    }
+
+    async fn generation_cached(repo_id: Uuid, group: &str, artifact: &str) -> bool {
+        MAVEN_METADATA_CACHE
+            .get(&(repo_id, group.to_string(), artifact.to_string()))
+            .await
+            .is_some()
+    }
+
+    fn merge_key(virtual_id: Uuid, artifact: &str) -> VirtualMetadataCacheKey {
+        (
+            virtual_id,
+            "com.example.del6606".to_string(),
+            artifact.to_string(),
+        )
+    }
+
+    async fn warm_merge(key: &VirtualMetadataCacheKey) {
+        VIRTUAL_MAVEN_METADATA_CACHE
+            .insert(key.clone(), Some(Bytes::from_static(b"<metadata/>")))
+            .await;
+    }
+
+    async fn merge_cached(key: &VirtualMetadataCacheKey) -> bool {
+        VIRTUAL_MAVEN_METADATA_CACHE.get(key).await.is_some()
+    }
+
+    fn handles() -> CacheInvalidationHandles {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        CacheInvalidationHandles {
+            repo_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            repo_miss_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            permission_service: Arc::new(
+                crate::services::permission_service::PermissionService::new(pool),
+            ),
+            npm_packument_cache: None,
+            cargo_index_cache: None,
+        }
+    }
+
+    /// The receiving replica drops the deleted GA's generated metadata and
+    /// the listed Virtuals' merges, and keeps everything else (#6606).
+    #[tokio::test]
+    async fn received_maven_delete_event_drops_generation_and_listed_merges_6606() {
+        let (repo, other_repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(repo, group, &artifact).await;
+        warm_generation(other_repo, group, &artifact).await;
+        let (hit, keep) = (Uuid::new_v4(), Uuid::new_v4());
+        let (k_hit, k_keep) = (merge_key(hit, &artifact), merge_key(keep, &artifact));
+        warm_merge(&k_hit).await;
+        warm_merge(&k_keep).await;
+
+        for payload in maven_metadata_invalidation_payloads(
+            repo,
+            &[(group.to_string(), artifact.clone())],
+            Some(vec![hit]),
+        ) {
+            handle_notification_payload(&handles(), &payload).await;
+        }
+
+        assert!(!generation_cached(repo, group, &artifact).await);
+        assert!(generation_cached(other_repo, group, &artifact).await);
+        assert!(
+            !merge_cached(&k_hit).await,
+            "a listed Virtual keeps its merge"
+        );
+        assert!(
+            merge_cached(&k_keep).await,
+            "an unlisted Virtual lost its merge"
+        );
+        MAVEN_METADATA_CACHE
+            .invalidate(&(other_repo, group.to_string(), artifact.clone()))
+            .await;
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&k_keep).await;
+    }
+
+    /// #6606: a delete drops this replica's generated metadata and the merges
+    /// of every Virtual reaching the repository (the merges were not dropped
+    /// at all before), and publishes the same to the other replicas, which
+    /// used to keep listing the removed version for up to 60 s.
+    #[tokio::test]
+    async fn delete_drops_local_caches_and_tells_the_other_replicas_6606() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (member, _, _) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("virtual member");
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(member, group, &artifact).await;
+        let k_virtual = merge_key(virtual_id, &artifact);
+        warm_merge(&k_virtual).await;
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        invalidate_maven_caches_after_delete(
+            &pool,
+            member,
+            &[(group.to_string(), artifact.clone())],
+        )
+        .await;
+        let local_generation = generation_cached(member, group, &artifact).await;
+        let local_merge = merge_cached(&k_virtual).await;
+
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated {
+                    repo_id,
+                    gas,
+                    virtual_ids,
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == member {
+                        return (gas, virtual_ids);
+                    }
+                }
+            }
+        })
+        .await;
+        for id in [virtual_id, member] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+
+        assert!(!local_generation, "the generated metadata is kept locally");
+        assert!(!local_merge, "the Virtual's merge is kept locally");
+        let (gas, virtual_ids) = published.expect("no invalidation reached the other replicas");
+        assert_eq!(gas, [(group.to_string(), artifact)]);
+        assert_eq!(virtual_ids, Some(vec![virtual_id]));
     }
 }
