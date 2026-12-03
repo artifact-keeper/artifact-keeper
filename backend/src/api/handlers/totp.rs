@@ -1323,6 +1323,61 @@ mod tests {
         assert_eq!(non_empty.len(), 1);
         assert_eq!(*non_empty[0], "valid_hash");
     }
+
+    // -----------------------------------------------------------------------
+    // Golden data written by v1.12.4 (#6729): read through the same private
+    // helpers the login path uses.
+    // -----------------------------------------------------------------------
+
+    fn golden_1_12_4() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../test_fixtures/crypto-golden-1.12.4/fixtures.json"
+        ))
+        .expect("fixtures.json parses")
+    }
+
+    /// A seed 1.12.4 stored (base32, `users.totp_secret`) produces the same
+    /// codes at the same instants, so enrolled authenticators keep working.
+    #[test]
+    fn totp_seeds_from_1_12_4_produce_the_same_codes() {
+        let doc = golden_1_12_4();
+        let seeds = doc["totp_seeds"].as_array().expect("totp_seeds");
+        assert!(!seeds.is_empty());
+        for seed in seeds {
+            let secret = decode_secret(seed["secret_base32"].as_str().expect("secret"))
+                .expect("stored seed decodes");
+            let totp = build_totp(secret, seed["username"].as_str().expect("user").to_string())
+                .expect("TOTP builds");
+            for code in seed["codes"].as_array().expect("codes") {
+                let unix = code["unix"].as_u64().expect("unix");
+                let expected = code["code"].as_str().expect("code");
+                assert_eq!(totp.generate(unix), expected);
+                assert!(totp.check(expected, unix));
+            }
+        }
+    }
+
+    /// Backup-code hashes 1.12.4 stored (DEFAULT_COST and the legacy cost 10)
+    /// still match the code the user types, dashes and case as typed.
+    #[tokio::test]
+    async fn totp_backup_code_hashes_from_1_12_4_verify() {
+        let doc = golden_1_12_4();
+        let rows = doc["totp_backup_codes"]
+            .as_array()
+            .expect("totp_backup_codes");
+        let hashes: Vec<String> = rows
+            .iter()
+            .map(|r| r["hash"].as_str().expect("hash").to_string())
+            .collect();
+        assert!(hashes.iter().any(|h| h.starts_with("$2b$12$")));
+        assert!(hashes.iter().any(|h| h.starts_with("$2b$10$")));
+        for (idx, row) in rows.iter().enumerate() {
+            let typed = row["code"].as_str().expect("code").to_lowercase();
+            let clean = normalize_backup_code(&typed);
+            assert_eq!(find_backup_code_index(&hashes, &clean).await, Some(idx));
+        }
+        assert_eq!(find_backup_code_index(&hashes, "NOTACODE").await, None);
+    }
 }
 
 // ---------------------------------------------------------------------------

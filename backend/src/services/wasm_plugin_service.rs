@@ -2963,6 +2963,32 @@ timeout_secs = 30
         assert!(!verify_ed25519(&pubkey, msg, &short));
     }
 
+    /// A plugin signature made for 1.12.4 (a publisher's Ed25519 signature
+    /// over the raw WASM bytes, `plugin.wasm.sig`) verifies against its key
+    /// on this tree, and still refuses a modified module (#6729).
+    #[test]
+    fn plugin_signatures_from_1_12_4_verify() {
+        use base64::Engine;
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_fixtures/crypto-golden-1.12.4/fixtures.json"
+        ))
+        .expect("fixtures.json parses");
+        let rows = doc["plugin_signatures"]
+            .as_array()
+            .expect("plugin_signatures");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let key = row["public_key_b64"].as_str().expect("key");
+            let sig = row["signature_b64"].as_str().expect("sig");
+            let mut wasm = base64::engine::general_purpose::STANDARD
+                .decode(row["wasm_b64"].as_str().expect("wasm"))
+                .expect("wasm base64");
+            assert!(verify_ed25519(key, &wasm, sig));
+            wasm.push(0);
+            assert!(!verify_ed25519(key, &wasm, sig));
+        }
+    }
+
     #[test]
     fn test_signature_gate_not_required_allows_missing_sig() {
         // Back-compat: opt-out mode permits unsigned plugins.
