@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::http::header::{COOKIE, SET_COOKIE};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::{
     extract::{Extension, State},
     response::{IntoResponse, Response},
@@ -465,6 +465,21 @@ fn presenting_session_family(
     claims.family_id
 }
 
+/// Response body of `POST /api/v1/auth/logout`.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct LogoutResponse {
+    /// Where to send the browser to end the identity provider's session too
+    /// (OIDC RP-initiated logout, #6505). Present only when the session was
+    /// signed in through an OIDC provider whose `attribute_mapping` sets
+    /// `rp_initiated_logout: true` and whose discovery document advertises an
+    /// `end_session_endpoint`. It carries `client_id`, the login's
+    /// `id_token_hint` when this browser holds it, and the provider's
+    /// `post_logout_redirect_uri` when that URI is on an allowed origin. The
+    /// local session is already ended either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_session_url: Option<String>,
+}
+
 /// Logout current session
 #[utoipa::path(
     post,
@@ -472,15 +487,17 @@ fn presenting_session_family(
     context_path = "/api/v1/auth",
     tag = "auth",
     responses(
-        (status = 200, description = "Logout successful, auth cookies cleared"),
+        (status = 200, description = "Logout successful, auth cookies cleared. `end_session_url` is set when the browser should also be sent to the OIDC provider to end its session (#6505).", body = LogoutResponse),
     )
 )]
 pub async fn logout(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    base_url: super::sso::OidcBaseUrl,
     Extension(auth): Extension<Option<AuthExtension>>,
     body: Option<Json<RefreshTokenRequest>>,
 ) -> Result<Response> {
+    let mut end_session_url = None;
     if let Some(auth) = auth {
         // Revoke the refresh-token family for THIS session so the presented
         // refresh token (and its rotation lineage) stop working after logout
@@ -524,10 +541,24 @@ pub async fn logout(
             serde_json::json!({}),
         )
         .await;
+
+        // #6505: end the IdP session too, when the provider opts in.
+        end_session_url = super::sso::oidc_end_session_url(
+            &state.db,
+            auth.user_id,
+            extract_cookie(&headers, OIDC_LOGOUT_HINT_COOKIE),
+            base_url.as_str(),
+        )
+        .await;
     }
 
-    let mut response = ().into_response();
-    clear_auth_cookies(response.headers_mut(), request_scheme_is_https(&headers));
+    let client_is_https = request_scheme_is_https(&headers);
+    let mut response = Json(LogoutResponse { end_session_url }).into_response();
+    clear_auth_cookies(response.headers_mut(), client_is_https);
+    response.headers_mut().append(
+        SET_COOKIE,
+        oidc_logout_hint_cookie_value("", 0, client_is_https),
+    );
     Ok(response)
 }
 
@@ -834,6 +865,43 @@ pub(crate) fn set_auth_cookies(
     headers.append(SET_COOKIE, refresh_cookie.parse().unwrap());
 }
 
+/// Cookie holding the id_token of this browser's OIDC login, sent back to the
+/// provider as `id_token_hint` on RP-initiated logout (#6505). HttpOnly and
+/// scoped to the logout endpoint, so no script and no other request carries
+/// it; set only for providers that enable RP-initiated logout.
+pub(crate) const OIDC_LOGOUT_HINT_COOKIE: &str = "ak_oidc_logout_hint";
+
+/// Browsers drop a cookie over about 4 KiB. A larger id_token is not stored
+/// and logout then names the client by `client_id` alone.
+const MAX_OIDC_LOGOUT_HINT_BYTES: usize = 3800;
+
+fn oidc_logout_hint_cookie_value(
+    id_token: &str,
+    max_age: u64,
+    client_is_https: bool,
+) -> HeaderValue {
+    format!(
+        "{OIDC_LOGOUT_HINT_COOKIE}={id_token}; HttpOnly;{} SameSite=Strict; Path=/api/v1/auth/logout; Max-Age={max_age}",
+        secure_flag(client_is_https)
+    )
+    .parse()
+    .expect("a compact JWS is a valid cookie value")
+}
+
+/// The `Set-Cookie` value storing `id_token` as the logout hint, or `None`
+/// when it is too large for a cookie or is not a compact JWS.
+pub(crate) fn oidc_logout_hint_cookie(
+    id_token: &str,
+    client_is_https: bool,
+) -> Option<HeaderValue> {
+    let compact_jws = !id_token.is_empty()
+        && id_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (compact_jws && id_token.len() <= MAX_OIDC_LOGOUT_HINT_BYTES)
+        .then(|| oidc_logout_hint_cookie_value(id_token, 7 * 24 * 3600, client_is_https))
+}
+
 /// Clear auth cookies by setting Max-Age=0.
 ///
 /// The cleared cookies carry the same attributes as the ones they replace, so
@@ -1113,6 +1181,7 @@ pub async fn create_download_ticket(
         SetupStatusResponse,
         LoginRequest,
         LoginResponse,
+        LogoutResponse,
         RefreshTokenRequest,
         UserResponse,
         CreateApiTokenRequest,

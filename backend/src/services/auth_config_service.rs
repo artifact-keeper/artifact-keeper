@@ -40,6 +40,52 @@ fn validate_oidc_issuer(url: &str) -> Result<()> {
     validate_outbound_sso_url(url, "OIDC issuer URL")
 }
 
+/// Shape of a `post_logout_redirect_uri` (#6505): an absolute http(s) URL
+/// with a host, no credentials and no fragment (OpenID Connect RP-Initiated
+/// Logout 1.0 forbids one). Which origins it may point at is checked at
+/// logout time (`sso::allowed_post_logout_redirect`).
+pub fn validate_post_logout_redirect_uri(uri: &str) -> Result<()> {
+    let invalid = |why: &str| {
+        Err(AppError::Validation(format!(
+            "attribute_mapping.post_logout_redirect_uri {why}"
+        )))
+    };
+    let Ok(url) = url::Url::parse(uri) else {
+        return invalid("must be an absolute http(s) URL");
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return invalid("must be an absolute http(s) URL");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return invalid("must not carry credentials");
+    }
+    if url.fragment().is_some() {
+        return invalid("must not have a fragment");
+    }
+    Ok(())
+}
+
+/// The RP-initiated logout keys of an OIDC `attribute_mapping` (#6505):
+/// `rp_initiated_logout` is a boolean and `post_logout_redirect_uri`, when
+/// set, is a well-formed URL. `null` clears either.
+pub fn validate_oidc_logout_settings(attribute_mapping: &serde_json::Value) -> Result<()> {
+    match attribute_mapping.get("rp_initiated_logout") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(_)) => {}
+        Some(_) => {
+            return Err(AppError::Validation(
+                "attribute_mapping.rp_initiated_logout must be true or false".into(),
+            ))
+        }
+    }
+    match attribute_mapping.get("post_logout_redirect_uri") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(uri)) => validate_post_logout_redirect_uri(uri.trim()),
+        Some(_) => Err(AppError::Validation(
+            "attribute_mapping.post_logout_redirect_uri must be a string".into(),
+        )),
+    }
+}
+
 /// Maximum length of a SAML `slug`, matching `VARCHAR(64)` in migration 218.
 const SAML_SLUG_MAX_LEN: usize = 64;
 
@@ -764,6 +810,9 @@ impl AuthConfigService {
         req: CreateOidcConfigRequest,
     ) -> Result<OidcConfigResponse> {
         validate_oidc_issuer(&req.issuer_url)?;
+        if let Some(mapping) = &req.attribute_mapping {
+            validate_oidc_logout_settings(mapping)?;
+        }
         let id = Uuid::new_v4();
         let encrypted = encrypt_credentials(&req.client_secret, &encryption_key());
         let encrypted_hex = hex::encode(&encrypted);
@@ -855,6 +904,7 @@ impl AuthConfigService {
                 map.insert("admin_group".to_string(), serde_json::Value::String(group));
             }
         }
+        validate_oidc_logout_settings(&attribute_mapping)?;
         let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
         let auto_create_users = req.auto_create_users.unwrap_or(existing.auto_create_users);
         let pkce_enabled = req.pkce_enabled.unwrap_or(existing.pkce_enabled);

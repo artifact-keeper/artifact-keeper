@@ -140,6 +140,7 @@ impl MockIdp {
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
             "jwks_uri": format!("{issuer}/jwks"),
+            "end_session_endpoint": format!("{issuer}/logout"),
         });
 
         Mock::given(method("GET"))
@@ -2301,4 +2302,147 @@ async fn test_oidc_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
 
     delete_user_by_sub(&pool, &external_id).await;
     delete_provider(&pool, provider_id).await;
+}
+
+// ===========================================================================
+// RP-initiated logout (#6505)
+// ===========================================================================
+
+/// `POST /logout` behind the optional auth middleware, as the app mounts it.
+fn logout_app(state: SharedState) -> axum::Router {
+    let auth_service = std::sync::Arc::new(
+        artifact_keeper_backend::services::auth_service::AuthService::new(
+            state.db.clone(),
+            std::sync::Arc::new(state.config.clone()),
+        ),
+    );
+    artifact_keeper_backend::api::handlers::auth::logout_router()
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            auth_service,
+            artifact_keeper_backend::api::middleware::auth::optional_auth_middleware,
+        ))
+}
+
+/// The value a response's `Set-Cookie` headers give cookie `name`.
+fn set_cookie_value(resp: &axum::response::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| c.strip_prefix(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string())
+}
+
+/// Signing out ends the IdP session only for a provider that enables
+/// RP-initiated logout: the browser gets the provider's end_session_endpoint
+/// with `client_id`, the login's id_token as `id_token_hint` (kept in an
+/// HttpOnly cookie scoped to logout), and the configured
+/// `post_logout_redirect_uri` only when it is on an allowed origin.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_rp_initiated_logout_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    // The pinned redirect_uri puts https://ak.example.test on the allow-list.
+    const ALLOWED: &str = "https://ak.example.test/login";
+    // (attribute_mapping, expected: None = no IdP logout, Some(redirect))
+    for (attr_extra, expected) in [
+        (
+            json!({ "rp_initiated_logout": true, "post_logout_redirect_uri": ALLOWED }),
+            Some(Some(ALLOWED)),
+        ),
+        (
+            json!({
+                "rp_initiated_logout": true,
+                "post_logout_redirect_uri": "https://evil.example/landing",
+            }),
+            Some(None),
+        ),
+        (json!({ "post_logout_redirect_uri": ALLOWED }), None),
+    ] {
+        let provider_id = create_provider_with(
+            &pool,
+            &idp,
+            ProviderOpts {
+                attr_extra: attr_extra.clone(),
+                ..ProviderOpts::default()
+            },
+        )
+        .await;
+        let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+        let external_id = format!("oidc-sub-logout-{}", Uuid::new_v4().as_simple());
+        let id_token = idp.sign_id_token(
+            &nonce,
+            json!({ "sub": external_id, "preferred_username": external_id }),
+        );
+        idp.mount_id_token_once(id_token.clone()).await;
+        let callback = do_callback_state(&pool, provider_id, &sso_state).await;
+        assert_eq!(
+            callback.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "{attr_extra}"
+        );
+        let access_token = set_cookie_value(&callback, "ak_access_token").expect("session");
+        let hint = set_cookie_value(&callback, "ak_oidc_logout_hint");
+        assert_eq!(
+            hint.as_deref(),
+            expected.map(|_| id_token.as_str()),
+            "the id_token is kept only for RP-initiated logout ({attr_extra})"
+        );
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .header("authorization", format!("Bearer {access_token}"));
+        if let Some(hint) = &hint {
+            req = req.header("cookie", format!("ak_oidc_logout_hint={hint}"));
+        }
+        let resp = logout_app(build_state(pool.clone()))
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .expect("logout oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            set_cookie_value(&resp, "ak_oidc_logout_hint").as_deref(),
+            Some(""),
+            "logout clears the hint"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+
+        match expected {
+            None => assert_eq!(body, json!({}), "{attr_extra}"),
+            Some(redirect) => {
+                let url = body["end_session_url"].as_str().expect("end_session_url");
+                let (endpoint, query) = url.split_once('?').expect("query");
+                assert_eq!(endpoint, format!("{}/logout", idp.issuer()));
+                let params = url_decode_query(query);
+                assert_eq!(
+                    params.get("client_id").map(String::as_str),
+                    Some(TEST_CLIENT_ID)
+                );
+                assert_eq!(
+                    params.get("id_token_hint").map(String::as_str),
+                    Some(id_token.as_str())
+                );
+                assert_eq!(
+                    params.get("post_logout_redirect_uri").map(String::as_str),
+                    redirect,
+                    "{attr_extra}"
+                );
+            }
+        }
+
+        delete_user_by_sub(&pool, &external_id).await;
+        delete_provider(&pool, provider_id).await;
+    }
 }

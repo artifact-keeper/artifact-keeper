@@ -23,7 +23,7 @@ use crate::api::extractors::{
     forwarded_headers_trusted, request_base_url_from_request, request_base_url_ignoring_forwarded,
     request_scheme_is_https, trusted_external_url, Json,
 };
-use crate::api::handlers::auth::{secure_flag, set_auth_cookies};
+use crate::api::handlers::auth::{oidc_logout_hint_cookie, secure_flag, set_auth_cookies};
 use crate::api::handlers::sso_binding;
 use crate::api::validation::validate_outbound_sso_url;
 
@@ -939,7 +939,7 @@ async fn oidc_callback_inner(
 
     // 8. TOTP step if enrolled (#5484), audit, exchange code bound to this
     //    browser's login (#5486), cookies.
-    complete_federated_login(
+    let mut response = complete_federated_login(
         &state,
         &auth_service,
         &user,
@@ -948,7 +948,178 @@ async fn oidc_callback_inner(
         &binding,
         handoff,
     )
+    .await?;
+
+    // 9. #6505: keep the id_token in this browser for the RP-initiated
+    //    logout's `id_token_hint`, when the provider enables it.
+    if let FederatedHandoff::Callback { client_is_https } = handoff {
+        if rp_initiated_logout_enabled(attr) {
+            if let Some(cookie) = oidc_logout_hint_cookie(id_token, client_is_https) {
+                response
+                    .headers_mut()
+                    .append(axum::http::header::SET_COOKIE, cookie);
+            }
+        }
+    }
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// OIDC RP-initiated logout (#6505)
+// ---------------------------------------------------------------------------
+
+/// Whether signing out of Artifact Keeper also ends the provider's session
+/// (`attribute_mapping.rp_initiated_logout`, off by default).
+pub(crate) fn rp_initiated_logout_enabled(attribute_mapping: &serde_json::Value) -> bool {
+    attribute_mapping
+        .get("rp_initiated_logout")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The origin (`scheme://host[:port]`) of an absolute http(s) URL.
+fn http_origin(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
+/// The origins a `post_logout_redirect_uri` may point at: this instance's
+/// externally visible base URL (as trusted for the login `redirect_uri`,
+/// #4143), the origin of the provider's pinned `redirect_uri`, and the
+/// `CORS_ORIGINS` the web UI may be served from.
+pub(crate) fn post_logout_redirect_origins(
+    base_url: &str,
+    attribute_mapping: &serde_json::Value,
+    cors_origins: Option<&str>,
+) -> Vec<String> {
+    let pinned = attribute_mapping
+        .get("redirect_uri")
+        .and_then(serde_json::Value::as_str);
+    std::iter::once(base_url)
+        .chain(pinned)
+        .chain(cors_origins.unwrap_or_default().split(','))
+        .filter_map(|u| http_origin(u.trim()))
+        .collect()
+}
+
+/// The provider's `post_logout_redirect_uri`, only when its origin is one of
+/// `allowed_origins`. Never taken from the request, so logout cannot be
+/// turned into an open redirect; a configured URI outside the allow-list is
+/// dropped (the IdP then shows its own signed-out page) and logged.
+pub(crate) fn allowed_post_logout_redirect<'a>(
+    attribute_mapping: &'a serde_json::Value,
+    allowed_origins: &[String],
+) -> Option<&'a str> {
+    let uri = attribute_mapping
+        .get("post_logout_redirect_uri")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?;
+    let allowed = crate::services::auth_config_service::validate_post_logout_redirect_uri(uri)
+        .is_ok()
+        && http_origin(uri).is_some_and(|origin| allowed_origins.contains(&origin));
+    if !allowed {
+        tracing::warn!(
+            post_logout_redirect_uri = %uri,
+            allowed_origins = ?allowed_origins,
+            "OIDC post_logout_redirect_uri is not on an allowed origin (this instance, the \
+             provider's redirect_uri, CORS_ORIGINS); sending the logout without it"
+        );
+        return None;
+    }
+    Some(uri)
+}
+
+/// The RP-initiated logout URL (OpenID Connect RP-Initiated Logout 1.0):
+/// `end_session_endpoint` with `client_id`, `id_token_hint` and
+/// `post_logout_redirect_uri` appended to any query it already has. `None`
+/// for an endpoint that is not an absolute URL, or that is plain http while
+/// the issuer is not (the hint must not travel in clear text).
+pub(crate) fn build_end_session_url(
+    end_session_endpoint: &str,
+    issuer_url: &str,
+    client_id: &str,
+    id_token_hint: Option<&str>,
+    post_logout_redirect_uri: Option<&str>,
+) -> Option<String> {
+    let mut url = url::Url::parse(end_session_endpoint).ok()?;
+    let scheme_ok = match url.scheme() {
+        "https" => true,
+        "http" => issuer_url.starts_with("http://"),
+        _ => false,
+    };
+    if !scheme_ok || url.host_str().is_none() {
+        return None;
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("client_id", client_id);
+        if let Some(hint) = id_token_hint {
+            query.append_pair("id_token_hint", hint);
+        }
+        if let Some(uri) = post_logout_redirect_uri {
+            query.append_pair("post_logout_redirect_uri", uri);
+        }
+    }
+    Some(url.into())
+}
+
+/// Where to send the browser to end `user_id`'s session at its OIDC provider
+/// (#6505), or `None` when the user did not sign in through an enabled OIDC
+/// provider that sets `rp_initiated_logout`, or the provider's discovery
+/// cannot be read or has no `end_session_endpoint`. Never an error: the
+/// local logout has already happened and must succeed regardless.
+pub(crate) async fn oidc_end_session_url(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    id_token_hint: Option<&str>,
+    base_url: &str,
+) -> Option<String> {
+    let provider_id: Uuid = sqlx::query_scalar(
+        "SELECT auth_provider_id FROM users WHERE id = $1 AND auth_provider = 'oidc'",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
     .await
+    .inspect_err(|e| tracing::warn!(error = %e, "RP-initiated logout: user lookup failed"))
+    .ok()
+    .flatten()
+    .flatten()?;
+    let row = match AuthConfigService::get_oidc_decrypted(db, provider_id).await {
+        Ok((row, _)) => row,
+        Err(e) => {
+            tracing::debug!(error = %e, %provider_id, "RP-initiated logout: provider not found");
+            return None;
+        }
+    };
+    if !row.is_enabled || !rp_initiated_logout_enabled(&row.attribute_mapping) {
+        return None;
+    }
+    let discovery = match fetch_oidc_discovery(&row.issuer_url).await {
+        Ok(discovery) => discovery,
+        Err(e) => {
+            tracing::warn!(error = %e, provider = %row.name, "RP-initiated logout: discovery failed; the IdP session stays open");
+            return None;
+        }
+    };
+    let Some(endpoint) = discovery["end_session_endpoint"].as_str() else {
+        tracing::warn!(
+            provider = %row.name,
+            "RP-initiated logout is enabled but the provider's discovery document has no \
+             end_session_endpoint; the IdP session stays open"
+        );
+        return None;
+    };
+    let cors_origins = std::env::var("CORS_ORIGINS").ok();
+    let allowed =
+        post_logout_redirect_origins(base_url, &row.attribute_mapping, cors_origins.as_deref());
+    build_end_session_url(
+        endpoint,
+        &row.issuer_url,
+        &row.client_id,
+        id_token_hint,
+        allowed_post_logout_redirect(&row.attribute_mapping, &allowed),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3943,6 +4114,188 @@ mod tests {
                 expected,
                 "claims {claims} with mapping {attr}"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // RP-initiated logout (#6505)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rp_initiated_logout_is_opt_in_6505() {
+        use serde_json::json;
+        for (attr, enabled) in [
+            (json!({ "rp_initiated_logout": true }), true),
+            (json!({ "rp_initiated_logout": false }), false),
+            (json!({ "rp_initiated_logout": "true" }), false),
+            (json!({}), false),
+            (serde_json::Value::Null, false),
+        ] {
+            assert_eq!(rp_initiated_logout_enabled(&attr), enabled, "{attr}");
+        }
+    }
+
+    /// Only the configured URI, only on an allowed origin: this instance,
+    /// the provider's pinned redirect_uri, CORS_ORIGINS. Anything else is
+    /// dropped, never redirected to.
+    #[test]
+    fn post_logout_redirect_is_limited_to_allowed_origins_6505() {
+        use serde_json::json;
+        let attr = |uri: serde_json::Value| {
+            json!({
+                "redirect_uri": "https://sso.example.com:8443/api/v1/auth/sso/oidc/callback",
+                "post_logout_redirect_uri": uri,
+            })
+        };
+        let origins = post_logout_redirect_origins(
+            "https://registry.example.com",
+            &attr(json!(null)),
+            Some("https://ui.example.com, not a url"),
+        );
+        assert_eq!(
+            origins,
+            [
+                "https://registry.example.com",
+                "https://sso.example.com:8443",
+                "https://ui.example.com",
+            ]
+        );
+        for (uri, allowed) in [
+            ("https://registry.example.com/login", true),
+            ("https://sso.example.com:8443/signed-out", true),
+            ("https://ui.example.com/", true),
+            ("https://evil.example.com/login", false),
+            ("http://registry.example.com/login", false),
+            ("https://registry.example.com.evil.example/", false),
+            ("https://user:pw@registry.example.com/", false),
+            ("https://registry.example.com/login#frag", false),
+            ("javascript:alert(1)", false),
+            ("/login", false),
+            ("", false),
+        ] {
+            let attr = attr(json!(uri));
+            assert_eq!(
+                allowed_post_logout_redirect(&attr, &origins),
+                allowed.then_some(uri),
+                "{uri}"
+            );
+        }
+        assert_eq!(allowed_post_logout_redirect(&json!({}), &origins), None);
+    }
+
+    #[test]
+    fn end_session_url_carries_the_logout_parameters_6505() {
+        let url = build_end_session_url(
+            "https://idp.example.com/logout?tenant=a",
+            "https://idp.example.com",
+            "ak client",
+            Some("hdr.payload.sig"),
+            Some("https://registry.example.com/login?x=1&y=2"),
+        )
+        .expect("url");
+        let parsed = url::Url::parse(&url).unwrap();
+        let query: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(parsed.path(), "/logout");
+        assert_eq!(
+            query,
+            [
+                ("tenant".to_string(), "a".to_string()),
+                ("client_id".into(), "ak client".into()),
+                ("id_token_hint".into(), "hdr.payload.sig".into()),
+                (
+                    "post_logout_redirect_uri".into(),
+                    "https://registry.example.com/login?x=1&y=2".into()
+                ),
+            ]
+        );
+        // Without a hint or a redirect only client_id is sent.
+        let bare = build_end_session_url(
+            "https://idp.example.com/logout",
+            "https://idp.example.com",
+            "ak",
+            None,
+            None,
+        );
+        assert_eq!(
+            bare.as_deref(),
+            Some("https://idp.example.com/logout?client_id=ak")
+        );
+        // (endpoint, issuer, usable)
+        for (endpoint, issuer, usable) in [
+            ("http://idp.local/logout", "http://idp.local", true),
+            (
+                "http://idp.example.com/logout",
+                "https://idp.example.com",
+                false,
+            ),
+            ("javascript:alert(1)", "https://idp.example.com", false),
+            ("/logout", "https://idp.example.com", false),
+            ("data:text/html,x", "https://idp.example.com", false),
+        ] {
+            assert_eq!(
+                build_end_session_url(endpoint, issuer, "ak", None, None).is_some(),
+                usable,
+                "{endpoint} for issuer {issuer}"
+            );
+        }
+    }
+
+    #[test]
+    fn logout_hint_cookie_holds_only_a_compact_jws_that_fits_6505() {
+        use crate::api::handlers::auth::{oidc_logout_hint_cookie, OIDC_LOGOUT_HINT_COOKIE};
+        let cookie = oidc_logout_hint_cookie("aGVhZA.cGF5bG9hZA.c2ln-_", true).expect("cookie");
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.starts_with(&format!(
+            "{OIDC_LOGOUT_HINT_COOKIE}=aGVhZA.cGF5bG9hZA.c2ln-_;"
+        )));
+        for attr in [
+            "HttpOnly",
+            "Secure",
+            "SameSite=Strict",
+            "Path=/api/v1/auth/logout",
+        ] {
+            assert!(cookie.contains(attr), "{cookie} lacks {attr}");
+        }
+        let oversized = "a".repeat(3801);
+        for token in ["", "a.b;c", "a b", "a\nb", oversized.as_str()] {
+            assert!(oidc_logout_hint_cookie(token, true).is_none(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn oidc_logout_settings_are_validated_on_write_6505() {
+        use crate::services::auth_config_service::validate_oidc_logout_settings;
+        use serde_json::json;
+        for (attr, ok) in [
+            (json!({}), true),
+            (json!({ "rp_initiated_logout": true }), true),
+            (json!({ "rp_initiated_logout": null }), true),
+            (json!({ "rp_initiated_logout": "yes" }), false),
+            (
+                json!({ "post_logout_redirect_uri": "https://ak.example.com/login" }),
+                true,
+            ),
+            (
+                json!({ "post_logout_redirect_uri": "http://localhost:3000/" }),
+                true,
+            ),
+            (json!({ "post_logout_redirect_uri": null }), true),
+            (json!({ "post_logout_redirect_uri": 3 }), false),
+            (json!({ "post_logout_redirect_uri": "/login" }), false),
+            (
+                json!({ "post_logout_redirect_uri": "javascript:alert(1)" }),
+                false,
+            ),
+            (
+                json!({ "post_logout_redirect_uri": "https://u:p@ak.example.com/" }),
+                false,
+            ),
+            (
+                json!({ "post_logout_redirect_uri": "https://ak.example.com/#x" }),
+                false,
+            ),
+        ] {
+            assert_eq!(validate_oidc_logout_settings(&attr).is_ok(), ok, "{attr}");
         }
     }
 
