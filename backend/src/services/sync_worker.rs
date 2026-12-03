@@ -1353,6 +1353,15 @@ async fn dispatch_pending_tasks(
             retried
         );
     }
+    let redriven = redrive_exhausted_failed_tasks(db, only_peer).await?;
+    if redriven > 0 {
+        metrics::counter!("ak_sync_task_redrives_total").increment(redriven);
+        tracing::info!(
+            "Re-armed {} sync task(s) that a reachable peer refused until their attempts \
+             ran out (#6457)",
+            redriven
+        );
+    }
 
     let now = Utc::now();
 
@@ -1535,6 +1544,85 @@ async fn rearm_retriable_failed_tasks(
     .await
     .map(|r| r.rows_affected())
     .map_err(|e| format!("Failed to reset retriable tasks: {e}"))
+}
+
+/// Re-arm `failed` tasks whose re-drive is due (#6457): a peer answered every
+/// attempt with an error that was not an item rejection (a 5xx, an auth
+/// failure, a timeout after the request was sent) until the retry budget was
+/// spent. Each gets a fresh budget once `redrive_after` has passed, for a
+/// peer that is online or syncing and out of backoff, with the same artifact
+/// conditions as [`rearm_retriable_failed_tasks`]. `redrive_count` is kept,
+/// so the next exhaustion waits twice as long (up to
+/// `SYNC_TASK_REDRIVE_MAX_SECS`); a delivery resets it. One conditional
+/// UPDATE, so concurrent replicas re-arm a task at most once.
+async fn redrive_exhausted_failed_tasks(
+    db: &PgPool,
+    only_peer: Option<Uuid>,
+) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'pending', retry_count = 0, redrive_after = NULL,
+            redrive_count = redrive_count + 1,
+            error_message = NULL, started_at = NULL, completed_at = NULL,
+            claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
+        WHERE status = 'failed'
+          AND redrive_after IS NOT NULL
+          AND redrive_after <= NOW()
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM artifacts a
+                  WHERE a.id = sync_tasks.artifact_id
+                    AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
+              )
+              OR (
+                  sync_tasks.task_type = 'delete'
+                  AND sync_tasks.artifact_id IS NULL
+                  AND sync_tasks.target_path IS NOT NULL
+              )
+          )
+          AND ($1::UUID IS NULL OR peer_instance_id = $1)
+          AND peer_instance_id = ANY(
+              SELECT id FROM peer_instances
+              WHERE is_local = false
+                AND status IN ('online', 'syncing')
+                AND (backoff_until IS NULL OR backoff_until <= NOW())
+          )
+        "#,
+    )
+    .bind(only_peer)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to re-drive exhausted tasks: {e}"))
+}
+
+/// Default of `SYNC_TASK_REDRIVE_BASE_SECS`: the wait before the first
+/// re-drive of a task a reachable peer refused until its attempts ran out
+/// (#6457). Each later re-drive of the same task waits twice as long.
+pub(crate) const DEFAULT_SYNC_TASK_REDRIVE_BASE_SECS: u64 = 3_600;
+
+/// Default of `SYNC_TASK_REDRIVE_MAX_SECS`: the longest wait between
+/// re-drives of one task (#6457).
+pub(crate) const DEFAULT_SYNC_TASK_REDRIVE_MAX_SECS: u64 = 86_400;
+
+/// `SYNC_TASK_REDRIVE_BASE_SECS` (at least 60).
+pub(crate) fn sync_task_redrive_base_secs() -> u64 {
+    env_u64_min(
+        "SYNC_TASK_REDRIVE_BASE_SECS",
+        DEFAULT_SYNC_TASK_REDRIVE_BASE_SECS,
+        60,
+    )
+}
+
+/// `SYNC_TASK_REDRIVE_MAX_SECS` (at least the base).
+pub(crate) fn sync_task_redrive_max_secs() -> u64 {
+    env_u64_min(
+        "SYNC_TASK_REDRIVE_MAX_SECS",
+        DEFAULT_SYNC_TASK_REDRIVE_MAX_SECS,
+        sync_task_redrive_base_secs(),
+    )
 }
 
 /// Execute a single claimed sync task (push or delete) to a remote peer.
@@ -2513,7 +2601,7 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
         r#"
         UPDATE sync_tasks
         SET status = 'completed', completed_at = NOW(), bytes_transferred = $2,
-            unreachable_since = NULL,
+            unreachable_since = NULL, redrive_count = 0, redrive_after = NULL,
             claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
         WHERE id = $1
           AND status = 'in_progress'
@@ -3025,7 +3113,10 @@ async fn handle_transfer_failure_scoped(
             },
             _ => evaluate_task_failure(task.retry_count, task.max_retries),
         };
-        // An answered attempt ends a run of unreachable ones (#6134).
+        // An answered attempt ends a run of unreachable ones (#6134). A peer
+        // failure that spends the last attempt schedules a re-drive (#6457);
+        // an item rejection never does.
+        let redrive = scope == FailureScope::Peer && !decision.is_retriable();
         let failed = sqlx::query(
             r#"
             UPDATE sync_tasks
@@ -3034,6 +3125,9 @@ async fn handle_transfer_failure_scoped(
                 error_message = $2,
                 retry_count = $3,
                 unreachable_since = NULL,
+                redrive_after = CASE WHEN $5 THEN NOW() + make_interval(
+                    secs => LEAST($6::FLOAT8 * power(2, LEAST(redrive_count, 30)), $7::FLOAT8)
+                ) END,
                 claimed_by = NULL,
                 claim_token = NULL,
                 claim_expires_at = NULL
@@ -3046,6 +3140,9 @@ async fn handle_transfer_failure_scoped(
         .bind(error_message)
         .bind(decision.new_retry_count())
         .bind(task.claim_token())
+        .bind(redrive)
+        .bind(sync_task_redrive_base_secs() as f64)
+        .bind(sync_task_redrive_max_secs() as f64)
         .execute(db)
         .await
         .map(|r| r.rows_affected() == 1);
@@ -6759,7 +6856,8 @@ mod tests {
     }
 
     /// One worker round for the fixture peer: re-arm its retriable failed
-    /// tasks, claim, and run the claimed push against `endpoint`. `None` when
+    /// tasks and its due re-drives (#6457), as `dispatch_pending_tasks` does,
+    /// claim, and run the claimed push against `endpoint`. `None` when
     /// nothing was claimable.
     async fn worker_round_6134(
         f: &ClaimFixture,
@@ -6769,6 +6867,9 @@ mod tests {
         rearm_retriable_failed_tasks(&f.pool, policy.max_retries, Some(f.peer_id))
             .await
             .expect("rearm");
+        redrive_exhausted_failed_tasks(&f.pool, Some(f.peer_id))
+            .await
+            .expect("redrive");
         let claimed = claim_all(f, 5, 5, "worker-6134", 60.0).await;
         let task = claimed.first()?;
         let registry = Arc::new(StorageRegistry::new(
@@ -6959,44 +7060,166 @@ mod tests {
         );
     }
 
-    /// #6134 control: a peer that answers (here 503) still spends one of the
-    /// task's attempts per failure, so a push it keeps refusing is terminal
-    /// after 3, as before.
+    /// `(redrive_count, seconds until redrive_after)` of the fixture's task.
+    async fn redrive_state_6457(f: &ClaimFixture) -> (i32, Option<f64>) {
+        sqlx::query_as(
+            "SELECT redrive_count, \
+                    EXTRACT(EPOCH FROM redrive_after - NOW())::FLOAT8 \
+             FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("redrive state")
+    }
+
+    /// #6457 (was the #6134 control): a peer that answers (here 503) spends
+    /// one of the task's attempts per failure, so a push it keeps refusing is
+    /// failed after 3, as before. Before this fix nothing re-queued it once
+    /// the cause cleared, though the peer's heartbeat stayed healthy
+    /// throughout. Now the exhausted task is scheduled for a re-drive after
+    /// `SYNC_TASK_REDRIVE_BASE_SECS`, is not retried before then (no retry
+    /// storm), gets a fresh budget once due, and is delivered.
     #[tokio::test]
-    async fn peer_that_answers_5xx_still_uses_up_the_retries_6134() {
-        use wiremock::matchers::method;
+    async fn peer_that_answers_5xx_is_redriven_once_the_cause_clears_6457() {
+        use wiremock::matchers::{method, path as url_path};
         use wiremock::{Mock, ResponseTemplate};
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
-        let _ = store_fixture_artifact_5627(&f, false).await;
+        let (path, key, _sha) = store_fixture_artifact_5627(&f, false).await;
         let policy = SyncRetryPolicy {
             max_retries: 3,
             backoff_base_secs: 1,
             backoff_max_secs: 1,
         };
-        let server = wiremock::MockServer::start().await;
+        let refusing = wiremock::MockServer::start().await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
-            .mount(&server)
+            .expect(3)
+            .mount(&refusing)
             .await;
         let mut attempts = 0;
         for _ in 0..4 {
             peer_looks_up_6134(&f).await;
-            match worker_round_6134(&f, &server.uri(), policy).await {
+            match worker_round_6134(&f, &refusing.uri(), policy).await {
                 Some(_) => attempts += 1,
                 None => break,
             }
         }
-        let outcome = push_outcome_5627(&f).await;
+        let exhausted = push_outcome_5627(&f).await;
+        let scheduled = redrive_state_6457(&f).await;
+
+        // The cause clears. The re-drive is due (moved into the past here
+        // instead of waiting an hour) and the peer accepts the push.
+        sqlx::query(
+            "UPDATE sync_tasks SET redrive_after = NOW() - INTERVAL '1 second' WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .expect("make the re-drive due");
+        let healed = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(url_path(format!(
+                "/api/v1/repositories/{key}/artifacts/{path}"
+            )))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&healed)
+            .await;
+        peer_looks_up_6134(&f).await;
+        let redriven = worker_round_6134(&f, &healed.uri(), policy).await;
+        let delivered = push_outcome_5627(&f).await;
+        let reset = redrive_state_6457(&f).await;
         teardown_claim_fixture(&f).await;
 
-        assert_eq!(attempts, 3, "{outcome:?}");
+        assert_eq!(attempts, 3, "{exhausted:?}");
         assert_eq!(
-            (outcome.0.as_str(), outcome.1),
+            (exhausted.0.as_str(), exhausted.1),
             ("failed", 3),
-            "{outcome:?}"
+            "{exhausted:?}"
         );
+        let (count, due_in) = scheduled;
+        assert_eq!(count, 0, "not re-driven yet");
+        let due_in = due_in.expect("an exhausted peer failure schedules a re-drive");
+        assert!(
+            (DEFAULT_SYNC_TASK_REDRIVE_BASE_SECS as f64 - 60.0
+                ..=DEFAULT_SYNC_TASK_REDRIVE_BASE_SECS as f64)
+                .contains(&due_in),
+            "the first re-drive waits the base delay: {due_in}"
+        );
+        assert!(matches!(redriven, Some(Ok(()))), "{redriven:?}");
+        assert_eq!(delivered.0, "completed", "{delivered:?}");
+        assert_eq!(reset, (0, None), "a delivery resets the re-drive state");
+    }
+
+    /// #6457: re-drives back off. A task re-driven once that is refused
+    /// until its attempts run out again waits twice the base, and the wait
+    /// is capped at `SYNC_TASK_REDRIVE_MAX_SECS`. An item rejection is never
+    /// re-driven.
+    #[tokio::test]
+    async fn redrive_backs_off_and_skips_item_rejections_6457() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let policy = SyncRetryPolicy {
+            max_retries: 3,
+            backoff_base_secs: 1,
+            backoff_max_secs: 1,
+        };
+        let base = DEFAULT_SYNC_TASK_REDRIVE_BASE_SECS as f64;
+        for (prior_redrives, expected) in [
+            (1, 2.0 * base),
+            (40, DEFAULT_SYNC_TASK_REDRIVE_MAX_SECS as f64),
+        ] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let _ = store_fixture_artifact_5627(&f, false).await;
+            // Two of the three attempts already spent: one more refusal exhausts it.
+            sqlx::query("UPDATE sync_tasks SET redrive_count = $2, retry_count = 2 WHERE id = $1")
+                .bind(f.task_ids[0])
+                .bind(prior_redrives)
+                .execute(&f.pool)
+                .await
+                .expect("prior re-drives");
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(502))
+                .mount(&server)
+                .await;
+            peer_looks_up_6134(&f).await;
+            let _ = worker_round_6134(&f, &server.uri(), policy).await;
+            peer_looks_up_6134(&f).await;
+            let again = worker_round_6134(&f, &server.uri(), policy).await;
+            let (count, due_in) = redrive_state_6457(&f).await;
+            teardown_claim_fixture(&f).await;
+
+            assert!(again.is_none(), "not re-armed before it is due");
+            assert_eq!(count, prior_redrives);
+            let due_in = due_in.expect("scheduled");
+            assert!(
+                (expected - 60.0..=expected).contains(&due_in),
+                "after {prior_redrives} re-drives: {due_in} vs {expected}"
+            );
+        }
+
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, false).await;
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(409).set_body_string(IMMUTABLE_409))
+            .mount(&server)
+            .await;
+        peer_looks_up_6134(&f).await;
+        let _ = worker_round_6134(&f, &server.uri(), policy).await;
+        let outcome = push_outcome_5627(&f).await;
+        let state = redrive_state_6457(&f).await;
+        teardown_claim_fixture(&f).await;
+        assert_eq!(outcome.0, "failed", "{outcome:?}");
+        assert_eq!(state, (0, None), "an item rejection is not re-driven");
     }
 
     /// #5627 control: a 409 immutable for DIFFERENT bytes is still a failed
