@@ -313,3 +313,8 @@ rcgen = "0.14"
 # dependency); `ring`, not the default aws-lc-rs, matches the provider the
 # backend's own rustls is built with.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The crypto regression harness (#6729) runs post-quantum loopback peers,
+# which need rustls's aws-lc-rs provider (X25519MLKEM768). reqwest already
+# enables it in the normal graph, so this adds no crate and changes no
+# feature; it only stops the tests from depending on that coincidence.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

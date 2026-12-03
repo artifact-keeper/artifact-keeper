@@ -771,6 +771,16 @@ jobs:
             exit 1
           fi
 
+      # The resolved TLS/crypto providers (ring, aws-lc-rs, the FIPS module,
+      # OpenSSL, native-tls) and the rustls/sqlx/reqwest features that pick
+      # between them, compared with the reviewed baseline (#6729). A
+      # dependency bump can move a process onto another provider, or flip
+      # rustls `prefer-post-quantum`, without a line of our code changing;
+      # this makes that a visible, reviewed diff. Reads the graph only (the
+      # previous step already fetched it), ~15s.
+      - name: Check the crypto provider dependency graph
+        run: python3 scripts/ci/crypto-provider-graph.py check
+
       - name: Run Clippy
         # CARGO_BUILD_JOBS is the hosted runner's core count. It was capped
         # at 2 and then 4 on the self-hosted pool after lib-test compiles
@@ -2355,6 +2365,9 @@ jobs:
       # silently rot. ~1s, no dependencies.
       - name: Check duplicate-migration gate catches what it must
         run: bash scripts/ci/test-check-duplicate-migrations.sh
+
+      - name: Check the crypto provider graph gate fails on every graph change
+        run: bash scripts/ci/test-crypto-provider-graph.sh
 
       # Stock compose exposure (#4480): Postgres (fixed login), OpenSearch
       # (no security plugin), Trivy and OpenSCAP were published on 0.0.0.0.
