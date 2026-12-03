@@ -2568,6 +2568,11 @@ jobs:
       - name: Check the pre-push hook runs what it documents
         run: bash scripts/ci/test-pre-push-hook.sh
 
+      # scripts/dev/t (#6738) maps changed files to the shard that owns their
+      # tests. A wrong map runs no tests or the wrong ones and still exits 0.
+      - name: Check the local test loop picks the right shard and tests
+        run: bash scripts/ci/test-dev-t.sh
+
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance
       # push left the merge job GREEN and published the image anyway, with no

@@ -21,13 +21,18 @@ git at the version-controlled hooks in `.githooks/`, which require only git and 
 extra tooling to install:
 
 - **pre-commit** runs `cargo fmt --all -- --check` when Rust files are staged (instant).
-- **pre-push** runs `cargo check --workspace --all-targets` with `SQLX_OFFLINE=true`, so
-  compile errors are caught before they reach a red PR. It needs no database, and it does not
-  run the tests. CI runs them on every PR.
+- **pre-push** runs `scripts/dev/t --check` with `SQLX_OFFLINE=true`: `cargo check` of the
+  library and bins, plus a compile check of the tests in each test shard the pushed commits
+  touch. Compile errors are caught before they reach a red PR. It needs cargo and python3, no
+  database, and it does not run the tests. CI runs them on every PR.
 
-To run the unit tests before a push as well, set `AK_PRE_PUSH_TESTS=1`. The hook then runs
-`cargo nextest run --workspace --lib --test-threads 8`, the runner CI uses, and stops with a
-message if either of these is missing:
+To test while you work, run `scripts/dev/t` (see "The local test loop" in
+[TESTING.md](TESTING.md)): it runs the tests of the files you changed, one shard at a time.
+
+To run the touched tests before a push as well, set `AK_PRE_PUSH_TESTS=1`. The hook then runs
+`scripts/dev/t` on the pushed commits, which uses `cargo nextest run`, the runner CI uses
+(`cargo nextest run --workspace --lib` per shard), and stops with a message if either of these
+is missing:
 
 - [cargo-nextest](https://nexte.st): `cargo install cargo-nextest --locked`. Many tests rely on
   its one process per test, so plain `cargo test` fails on a clean tree (#3479).
