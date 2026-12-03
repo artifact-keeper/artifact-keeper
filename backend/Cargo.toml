@@ -289,6 +289,10 @@ windows-service = "0.8"
 # (#1966, services/iso_rootfs). Already in the tree transitively.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# The linked OpenSSL's version for `/health` `crypto` (#6733): native-tls is
+# OpenSSL on Linux, and its version decides whether the outbound client can
+# offer ML-KEM. Already in the tree through native-tls.
+openssl = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build.workspace = true
