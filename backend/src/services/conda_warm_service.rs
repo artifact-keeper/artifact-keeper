@@ -659,7 +659,8 @@ impl WarmService {
         detail: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE conda_warm_items SET status = $2, remote_repository_id = $3, \
+            "UPDATE conda_warm_items SET status = $2, \
+               remote_repository_id = COALESCE($3, remote_repository_id), \
                bytes = CASE WHEN $4 IS NULL THEN bytes ELSE COALESCE(bytes, 0) + $4 END, \
                detail = $5, \
                finished_at = CASE WHEN $2 IN ('pending', 'in_progress') THEN NULL ELSE now() END, \
