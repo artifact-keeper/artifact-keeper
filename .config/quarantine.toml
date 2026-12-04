@@ -14,8 +14,8 @@
 #   - `expires` more than max_lifetime_days after `added` (counted from the
 #     first quarantine, so renewing cannot keep a test here for good);
 #   - more renewals than max_renewals, or more entries than max_entries.
-# An entry past `expires` is dropped from the filters, so its test is
-# blocking again, and `check` warns; a date never fails a build on its own.
+# An entry past `expires` stops excluding its test: the test is dropped
+# from the filters and blocking again, and `check` only warns.
 #
 # Only lib (unit) tests can be quarantined; integration targets are not
 # filtered. Agents do not add or renew entries unless a maintainer asks.
