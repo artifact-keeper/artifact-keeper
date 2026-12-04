@@ -9055,6 +9055,152 @@ mod tests {
             cleanup_project_with_repos(&pool, project, &repos).await;
         }
 
+        /// #5084: ledger deltas are applied at COMMIT, so a transaction that
+        /// already wrote one repository of a capped project must still see
+        /// those bytes when it is admitted into a sibling. Each 600-byte
+        /// write fits the 1000-byte project cap alone; together they do not.
+        /// Without the project-level queued-delta sum the second admission
+        /// would read the sibling's ledger row (still 0) and over-admit.
+        #[tokio::test]
+        async fn test_project_quota_counts_same_tx_sibling_write_5084() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let (project, repos) = project_with_repos(&pool, &service, Some(1_000), 2).await;
+            let (a, b) = (repos[0], repos[1]);
+
+            let mut tx = pool.begin().await.expect("begin");
+            let first = service
+                .check_quota_locked(&mut tx, a, "tx-split/a", 600)
+                .await
+                .expect("admission into A");
+            assert!(first.allowed, "600 bytes alone fit the project cap");
+            insert_artifact_in_tx(&mut tx, a, "tx-split/a", 600)
+                .await
+                .expect("insert into A");
+
+            let second = service
+                .check_quota_locked(&mut tx, b, "tx-split/b", 600)
+                .await
+                .expect("admission into B");
+            assert!(
+                !second.allowed,
+                "the same transaction's 600 bytes in A plus 600 in B exceed the cap"
+            );
+            assert_eq!(second.denied_by.map(|d| d.scope), Some(QuotaScope::Project));
+
+            // What still fits next to the queued sibling write is admitted.
+            let fits = service
+                .check_quota_locked(&mut tx, b, "tx-split/b", 400)
+                .await
+                .expect("admission into B (fits)");
+            assert!(fits.allowed, "600 + 400 fits the 1000-byte cap");
+            insert_artifact_in_tx(&mut tx, b, "tx-split/b", 400)
+                .await
+                .expect("insert into B");
+            tx.commit().await.expect("commit");
+
+            assert_eq!(ledger_hosted(&pool, a).await, Some(600));
+            assert_eq!(ledger_hosted(&pool, b).await, Some(400));
+
+            cleanup_project_with_repos(&pool, project, &repos).await;
+        }
+
+        /// #5084: `reconcile_usage_ledger_in_tx` writes an absolute recompute
+        /// that already includes the rows this transaction wrote, so the
+        /// transaction's queued delta for that repository must not be applied
+        /// again at COMMIT. The ledger must end at the live sum, not double.
+        #[tokio::test]
+        async fn test_usage_ledger_reconcile_in_tx_does_not_double_apply_5084() {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let suffix = format!("{}", uuid::Uuid::new_v4().simple());
+            let repo = service
+                .create(make_create_req(&suffix, RepositoryFormat::Generic))
+                .await
+                .expect("create repo");
+            insert_artifact(&pool, repo.id, "rc/committed", "cas/rc/committed", 300).await;
+            assert_eq!(ledger_hosted(&pool, repo.id).await, Some(300));
+
+            let mut tx = pool.begin().await.expect("begin");
+            insert_artifact_in_tx(&mut tx, repo.id, "rc/in-tx", 500)
+                .await
+                .expect("insert inside tx");
+            let (hosted, proxy, oci) =
+                RepositoryService::reconcile_usage_ledger_in_tx(&mut tx, repo.id)
+                    .await
+                    .expect("reconcile inside tx");
+            assert_eq!(
+                (hosted, proxy, oci),
+                (800, 0, 0),
+                "the recompute sees this transaction's own row"
+            );
+            tx.commit().await.expect("commit");
+
+            assert_eq!(
+                ledger_hosted(&pool, repo.id).await,
+                Some(800),
+                "the ledger must equal the live sum (300 + 500), not 1300"
+            );
+
+            cleanup_repo(&pool, repo.id).await;
+        }
+
+        /// #5084: a delete and a re-upload of the same path in one transaction
+        /// queue a negative then a positive delta. Admission must count the
+        /// queued negative delta (the freed bytes), and COMMIT must leave the
+        /// ledger at exactly the re-uploaded size.
+        #[tokio::test]
+        async fn test_quota_admission_delete_then_reupload_same_tx_5084() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let suffix = format!("{}", uuid::Uuid::new_v4().simple());
+            let repo = service
+                .create(make_create_req(&suffix, RepositoryFormat::Generic))
+                .await
+                .expect("create repo");
+            set_quota(&pool, repo.id, Some(1000)).await;
+            assert!(admit_and_insert(&service, &pool, repo.id, "re/x", 900).await);
+
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND path = 're/x'")
+                .bind(repo.id)
+                .execute(&mut *tx)
+                .await
+                .expect("delete inside tx");
+            let adm = service
+                .check_quota_locked(&mut tx, repo.id, "re/x", 800)
+                .await
+                .expect("admission after delete");
+            assert!(
+                adm.allowed,
+                "the 900 bytes deleted in this transaction must free room for 800"
+            );
+            assert_eq!(
+                adm.base_usage,
+                Some(0),
+                "committed 900 plus the queued -900 is 0"
+            );
+            insert_artifact_in_tx(&mut tx, repo.id, "re/x", 800)
+                .await
+                .expect("re-upload inside tx");
+            tx.commit().await.expect("commit");
+
+            assert_eq!(
+                ledger_hosted(&pool, repo.id).await,
+                Some(800),
+                "the ledger must end at exactly the re-uploaded size"
+            );
+
+            cleanup_repo(&pool, repo.id).await;
+        }
+
         /// A repository under its own quota is still bound by the project
         /// cap, and a repository over its own quota reports the repository
         /// scope even when the project has room.
