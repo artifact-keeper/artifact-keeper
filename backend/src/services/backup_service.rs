@@ -1602,6 +1602,9 @@ async fn validate_restore_layouts_with_timeout(
     lock: bool,
     lock_timeout: &str,
 ) -> Result<()> {
+    // `layouts` is a BTreeMap, so its keys already yield repository IDs in
+    // sorted order; concurrent strict restores take locks in that order to
+    // avoid deadlocks.
     let ids: Vec<Uuid> = layouts.keys().copied().collect();
     if lock {
         // Take the layout locks before this transaction owns any rows, so a
@@ -1609,16 +1612,14 @@ async fn validate_restore_layouts_with_timeout(
         // Bound the wait: a writer holding a long-lived or idle-in-transaction
         // shared lock would otherwise pin a pool connection and block every new
         // artifact write to the repository for the duration of the wait.
-        // Lock in sorted id order so concurrent restores cannot deadlock.
         let previous_lock_timeout: String =
             sqlx::query_scalar("SELECT current_setting('lock_timeout')")
                 .fetch_one(&mut *conn)
                 .await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SET LOCAL lock_timeout = '{lock_timeout}'"
-        )))
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(lock_timeout)
+            .execute(&mut *conn)
+            .await?;
         let lock_result: Result<()> = async {
             for id in &ids {
                 let locked = sqlx::query(
@@ -1644,13 +1645,15 @@ async fn validate_restore_layouts_with_timeout(
             Ok(())
         }
         .await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SET LOCAL lock_timeout = '{}'",
-            previous_lock_timeout.replace('\'', "''")
-        )))
-        .execute(&mut *conn)
-        .await?;
+        // A lock timeout aborts the transaction (SQLSTATE 25P02 on later
+        // commands), so reset lock_timeout only on the success path and let
+        // the caller roll back the aborted transaction on error. SET LOCAL
+        // also ends with the transaction anyway.
         lock_result?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(previous_lock_timeout)
+            .execute(&mut *conn)
+            .await?;
     }
     let existing: Vec<(Uuid, i32)> =
         sqlx::query_as("SELECT id, ak_rpm_repodata_depth(id) FROM repositories WHERE id=ANY($1)")
