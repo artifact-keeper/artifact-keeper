@@ -462,6 +462,7 @@ else
       echo 'ADAPTER_OWNER_REV=cccccccccccccccccccccccccccccccccccccccc'
       echo 'ADAPTER_TAG=2.3.4'
       echo 'BACKEND_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111'
+      echo 'BACKEND_SCANNER_DIGEST=sha256:4444444444444444444444444444444444444444444444444444444444444444'
       echo 'OPENSCAP_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222'
       echo 'ADAPTER_DIGEST=sha256:3333333333333333333333333333333333333333333333333333333333333333'
       echo 'BACKEND_IMAGE=ghcr.io/o/r-backend'
@@ -495,7 +496,8 @@ else
         '.certified_workflow_blob == "b1b1b1b1"' \
         '.candidate_run_id == "4242"' \
         '.gate_run_id == "4242"' \
-        '(.digests | keys) == ["backend","openscap","scanner_adapter"]' \
+        '(.digests | keys) == ["backend","backend_scanner","openscap","scanner_adapter"]' \
+        '.digests.backend_scanner == "sha256:4444444444444444444444444444444444444444444444444444444444444444"' \
         '.sha_tag == "sha-aaaaaaa"' \
         '.scanner_adapter_version == "2.3.4"' \
         '.scanner_adapter_decision == {"decision":"stays","owner_rev":"cccccccccccccccccccccccccccccccccccccccc","tag":"2.3.4"}' \

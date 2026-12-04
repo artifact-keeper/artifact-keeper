@@ -73,6 +73,16 @@ on:
         required: false
         type: string
         default: ''
+      backend_scanner_digest:
+        description: >-
+          Manifest-list digest (sha256:...) of <backend_tag>-scanner, the
+          backend image with grype (#5971) the gate's scan tiers run against.
+          Empty = resolve <backend_tag>-scanner from ghcr.io; a tag from before
+          the split has none, and the gate then runs backend_tag, which still
+          carries grype.
+        required: false
+        type: string
+        default: ''
       web_tag:
         description: Web image tag to test (web is a decoupled SDK consumer)
         required: false
@@ -184,6 +194,7 @@ jobs:
       packages: read
     outputs:
       backend_digest: ${{ steps.resolve.outputs.backend_digest }}
+      backend_scanner_digest: ${{ steps.resolve.outputs.backend_scanner_digest }}
     steps:
       - name: Resolve or verify the backend digest on ghcr.io
         id: resolve
@@ -191,6 +202,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BACKEND_TAG: ${{ inputs.backend_tag }}
           INPUT_DIGEST: ${{ inputs.backend_digest }}
+          INPUT_SCANNER_DIGEST: ${{ inputs.backend_scanner_digest }}
         run: |
           set -euo pipefail
           NAME="artifact-keeper/artifact-keeper-backend"
@@ -202,6 +214,10 @@ jobs:
 
           if [ -n "${INPUT_DIGEST}" ] && ! [[ "${INPUT_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error title=Bad digest input::backend_digest must be 'sha256:<64 hex>' (got '${INPUT_DIGEST}')."
+            exit 1
+          fi
+          if [ -n "${INPUT_SCANNER_DIGEST}" ] && ! [[ "${INPUT_SCANNER_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=Bad digest input::backend_scanner_digest must be 'sha256:<64 hex>' (got '${INPUT_SCANNER_DIGEST}')."
             exit 1
           fi
 
@@ -248,6 +264,22 @@ jobs:
           echo "backend_digest=${RESOLVED}" >> "$GITHUB_OUTPUT"
           echo "Rehearsal candidate: ${NAME}:${BACKEND_TAG}@${RESOLVED}"
 
+          # The -scanner variant (#5971). A rehearsal names a tag, not a
+          # commit, so a missing <tag>-scanner is not an error: a tag from
+          # before the split has none, and its plain image carries grype.
+          SCANNER_REF="${INPUT_SCANNER_DIGEST:-${BACKEND_TAG}-scanner}"
+          SCANNER="$(resolve_ghcr_digest "${NAME}" "${SCANNER_REF}" || true)"
+          if [ -n "${INPUT_SCANNER_DIGEST}" ] && [ "${SCANNER}" != "${INPUT_SCANNER_DIGEST}" ]; then
+            echo "::error title=Scanner digest not found::ghcr has no ${NAME} manifest at ${INPUT_SCANNER_DIGEST} (resolved '${SCANNER:-nothing}')."
+            exit 1
+          fi
+          if [ -z "${SCANNER}" ]; then
+            echo "::warning title=No -scanner image::ghcr.io/${NAME}:${BACKEND_TAG}-scanner does not exist. The gate's scan tiers run on ${BACKEND_TAG}, which has grype only before 1.13.0."
+          else
+            echo "backend_scanner_digest=${SCANNER}" >> "$GITHUB_OUTPUT"
+            echo "Rehearsal scanner image: ${NAME}:${BACKEND_TAG}-scanner@${SCANNER}"
+          fi
+
   # The same reusable gate the real release runs, with the same secrets
   # plumbing: GHCR_DOCKER_CONFIG, the one secret the gate declares, is passed
   # by name from this repo's context exactly as release.yml's release-gate job
@@ -271,10 +303,11 @@ jobs:
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
     # sha is on artifact-keeper-test main.
-    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@1c4552bd7ef12cbc05541f18dbba5868c4444b5b # artifact-keeper-test main as of 2026-11-19
+    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@ce537a3b8876e520bd89f464dd9eb067c7894344 # artifact-keeper-test main as of 2026-12-02
     with:
       backend_tag: ${{ inputs.backend_tag }}
       backend_digest: ${{ needs.resolve-rehearsal-digest.outputs.backend_digest }}
+      backend_scanner_digest: ${{ needs.resolve-rehearsal-digest.outputs.backend_scanner_digest }}
       web_tag: ${{ inputs.web_tag }}
       test_suite: ${{ inputs.test_suite }}
       iac_ref: ${{ inputs.iac_ref }}

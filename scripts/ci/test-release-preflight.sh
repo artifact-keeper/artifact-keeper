@@ -73,7 +73,9 @@ chmod +x "$STUB/git"
 #       FAKE_API_FAIL=1     -> the query itself fails       (INFRA path)
 #       FAKE_RUN_ID=""      -> no run exists for the commit (not-built path)
 #       FAKE_RUN_STATUS     -> run status (default completed)
-#   * job conclusions via $FAKE_SECURITY_SCAN / $FAKE_MANIFEST
+#   * job conclusions via $FAKE_SECURITY_SCAN / $FAKE_MANIFEST, and the
+#     -scanner variant's manifest job via $FAKE_SCANNER_MANIFEST (absent when
+#     unset, like a run from before #5971)
 #   * a release branch's .trivyignore via $FAKE_REL_TRIVYIGNORE (#3309); the
 #     real call pipes `--jq .content` through `base64 -d`, so the stub emits
 #     the base64 of the fixture text.
@@ -176,8 +178,10 @@ case "$1" in
         ev="FAKE_EXTRA_FAILED_$3"
         jq -nc --arg s "${!sv-${FAKE_SECURITY_SCAN-success}}" --arg m "${!mv-${FAKE_MANIFEST-success}}" \
                --arg f "${!fv-}" --arg fc "${!cv-failure}" --arg e "${!ev-}" \
+               --arg sm "${FAKE_SCANNER_MANIFEST-}" \
           '{jobs: ([{name: "Security Scan", conclusion: $s},
                     {name: "Backend Multi-Arch Manifest", conclusion: $m}]
+                   + (if $sm == "" then [] else [{name: "Backend Scanner Variant Multi-Arch Manifest", conclusion: $sm}] end)
                    + (if $f != "" then [{name: $f, conclusion: $fc}]
                       elif $s == "skipped" then [{name: "Backend (${{ matrix.platform }})", conclusion: "skipped"}]
                       else [{name: "Backend (linux/amd64)", conclusion: "success"}] end)
@@ -232,6 +236,12 @@ FAKE_SECURITY_SCAN=failure FAKE_MANIFEST=skipped \
 #    manifest is the thing the release chain consumes.
 FAKE_SECURITY_SCAN=success FAKE_MANIFEST=skipped \
   expect "manifest skipped -> NOT READY" 1 "NOT READY"
+
+# 3b. The -scanner variant's manifest counts like the backend's (#5971).
+FAKE_SECURITY_SCAN=success FAKE_MANIFEST=success FAKE_SCANNER_MANIFEST=success \
+  expect "both backend manifests green -> READY" 0 "READY"
+FAKE_SECURITY_SCAN=success FAKE_MANIFEST=success FAKE_SCANNER_MANIFEST=failure \
+  expect "-scanner manifest red -> NOT READY" 1 "Backend Multi-Arch Manifest=failure"
 
 # 4. Could not measure is NOT a readiness verdict -- it is INFRA (exit 2).
 #    Distinct from both "green" and "red"; retryable.
