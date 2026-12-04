@@ -1806,6 +1806,38 @@ mod tests {
         assert!(log.contains("reason=\"unresolved\""), "{log}");
     }
 
+    /// Through the production upstream client: a lookup that outlasts the
+    /// budget is refused as an SSRF refusal, inside the default connect
+    /// timeout, and the WARN names the cause (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_upstream_client_refuses_a_slow_lookup_with_its_cause_6578() {
+        let client = with_env_proxy_5459(&[("HTTP_PROXY", "http://proxy.example:3128")], || {
+            super::upstream_client_builder(Some(EnvProxyGuard::with_lookup(
+                OutboundUrlContext::Upstream,
+                pinned_lookup_5459(),
+            )))
+            .connect_timeout(Duration::from_secs(
+                crate::config::ProxyUpstreamSettings::default().connect_secs,
+            ))
+            .build()
+            .expect("build client")
+        });
+        let capture = LogCapture6578::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        assert_ssrf_refusal_5459(
+            client.get("http://slow.example/simple/").send().await,
+            "slow.example",
+        );
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("cause=lookup timed out"), "{log}");
+        assert!(log.contains("destination=http://slow.example"), "{log}");
+    }
+
     /// One lost DNS answer is not a refusal: glibc retries a query after
     /// 5 s (`RES_TIMEOUT`), and an answer to that retry still comes inside
     /// the budget. A lookup that outlasts the budget is refused (#6578).
@@ -1824,11 +1856,12 @@ mod tests {
                 .unresolved_cause(),
             Some(&crate::api::validation::UnresolvedCause::TimedOut)
         );
-        // The check and the proxy connect share the upstream connect timeout.
+        // The check and the proxy connect share the connect timeout.
         assert!(
             LOOKUP_TIMEOUT
                 < Duration::from_secs(crate::config::ProxyUpstreamSettings::default().connect_secs)
         );
+        assert!(LOOKUP_TIMEOUT < Duration::from_secs(super::DEFAULT_PROXY_CONNECT_TIMEOUT_SECS));
     }
 
     /// A connect timeout at or below the lookup budget is reported at
