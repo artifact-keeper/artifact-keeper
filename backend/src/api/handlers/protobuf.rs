@@ -1124,8 +1124,12 @@ fn extract_files_from_bundle(data: &[u8]) -> Result<Vec<DownloadFile>, Response>
 /// delete nor a lifecycle sweep rewrites the stored `_labels` document, so
 /// without this label resolution and GetLabels kept naming a deleted commit,
 /// whose fetch then answered 404. Pruning here covers every delete path (REST,
-/// sweep, peer-replicated, migration) with one query, and the next label
-/// write persists the pruned map, since [`update_labels`] starts from it.
+/// sweep, peer-replicated, migration) with one query.
+///
+/// Read-only: label writes ([`update_labels`]) start from the stored map
+/// ([`load_stored_label_index`]), so a label of a deleted commit survives
+/// other label writes and comes back when the commit is restored or
+/// re-pushed, as it did before the filter.
 async fn load_label_index(
     db: &PgPool,
     repo_id: uuid::Uuid,
@@ -1167,7 +1171,8 @@ fn retain_labels_of_live_commits(
     mut labels: serde_json::Map<String, serde_json::Value>,
     live: &[String],
 ) -> serde_json::Map<String, serde_json::Value> {
-    labels.retain(|_, commit| commit.as_str().is_some_and(|c| live.iter().any(|l| l == c)));
+    let live: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
+    labels.retain(|_, commit| commit.as_str().is_some_and(|c| live.contains(c)));
     labels
 }
 
@@ -1451,7 +1456,10 @@ async fn update_labels(
         return Ok(());
     }
 
-    let mut labels = load_label_index(&state.db, repo.id, module_name).await?;
+    // The stored map, not the pruned one (#6606): a label of a commit that is
+    // deleted right now must survive this write, so restoring the commit
+    // brings it back.
+    let mut labels = load_stored_label_index(&state.db, repo.id, module_name).await?;
 
     for label_ref in label_refs {
         labels.insert(
@@ -7510,6 +7518,82 @@ pub(crate) mod integrity_tests {
         assert_eq!(pruned, None, "not advertised while the commit is deleted");
         assert_eq!(repushed, digest, "same content, same commit");
         assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+    }
+
+    /// #6606 review: the prune is read-only. A label write while a commit is
+    /// deleted keeps that commit's labels in the stored document, so
+    /// restoring the commit brings them back.
+    #[tokio::test]
+    async fn label_write_keeps_labels_of_a_deleted_commit_6606() {
+        use base64::Engine;
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("delete the commit");
+        // A second commit of the same module under another label: a label
+        // write (update_labels) while `main`'s commit is deleted.
+        let body = serde_json::json!({
+            "contents": [{
+                "moduleRef": { "owner": "acme", "module": "integrity" },
+                "labelRefs": [{ "name": "other" }],
+                "files": [{
+                    "path": "acme/integrity/v1/thing.proto",
+                    "content": base64::engine::general_purpose::STANDARD
+                        .encode(b"syntax = \"proto3\";\nmessage Other {}\n"),
+                }],
+            }],
+        });
+        let (status, _) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::post(
+                format!(
+                    "/{}/buf.registry.module.v1beta1.UploadService/Upload",
+                    fx.repo_key
+                ),
+                "application/json",
+                bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await;
+        let hidden =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        // Restore from trash.
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = false, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("restore the commit");
+        let restored =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let other =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "other").await;
+        fx.teardown().await;
+
+        assert!(status.is_success(), "second push failed: {status}");
+        assert_eq!(hidden, None, "not advertised while deleted");
+        assert_eq!(
+            restored.as_deref(),
+            Some(digest.as_str()),
+            "back after restore"
+        );
+        assert!(
+            other.is_some_and(|c| c != digest),
+            "the new label kept its commit"
+        );
     }
 }
 
