@@ -370,6 +370,8 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut tick = interval(Duration::from_secs(TICK_INTERVAL_SECS));
         let connect_timeout = peer_connect_timeout_secs();
+        // Heartbeat probes are GETs and may follow redirects; transfers use
+        // the same settings without them (#6724).
         let client = crate::services::http_client::base_client_builder()
             .timeout(Duration::from_secs(300))
             // Bound the connect phase so an unreachable peer in a fan-out
@@ -378,6 +380,11 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
             .connect_timeout(Duration::from_secs(connect_timeout))
             .build()
             .expect("Failed to build HTTP client for sync worker");
+        let transfer_client = replication_client_builder()
+            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(connect_timeout))
+            .build()
+            .expect("Failed to build the replication HTTP client for sync worker");
 
         let mut tick_count: u64 = 0;
         let stale_interval_ticks = stale_check_interval_ticks();
@@ -469,9 +476,13 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
             run_mirror_schedule(&db, plan, Utc::now()).await;
 
             if plan.dispatch {
-                if let Err(e) =
-                    process_pending_tasks(&db, &client, storage_registry.clone(), retry_policy)
-                        .await
+                if let Err(e) = process_pending_tasks(
+                    &db,
+                    &transfer_client,
+                    storage_registry.clone(),
+                    retry_policy,
+                )
+                .await
                 {
                     tracing::error!("Sync worker error: {e}");
                 }
@@ -1832,6 +1843,10 @@ async fn execute_transfer(
         }
         Ok(response) => {
             let status = response.status();
+            if let Some(msg) = peer_redirect_failure(&url, status, response.headers()) {
+                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                return Err(msg);
+            }
             let body = response
                 .text()
                 .await
@@ -2197,19 +2212,9 @@ async fn execute_oci_transfer(
             }
             Ok(response) => {
                 let status = response.status();
-                // A streamed body cannot be replayed, so a 307/308 from the
-                // peer is not followed (and a 301-303 would turn the PUT
-                // into a GET): name the redirect instead of reporting it as
-                // an ordinary refusal.
-                let redirect = status.is_redirection().then(|| {
-                    redirect_location_for_log(
-                        &url,
-                        response
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|v| v.to_str().ok()),
-                    )
-                });
+                // Redirects are not followed (#6724): name one instead of
+                // reporting it as an ordinary refusal.
+                let redirect = peer_redirect_failure(&url, status, response.headers());
                 let body = response
                     .text()
                     .await
@@ -2217,12 +2222,8 @@ async fn execute_oci_transfer(
                 let msg = if let Some(read_error) = oci_storage_read_error(item, &storage_error) {
                     // The peer answered while the body was failing here.
                     read_error
-                } else if let Some(location) = redirect {
-                    format!(
-                        "Peer endpoint redirects (HTTP {}, Location: {location}); configure \
-                         the peer's final URL",
-                        status.as_u16()
-                    )
+                } else if let Some(redirect) = redirect {
+                    redirect
                 } else {
                     format_peer_response_failure("Remote peer returned", status.as_u16(), &body)
                 };
@@ -2254,6 +2255,40 @@ async fn execute_oci_transfer(
         task.id
     );
     Ok(())
+}
+
+/// The failure message for a peer that answered a replication request with
+/// a redirect, or `None` for any other status (#6724). The replication
+/// client follows no redirects (see [`replication_client_builder`]), so every
+/// 3xx lands here instead of being replayed as a bodiless GET.
+fn peer_redirect_failure(
+    request_url: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<String> {
+    if !status.is_redirection() {
+        return None;
+    }
+    let location = redirect_location_for_log(
+        request_url,
+        headers
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+    );
+    Some(format!(
+        "Peer endpoint redirects (HTTP {}, Location: {location}); configure the peer's final URL",
+        status.as_u16()
+    ))
+}
+
+/// The HTTP client the sync worker replicates with (#6724): the upstream
+/// client (SSRF-checked connector, environment-proxy guard) with redirects
+/// switched off. A 301, 302 or 303 would turn a PUT into a bodiless GET,
+/// and a target answering that GET with 2xx would count as delivered with
+/// nothing uploaded; a 307 or 308 cannot replay a streamed body. A peer is
+/// registered with the URL it serves on, so any 3xx is reported instead.
+pub(crate) fn replication_client_builder() -> reqwest::ClientBuilder {
+    crate::services::http_client::base_client_builder().redirect(reqwest::redirect::Policy::none())
 }
 
 /// Longest `Location` kept in a stored failure message.
@@ -2459,6 +2494,10 @@ async fn execute_chunked_transfer(
 
     if !init_response.status().is_success() {
         let status = init_response.status();
+        if let Some(msg) = peer_redirect_failure(&init_url, status, init_response.headers()) {
+            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            return Err(msg);
+        }
         let body = init_response
             .text()
             .await
@@ -2660,6 +2699,10 @@ async fn execute_delete(
         }
         Ok(response) => {
             let status = response.status();
+            if let Some(msg) = peer_redirect_failure(&url, status, response.headers()) {
+                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                return Err(msg);
+            }
             let body = response
                 .text()
                 .await
@@ -9656,6 +9699,122 @@ mod tests {
                 .count(),
             MAX_LOGGED_LOCATION_CHARS
         );
+    }
+
+    /// #6724: a 301/302/303 from the peer would turn the push into a bodiless
+    /// GET, and a target answering that GET with 2xx would count the push as
+    /// delivered with nothing uploaded. The replication client follows no
+    /// redirect, so both a single-request push and an OCI push fail, name
+    /// the redirect, are charged one attempt, and never reach the target.
+    #[tokio::test]
+    async fn push_redirected_with_302_or_303_fails_and_is_not_delivered_6724() {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        let client = replication_client_builder().build().expect("client");
+        for oci in [false, true] {
+            for status in [302u16, 303] {
+                let Some(f) = setup_claim_fixture(1).await else {
+                    return;
+                };
+                if oci {
+                    let _ = oci_fixture(&f, true).await;
+                } else {
+                    let _ = store_fixture_artifact_5627(&f, false).await;
+                }
+                let server = wiremock::MockServer::start().await;
+                let landing = format!("{}/landing?token=t", server.uri());
+                Mock::given(method("PUT"))
+                    .respond_with(
+                        ResponseTemplate::new(status).insert_header("location", landing.as_str()),
+                    )
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(url_path("/landing"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+                let task = claim_one(&f).await;
+                let result = transfer_with(&f, &client, &task, &server.uri()).await;
+                let state = task_state(&f, f.task_ids[0]).await;
+                teardown_claim_fixture(&f).await;
+
+                let case = format!("oci={oci} status={status}");
+                let err = result.expect_err(&case);
+                assert_eq!(
+                    err,
+                    format!(
+                        "Peer endpoint redirects (HTTP {status}, Location: {}/landing); \
+                         configure the peer's final URL",
+                        server.uri()
+                    ),
+                    "{case}"
+                );
+                assert_eq!(
+                    (state.0.as_str(), state.1),
+                    ("failed", 1),
+                    "{case}: not delivered, one attempt: {state:?}"
+                );
+                server.verify().await;
+            }
+        }
+    }
+
+    /// #6724: a delete answered with a redirect fails the same way instead
+    /// of being replayed as a GET.
+    #[tokio::test]
+    async fn delete_redirected_by_the_peer_names_the_redirect_6724() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let (path, repo_key): (String, String) = sqlx::query_as(
+            "SELECT a.path, r.key FROM sync_tasks t \
+             JOIN artifacts a ON a.id = t.artifact_id \
+             JOIN repositories r ON r.id = a.repository_id WHERE t.id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("fixture artifact");
+        // Delivered before the delete was queued, so the delete is not superseded.
+        sqlx::query(
+            "UPDATE sync_tasks SET status = 'completed', \
+                 completed_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .expect("push done");
+        sqlx::query(
+            "INSERT INTO sync_tasks (peer_instance_id, task_type, status, \
+                 target_repository_id, target_repository_key, target_path) \
+             VALUES ($1, 'delete', 'pending', $2, $3, $4)",
+        )
+        .bind(f.peer_id)
+        .bind(f.repo_id)
+        .bind(&repo_key)
+        .bind(&path)
+        .execute(&f.pool)
+        .await
+        .expect("queued delete");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(302).insert_header("location", "/gone"))
+            .mount(&server)
+            .await;
+        let client = replication_client_builder().build().expect("client");
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &client, &task, &server.uri()).await;
+        let methods = methods_received(&server).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("a redirected delete fails");
+        assert!(
+            err.starts_with("Peer endpoint redirects (HTTP 302"),
+            "{err}"
+        );
+        assert_eq!(methods, ["DELETE"], "the redirect is not followed");
     }
 
     /// #6637 follow-up: the storage read error wins over whatever the peer

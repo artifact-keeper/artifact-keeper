@@ -390,7 +390,7 @@ mod tests {
                 "PEER_SYNC_JOB",
                 None,
                 ".skip_tick(",
-                "process_pending_tasks(&db",
+                "process_pending_tasks(",
             ),
             (
                 MCP_REMOTE_SYNC_JOB,
