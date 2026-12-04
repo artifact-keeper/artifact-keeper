@@ -3439,7 +3439,8 @@ fn hosted_gallery_page(
 /// `quarantine_service::check_download_allowed` in SQL, the predicate conda's
 /// repodata filters on (#4059): a quarantined version whose hold has not
 /// expired, or a rejected one, is not advertised, since installing it would
-/// fail; an expired hold, which the gate serves again, stays listed. It has
+/// fail; an expired hold, which the gate serves again, stays listed. Like the
+/// gate it fails closed: a status this build does not recognise is not listed. It has
 /// to be SQL, not a filter on fetched rows, so paging and `TotalCount` see it.
 /// A macro so both queries stay `&'static str` literals.
 macro_rules! hosted_gallery_listed {
@@ -3447,11 +3448,11 @@ macro_rules! hosted_gallery_listed {
         "a.repository_id = $1
               AND a.is_deleted = false
               AND COALESCE(a.version, '') <> ''
-              AND NOT COALESCE(
-                    a.quarantine_status = 'rejected'
-                    OR (a.quarantine_status = 'quarantined'
-                        AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())),
-                    false)"
+              AND (a.quarantine_status IS NULL
+                   OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
+                   OR (a.quarantine_status = 'quarantined'
+                       AND a.quarantine_until IS NOT NULL
+                       AND a.quarantine_until <= NOW()))"
     };
 }
 

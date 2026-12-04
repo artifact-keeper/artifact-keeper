@@ -138,18 +138,22 @@ where
 // fails closed), and a tag move carries a hold on the rewritten row over to
 // the bytes it named instead of handing it to the new digest.
 
-/// The hold strength of the row aliased `$t`: rejected (4) over a permanent
-/// quarantine (3) over an explicit release (2) over a live timed quarantine
-/// (1) over anything else, an expired timed hold included (0). A release
-/// outranks a timed hold so an upload hold carried from another alias cannot
-/// undo an administrator's release; a permanent hold outranks it (fail
-/// closed).
+/// The hold strength of the row aliased `$t`: rejected or a status this build
+/// does not recognise (4) over a permanent quarantine (3) over an explicit
+/// release (2) over a live timed quarantine (1) over anything else, an expired
+/// timed hold included (0). A release outranks a timed hold so an upload hold
+/// carried from another alias cannot undo an administrator's release; a
+/// permanent hold outranks it (fail closed). An unrecognised status ranks with
+/// a rejection because the download gate refuses it the same way.
 macro_rules! hold_rank_sql {
     ($t:literal) => {
         concat!(
             "(CASE WHEN ",
             $t,
             ".quarantine_status = 'rejected' THEN 4 WHEN ",
+            $t,
+            ".quarantine_status NOT IN ('quarantined', 'released', 'clean', \
+             'unscanned', 'flagged') THEN 4 WHEN ",
             $t,
             ".quarantine_status = 'quarantined' AND ",
             $t,
@@ -204,7 +208,8 @@ macro_rules! stronger_hold_column_sql {
 /// a tag move cannot leave the bytes the tag named behind a clean alias.
 ///
 /// When the row at the upserted path is under a hold that still refuses (a
-/// rejection, a permanent quarantine, or a timed one that has not expired)
+/// rejection, a status this build does not recognise, a permanent quarantine,
+/// or a timed one that has not expired)
 /// and names other bytes than the upsert writes (the tag moved), the hold is
 /// carried to the old digest's digest-path row (`sha256:` plus the row's
 /// checksum, whatever its storage key). That row is created when missing (a
@@ -260,7 +265,8 @@ macro_rules! carry_moved_hold_cte {
                  FROM locked a \
                  WHERE a.is_deleted = false \
                    AND a.checksum_sha256 <> $6::bpchar \
-                   AND (a.quarantine_status = 'rejected' \
+                   AND (a.quarantine_status NOT IN ('quarantined', 'released', 'clean', \
+                                                    'unscanned', 'flagged') \
                         OR (a.quarantine_status = 'quarantined' \
                             AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW()))) \
              ), carried AS ( \
@@ -1950,6 +1956,45 @@ mod tests {
     /// The dual write: committing a manifest through the shared writer records
     /// its row in the same transaction; a re-push keeps `created_at` and
     /// advances `last_referenced_at`; a delete by digest removes it.
+    /// #6819: a status this build does not recognise ranks with a rejection,
+    /// so a tag move carries it to the old digest like any refusing hold, and
+    /// NULL or an expired timed hold still ranks as no hold. Evaluated over
+    /// literal rows, so the column's CHECK constraint does not get in the way.
+    #[tokio::test]
+    async fn hold_rank_treats_an_unrecognised_status_as_refusing() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let ranks: Vec<(String, i32)> = sqlx::query_as(concat!(
+            "SELECT t.label, ",
+            hold_rank_sql!("t"),
+            " FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('rejected', 'rejected', NULL), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('wrong case', 'REJECTED', NULL), \
+               ('permanent', 'quarantined', NULL), \
+               ('released', 'released', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('clean', 'clean', NULL) \
+             ) AS t(label, quarantine_status, quarantine_until) ORDER BY t.label"
+        ))
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+        let rank = |label: &str| ranks.iter().find(|(l, _)| l == label).unwrap().1;
+        assert_eq!(rank("rejected"), 4);
+        assert_eq!(rank("unrecognised"), 4);
+        assert_eq!(rank("wrong case"), 4);
+        assert_eq!(rank("permanent"), 3);
+        assert_eq!(rank("released"), 2);
+        assert_eq!(rank("live timed"), 1);
+        assert_eq!(rank("expired timed"), 0);
+        assert_eq!(rank("clean"), 0);
+        assert_eq!(rank("null"), 0);
+    }
+
     #[tokio::test]
     async fn persist_tag_and_refs_dual_writes_oci_manifests() {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {

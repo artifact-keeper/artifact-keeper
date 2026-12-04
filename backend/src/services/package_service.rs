@@ -75,7 +75,7 @@ const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
               AND a_live.is_deleted = false
               AND (
                     a_live.quarantine_status IS NULL
-                    OR a_live.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a_live.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a_live.quarantine_status = 'quarantined'
                       AND a_live.quarantine_until IS NOT NULL
@@ -806,7 +806,7 @@ impl PackageService {
                   AND ($4::uuid IS NULL OR a.repository_id = $4)
                   AND (
                     a.quarantine_status IS NULL
-                    OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a.quarantine_status = 'quarantined'
                       AND a.quarantine_until IS NOT NULL

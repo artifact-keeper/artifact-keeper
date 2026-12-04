@@ -293,6 +293,12 @@ pub fn hide_held_npm_versions(
 /// Returns `Ok(())` if the download is allowed, or `Err` with a 409 Conflict
 /// if the artifact is still quarantined.
 ///
+/// Fails closed: only NULL and the statuses that carry no hold (`released`,
+/// `clean`, `unscanned`, `flagged`) download. A value this build does not
+/// recognise blocks with 409, so a status a newer node writes during a rolling
+/// upgrade, or any value written with the column's CHECK constraint dropped,
+/// cannot turn into a download (the same rule as `classify_scan_state`, #5715).
+///
 /// Deliberately does **not** include `quarantine_reason` in the error message.
 /// Format download routes sit behind `repo_visibility_middleware`, which permits
 /// anonymous reads of public repositories, so anything interpolated here is
@@ -322,8 +328,10 @@ pub fn check_download_allowed(
         Some("rejected") => Err(AppError::Authorization(
             "Artifact was rejected during security review".to_string(),
         )),
-        // 'released', 'clean', 'unscanned', 'flagged', or NULL are all downloadable
-        _ => Ok(()),
+        None | Some("released" | "clean" | "unscanned" | "flagged") => Ok(()),
+        Some(_) => Err(AppError::Conflict(
+            "Artifact has a quarantine status this server does not recognise".to_string(),
+        )),
     }
 }
 
@@ -1637,22 +1645,25 @@ mod tests {
             const VECTORS: &str =
                 include_str!("../../../formal/vectors/quarantine_download_gate.txt");
             // The model's abstract status, as the column values it stands for.
-            // `o` is every value the gate has no arm for, including values this
-            // build does not know (`unrecognised_status_downloads`).
+            // `c` is every value that carries no hold; `u` is values this build
+            // does not know (`unrecognised_status_blocks`).
             fn concrete(status: &str) -> &'static [Option<&'static str>] {
                 match status {
                     "q" => &[Some("quarantined")],
                     "r" => &[Some("rejected")],
-                    "o" => &[
+                    "c" => &[
                         None,
                         Some("released"),
                         Some("clean"),
                         Some("unscanned"),
                         Some("flagged"),
+                    ],
+                    "u" => &[
                         Some(""),
                         Some("Quarantined"),
                         Some("REJECTED"),
                         Some("pending-review"),
+                        Some("pending_review"),
                     ],
                     other => panic!("unknown status token {other:?} in the vectors"),
                 }
@@ -1711,12 +1722,11 @@ mod tests {
             );
         }
 
-        /// `admin_quarantine_refused_on_rejection` and the statuses the gate
-        /// has no arm for (`unrecognised_status_downloads`): every other value
-        /// the column's CHECK constraint allows is downloadable and may be
-        /// quarantined by an administrator.
+        /// `admin_quarantine_refused_on_rejection` and the statuses that carry
+        /// no hold: every other value the column's CHECK constraint allows is
+        /// downloadable and may be quarantined by an administrator.
         #[test]
-        fn statuses_without_an_arm_download_and_only_a_rejection_refuses_quarantine_now() {
+        fn statuses_without_a_hold_download_and_only_a_rejection_refuses_quarantine_now() {
             assert!(!admin_quarantine_allowed(Some("rejected")));
             for status in [
                 None,
@@ -1732,6 +1742,25 @@ mod tests {
                 assert!(admin_quarantine_allowed(status), "{status:?}");
             }
             assert!(admin_quarantine_allowed(Some("quarantined")));
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2000))]
+
+            /// `unrecognised_status_blocks`: any value outside the statuses the
+            /// gate knows blocks with 409, whatever the expiry and the clock.
+            #[test]
+            fn an_unrecognised_status_never_downloads(
+                status in "\\PC{0,20}",
+                until in proptest::option::of(-1000i64..1000),
+                now in -1000i64..1000,
+            ) {
+                prop_assume!(![
+                    "quarantined", "rejected", "released", "clean", "unscanned", "flagged",
+                ].contains(&status.as_str()));
+                let got = check_download_allowed(Some(&status), until.map(at), at(now));
+                prop_assert!(matches!(got, Err(crate::error::AppError::Conflict(_))), "{status:?}");
+            }
         }
     }
     use chrono::Utc;
