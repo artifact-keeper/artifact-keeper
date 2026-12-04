@@ -723,6 +723,7 @@ fn ssrf_redirect_policy_with(
                 target: "security",
                 redirect_url = %attempt.url(),
                 reason = reason.metric_label(),
+                cause = reason.unresolved_cause().map(tracing::field::display),
                 "blocking redirect to disallowed address"
             );
             crate::services::metrics_service::record_outbound_url_blocked(
@@ -1723,6 +1724,73 @@ mod tests {
                 "{host}: {got:?}"
             );
         }
+    }
+
+    /// A lookup that answers after `delay`, run under the guard's budget as
+    /// the system resolver is.
+    fn delayed_lookup_6578(delay: Duration) -> Lookup {
+        std::sync::Arc::new(move |_host: String| {
+            Box::pin(crate::services::env_proxy_guard::within_lookup_budget(
+                async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(vec!["93.184.216.34".parse().unwrap()])
+                },
+            ))
+        })
+    }
+
+    /// A refused lookup says why: the budget ran out, the resolver's error,
+    /// or an answer without an address (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_unresolved_refusal_carries_its_cause_6578() {
+        use crate::api::validation::UnresolvedCause;
+        let pinned = pinned_lookup_5459();
+        let lookup: Lookup = std::sync::Arc::new(move |host: String| {
+            if host == "slow.example" {
+                return Box::pin(crate::services::env_proxy_guard::within_lookup_budget(
+                    std::future::pending(),
+                ));
+            }
+            pinned(host)
+        });
+        let guard = guard_5459(&[("HTTP_PROXY", "http://proxy.example:3128")], lookup);
+        for (host, cause) in [
+            ("slow.example", UnresolvedCause::TimedOut),
+            (
+                "unresolvable.example",
+                UnresolvedCause::ResolverError("SERVFAIL".into()),
+            ),
+            ("empty.example", UnresolvedCause::NoAddresses),
+        ] {
+            let got = guard.check(host).await.unwrap_err();
+            assert_eq!(got.unresolved_cause(), Some(&cause), "{host}");
+            assert_eq!(got.metric_label(), "unresolved", "{host}");
+        }
+    }
+
+    /// One lost DNS answer is not a refusal: glibc retries a query after
+    /// 5 s (`RES_TIMEOUT`), and an answer to that retry still comes inside
+    /// the budget. A lookup that outlasts the budget is refused (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_lookup_budget_outlasts_one_resolver_retry_6578() {
+        use crate::services::env_proxy_guard::LOOKUP_TIMEOUT;
+        let vars = [("HTTP_PROXY", "http://proxy.example:3128")];
+        let retried = guard_5459(&vars, delayed_lookup_6578(Duration::from_millis(5_500)));
+        assert_eq!(retried.check("registry.example").await, Ok(()));
+        let stuck = guard_5459(&vars, delayed_lookup_6578(LOOKUP_TIMEOUT * 2));
+        assert_eq!(
+            stuck
+                .check("registry.example")
+                .await
+                .unwrap_err()
+                .unresolved_cause(),
+            Some(&crate::api::validation::UnresolvedCause::TimedOut)
+        );
+        // The check and the proxy connect share the upstream connect timeout.
+        assert!(
+            LOOKUP_TIMEOUT
+                < Duration::from_secs(crate::config::ProxyUpstreamSettings::default().connect_secs)
+        );
     }
 
     /// A `Basic` value decodes back to the credentials it carries.
