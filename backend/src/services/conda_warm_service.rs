@@ -381,6 +381,11 @@ pub struct ClaimedItem {
     pub bytes: Option<i64>,
     /// The Remote this item last fetched from, when bytes were recorded.
     pub remote_repository_id: Option<Uuid>,
+    /// The detail recorded for the last finished attempt, when any. A 2xx
+    /// checksum mismatch whose commit was not confirmed leaves a marker here so
+    /// the next lookup can evict only an entry this item may have written
+    /// (#6488).
+    pub detail: Option<String>,
 }
 
 /// An item that did not warm, for the progress report.
@@ -637,7 +642,7 @@ impl WarmService {
              UPDATE conda_warm_items i SET status = 'in_progress', claimed_at = now(), \
                attempts = i.attempts + 1 \
              FROM candidates c WHERE i.id = c.id \
-             RETURNING i.id, i.url, i.expected_sha256, i.attempts, i.bytes, i.remote_repository_id",
+             RETURNING i.id, i.url, i.expected_sha256, i.attempts, i.bytes, i.remote_repository_id, i.detail",
         )
         .bind(job_id)
         .bind(limit)
