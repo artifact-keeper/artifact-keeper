@@ -1269,6 +1269,18 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     )
     .await;
 
+    // Keep this replica's WASM plugins in step with installs, enables,
+    // disables, reloads and uninstalls made through any replica (#6639).
+    // Detached deliberately: lifecycle is governed by the shutdown token.
+    if let Some(wasm_service) = state.wasm_plugin_service.clone() {
+        let _plugin_sync_task =
+            artifact_keeper_backend::services::wasm_plugin_replicas::start_plugin_sync_listener(
+                wasm_service,
+                serve_token.clone(),
+            )
+            .await;
+    }
+
     // #5288: install UPSTREAM_JOBS_PAUSED before the first scheduled upstream
     // job can tick, and say once which jobs the switch holds off.
     {
@@ -2077,43 +2089,23 @@ async fn initialize_wasm_plugins(
         }
     }
 
-    // Load active plugins from database
-    let active_plugins = load_active_plugins(&db_pool).await?;
-
-    let mut loaded_count = 0;
-    let mut error_count = 0;
-
-    for plugin in active_plugins {
-        if let Some(ref wasm_path) = plugin.wasm_path {
-            match wasm_service
-                .activate_plugin_at_startup(&plugin, std::path::Path::new(wasm_path))
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!("Loaded plugin: {} v{}", plugin.name, plugin.version);
-                    loaded_count += 1;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to load plugin {}: {}. Marking as error state.",
-                        plugin.name,
-                        e
-                    );
-                    // Update plugin status to error
-                    let _ = sqlx::query("UPDATE plugins SET status = 'error' WHERE id = $1")
-                        .bind(plugin.id)
-                        .execute(&db_pool)
-                        .await;
-                    error_count += 1;
-                }
-            }
-        }
+    // Plugins installed before their module was kept in the database are
+    // stored from this replica's file, when it has one, so every other
+    // replica can load them too (#6639).
+    match wasm_service.backfill_plugin_modules().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("Stored {} plugin module(s) for other replicas", n),
+        Err(e) => tracing::warn!("Could not store local plugin modules: {}", e),
     }
 
+    // Load every active plugin from its stored module. A plugin this replica
+    // cannot load is logged and counted, and its shared status is left alone:
+    // another replica may load it fine (#6639).
+    let report = wasm_service.reconcile_registry().await?;
     tracing::info!(
         "WASM plugin system initialized: {} plugins loaded, {} errors",
-        loaded_count,
-        error_count
+        report.loaded,
+        report.failed
     );
 
     Ok((registry, wasm_service))
@@ -3273,33 +3265,6 @@ fn decide_initial_admin_credential(
     })
 }
 
-/// Load active plugins from the database.
-async fn load_active_plugins(
-    db_pool: &sqlx::PgPool,
-) -> Result<Vec<artifact_keeper_backend::models::plugin::Plugin>> {
-    use artifact_keeper_backend::models::plugin::Plugin;
-
-    let plugins = sqlx::query_as::<_, Plugin>(
-        r#"
-        SELECT
-            id, name, version, display_name, description, author, homepage, license,
-            status, plugin_type, source_type,
-            source_url, source_ref, wasm_path, manifest,
-            capabilities, resource_limits,
-            config, config_schema, error_message,
-            installed_at, enabled_at, updated_at
-        FROM plugins
-        WHERE status = 'active' AND wasm_path IS NOT NULL
-        ORDER BY name
-        "#,
-    )
-    .fetch_all(db_pool)
-    .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
-
-    Ok(plugins)
-}
-
 /// Number of remote/proxy repositories configured on this instance.
 async fn count_remote_repositories(db_pool: &sqlx::PgPool) -> Result<i64> {
     Ok(sqlx::query_scalar(
@@ -4247,6 +4212,69 @@ mod tests {
         assert!(!plugins_dir.exists());
     }
 
+    /// #6639: two replicas on one database, each with its own `PLUGINS_DIR`.
+    /// A plugin installed through A must load on B, which never saw the file,
+    /// and on A again after A restarts without its file; no replica may mark
+    /// it `error` for all.
+    #[tokio::test]
+    async fn a_plugin_installed_through_one_replica_loads_on_every_replica_6639() {
+        use std::io::Write;
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, service_a) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+                .await
+                .expect("replica A starts");
+
+        // The smallest valid WASM component, in a plugin ZIP.
+        let manifest = "[plugin]\nname = \"replica-6639\"\nversion = \"1.0.0\"\n\n\
+                        [format]\nkey = \"replica-6639\"\ndisplay_name = \"Replica\"\n\
+                        extensions = [\".r6639\"]\n";
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("plugin.toml", opts).unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.start_file("plugin.wasm", opts).unwrap();
+            zip.write_all(b"\0asm\x0d\x00\x01\x00").unwrap();
+            zip.finish().unwrap();
+        }
+        let id = service_a
+            .install_from_zip(&zip_bytes.into_inner())
+            .await
+            .expect("install through A")
+            .plugin_id;
+        // Each replica has its own disk: B cannot read A's file.
+        std::fs::remove_dir_all(dir_a.path()).unwrap();
+
+        let (registry_b, _) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None)
+                .await
+                .expect("replica B starts");
+        let (registry_a, _) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+                .await
+                .expect("replica A restarts without its file");
+        let status: String = sqlx::query_scalar("SELECT status::text FROM plugins WHERE id = $1")
+            .bind(id)
+            .fetch_one(&iso.pool)
+            .await
+            .unwrap();
+
+        assert!(
+            registry_b.get_by_id(id).await.is_some(),
+            "B loads the plugin"
+        );
+        assert!(
+            registry_a.get_by_id(id).await.is_some(),
+            "restarted A loads it"
+        );
+        assert_eq!(status, "active", "no replica marks it error for all");
+    }
+
     /// The default (`PLUGINS_ENABLED` unset) still builds the runtime: the
     /// registry and service come back and the plugins directory is created,
     /// exactly as before the gate existed (#4650).
@@ -4858,36 +4886,40 @@ mod tests {
         assert_eq!(name, "renamed");
     }
 
-    /// An active plugin whose module cannot be loaded does not stop startup;
-    /// it is marked `error`.
+    /// An active plugin whose module cannot be loaded does not stop startup,
+    /// and its shared status is left alone: another replica may load it
+    /// (#6639; before, this replica marked it `error` for all).
     #[tokio::test]
-    async fn plugin_that_fails_to_load_at_startup_is_marked_error() {
+    async fn plugin_that_fails_to_load_at_startup_keeps_its_status_6639() {
         let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        sqlx::query(
-            "INSERT INTO plugins (name, version, display_name, status, plugin_type, wasm_path) \
-             VALUES ('boot-broken', '1.0.0', 'Broken', 'active', 'format_handler', \
-                     '/nonexistent/boot-broken.wasm')",
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO plugins (name, version, display_name, status, plugin_type, source_type, \
+                                  wasm_path) \
+             VALUES ('boot-broken', '1.0.0', 'Broken', 'active', 'format_handler', 'wasm_zip', \
+                     '/nonexistent/boot-broken.wasm') \
+             RETURNING id",
         )
-        .execute(&iso.pool)
+        .fetch_one(&iso.pool)
         .await
         .expect("seed plugin");
-        let services = initialize_wasm_plugins_if_enabled(
+        let (registry, _) = initialize_wasm_plugins_if_enabled(
             &Config::default(),
             iso.pool.clone(),
             dir.path().join("plugins"),
         )
         .await
-        .expect("a broken plugin does not fail startup");
-        assert!(services.is_some());
+        .expect("a broken plugin does not fail startup")
+        .expect("plugins are enabled");
+        assert!(registry.get_by_id(id).await.is_none(), "it is not loaded");
         let status: String =
             sqlx::query_scalar("SELECT status::text FROM plugins WHERE name = 'boot-broken'")
                 .fetch_one(&iso.pool)
                 .await
                 .expect("status");
-        assert_eq!(status, "error");
+        assert_eq!(status, "active", "the shared status is not changed");
     }
 
     /// Remote repositories on a filesystem proxy-cache facade are reported,
