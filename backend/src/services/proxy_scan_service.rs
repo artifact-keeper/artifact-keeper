@@ -133,8 +133,12 @@ impl ProxySeverityGate {
     /// threshold blocks everything at-or-above it, so the numerically larger
     /// variant is the stricter gate).
     /// `RecordOnly` is the weakest gate: it yields to anything that enforces.
-    /// The fix-available opt-in narrows a gate, so a side that did not opt in
-    /// wins (#5233); two opted-in sides keep the stricter severity threshold.
+    /// The fix-available opt-in narrows a gate (#5233). Two opted-in sides keep
+    /// the stricter severity threshold. When an opted-in side meets a
+    /// non-opted-in enforcing gate, drop the opt-in and keep the stricter
+    /// threshold so a virtual cannot become a lax route around a member's
+    /// posture; an opted-in side with no threshold (block-on-any) makes the
+    /// combination `BlockOnAny`.
     pub fn stricter(a: Self, b: Self) -> Self {
         match (a, b) {
             (Self::BlockOnAny, _) | (_, Self::BlockOnAny) => Self::BlockOnAny,
@@ -155,9 +159,23 @@ impl ProxySeverityGate {
                     _ => None,
                 },
             },
-            (Self::FixAvailableOnly { .. }, other) | (other, Self::FixAvailableOnly { .. }) => {
-                other
-            }
+            (
+                Self::FixAvailableOnly {
+                    severity_threshold: fix_t,
+                    ..
+                },
+                Self::Threshold(t),
+            )
+            | (
+                Self::Threshold(t),
+                Self::FixAvailableOnly {
+                    severity_threshold: fix_t,
+                    ..
+                },
+            ) => match fix_t {
+                Some(fix_t) => Self::Threshold(t.max(fix_t)),
+                None => Self::BlockOnAny,
+            },
             (Self::Threshold(x), Self::Threshold(y)) => Self::Threshold(x.max(y)),
         }
     }
@@ -2189,8 +2207,9 @@ mod tests {
             ProxySeverityGate::stricter(BlockOnAny, BlockOnAny),
             BlockOnAny
         );
-        // #5233: a repo without the fix-available opt-in is stricter than one
-        // with it — the opt-in can only ever release verdicts.
+        // #5233: the fix-available opt-in narrows a gate. Same-threshold
+        // mixes drop the opt-in; mismatched thresholds keep the stricter
+        // threshold so a virtual cannot become a lax route (#5233 review).
         let fix_only = Threshold(Severity::High).with_fix_available(true);
         assert_eq!(
             ProxySeverityGate::stricter(Threshold(Severity::High), fix_only),
@@ -2199,6 +2218,24 @@ mod tests {
         assert_eq!(
             ProxySeverityGate::stricter(fix_only, Threshold(Severity::High)),
             Threshold(Severity::High)
+        );
+        let fix_low = Threshold(Severity::Low).with_fix_available(true);
+        assert_eq!(
+            ProxySeverityGate::stricter(fix_low, Threshold(Severity::Critical)),
+            Threshold(Severity::Low)
+        );
+        assert_eq!(
+            ProxySeverityGate::stricter(Threshold(Severity::Critical), fix_low),
+            Threshold(Severity::Low)
+        );
+        let fix_any = ProxySeverityGate::BlockOnAny.with_fix_available(true);
+        assert_eq!(
+            ProxySeverityGate::stricter(fix_any, Threshold(Severity::Critical)),
+            BlockOnAny
+        );
+        assert_eq!(
+            ProxySeverityGate::stricter(Threshold(Severity::Critical), fix_any),
+            BlockOnAny
         );
         // Record-only stays non-blocking even when combined with the opt-in.
         assert_eq!(ProxySeverityGate::stricter(RecordOnly, fix_only), fix_only);
