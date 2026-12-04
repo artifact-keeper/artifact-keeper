@@ -687,6 +687,14 @@ mod tests {
         assert!(!proxy_policy_weakened(&opt_in, &strict_opt_in));
         assert!(proxy_policy_weakened(&strict_opt_in, &opt_in));
 
+        let mut opt_in_low = merged(true, "fail_open", true, "low");
+        opt_in_low.block_only_if_fix_available = true;
+        let critical = merged(true, "fail_open", true, "critical");
+        // Threshold(Critical) is weaker than FixOnly{Low}: the opt-in drop
+        // still leaves Low as the stricter threshold (#5233 review).
+        assert!(proxy_policy_weakened(&opt_in_low, &critical));
+        assert!(!proxy_policy_weakened(&critical, &opt_in_low));
+
         let record_plain = merged(true, "record_only", true, "high");
         let mut record = record_plain.clone();
         record.block_only_if_fix_available = true;
