@@ -1859,23 +1859,42 @@ async fn execute_oci_transfer(
             }
             Ok(response) => {
                 let status = response.status();
+                // A streamed body cannot be replayed, so a 307/308 from the
+                // peer is not followed (and a 301-303 would turn the PUT
+                // into a GET): name the redirect instead of reporting it as
+                // an ordinary refusal.
+                let redirect = status.is_redirection().then(|| {
+                    redirect_location_for_log(
+                        &url,
+                        response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok()),
+                    )
+                });
                 let body = response
                     .text()
                     .await
                     .unwrap_or_else(|_| unreadable_response_body());
-                let msg =
-                    format_peer_response_failure("Remote peer returned", status.as_u16(), &body);
+                let msg = if let Some(read_error) = oci_storage_read_error(item, &storage_error) {
+                    // The peer answered while the body was failing here.
+                    read_error
+                } else if let Some(location) = redirect {
+                    format!(
+                        "Peer endpoint redirects (HTTP {}, Location: {location}); configure \
+                         the peer's final URL",
+                        status.as_u16()
+                    )
+                } else {
+                    format_peer_response_failure("Remote peer returned", status.as_u16(), &body)
+                };
                 handle_transfer_failure(db, task, &msg, retry_policy).await;
                 return Err(msg);
             }
             Err(e) => {
                 // A read that failed part-way through the body surfaces as a
                 // send error; name it as the storage failure it is.
-                if let Some(read_error) = storage_error.lock().ok().and_then(|g| g.clone()) {
-                    let msg = format!(
-                        "Storage read error for {} ({}): {read_error}",
-                        item.digest, item.storage_key
-                    );
+                if let Some(msg) = oci_storage_read_error(item, &storage_error) {
                     handle_transfer_failure(db, task, &msg, retry_policy).await;
                     return Err(msg);
                 }
@@ -1896,6 +1915,45 @@ async fn execute_oci_transfer(
         task.id
     );
     Ok(())
+}
+
+/// Longest `Location` kept in a stored failure message.
+const MAX_LOGGED_LOCATION_CHARS: usize = 256;
+
+/// A peer's redirect target as it may be stored in `sync_tasks.error_message`
+/// (#6719): parsed as a URL with any user:password and query removed (a
+/// signed or token-bearing target must not land in the database), capped at
+/// 256 characters. A relative target is resolved against `request_url`.
+/// `-` when the header is missing; a value that does not parse is reported
+/// as unparseable rather than echoed.
+fn redirect_location_for_log(request_url: &str, location: Option<&str>) -> String {
+    let Some(raw) = location else {
+        return "-".to_string();
+    };
+    let Ok(mut url) = url::Url::parse(request_url).and_then(|base| base.join(raw)) else {
+        return "(unparseable)".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str()
+        .chars()
+        .take(MAX_LOGGED_LOCATION_CHARS)
+        .collect()
+}
+
+/// The failure message for `item` when its storage stream failed part-way
+/// through the request body (#6637), or `None` when it did not.
+fn oci_storage_read_error(
+    item: &OciTransferItem,
+    storage_error: &std::sync::Mutex<Option<String>>,
+) -> Option<String> {
+    let read_error = storage_error.lock().ok().and_then(|g| g.clone())?;
+    Some(format!(
+        "Storage read error for {} ({}): {read_error}",
+        item.digest, item.storage_key
+    ))
 }
 
 /// A storage stream as an OCI replication request body (#6637), counting the
@@ -7955,6 +8013,198 @@ mod tests {
             recording.largest_buffer() <= CHUNK_BYTES,
             "largest buffer {} for a {BLOB_BYTES}-byte layer",
             recording.largest_buffer()
+        );
+    }
+
+    /// Filesystem storage whose stream of `fail_key` yields one chunk and
+    /// then an error, as a disk or object store failing mid-read does.
+    struct FailingStreamStorage {
+        inner: crate::storage::filesystem::FilesystemStorage,
+        fail_key: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for FailingStreamStorage {
+        async fn put(&self, key: &str, content: Bytes) -> crate::error::Result<()> {
+            self.inner.put(key, content).await
+        }
+        async fn get(&self, key: &str) -> crate::error::Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn get_stream(
+            &self,
+            key: &str,
+        ) -> crate::error::Result<BoxStream<'static, crate::error::Result<Bytes>>> {
+            if key != self.fail_key {
+                return self.inner.get_stream(key).await;
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Bytes::from_static(b"first chunk")),
+                Err(crate::error::AppError::Storage(
+                    "disk read failed".to_string(),
+                )),
+            ])))
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: BoxStream<'static, crate::error::Result<Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            self.inner.put_stream(key, stream).await
+        }
+    }
+
+    /// Run the fixture's OCI task with its repository on `storage`, against
+    /// `endpoint`; returns the result and the task's `(status, retries, error)`.
+    async fn oci_transfer_on(
+        f: &ClaimFixture,
+        storage: Arc<dyn crate::storage::StorageBackend>,
+        endpoint: &str,
+    ) -> (Result<(), String>, (String, i32, String)) {
+        let registry = StorageRegistry::new(
+            HashMap::from([("double".to_string(), storage)]),
+            "filesystem".to_string(),
+        );
+        let claimed = claim_one(f).await;
+        let task = with_row(&claimed, |row| {
+            row.repository_storage_backend = "double".into()
+        });
+        let result = execute_oci_transfer(
+            &f.pool,
+            &reqwest::Client::new(),
+            &registry,
+            &task,
+            endpoint,
+            "peer-key",
+            fast_retry_policy(),
+        )
+        .await;
+        (result, task_state(f, f.task_ids[0]).await)
+    }
+
+    async fn fixture_storage_path(f: &ClaimFixture) -> String {
+        sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("repo storage")
+    }
+
+    /// #6637 follow-up: a layer whose storage read fails part-way through
+    /// the streamed body fails the task as a storage read error for that
+    /// digest, charged as one attempt, not as a peer send error.
+    #[tokio::test]
+    async fn oci_blob_read_failing_mid_stream_is_a_storage_error_6637() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let image = oci_fixture(&f, true).await;
+        let storage = Arc::new(FailingStreamStorage {
+            inner: crate::storage::filesystem::FilesystemStorage::new(
+                &fixture_storage_path(&f).await,
+            ),
+            fail_key: format!("{OCI_BLOB_KEY_PREFIX}{}", image.blob),
+        });
+        let server = accepting_peer("PUT").await;
+        let (result, state) = oci_transfer_on(&f, storage, &server.uri()).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("a failed read fails the transfer");
+        assert!(
+            err.starts_with(&format!("Storage read error for {}", image.blob))
+                && err.contains("disk read failed"),
+            "{err}"
+        );
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        assert_eq!(state.2, err);
+    }
+
+    /// #6637 follow-up: a streamed body cannot be replayed, so a peer that
+    /// redirects the PUT is not followed; the failure names the redirect and
+    /// its target instead of reporting an ordinary refusal.
+    #[tokio::test]
+    async fn oci_push_to_a_redirecting_peer_names_the_redirect_6637() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = oci_fixture(&f, true).await;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(307)
+                    .insert_header("location", "https://peer.example.com/api/v1/x"),
+            )
+            .mount(&server)
+            .await;
+        let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(&fixture_storage_path(&f).await),
+        );
+        let (result, state) = oci_transfer_on(&f, storage, &server.uri()).await;
+        let puts = server.received_requests().await.expect("requests").len();
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(
+            result.expect_err("a redirect fails the transfer"),
+            "Peer endpoint redirects (HTTP 307, Location: https://peer.example.com/api/v1/x); \
+             configure the peer's final URL"
+        );
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        assert_eq!(puts, 1, "the redirect is not followed");
+    }
+
+    /// #6719: a redirect target is stored without credentials or query, and
+    /// bounded in length.
+    #[test]
+    fn redirect_location_is_stored_without_secrets_and_bounded_6719() {
+        let request = "http://hub-peer:8080/api/v1/repositories/r/oci/blobs/sha256:a";
+        assert_eq!(redirect_location_for_log(request, None), "-");
+        assert_eq!(
+            redirect_location_for_log(
+                request,
+                Some("https://user:secret@peer.example.com/api/v1/x?sig=abc&token=t#frag")
+            ),
+            "https://peer.example.com/api/v1/x"
+        );
+        assert_eq!(
+            redirect_location_for_log(request, Some("/elsewhere?token=t")),
+            "http://hub-peer:8080/elsewhere"
+        );
+        assert_eq!(
+            redirect_location_for_log("not a url", Some("/x")),
+            "(unparseable)"
+        );
+        let long = format!("https://peer.example.com/{}", "a".repeat(1000));
+        assert_eq!(
+            redirect_location_for_log(request, Some(&long))
+                .chars()
+                .count(),
+            MAX_LOGGED_LOCATION_CHARS
+        );
+    }
+
+    /// #6637 follow-up: the storage read error wins over whatever the peer
+    /// answered, so a peer that rejects a body cut short by a failing read
+    /// is not blamed for it.
+    #[test]
+    fn oci_storage_read_error_is_reported_only_when_the_read_failed_6637() {
+        let item = OciTransferItem {
+            is_manifest: false,
+            digest: "sha256:abc".into(),
+            storage_key: "oci-blobs/sha256:abc".into(),
+            content_type: String::new(),
+        };
+        let slot = std::sync::Mutex::new(None);
+        assert_eq!(oci_storage_read_error(&item, &slot), None);
+        *slot.lock().unwrap() = Some("disk read failed".to_string());
+        assert_eq!(
+            oci_storage_read_error(&item, &slot).as_deref(),
+            Some("Storage read error for sha256:abc (oci-blobs/sha256:abc): disk read failed")
         );
     }
 }

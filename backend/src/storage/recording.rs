@@ -11,9 +11,15 @@ use futures::StreamExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Forwards every call to `inner`. `get` and `put` (the whole-object calls)
-/// are counted; every buffer read or written, whole or streamed, updates the
-/// high-water mark [`Self::largest_buffer`].
+/// Forwards the required calls and `get_stream` to `inner`. `get` and `put`
+/// (the whole-object calls) are counted; every buffer read or written, whole
+/// or streamed, updates the high-water mark [`Self::largest_buffer`].
+///
+/// `put_file` is deliberately NOT forwarded: the trait default streams the
+/// file through [`StorageBackend::put_stream`] in 256 KiB chunks, which is
+/// what gets recorded. An `inner` backend's own `put_file` override (the
+/// filesystem copy, Azure's block upload) is therefore not exercised through
+/// this wrapper, and every other provided method runs its trait default too.
 pub(crate) struct RecordingStorage {
     inner: Arc<dyn StorageBackend>,
     whole_object_calls: AtomicUsize,
