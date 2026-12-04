@@ -1588,6 +1588,19 @@ fn validate_archived_location(
 
 const RESTORE_LAYOUT_LOCK_TIMEOUT: &str = "5s";
 
+/// SQLSTATE 55P03 (lock_not_available) is raised when `lock_timeout` fires;
+/// 57014 (query_canceled) when a session or role `statement_timeout` fires
+/// first. Both mean the layout lock stayed held, so both map to Conflict.
+fn is_lock_wait_cancelled_code(code: &str) -> bool {
+    matches!(code, "55P03" | "57014")
+}
+
+fn is_lock_wait_cancelled(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| is_lock_wait_cancelled_code(&c))
+}
+
 async fn validate_restore_layouts(
     conn: &mut sqlx::PgConnection,
     layouts: &std::collections::BTreeMap<Uuid, u32>,
@@ -1610,8 +1623,10 @@ async fn validate_restore_layouts_with_timeout(
         // Take the layout locks before this transaction owns any rows, so a
         // short-lived artifact writer can finish instead of failing the restore.
         // Bound the wait: a writer holding a long-lived or idle-in-transaction
-        // shared lock would otherwise pin a pool connection and block every new
-        // artifact write to the repository for the duration of the wait.
+        // shared lock would otherwise pin a pool connection indefinitely. While
+        // this exclusive request is queued, new artifact writes to that
+        // repository do not block: their shared try-locks conflict with the
+        // queued request, so they fail immediately with AK_RPM_DEPTH_BUSY.
         let previous_lock_timeout: String =
             sqlx::query_scalar("SELECT current_setting('lock_timeout')")
                 .fetch_one(&mut *conn)
@@ -1630,11 +1645,7 @@ async fn validate_restore_layouts_with_timeout(
                 .await;
                 match locked {
                     Ok(_) => {}
-                    Err(e)
-                        if e.as_database_error()
-                            .and_then(|d| d.code())
-                            .is_some_and(|c| c == "55P03") =>
-                    {
+                    Err(e) if is_lock_wait_cancelled(&e) => {
                         return Err(AppError::Conflict(
                             "Repository layout is being changed; retry the operation".into(),
                         ));
