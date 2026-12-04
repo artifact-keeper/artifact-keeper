@@ -2802,6 +2802,80 @@ mod tests {
         }
     }
 
+    /// Behind a trusted proxy the registry IP bucket keys on the client named
+    /// in `X-Forwarded-For`, not on the proxy peer: once client A is refused,
+    /// client B behind the same proxy still has its own budget. Covers both
+    /// anonymous callers and authenticated callers (whose IP bucket only
+    /// applies when trusted proxies are configured, #6401).
+    #[tokio::test]
+    async fn registry_ip_bucket_keys_on_xff_client_behind_trusted_proxy() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let proxy: std::net::SocketAddr = "10.0.0.5:443".parse().unwrap();
+        let send = |app: axum::Router, xff: &'static str, user: Option<&'static str>| async move {
+            let mut builder = Request::builder()
+                .uri("/pypi/simple/")
+                .header("x-forwarded-for", xff);
+            if let Some(user) = user {
+                builder = builder.header("x-test-user", user);
+            }
+            let mut request = builder.body(axum::body::Body::empty()).unwrap();
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(proxy));
+            app.oneshot(request).await.unwrap()
+        };
+        let state = || {
+            registry_state_with_proxies(
+                10,
+                1,
+                RateLimitExemptions::new(Vec::new(), false),
+                true,
+                vec![CidrRange::parse("10.0.0.0/8").unwrap()],
+            )
+        };
+
+        // Anonymous callers.
+        let app = registry_app(state());
+        assert_eq!(
+            send(app.clone(), "198.51.100.1", None).await.status(),
+            StatusCode::OK
+        );
+        let refused = send(app.clone(), "198.51.100.1", None).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers().get("X-RateLimit-Limit").unwrap(), "1");
+        assert_eq!(
+            send(app.clone(), "198.51.100.2", None).await.status(),
+            StatusCode::OK,
+            "a second client behind the same trusted proxy must have its own IP bucket"
+        );
+
+        // Authenticated callers: with trusted proxies the IP bucket applies
+        // to them too, still keyed on the XFF client.
+        let app = axum::Router::new()
+            .route("/pypi/simple/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state(),
+                registry_rate_limit_middleware,
+            ))
+            .layer(axum::middleware::from_fn(inject_auth));
+        assert_eq!(
+            send(app.clone(), "198.51.100.1", Some("alice"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let refused = send(app.clone(), "198.51.100.1", Some("bob")).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers().get("X-RateLimit-Limit").unwrap(), "1");
+        assert_eq!(
+            send(app.clone(), "198.51.100.2", Some("bob"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
     #[test]
     fn test_presign_keying_separates_buckets_by_ip() {
         let req1 = axum::extract::Request::builder()
