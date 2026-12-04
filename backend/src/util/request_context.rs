@@ -165,12 +165,12 @@ pub fn current_client_ip() -> Option<IpAddr> {
     CURRENT_CLIENT_IP.try_with(|ctx| ctx.best).ok().flatten()
 }
 
-/// The authorization-grade client IP of the in-flight request
-/// (`resolve_verified_client_ip` (crate::api::middleware::client_ip)), or `None` outside a request scope or
-/// when the address is not verified. ONLY permission `allowed_cidrs`
-/// authorization (#1849) and auth-audit IP attribution may consume this
-/// grade; `None` means "client unknown" and those consumers fail closed on
-/// it, never treating it as a sentinel address.
+/// The authorization-grade client IP of the in-flight request (what
+/// `resolve_verified_client_ip` in `api::middleware::client_ip` resolves), or
+/// `None` outside a request scope or when the address is not verified. ONLY
+/// permission `allowed_cidrs` authorization (#1849) and auth-audit IP
+/// attribution may consume this grade; `None` means "client unknown" and
+/// those consumers fail closed on it, never treating it as a sentinel address.
 pub fn current_verified_client_ip() -> Option<IpAddr> {
     CURRENT_CLIENT_IP
         .try_with(|ctx| ctx.verified)
