@@ -7476,6 +7476,44 @@ pub(crate) mod integrity_tests {
         assert_eq!(resolved, None);
     }
 
+    /// #6782: a `max_versions` sweep keeps the module's `_labels` index and
+    /// does not count it as a version, so the kept commit keeps its label.
+    #[tokio::test]
+    async fn max_versions_sweep_keeps_the_label_index_6782() {
+        use crate::services::lifecycle_service::{CreateLifecyclePolicyRequest, LifecycleService};
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        let service = LifecycleService::new(fx.pool.clone());
+        let policy = service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(fx.repo_id),
+                name: format!("labels-6782-{}", fx.repo_id),
+                description: None,
+                policy_type: "max_versions".to_string(),
+                config: serde_json::json!({"keep": 1}),
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create policy");
+        let run = service.execute_policy(policy.id, false).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let labels = get_labels(&fx).await;
+        let _ = service.delete_policy(policy.id).await;
+        fx.teardown().await;
+
+        assert_eq!(run.expect("execute policy").artifacts_removed, 0);
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+        assert_eq!(labels["labels"][0]["name"], "main", "{labels}");
+    }
+
     /// #6606: the prune is a read-time filter, so the stored document keeps
     /// the label. Re-pushing the same commit revives its row, and the label
     /// resolves to it again.
