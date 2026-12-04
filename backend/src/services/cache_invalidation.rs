@@ -408,33 +408,14 @@ pub async fn notify_repository_created(pool: &PgPool, key: &str) {
 /// testable; by construction each payload round-trips through
 /// [`parse_invalidation_payload`].
 pub fn npm_packument_invalidation_payloads(repo_keys: &[String], package: &str) -> Vec<String> {
-    let serialize = |keys: &[String]| -> String {
-        serde_json::to_string(&InvalidationEnvelope {
-            v: CACHE_INVALIDATION_VERSION,
-            event: InvalidationEvent::NpmPackumentInvalidated {
-                repo_keys: keys.to_vec(),
-                package: package.to_string(),
-            },
-        })
-        .expect("npm packument invalidation envelope must serialize")
-    };
-    let mut payloads = Vec::new();
-    let mut chunk: Vec<String> = Vec::new();
-    for key in repo_keys {
-        chunk.push(key.clone());
-        // A single repo key (<= 255 chars) plus a package name (<= 214) can
-        // never exceed the bound on its own, so an oversized chunk always
-        // has a previous key to flush.
-        if chunk.len() > 1 && serialize(&chunk).len() > NOTIFY_PAYLOAD_SOFT_MAX_BYTES {
-            let overflow = chunk.pop().expect("chunk has at least two entries");
-            payloads.push(serialize(&chunk));
-            chunk = vec![overflow];
+    // A single repo key (<= 255 chars) plus a package name (<= 214) always
+    // fits on its own, so every chunk stays under the bound.
+    chunked_payloads(repo_keys, |keys| {
+        InvalidationEvent::NpmPackumentInvalidated {
+            repo_keys: keys,
+            package: package.to_string(),
         }
-    }
-    if !chunk.is_empty() {
-        payloads.push(serialize(&chunk));
-    }
-    payloads
+    })
 }
 
 /// Publish an [`InvalidationEvent::NpmPackumentInvalidated`] for
@@ -515,7 +496,14 @@ fn chunks_that_fit<T: Clone>(
 /// that fit next to the longest crate name (a repository inside many
 /// Virtuals with long keys would not fit in one payload otherwise), then the
 /// crates within each group. Every (key, crate) pair is sent exactly once.
+///
+/// `repo_keys` is never empty in practice (it starts with the repository's
+/// own key); an empty list yields no payload, so nothing would be sent.
 pub fn cargo_index_invalidation_payloads(repo_keys: &[String], crates: &[String]) -> Vec<String> {
+    debug_assert!(
+        !repo_keys.is_empty(),
+        "a Cargo index invalidation names at least the repository itself"
+    );
     let longest = crates
         .iter()
         .max_by_key(|name| name.len())

@@ -15131,12 +15131,12 @@ pub async fn delete_artifact(
         .finish_delete(&artifact, !is_replication, Some(&auth))
         .await;
 
-    // Deleting a Maven artifact changes the version set for its GAV. Drop both
-    // the in-memory generation cache AND the *stored* verbatim maven-metadata.xml
-    // that `mvn deploy` uploaded — the download path serves that stored document
-    // in preference to dynamic generation, so leaving it in place keeps
-    // advertising the just-removed version (#2845). Clearing it lets the next GET
-    // regenerate the version list from the live (non-deleted) artifact rows.
+    // Deleting a Maven artifact changes the version set for its GAV. Remove the
+    // *stored* verbatim maven-metadata.xml that `mvn deploy` uploaded (the
+    // download path serves it in preference to dynamic generation, so leaving
+    // it in place keeps advertising the just-removed version, #2845), then drop
+    // the in-memory caches on every replica (#6606), so the next GET
+    // regenerates the version list from the live (non-deleted) artifact rows.
     // A Gradle repository is served by the same handler and stores the same
     // documents (#6333).
     if matches!(
