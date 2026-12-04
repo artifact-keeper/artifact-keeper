@@ -59,7 +59,10 @@ printf '#[test]\nfn rejects_bad_jwt() {}\n' >"$tmp/backend/src/services/jwt_guar
 { cat "$tmp/head"; entry services::jwt_guard::rejects_bad_jwt 2026-12-01 2026-12-20 0; } >"$tmp/q.toml"
 run check; expect "a security test cannot be quarantined" 1 "a security test"
 run exclude; expect "exclude refuses a security test too, so no leg drops it" 1 "is a security test"
-for sec in api::handlers::security::tests::x services::encryption::tests::x services::a::rejects_expired_tokens api::handlers::repo_tokens::tests::x services::password_policy::tests::x; do
+for sec in api::handlers::security::tests::x services::encryption::tests::x services::a::rejects_expired_tokens api::handlers::repo_tokens::tests::x services::password_policy::tests::x \
+  api::handlers::admin::tests::x services::a::returns_forbidden services::a::rejects_unauthorized_upload \
+  services::session_store::tests::x services::a::path_traversal_rejected services::tenant_isolation::tests::x \
+  services::a::privilege_escalation_blocked services::a::checks_scopes services::a::enforces_scope; do
   { cat "$tmp/head"; entry "$sec" 2026-12-01 2026-12-20 0; } >"$tmp/q.toml"
   run check
   if grep -qF "a security test" "$tmp/out"; then ok "denylist: $sec"; else ko "denylist misses $sec"; cat "$tmp/out"; fi
