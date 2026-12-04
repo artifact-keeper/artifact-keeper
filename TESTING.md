@@ -52,7 +52,7 @@ does not fit a 32 GB machine, and CI takes 18-26 min. Run the tests of what you
 changed instead:
 
 ```bash
-scripts/dev/t                       # files changed vs origin/main, worktree included
+scripts/dev/t                       # files changed vs upstream/main (else origin/main), worktree included
 scripts/dev/t backend/src/services/foo_service.rs
 scripts/dev/t --shard services-1    # every test in one shard (or `bins`)
 scripts/dev/t --print               # show what would run
