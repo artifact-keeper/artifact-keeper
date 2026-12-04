@@ -2021,6 +2021,9 @@ async fn maven_filter_listing(
     // could list more (#6284).
     let mut memo_key: Option<gate::ListingMemoKey> = None;
     let mut left_undated = false;
+    // The versions this pass left undated without reading their POM: past
+    // the probe budget, or on a checksum request, which has none (#6786).
+    let mut unprobed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Held from the memo check to the memo store, so concurrent passes over
     // one document serve one result (#6284).
     let mut _pass_in_flight: Option<tokio::sync::OwnedMutexGuard<()>> = None;
@@ -2129,8 +2132,12 @@ async fn maven_filter_listing(
                     }
                 }
                 left_undated = known.iter().any(Option::is_none);
+                let probed: std::collections::HashSet<usize> = undated.iter().copied().collect();
                 let mut out = Vec::with_capacity(targets.len());
-                for (target, published) in targets.iter().zip(known) {
+                for (i, (target, published)) in targets.iter().zip(known).enumerate() {
+                    if published.is_none() && !probed.contains(&i) {
+                        unprobed.insert(target.version.clone());
+                    }
                     out.push((target.version.clone(), published));
                 }
                 out
@@ -2138,8 +2145,13 @@ async fn maven_filter_listing(
         }
     };
 
+    // #6786: a version this pass did not try to date is withheld from the
+    // listing but gets no pending review here. Nothing says it is young; a
+    // later pass dates it, and a download of it dates it from its own POM and
+    // records a review when it is. A version whose POM was read and gave no
+    // date is still reviewed: that review is one an admin can act on.
     let blocked = svc
-        .evaluate_versions_batch(&params, &package, &versions)
+        .evaluate_versions_batch_except(&params, &package, &versions, &unprobed)
         .await
         .map_err(|e| e.into_response())?;
     let served = if blocked.is_empty() {
@@ -19040,6 +19052,153 @@ mod age_gate_4702_tests {
             .await;
     }
 
+    /// #6786: a listing that leaves versions undated without reading their
+    /// POMs (here a checksum sidecar, which has no POM probe budget; past
+    /// `LISTING_MAX_POM_PROBES` on a metadata request alike) withholds them
+    /// but records no pending review for them. A download still dates the
+    /// version from its own POM: the young one is refused with the 451 and
+    /// its review carries the date, the old one is served without a review.
+    #[tokio::test]
+    async fn undated_listing_records_no_review_but_download_still_gates_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = upstream(None).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = |version: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = $2",
+                )
+                .bind(id)
+                .bind(version)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        let listing = get(&state, &key, &format!("{G}/widget/maven-metadata.xml.sha1")).await;
+        let after_listing = (reviews(OLD).await, reviews(YOUNG).await);
+        let young = get(&state, &key, &file(YOUNG, "jar")).await;
+        let old = get(&state, &key, &file(OLD, "jar")).await;
+        let after_downloads = (reviews(OLD).await, reviews(YOUNG).await);
+        let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(listing.0, StatusCode::OK);
+        assert_eq!(
+            after_listing,
+            (vec![], vec![]),
+            "a listing that only failed to date versions records no review for them"
+        );
+        assert_eq!(
+            young.0,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "a young version the listing left undated is still refused on download: {}",
+            String::from_utf8_lossy(&young.1)
+        );
+        assert!(!young_jar_fetched, "the refused jar is not fetched");
+        assert_eq!(old.0, StatusCode::OK, "{}", String::from_utf8_lossy(&old.1));
+        assert_eq!(
+            after_downloads,
+            (vec![], vec![("pending".to_string(), true)]),
+            "the download records a dated review for the young version only"
+        );
+    }
+
+    /// #6786: a version whose POM a listing read but which carries no
+    /// `Last-Modified` is withheld and still reviewed (an admin can act on
+    /// it); the same version on a checksum request, which reads no POM, is
+    /// withheld without a review.
+    #[tokio::test]
+    async fn listing_reviews_a_read_pom_without_a_date_but_not_an_unread_one_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/1.0.0/nodate-1.0.0.pom")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<project/>"))
+            .mount(&mock)
+            .await;
+        let recent = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y%m%d%H%M%S")
+            .to_string();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/maven-metadata.xml")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\
+                 <groupId>com.example.agegate</groupId><artifactId>nodate</artifactId>\
+                 <versioning><latest>1.0.0</latest><release>1.0.0</release>\
+                 <versions><version>1.0.0</version></versions>\
+                 <lastUpdated>{recent}</lastUpdated></versioning></metadata>\n"
+            )))
+            .mount(&mock)
+            .await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = '1.0.0'",
+                )
+                .bind(id)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let path = format!("{G}/nodate/maven-metadata.xml");
+
+        let sidecar = get(&state, &key, &format!("{path}.sha1")).await;
+        let pom_read_by_sidecar =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_sidecar = reviews().await;
+        let listing = get(&state, &key, &path).await;
+        let pom_read_by_listing =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_listing = reviews().await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(sidecar.0, StatusCode::OK);
+        assert!(!pom_read_by_sidecar, "a checksum request reads no POM");
+        assert_eq!(
+            after_sidecar,
+            vec![],
+            "a version the pass did not try to date is not reviewed"
+        );
+        assert_eq!(listing.0, StatusCode::OK);
+        assert!(pom_read_by_listing, "the metadata request reads the POM");
+        assert!(
+            !String::from_utf8_lossy(&listing.1).contains("<version>1.0.0</version>"),
+            "an undated version is withheld: {}",
+            String::from_utf8_lossy(&listing.1)
+        );
+        assert_eq!(
+            after_listing,
+            vec![("pending".to_string(), false)],
+            "a POM read without a date is still reviewed"
+        );
+    }
+
     /// A version younger than the gate is refused with the shared 451 on
     /// its jar, its POM and its `.sha1`, without fetching the jar; the old
     /// version downloads; the GA metadata lists only the old version, and
@@ -19574,6 +19733,14 @@ mod age_gate_4702_tests {
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .expect("body");
+        // #6786: every version is old, so the ones past the probe budget are
+        // withheld only because this pass did not date them: none is queued.
+        let reviews_before_decision: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM age_gate_reviews WHERE repository_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count reviews");
 
         // Reject the newest listed (old, so allowed) version inside the window.
         let newest = format!("1.0.{total}");
@@ -19606,6 +19773,14 @@ mod age_gate_4702_tests {
             String::from_utf8_lossy(body).contains(&format!("<version>{v}</version>"))
         };
         assert_eq!(a.0, StatusCode::OK);
+        assert!(
+            !lists(&a.1, "1.0.1"),
+            "the oldest version is past the probe budget, so it is withheld"
+        );
+        assert_eq!(
+            reviews_before_decision, 0,
+            "versions past the probe budget are withheld without a pending review"
+        );
         assert_eq!(a.1, b.1, "concurrent passes serve one document");
         assert_eq!(body, a.1, "the memo serves that document");
         assert_eq!(
