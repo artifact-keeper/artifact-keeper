@@ -723,24 +723,6 @@ jobs:
       - name: Check migration-ledger divergence
         run: ./scripts/ci/check-migration-ledger.sh
 
-      # Unit-test shard gates. Errors: a test outside any test module (it
-      # would run in every leg), a gate naming a shard that does not exist
-      # (it would never run), and the shard list disagreeing across
-      # scripts/ci/test-shards.py, backend/Cargo.toml, backend/build.rs and
-      # the unit-test matrix below. A test module with NO gate -- what a PR
-      # written before the gates existed adds -- is only a ::warning:: with
-      # the one-command fix: the unit-test legs' `test-shards.py filter`
-      # runs its tests in exactly one leg anyway, so the PR stays green
-      # without a maintainer push. Pure text, ~1s.
-      - name: Check unit-test shard gates
-        run: python3 scripts/ci/test-shards.py check
-
-      # The flaky-test quarantine (#6172): every entry has an issue, an
-      # owner and an expiry inside the lifetime cap, and names a test that
-      # still exists. Pure text, ~1s.
-      - name: Check the test quarantine
-        run: python3 scripts/ci/quarantine.py check
-
       # The one heavy rustc this job runs fills the hosted VM: 15 GiB of RAM
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
       # main's tip the lib-test rustc's peak RSS is 14.3-14.7 GiB in every
@@ -872,6 +854,27 @@ jobs:
             sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom|killed process|hung_task' | tail -20 || true
           fi
           exit "$rc"
+
+      # Unit-test shard gates. Errors: a test outside any test module (it
+      # would run in every leg), a gate naming a shard that does not exist
+      # (it would never run), and the shard list disagreeing across
+      # scripts/ci/test-shards.py, backend/Cargo.toml, backend/build.rs and
+      # the unit-test matrix below. A test module with NO gate -- what a PR
+      # written before the gates existed adds -- is only a ::warning:: with
+      # the one-command fix: the unit-test legs' `test-shards.py filter`
+      # runs its tests in exactly one leg anyway, so the PR stays green
+      # without a maintainer push. Pure text, ~1s, after clippy so a red
+      # check here never skips it.
+      - name: Check unit-test shard gates
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/test-shards.py check
+
+      # The flaky-test quarantine (#6172): every entry has an issue, an
+      # owner and an expiry inside the lifetime cap, and names a test that
+      # still exists. Pure text, ~1s, after clippy too.
+      - name: Check the test quarantine
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/quarantine.py check
 
       # Layering ratchet (#6740): the lower layers (core, migrations,
       # domain) may not reference a higher one (domain -> web: services ->
