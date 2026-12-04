@@ -931,8 +931,8 @@ pub fn spawn_score_refresher(
 }
 
 /// Recalculate `repository_id`'s score if it has one; log and move on if not
-/// or on error.
-async fn refresh_existing_score(db: &PgPool, repository_id: Uuid) {
+/// or on error. Also run after a trash restore (#6604).
+pub(crate) async fn refresh_existing_score(db: &PgPool, repository_id: Uuid) {
     let exists: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM repo_security_scores WHERE repository_id = $1)",
     )
@@ -945,7 +945,7 @@ async fn refresh_existing_score(db: &PgPool, repository_id: Uuid) {
                 .recalculate_score(repository_id)
                 .await
             {
-                tracing::warn!(%repository_id, error = %e, "score refresh after delete failed");
+                tracing::warn!(%repository_id, error = %e, "score refresh failed");
             }
         }
         Ok(false) => {}
