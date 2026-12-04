@@ -10680,17 +10680,34 @@ mod tests {
     }
 
     /// #5264: an Artifactory `helmoci` chart (Helm config blob, chart layer,
-    /// OCI image manifest with Helm media types) imported into a `helm_oci`
-    /// repo must land in the OCI index the way a native `helm push` does, so
-    /// `helm pull oci://` resolves the imported tag.
+    /// OCI image manifest with Helm media types) must land in the OCI index
+    /// the way a native `helm push` does, so `helm pull oci://` resolves the
+    /// imported tag. The test starts from the source-reported `helmoci` type
+    /// and runs it through `prepare_repository_migration`, the same way the
+    /// worker does, so it exercises the `helmoci` -> `helm_oci` mapping rather
+    /// than an already-normalized type.
     #[tokio::test]
     async fn test_helm_oci_import_registers_manifest_and_blobs_artifactory_layout() {
         use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::artifactory_client::RepositoryListItem;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (worker, storage, _tmp, repo_id, repo_key) =
-            setup_repo_for_import(&pool, "mig5264-helmoci", "helm_oci").await;
+        let source_repo = RepositoryListItem {
+            key: "charts-oci".to_string(),
+            repo_type: "local".to_string(),
+            package_type: "helmoci".to_string(),
+            ..Default::default()
+        };
+        let config = MigrationService::prepare_repository_migration(&source_repo, None)
+            .expect("prepare helmoci repository");
+        let package_type = config.package_type.as_str();
+        let (worker, storage, _tmp, repo_id, repo_key) = setup_repo_for_import(
+            &pool,
+            "mig5264-helmoci",
+            &MigrationService::target_repository_format(package_type),
+        )
+        .await;
 
         let config_bytes =
             bytes::Bytes::from_static(b"{\"name\":\"mychart\",\"version\":\"0.1.0\"}");
@@ -10719,7 +10736,7 @@ mod tests {
         files.insert(manifest_path.clone(), manifest_bytes.clone());
 
         for path in [&config_path, &chart_path, &manifest_path] {
-            transfer_one(&worker, &storage, &files, &repo_key, "helm_oci", path)
+            transfer_one(&worker, &storage, &files, &repo_key, package_type, path)
                 .await
                 .unwrap_or_else(|e| panic!("transfer of {path} failed: {e}"));
         }
