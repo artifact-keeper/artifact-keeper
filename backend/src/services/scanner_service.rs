@@ -9781,7 +9781,7 @@ impl DependencyScanner {
             scan_completeness: completeness_for_feeds(feeds_degraded),
             cataloged: None,
             vuln_db: None,
-            advisory_excluded: advisory_excluded as i32,
+            advisory_excluded: i32::try_from(advisory_excluded).unwrap_or(i32::MAX),
         })
     }
 }
