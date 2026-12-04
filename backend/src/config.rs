@@ -810,7 +810,7 @@ impl Default for ProxyUpstreamSettings {
 impl ProxyUpstreamSettings {
     fn from_env() -> Self {
         let d = Self::default();
-        Self {
+        let settings = Self {
             connect_secs: env_parse("PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS", d.connect_secs)
                 .clamp(1, 300),
             read_secs: env_parse("PROXY_UPSTREAM_READ_TIMEOUT_SECS", d.read_secs).clamp(1, 3600),
@@ -834,7 +834,12 @@ impl ProxyUpstreamSettings {
                 d.stream_deadline_secs,
             )
             .clamp(0, 604_800),
-        }
+        };
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS",
+            settings.connect(),
+        );
+        settings
     }
 
     /// The overall deadline of a streamed upstream body (#6400), or `None`
