@@ -79,6 +79,35 @@ If a TLS connection from Redis fails after the upgrade:
 2. If that does not clear it, set `AK_TLS_PROVIDER=ring` and restart. This is
    the 1.12 provider and group list.
 
+## Verifying a deployment
+
+`scripts/ci/assert-tls-crypto-provider.sh` reads `ak_tls_crypto_provider_info`
+from a running instance and fails unless it names the expected provider, PQ
+setting and group list. It is the assertion the canary operator runs before and
+after the soak (RELEASING.md, step 9):
+
+```bash
+ADMIN_USER=admin ADMIN_PASS=... \
+  scripts/ci/assert-tls-crypto-provider.sh https://ak.example aws-lc-rs on \
+  X25519MLKEM768,X25519,secp256r1,secp384r1
+```
+
+Two advisory checks exercise the modes end to end (#6754); neither gates a
+release:
+
+- The `tls-pqc-provider` tier in artifact-keeper-test runs every mode against
+  real peers behind a TLS terminator that logs the negotiated group: Postgres
+  with `sslmode=verify-full` (and `db-migrate` over it), Redis through a relay
+  that splits the ClientHello across segments, PQC-capable, classical-only,
+  hybrid-only and TLS 1.2-only HTTPS upstreams, OpenSearch, MinIO, LDAPS and
+  StartTLS, SMTP 465 and 587, and a mesh peer on `ring`.
+- The Windows TLS Smoke workflow starts the Windows binary in each mode, checks
+  the startup line and the metric, fetches through a remote repository, and
+  terminates it (a forced stop, not a graceful shutdown). `release.yml`
+  dispatches it with the release's Windows asset for every tag, without
+  waiting for its verdict; it also runs by hand and on pull requests that
+  change it, against a cross-build.
+
 ## What this is not
 
 Hybrid key exchange protects the confidentiality of these TLS sessions against
