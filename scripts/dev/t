@@ -6,7 +6,7 @@ Building every shard's tests at once does not fit a 32 GB machine, and a CI
 round trip takes about 20-25 min, so this maps the files you changed to the
 shard that owns their tests and runs just those tests, uninstrumented:
 
-    scripts/dev/t                     # files changed vs origin/main, plus the worktree
+    scripts/dev/t                     # files changed vs upstream/main (else origin/main), plus the worktree
     scripts/dev/t backend/src/services/foo_service.rs
     scripts/dev/t --shard services-1  # every test in one shard
     scripts/dev/t --print             # say what would run, run nothing
@@ -244,7 +244,7 @@ def main(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="\n".join(__doc__.split("\n")[2:]))
     p.add_argument("files", nargs="*", help="files to test (default: changed vs --base)")
-    p.add_argument("--base", help="diff base (default: merge base with origin/main)")
+    p.add_argument("--base", help="diff base (default: merge base with upstream/main, else origin/main, else main)")
     p.add_argument("--head", help="diff the commits base..HEAD only, not the worktree "
                    "(the pre-push hook passes what it is pushing)")
     p.add_argument("--shard", action="append", default=[],

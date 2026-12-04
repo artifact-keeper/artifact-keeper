@@ -30,8 +30,8 @@ the details.
 ## Git hooks
 
 Run `./scripts/setup-hooks.sh` once after cloning (or `./scripts/dev.sh setup`). It points
-git at the version-controlled hooks in `.githooks/`, which require only git and cargo, no
-extra tooling to install:
+git at the version-controlled hooks in `.githooks/`, which need git, cargo and python3 (without
+python3 the pre-push hook falls back to a plain `cargo check`), no extra tooling to install:
 
 - **pre-commit** runs `cargo fmt --all -- --check` when Rust files are staged (instant).
 - **pre-push** runs `scripts/dev/t --check --lib-only` with `SQLX_OFFLINE=true`: the layering

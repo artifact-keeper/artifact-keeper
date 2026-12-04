@@ -20,7 +20,7 @@ tests/
 ### Local test loop (default for humans and agents)
 
 ```bash
-scripts/dev/t                  # tests of the files changed vs origin/main
+scripts/dev/t                  # tests of the files changed vs upstream/main (else origin/main)
 scripts/dev/t <file.rs>...     # tests of these files
 scripts/dev/t --shard <name>   # one whole shard (handlers-1..3, services-1..2, router, bins)
 scripts/dev/t --print          # show the plan, run nothing
