@@ -622,8 +622,16 @@ async fn run_job(state: &SharedState, job_id: Uuid) -> Result<()> {
                     let (status, remote, bytes, detail) =
                         if used.load(Ordering::Relaxed) >= cfg.max_job_bytes {
                             // The budget is spent: put the item back unfetched;
-                            // the loop then ends the job.
-                            (ItemStatus::Pending, None, None, Some("the job's byte budget is spent".to_string()))
+                            // the loop then ends the job. Preserve a commit-not-confirmed
+                            // mismatch marker so the same item can still evict its own
+                            // late-committed wrong entry on a later retry (#6488).
+                            let detail = item
+                                .detail
+                                .as_deref()
+                                .filter(|d| d.contains(UNCONFIRMED_MISMATCH_MARKER))
+                                .map(str::to_string)
+                                .or_else(|| Some("the job's byte budget is spent".to_string()));
+                            (ItemStatus::Pending, None, None, detail)
                         } else {
                             let (status, remote, bytes, detail) =
                                 warm_item(state, ctx, &item, cfg.item_timeout, used).await;
@@ -693,6 +701,11 @@ async fn await_commit(
         delay = (delay * 2).min(Duration::from_millis(500));
     }
 }
+
+/// Detail marker for a 2xx checksum mismatch whose cache commit was not
+/// confirmed. Only this item may evict the late-committed entry on retry
+/// (#6488).
+const UNCONFIRMED_MISMATCH_MARKER: &str = "commit not confirmed; this warm item may evict on retry";
 
 /// A cache entry as [`warm_item_with`] sees it.
 #[derive(Debug, Clone)]
@@ -981,8 +994,11 @@ async fn warm_item_with<O: WarmOps>(
                 // pull) is reported but not evicted, so a read-only warm cannot
                 // delete cache entries it does not own.
                 Some(want) if !entry.sha256.is_empty() && entry.sha256 != want => {
-                    let wrote_it =
-                        item.bytes.unwrap_or(0) > 0 && item.remote_repository_id == Some(remote.id);
+                    let wrote_it = item
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains(UNCONFIRMED_MISMATCH_MARKER))
+                        && item.remote_repository_id == Some(remote.id);
                     let evicted = if wrote_it {
                         match ops.evict(remote, &cache_key).await {
                             Ok(()) => "removed from the cache".to_string(),
@@ -1053,25 +1069,32 @@ async fn warm_item_with<O: WarmOps>(
                 // item is warm only once the entry is there to serve.
                 let committed = ops.await_commit(remote, &cache_key, commit_wait).await;
                 if let Some(want) = expected.filter(|want| *want != sha) {
-                    // Only evict once the commit is confirmed. If it is not,
+                    // Only evict once the commit is confirmed. If the response
+                    // was served without caching there is no entry to evict, so
+                    // the mismatch is final. If the commit was not confirmed,
                     // keep this item pending so its own retry can evict the
-                    // late-committed entry on lookup (#6488). A rerun creates
-                    // new items with no recorded bytes, so a final mismatch here
-                    // would strand a client-uncached wrong entry.
+                    // late-committed entry on lookup (#6488); a rerun creates new
+                    // items with no recorded bytes. A late commit that lands after
+                    // the final attempt can still leave a wrong entry cached.
                     let evicted = match &committed {
                         Ok(()) => match ops.evict(remote, &cache_key).await {
                             Ok(()) => "removed from the cache".to_string(),
                             Err(e) => format!("could not be removed from the cache: {e}"),
                         },
                         Err(e) => {
-                            return (
-                                ItemStatus::Pending,
-                                Some(remote.id),
-                                bytes,
-                                Some(format!(
-                                    "upstream sha256 {sha}, the lockfile pins {want}; commit not confirmed ({e}); retried"
-                                )),
-                            );
+                            let detail = if e.contains("served without caching") {
+                                format!("upstream sha256 {sha}, the lockfile pins {want}; {e}")
+                            } else {
+                                format!(
+                                    "upstream sha256 {sha}, the lockfile pins {want}; commit not confirmed ({e}); retried; {UNCONFIRMED_MISMATCH_MARKER}"
+                                )
+                            };
+                            let status = if e.contains("served without caching") {
+                                ItemStatus::ChecksumMismatch
+                            } else {
+                                ItemStatus::Pending
+                            };
+                            return (status, Some(remote.id), bytes, Some(detail));
                         }
                     };
                     return (
@@ -1312,6 +1335,17 @@ mod tests {
         bytes: Option<i64>,
         remote_repository_id: Option<Uuid>,
     ) -> ClaimedItem {
+        item_with_detail(url, sha, attempts, bytes, remote_repository_id, None)
+    }
+
+    fn item_with_detail(
+        url: &str,
+        sha: Option<&str>,
+        attempts: i32,
+        bytes: Option<i64>,
+        remote_repository_id: Option<Uuid>,
+        detail: Option<&str>,
+    ) -> ClaimedItem {
         ClaimedItem {
             id: 1,
             url: url.into(),
@@ -1319,6 +1353,7 @@ mod tests {
             attempts,
             bytes,
             remote_repository_id,
+            detail: detail.map(str::to_string),
         }
     }
 
@@ -1539,7 +1574,7 @@ mod tests {
         let out = warm_item_with(
             &retry,
             &s,
-            &item_from(URL, Some(SHA), 2, first.2, Some(id)),
+            &item_with_detail(URL, Some(SHA), 2, first.2, Some(id), first.3.as_deref()),
             T,
             &job_bytes(),
         )
@@ -1570,7 +1605,14 @@ mod tests {
         let out = warm_item_with(
             &fake,
             &s,
-            &item_from(URL, Some(SHA), 2, Some(1024), Some(id)),
+            &item_with_detail(
+                URL,
+                Some(SHA),
+                2,
+                Some(1024),
+                Some(id),
+                Some(UNCONFIRMED_MISMATCH_MARKER),
+            ),
             T,
             &job_bytes(),
         )

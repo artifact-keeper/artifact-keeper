@@ -61,7 +61,7 @@ database errors), `total`, `done`, `remaining`,
 | `cached` | A fresh cache entry with the pinned sha256 was already there; not fetched. |
 | `held` | Inside the Remote's Package Age Policy hold. Cached under the hold and refused (409) to clients until the hold elapses or an admin releases it. |
 | `blocked` | Refused by the scan or origin policy (403). |
-| `checksum_mismatch` | The bytes differ from the sha256 the lock pins. The entry is removed from the cache once its commit is confirmed; if the commit was not confirmed in time, the item is retried and the same item removes it on the next lookup once the commit is visible. An entry a client cached earlier is reported, not removed. Nothing the lock does not pin stays cached, and a rerun fetches the file again. |
+| `checksum_mismatch` | The bytes differ from the sha256 the lock pins. Bytes this job wrote are removed from the cache again once the commit is confirmed, so an entry this job wrote does not stay cached and a rerun fetches the file again. An entry a client cached earlier is reported, not removed. A mismatch whose cache commit is not confirmed is retried by the same item; a late commit that lands after the final attempt can still leave a wrong entry cached. |
 | `failed` | The upstream does not have it (404 from every Remote), or a fault (including the item deadline) persisted after 3 attempts. |
 | `not_remote` | No Remote of `{repo}` serves the URL. |
 | `not_allowed` | The Virtual's allowlist does not admit the package. |
