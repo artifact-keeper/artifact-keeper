@@ -89,6 +89,36 @@ run check; expect "a missing issue, owner, expiry fails" 1 "missing issue, owner
 run check; expect "more entries than max_entries fails" 1 "more than max_entries = 2"
 grep -qF "listed twice" "$tmp/out" && ok "a duplicate entry fails" || { ko "duplicate"; cat "$tmp/out"; }
 
+# `report --base` annotates what a pull request adds or extends, and warns
+# when the same change edits backend/src.
+r="$tmp/repo"
+mkdir -p "$r/.config" "$r/backend/src"
+git -C "$r" init -q
+git -C "$r" config user.email t@example.com
+git -C "$r" config user.name t
+git -C "$r" config commit.gpgsign false
+{ cat "$tmp/head"; entry services::a::flaky_one 2026-12-01 2026-12-20 0; } >"$r/.config/quarantine.toml"
+echo 'fn x() {}' >"$r/backend/src/lib.rs"
+git -C "$r" add -A && git -C "$r" commit -qm base
+report() {
+  status=0
+  AK_QUARANTINE_FILE="$r/.config/quarantine.toml" GITHUB_STEP_SUMMARY="$tmp/summary" \
+    python3 "$Q" report --base "$1" >"$tmp/out" 2>&1 || status=$?
+}
+report HEAD; expect "report is quiet when nothing changed" 0 "adds or extends no entry"
+{ cat "$tmp/head"; entry services::a::flaky_one 2026-12-01 2026-12-30 1; entry services::a::flaky_two 2026-12-05 2026-12-20 0 456; } >"$r/.config/quarantine.toml"
+report HEAD; expect "report annotates a new entry" 0 "::warning file=.config/quarantine.toml,title=Test quarantine::services::a::flaky_two quarantined: issue #456, added 2026-12-05, expires 2026-12-20"
+expect "report annotates a renewal" 0 "services::a::flaky_one extended from 2026-12-20: issue #123, added 2026-12-01, expires 2026-12-30, renewals 1"
+grep -qF "with a code change" "$tmp/out" && ko "no code change, no code warning" || ok "no code change, no code warning"
+grep -qF "| \`services::a::flaky_two\` | quarantined | #456 |" "$tmp/summary" && ok "report writes the step summary" || { ko "summary"; cat "$tmp/summary"; }
+echo 'fn y() {}' >>"$r/backend/src/lib.rs"
+report HEAD; expect "report warns when the change also edits backend/src" 0 "title=Test quarantine with a code change::this change also edits 1 file(s) under backend/src"
+git -C "$r" checkout -q -- backend/src/lib.rs
+rm "$r/.config/quarantine.toml"; git -C "$r" commit -qam drop
+{ cat "$tmp/head"; entry services::a::flaky_one 2026-12-01 2026-12-20 0; } >"$r/.config/quarantine.toml"
+report HEAD; expect "a base without the file counts every entry as new" 0 "services::a::flaky_one quarantined"
+report no-such-ref; expect "an unknown base warns and passes" 0 "title=Test quarantine changes not checked::no commit no-such-ref"
+
 # The repository's own file is valid.
 status=0; python3 "$Q" check >"$tmp/out" 2>&1 || status=$?
 [ "$status" = 0 ] && ok "this repository's .config/quarantine.toml passes" || { ko "repo file"; cat "$tmp/out"; }
