@@ -440,30 +440,7 @@ mod tests {
             .execute(pool)
             .await
             .expect("seed fixture repository");
-            // The ledger row must exist for `FOR UPDATE` to lock it.
-            sqlx::query(
-                "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
-                 ON CONFLICT (repository_id) DO NOTHING",
-            )
-            .bind(id)
-            .execute(pool)
-            .await
-            .expect("seed fixture ledger row");
             id
-        }
-        // Take the repository's ledger row lock the way quota admission does.
-        async fn lock_ledger(
-            conn: &mut sqlx::PgConnection,
-            repo: Uuid,
-        ) -> std::result::Result<(), sqlx::Error> {
-            sqlx::query(
-                "SELECT hosted_bytes FROM repository_usage_ledger \
-                  WHERE repository_id = $1 FOR UPDATE",
-            )
-            .bind(repo)
-            .fetch_one(conn)
-            .await
-            .map(|_| ())
         }
         let (left, right) = (seed(pool).await, seed(pool).await);
 
