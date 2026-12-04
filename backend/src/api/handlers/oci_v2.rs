@@ -7544,12 +7544,8 @@ const BLOB_REPAIR_SPOOL_PREFIX: &str = "oci-blob-repair-";
 /// A spool older than this was left by a process that died mid-repair.
 const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Default interval between presigned background integrity checks for one
-/// blob (#5217). A presigned redirect reads no bytes in the request, so the
-/// check is claimed at most once per interval rather than on every pull.
-/// `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` overrides this at runtime.
-const DEFAULT_PRESIGNED_REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-
+/// Interval between presigned background integrity checks for one blob (#5217).
+/// `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` overrides the default at runtime.
 fn presigned_repair_check_interval(state: &SharedState) -> Duration {
     Duration::from_secs(state.config.oci_presign_repair_check_interval_secs.max(1))
 }
