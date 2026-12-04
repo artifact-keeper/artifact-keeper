@@ -7467,6 +7467,50 @@ pub(crate) mod integrity_tests {
         assert_eq!(after["labels"], serde_json::json!([]), "{after}");
         assert_eq!(resolved, None);
     }
+
+    /// #6606: the prune is a read-time filter, so the stored document keeps
+    /// the label. Re-pushing the same commit revives its row, and the label
+    /// resolves to it again.
+    #[tokio::test]
+    async fn label_resolves_again_when_the_deleted_commit_is_repushed_6606() {
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("delete the commit");
+        let stored = super::load_stored_label_index(&fx.pool, fx.repo_id, "acme/integrity")
+            .await
+            .ok()
+            .and_then(|labels| {
+                labels
+                    .get("main")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+        let pruned =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let repushed = push_module(&fx).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        fx.teardown().await;
+
+        assert_eq!(
+            stored.as_deref(),
+            Some(digest.as_str()),
+            "the document keeps it"
+        );
+        assert_eq!(pruned, None, "not advertised while the commit is deleted");
+        assert_eq!(repushed, digest, "same content, same commit");
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+    }
 }
 
 /// #5197: a `Download` naming a module but no commit or label means "latest
