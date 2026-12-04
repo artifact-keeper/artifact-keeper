@@ -1597,7 +1597,12 @@ impl MigrationWorker {
 
                 // Skip only when source reports not found right now.
                 // This keeps items eligible for future migration runs when cache entries become available.
-                if should_skip_failed_cache_artifact(&err_msg, repo_key, artifact_path) {
+                if should_skip_failed_cache_artifact(
+                    &err_msg,
+                    package_type,
+                    repo_key,
+                    artifact_path,
+                ) {
                     let skip_reason = build_cache_skip_reason(&err_msg);
 
                     tracing::info!(
@@ -4745,12 +4750,20 @@ fn is_docker_manifest_path(artifact_path: &str) -> bool {
 ///
 /// Skipping these prevents failed migration items while preserving actual downloadable
 /// artifacts (packages, blobs, tarballs, etc.)
-fn should_skip_cache_only_artifact(repo_key: &str, artifact_path: &str) -> bool {
+fn should_skip_cache_only_artifact(
+    package_type: &str,
+    repo_key: &str,
+    artifact_path: &str,
+) -> bool {
     let repo_lower = repo_key.to_lowercase();
     let path_lower = artifact_path.to_lowercase();
 
-    // Docker/OCI: skip cache metadata manifests, not blob payloads.
-    if (repo_lower.contains("docker") || repo_lower.contains("oci"))
+    // Use the normalized package type: Helm OCI repositories can have arbitrary
+    // names. Retain the repository-name fallback for legacy migration configs.
+    // Only cache metadata manifests qualify, never blob payloads.
+    if (is_oci_package_type(package_type)
+        || repo_lower.contains("docker")
+        || repo_lower.contains("oci"))
         && path_lower.contains("sha256__")
         && (path_lower.ends_with("/manifest.json") || path_lower.ends_with("/list.manifest.json"))
     {
@@ -4801,12 +4814,17 @@ fn should_skip_cache_only_artifact(repo_key: &str, artifact_path: &str) -> bool 
 /// failed) so the item stays eligible for a future migration run.
 ///
 /// The combined predicate is intentionally narrow: only when the source
-/// reports the artifact as currently missing AND the (repo, path) pair
+/// reports the artifact as currently missing AND the (format, repo, path) tuple
 /// matches the known cache-only metadata layout. Anything else surfaces
 /// as a hard failure so genuine outages stay visible.
-fn should_skip_failed_cache_artifact(err_msg: &str, repo_key: &str, artifact_path: &str) -> bool {
+fn should_skip_failed_cache_artifact(
+    err_msg: &str,
+    package_type: &str,
+    repo_key: &str,
+    artifact_path: &str,
+) -> bool {
     err_msg.contains("Artifact not found")
-        && should_skip_cache_only_artifact(repo_key, artifact_path)
+        && should_skip_cache_only_artifact(package_type, repo_key, artifact_path)
 }
 
 /// Build the user-facing reason string recorded on migration items that
@@ -5034,23 +5052,81 @@ mod tests {
     fn test_should_skip_cache_only_artifact_docker() {
         // Docker/OCI cache paths with sha256__
         assert!(should_skip_cache_only_artifact(
+            "",
             "docker-remote-cache",
             "anchore/grype/sha256__1a58983ca4abb6bd0b0ae9f171541ff67d8f6a15bfcc49203ab97f9d01d3294e/manifest.json"
         ));
         assert!(should_skip_cache_only_artifact(
+            "",
             "oci-cache",
             "library/nginx/sha256__52e3/list.manifest.json"
         ));
     }
 
     #[test]
+    fn test_helm_oci_cache_skip_uses_package_type_for_arbitrary_repository_names() {
+        for package_type in ["helm_oci", "Helm_OCI", "docker", "oci", "oras"] {
+            for repo_key in ["charts-remote-cache", "releases"] {
+                for path in [
+                    "team/chart/sha256__abc/manifest.json",
+                    "team/chart/sha256__abc/list.manifest.json",
+                ] {
+                    assert!(should_skip_failed_cache_artifact(
+                        "Artifact not found: cached manifest",
+                        package_type,
+                        repo_key,
+                        path,
+                    ));
+                    for err in ["Connection refused", "HTTP 500", "HTTP 403"] {
+                        assert!(!should_skip_failed_cache_artifact(
+                            err,
+                            package_type,
+                            repo_key,
+                            path,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_helm_oci_cache_skip_preserves_payloads_tags_and_non_oci_formats() {
+        for path in [
+            "team/chart/sha256__abc",
+            "team/chart/sha256__abc/blob",
+            "team/chart/sha256__abc/config.json",
+            "team/chart/1.0.0/manifest.json",
+            "team/chart/1.0.0/list.manifest.json",
+            "team/chart/chart-1.0.0.tgz",
+        ] {
+            assert!(!should_skip_failed_cache_artifact(
+                "Artifact not found: chart payload",
+                "helm_oci",
+                "charts-remote-cache",
+                path,
+            ));
+        }
+        for package_type in ["helm", "generic", "maven", ""] {
+            assert!(!should_skip_failed_cache_artifact(
+                "Artifact not found: ordinary file",
+                package_type,
+                "charts-remote-cache",
+                "team/chart/sha256__abc/manifest.json",
+            ));
+        }
+    }
+
+    #[test]
     fn test_should_skip_cache_only_artifact_pypi() {
         // PyPI cache HTML index files
         assert!(should_skip_cache_only_artifact(
+            "",
             "pypi-remote-cache",
             ".pypi/invoke.html"
         ));
         assert!(should_skip_cache_only_artifact(
+            "",
             "pypi-cache",
             ".pypi/ipaddress.html"
         ));
@@ -5060,18 +5136,21 @@ mod tests {
     fn test_should_skip_cache_only_artifact_cargo() {
         // Cargo auto-generated registry-root config.json is skipped
         assert!(should_skip_cache_only_artifact(
+            "",
             "cargo-remote-cache",
             "config.json"
         ));
         // Nested paths that happen to end with config.json are NOT registry
         // metadata and must be migrated normally (Round 1 fix).
         assert!(!should_skip_cache_only_artifact(
+            "",
             "cargo-cache",
             "1/registry/config.json"
         ));
         // And a real crate tarball that happens to contain "config.json" as
         // its file name should still migrate.
         assert!(!should_skip_cache_only_artifact(
+            "",
             "cargo-cache",
             "crates/foo/foo-1.0.0/config.json"
         ));
@@ -5081,18 +5160,22 @@ mod tests {
     fn test_should_skip_cache_only_artifact_debian_metadata() {
         // Debian/Apt/Ubuntu repository metadata
         assert!(should_skip_cache_only_artifact(
+            "",
             "debian-cache",
             "dists/focal/Release"
         ));
         assert!(should_skip_cache_only_artifact(
+            "",
             "ubuntu-cache",
             "dists/jammy/InRelease"
         ));
         assert!(should_skip_cache_only_artifact(
+            "",
             "apt-cache",
             "dists/bullseye/Packages.gz"
         ));
         assert!(should_skip_cache_only_artifact(
+            "",
             "bazel-cache",
             "dists/Contents.gz"
         ));
@@ -5102,14 +5185,17 @@ mod tests {
     fn test_should_skip_cache_only_artifact_allows_real_packages() {
         // Non-cache artifacts should not be skipped
         assert!(!should_skip_cache_only_artifact(
+            "",
             "pypi-cache",
             "13/2c/5e079cefe955ae58e5a052fe037c850ce493eb7269dedeb960237e78fb0f/wheel-0.46.2-py3-none-any.whl"
         ));
         assert!(!should_skip_cache_only_artifact(
+            "",
             "docker-cache",
             "library/nginx/sha256__52e3/layer.tar"
         ));
         assert!(!should_skip_cache_only_artifact(
+            "",
             "cargo-cache",
             "requests/requests-2.28.0-py3-none-any.whl"
         ));
@@ -5606,6 +5692,7 @@ mod tests {
         let err = "Artifact not found: docker-remote-cache/library/nginx/sha256__abc/manifest.json";
         assert!(should_skip_failed_cache_artifact(
             err,
+            "",
             "docker-remote-cache",
             "library/nginx/sha256__abc/manifest.json"
         ));
@@ -5617,6 +5704,7 @@ mod tests {
         let err = "Artifact not found: pypi-remote-cache/wheel-0.46.2-py3-none-any.whl";
         assert!(!should_skip_failed_cache_artifact(
             err,
+            "",
             "pypi-remote-cache",
             "wheel-0.46.2-py3-none-any.whl"
         ));
@@ -5629,6 +5717,7 @@ mod tests {
         let err = "Connection refused while contacting source registry";
         assert!(!should_skip_failed_cache_artifact(
             err,
+            "",
             "docker-remote-cache",
             "library/nginx/sha256__abc/manifest.json"
         ));
@@ -5651,10 +5740,12 @@ mod tests {
         // Docker/OCI repo but path does not match the manifest filename
         // pattern: must not be skipped (it is a real blob/payload).
         assert!(!should_skip_cache_only_artifact(
+            "",
             "docker-remote-cache",
             "library/nginx/sha256__abc/config.json"
         ));
         assert!(!should_skip_cache_only_artifact(
+            "",
             "oci-remote-cache",
             "library/nginx/sha256__abc/blob.bin"
         ));
@@ -5665,6 +5756,7 @@ mod tests {
         // manifest.json filename but no sha256__ in the path: not a cache
         // manifest, must not be skipped.
         assert!(!should_skip_cache_only_artifact(
+            "",
             "docker-remote-cache",
             "library/nginx/manifest.json"
         ));
@@ -5674,6 +5766,7 @@ mod tests {
     fn test_should_skip_cache_only_artifact_pypi_rejects_non_html() {
         // PyPI repo but the path is not an .html index file
         assert!(!should_skip_cache_only_artifact(
+            "",
             "pypi-remote-cache",
             ".pypi/wheel-0.46.2-py3-none-any.whl"
         ));
@@ -5683,6 +5776,7 @@ mod tests {
     fn test_should_skip_cache_only_artifact_pypi_rejects_html_outside_pypi_prefix() {
         // .html file but not inside the `.pypi/` cache directory
         assert!(!should_skip_cache_only_artifact(
+            "",
             "pypi-remote-cache",
             "docs/index.html"
         ));
@@ -5692,6 +5786,7 @@ mod tests {
     fn test_should_skip_cache_only_artifact_cargo_rejects_non_config_files() {
         // Cargo repo but file is not config.json
         assert!(!should_skip_cache_only_artifact(
+            "",
             "cargo-remote-cache",
             "1/r/registry.crate"
         ));
@@ -5702,10 +5797,12 @@ mod tests {
         // Debian-style metadata filename but the repo key does not look like
         // a debian/apt/ubuntu/bazel repo: must not be skipped.
         assert!(!should_skip_cache_only_artifact(
+            "",
             "generic-remote-cache",
             "dists/focal/Release"
         ));
         assert!(!should_skip_cache_only_artifact(
+            "",
             "maven-remote-cache",
             "dists/focal/Packages.gz"
         ));
@@ -5729,7 +5826,7 @@ mod tests {
         ];
         for path in variants {
             assert!(
-                should_skip_cache_only_artifact("debian-remote-cache", path),
+                should_skip_cache_only_artifact("", "debian-remote-cache", path),
                 "expected debian metadata variant to be skippable: {path}"
             );
         }
@@ -5740,6 +5837,7 @@ mod tests {
         // Exercises the trailing `false` branch: no Docker/OCI, no PyPI,
         // no Cargo, no debian-family rule applies.
         assert!(!should_skip_cache_only_artifact(
+            "",
             "maven-remote-cache",
             "com/example/lib/1.0/lib-1.0.jar"
         ));
@@ -5750,6 +5848,7 @@ mod tests {
         // The helper lowercases the repo key, so mixed-case keys still
         // route into the docker branch.
         assert!(should_skip_cache_only_artifact(
+            "",
             "Docker-Remote-Cache",
             "library/nginx/sha256__abc/manifest.json"
         ));
@@ -10762,6 +10861,127 @@ mod tests {
         )
         .await
         .expect("re-import of the manifest must be idempotent");
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup repo");
+    }
+
+    /// #5264: an Artifactory `helmoci` chart (Helm config blob, chart layer,
+    /// OCI image manifest with Helm media types) must land in the OCI index
+    /// the way a native `helm push` does, so `helm pull oci://` resolves the
+    /// imported tag. The test starts from the source-reported `helmoci` type
+    /// and runs it through `prepare_repository_migration`, the same way the
+    /// worker does, so it exercises the `helmoci` -> `helm_oci` mapping rather
+    /// than an already-normalized type.
+    #[tokio::test]
+    async fn test_helm_oci_import_registers_manifest_and_blobs_artifactory_layout() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::artifactory_client::RepositoryListItem;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let source_repo = RepositoryListItem {
+            key: "charts-oci".to_string(),
+            repo_type: "local".to_string(),
+            package_type: "helmoci".to_string(),
+            ..Default::default()
+        };
+        let config = MigrationService::prepare_repository_migration(&source_repo, None)
+            .expect("prepare helmoci repository");
+        let package_type = config.package_type.as_str();
+        let (worker, storage, _tmp, repo_id, repo_key) = setup_repo_for_import(
+            &pool,
+            "mig5264-helmoci",
+            &MigrationService::target_repository_format(package_type),
+        )
+        .await;
+
+        let config_bytes =
+            bytes::Bytes::from_static(b"{\"name\":\"mychart\",\"version\":\"0.1.0\"}");
+        let chart_bytes = bytes::Bytes::from_static(b"chart-tgz-bytes-5264");
+        let config_hex = sha256_hex_of(&config_bytes);
+        let chart_hex = sha256_hex_of(&chart_bytes);
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\
+              \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+              \"config\":{{\"mediaType\":\"application/vnd.cncf.helm.config.v1+json\",\"size\":{},\"digest\":\"sha256:{}\"}},\
+              \"layers\":[{{\"mediaType\":\"application/vnd.cncf.helm.chart.content.v1.tar+gzip\",\"size\":{},\"digest\":\"sha256:{}\"}}]}}",
+            config_bytes.len(),
+            config_hex,
+            chart_bytes.len(),
+            chart_hex
+        );
+        let manifest_bytes = bytes::Bytes::from(manifest);
+        let manifest_digest = format!("sha256:{}", sha256_hex_of(&manifest_bytes));
+
+        let config_path = format!("mychart/0.1.0/sha256__{config_hex}");
+        let chart_path = format!("mychart/0.1.0/sha256__{chart_hex}");
+        let manifest_path = "mychart/0.1.0/manifest.json".to_string();
+        let mut files = std::collections::HashMap::new();
+        files.insert(config_path.clone(), config_bytes.clone());
+        files.insert(chart_path.clone(), chart_bytes.clone());
+        files.insert(manifest_path.clone(), manifest_bytes.clone());
+
+        for path in [&config_path, &chart_path, &manifest_path] {
+            transfer_one(&worker, &storage, &files, &repo_key, package_type, path)
+                .await
+                .unwrap_or_else(|e| panic!("transfer of {path} failed: {e}"));
+        }
+
+        let digest: Option<String> = sqlx::query_scalar(
+            "SELECT manifest_digest FROM oci_tags \
+             WHERE repository_id = $1 AND name = 'mychart' AND tag = '0.1.0'",
+        )
+        .bind(repo_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("query oci_tags");
+        assert_eq!(
+            digest.as_deref(),
+            Some(manifest_digest.as_str()),
+            "mychart:0.1.0 must resolve to the manifest digest"
+        );
+
+        for hex in [&config_hex, &chart_hex] {
+            let blob: Option<(String,)> = sqlx::query_as(
+                "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(repo_id)
+            .bind(format!("sha256:{hex}"))
+            .fetch_optional(&pool)
+            .await
+            .expect("query oci_blobs");
+            let (key,) = blob.expect("blob must be registered in oci_blobs");
+            assert!(storage.exists(&key).await.unwrap(), "blob bytes at {key}");
+        }
+
+        let ref_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(repo_id)
+        .bind(&manifest_digest)
+        .fetch_one(&pool)
+        .await
+        .expect("count manifest_blob_refs");
+        assert_eq!(
+            ref_count.0, 2,
+            "config + chart layer edges must be recorded"
+        );
+
+        let artifact_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count artifacts");
+        assert_eq!(
+            artifact_count.0, 1,
+            "only the manifest gets an artifacts row"
+        );
 
         sqlx::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
