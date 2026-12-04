@@ -1969,6 +1969,12 @@ pub struct Config {
     /// per-download hash (integrity is then the client's responsibility).
     pub download_verify_checksums: bool,
 
+    /// Interval between presigned OCI blob background integrity checks
+    /// (#5217), in seconds. A presigned redirect cannot verify bytes inline,
+    /// so a Remote blob is hashed in the background at most once per interval
+    /// and repaired from upstream on mismatch. Default: 86400 (24h).
+    pub oci_presign_repair_check_interval_secs: u64,
+
     /// Interval between scheduled storage scrub passes (#3910), in seconds.
     /// `0` (default) disables the scheduled scrub; the admin endpoint
     /// `POST /api/v1/admin/storage-scrub` works either way. Each pass is
@@ -2309,6 +2315,7 @@ redacted_debug!(Config {
     show presigned_downloads_enabled,
     show presigned_download_expiry_secs,
     show download_verify_checksums,
+    show oci_presign_repair_check_interval_secs,
     show storage_scrub_interval_secs,
     show storage_scrub_max_objects,
     show storage_scrub_max_bytes,
@@ -2491,6 +2498,7 @@ impl Default for Config {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -3011,6 +3019,10 @@ impl Config {
             download_verify_checksums: !matches!(
                 env::var("DOWNLOAD_VERIFY_CHECKSUMS").as_deref(),
                 Ok("false" | "0")
+            ),
+            oci_presign_repair_check_interval_secs: env_parse(
+                "OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS",
+                24 * 60 * 60,
             ),
             proxy_singleflight_advisory_locks_enabled: matches!(
                 env::var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED").as_deref(),
