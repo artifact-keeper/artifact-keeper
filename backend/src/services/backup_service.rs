@@ -3125,13 +3125,16 @@ impl BackupService {
                 // rolls back every table (#4216).
                 //
                 // That one transaction writes every archived repository's
-                // artifacts, so the usage-ledger triggers lock their
-                // `repository_usage_ledger` rows in archive order, and it can
-                // deadlock against another multi-repository write taking them
-                // in another order (#5084). Postgres aborts the whole
-                // transaction, so the whole unit is retried, each attempt
-                // reporting into a fresh result; the objects were already
-                // written above and are not touched again.
+                // artifacts. Since migration 446 the usage-ledger triggers
+                // take its `repository_usage_ledger` rows at commit, in
+                // repository-id order, so it cannot cycle on those rows with
+                // another trigger-only writer (#5084). A quota admission
+                // still locks a ledger row in statement order, so a deadlock
+                // against one (or any other lock cycle) remains possible.
+                // Postgres aborts the whole transaction, so the whole unit is
+                // retried, each attempt reporting into a fresh result; the
+                // objects were already written above and are not touched
+                // again.
                 let (db, entries, layouts) = (&self.db, &entries, &layouts);
                 let anchor = result.integrity_anchor;
                 let tables = crate::db::retry_on_deadlock("strict backup restore", || async move {
