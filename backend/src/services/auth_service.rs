@@ -218,6 +218,11 @@ pub struct Claims {
     pub email: String,
     /// Is admin
     pub is_admin: bool,
+    /// Whether this subject is a service account. Carried so registry rate
+    /// limiting can honor the service-account exemption without an extra users
+    /// lookup on every verified OCI request (#6401 review).
+    #[serde(default)]
+    pub is_service_account: bool,
     /// Repository IDs this token is restricted to (None = unrestricted).
     ///
     /// Stamped on refresh tokens too, so a refresh re-mints the access token
@@ -1073,26 +1078,28 @@ pub(crate) async fn is_token_invalidated_replica_safe(
     }
 }
 
-/// Read the live server-side admin role for a user from the DB.
+/// Live authorization flags read from the DB for an active user.
 ///
-/// The JWT `is_admin` claim is client-supplied (modulo the HMAC signature) and
-/// must never be the authorization source of truth. Every admin gate consumes
-/// the validated `Claims`, so re-deriving `is_admin` here — at the validation
-/// chokepoint — makes the claim advisory and the DB role authoritative for all
-/// downstream consumers (HTTP middleware, OCI registry, gRPC) at once.
+/// `is_admin` is re-derived so a forged/stale JWT claim cannot grant admin.
+/// `is_service_account` is carried so registry rate limiting can honor the
+/// service-account exemption without a second users lookup (#6401 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveUserAuthz {
+    pub is_admin: bool,
+    pub is_service_account: bool,
+}
+
+/// Read live server-side authorization flags for a user from the DB.
 ///
-/// Returns:
-///   * `Ok(Some(is_admin))` — the live `users.is_admin` for an active user.
-///   * `Ok(None)`           — no active user row (deleted / deactivated). The
-///     caller MUST treat this as a failed authentication, never as admin.
-///
-/// Runtime `query_scalar` (not the `query!` macro) so this does not require
-/// regenerating the offline `.sqlx` cache. The lookup is an indexed primary-key
-/// read.
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    let row = sqlx::query_scalar::<_, bool>(
+/// Returns `Ok(None)` when no active user row exists (deleted/deactivated).
+/// Callers MUST treat `None` as failed authentication.
+pub(crate) async fn fetch_live_user_authz(
+    db: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<LiveUserAuthz>> {
+    let row = sqlx::query_as::<_, (bool, bool)>(
         r#"
-        SELECT is_admin
+        SELECT is_admin, is_service_account
         FROM users
         WHERE id = $1 AND is_active = true
         "#,
@@ -1102,7 +1109,10 @@ pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Op
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(row)
+    Ok(row.map(|(is_admin, is_service_account)| LiveUserAuthz {
+        is_admin,
+        is_service_account,
+    }))
 }
 
 /// Global record of users whose API-token cache entries have been forcibly
@@ -2490,6 +2500,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: access.iat_secs,
             iat_ms: Some(access.iat_ms),
@@ -2577,6 +2588,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: iat_secs,
             iat_ms: Some(now_ms),
@@ -2635,6 +2647,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now_ms),
@@ -2861,16 +2874,18 @@ impl AuthService {
         self.reject_if_session_family_revoked(&token_data.claims)
             .await?;
 
-        // Re-derive `is_admin` from the live server-side role. The JWT claim is
+        // Re-derive live authorization flags from the DB. JWT claims are
         // client-supplied and must not be the authorization source of truth; a
-        // validly-signed token forged for a real low-priv subject with
-        // `is_admin:true` must NOT be granted admin. Overwriting here makes the
-        // claim advisory and the DB role authoritative for every downstream
-        // consumer of these claims (HTTP middleware, OCI, gRPC). A missing
-        // active row (None) means the subject is gone/deactivated — fail
-        // authentication rather than trust the claim.
-        match fetch_live_is_admin(&self.db, token_data.claims.sub).await? {
-            Some(db_is_admin) => token_data.claims.is_admin = db_is_admin,
+        // forged/stale `is_admin:true` must not grant admin. Carrying
+        // `is_service_account` here lets registry rate limiting honor the
+        // service-account exemption without an extra users lookup per OCI
+        // request (#6401 review). A missing active row means the subject is
+        // gone/deactivated — fail authentication rather than trust the claim.
+        match fetch_live_user_authz(&self.db, token_data.claims.sub).await? {
+            Some(authz) => {
+                token_data.claims.is_admin = authz.is_admin;
+                token_data.claims.is_service_account = authz.is_service_account;
+            }
             None => {
                 return Err(AppError::Authentication(
                     "Token subject is no longer an active user".to_string(),
@@ -4730,6 +4745,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -4770,6 +4786,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -5899,6 +5916,8 @@ mod tests {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -6308,6 +6327,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6324,6 +6344,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6496,6 +6517,7 @@ mod tests {
             username: "user".to_string(),
             email: "user@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6529,6 +6551,7 @@ mod tests {
             username: "expired".to_string(),
             email: "expired@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: (now - Duration::hours(2)).timestamp(),
             iat_ms: None,
@@ -6563,6 +6586,7 @@ mod tests {
                 username: "leeway".to_string(),
                 email: "leeway@test.com".to_string(),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: (now - Duration::minutes(5)).timestamp(),
                 iat_ms: None,
@@ -6597,6 +6621,7 @@ mod tests {
             username: "user".to_string(),
             email: "u@t.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6625,6 +6650,7 @@ mod tests {
             username: "test".to_string(),
             email: "test@x.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6655,6 +6681,7 @@ mod tests {
             username: "u".to_string(),
             email: "u@x.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -7640,7 +7667,7 @@ mod tests {
     /// `validate_access_token_async` end-to-end. Since the async validator now
     /// re-stamps `is_admin` from the live `users` row (the admin-authz fix), the
     /// subject must be a real active DB row; an invalid/lazy pool would fail the
-    /// `fetch_live_is_admin` read. Inserts an active NON-admin user with the
+    /// `fetch_live_user_authz` read. Inserts an active NON-admin user with the
     /// given `user_id` (matching `make_test_user`'s default `is_admin = false`)
     /// and backdated watermarks so the credential-change check starts permissive
     /// and the *invalidation ordering* under test is the only discriminator.
@@ -7701,6 +7728,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat,
             iat_ms: Some(iat_ms),
@@ -8002,6 +8030,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: iat_sec,
             iat_ms: None,
@@ -8494,6 +8523,7 @@ mod tests {
             username: "attacker".to_string(),
             email: "evil@test.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: Utc::now().timestamp(),
             iat_ms: None,
@@ -9774,6 +9804,7 @@ mod tests {
             username: "forged".to_string(),
             email: "forged@test.local".to_string(),
             is_admin: claim_is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -9905,7 +9936,7 @@ mod tests {
         let cfg = make_test_config();
         let svc = AuthService::new(pool.clone(), cfg.clone());
 
-        // An inactive user. fetch_live_is_admin returns None (no active row),
+        // An inactive user. fetch_live_user_authz returns None (no active row),
         // so validation must FAIL — never silently grant (or even authenticate).
         let username = format!("restamp_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
@@ -9942,7 +9973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_live_is_admin_reads_db_role() {
+    async fn test_fetch_live_user_authz_reads_db_flags() {
         let url = match std::env::var("DATABASE_URL") {
             Ok(v) => v,
             Err(_) => return,
@@ -9952,17 +9983,38 @@ mod tests {
             Err(_) => return,
         };
 
-        // Non-admin active user => Some(false).
+        // Non-admin, non-service-account active user.
         let username = format!("fla_low_{}", &Uuid::new_v4().to_string()[..8]);
         let low_id = insert_test_user(&pool, &username).await;
         assert_eq!(
-            fetch_live_is_admin(&pool, low_id).await.expect("query ok"),
-            Some(false)
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: false,
+                is_service_account: false,
+            })
+        );
+
+        // Both flags come from the live row, not from any token claim.
+        sqlx::query("UPDATE users SET is_admin = true, is_service_account = true WHERE id = $1")
+            .bind(low_id)
+            .execute(&pool)
+            .await
+            .expect("promote test user");
+        assert_eq!(
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: true,
+                is_service_account: true,
+            })
         );
 
         // Unknown subject => None.
         assert_eq!(
-            fetch_live_is_admin(&pool, Uuid::new_v4())
+            fetch_live_user_authz(&pool, Uuid::new_v4())
                 .await
                 .expect("query ok"),
             None
@@ -11680,7 +11732,7 @@ mod tests {
     /// Meta-test: assert that `validate_access_token_async` re-stamps `is_admin`
     /// from the live DB role. Admin authorization MUST derive from
     /// `users.is_admin`, not the client-supplied JWT claim. A future refactor
-    /// that drops the `fetch_live_is_admin` re-stamp would silently reopen the
+    /// that drops the `fetch_live_user_authz` re-stamp would silently reopen the
     /// "forged is_admin=true for a real low-priv subject grants admin" gap.
     ///
     /// Implemented as a source-text search (mirroring
@@ -11689,30 +11741,56 @@ mod tests {
     /// to observe.
     #[test]
     fn test_validate_async_restamps_is_admin_from_db() {
+        /// The body of the `fn` whose signature starts with `signature`, up to
+        /// its closing brace at four-space indentation (rustfmt layout). The
+        /// checks below are scoped to it so a match elsewhere in the file (the
+        /// helper's own definition, a comment, this test) cannot satisfy them.
+        fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("`{signature}` not found"));
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("end of `{signature}` not found"));
+            &src[start..start + len]
+        }
+
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
+        let validator = fn_body(&src, "pub async fn validate_access_token_async(");
 
-        // The validator must call the live-role helper.
+        // The validator must call the live-authz helper.
         assert!(
-            src.contains("fetch_live_is_admin"),
-            "validate_access_token_async MUST consult fetch_live_is_admin so \
+            validator.contains("fetch_live_user_authz("),
+            "validate_access_token_async MUST consult fetch_live_user_authz so \
              admin authorization derives from the DB role, not the JWT claim."
         );
         // And it must assign the result back onto the claims (the re-stamp).
         assert!(
-            src.contains("token_data.claims.is_admin = "),
+            validator.contains("token_data.claims.is_admin = authz.is_admin;"),
             "validate_access_token_async MUST overwrite token_data.claims.is_admin \
              with the live DB role; do not return the client-supplied claim."
+        );
+        assert!(
+            validator.contains("token_data.claims.is_service_account = authz.is_service_account;"),
+            "validate_access_token_async MUST overwrite is_service_account with the \
+             live DB flag; the rate-limit exemption reads it (#6401)."
         );
 
         // The gRPC interceptor must do the same when a DB pool is wired.
         let grpc_path = std::path::Path::new(manifest_dir).join("src/grpc/auth_interceptor.rs");
         let grpc = std::fs::read_to_string(&grpc_path).expect("read auth_interceptor.rs");
+        let intercept = fn_body(&grpc, "pub fn intercept(");
         assert!(
-            grpc.contains("fetch_live_is_admin"),
+            intercept.contains("fetch_live_user_authz("),
             "the gRPC interceptor MUST re-stamp is_admin from the DB role before \
              the require_admin gate when a DB pool is present."
+        );
+        assert!(
+            intercept.contains("token_data.claims.is_admin = authz.is_admin;"),
+            "the gRPC interceptor MUST overwrite token_data.claims.is_admin with \
+             the live DB role before the require_admin gate."
         );
     }
 

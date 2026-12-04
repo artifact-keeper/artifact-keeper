@@ -185,14 +185,17 @@ impl AuthInterceptor {
         // (`db = None`) there is no DB to consult, so we keep trusting the
         // claim, matching the in-memory invalidation fallback above.
         if let Some(db) = &self.db {
-            let live_is_admin = tokio::task::block_in_place(|| {
+            let live_authz = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(
-                    crate::services::auth_service::fetch_live_is_admin(db, token_data.claims.sub),
+                    crate::services::auth_service::fetch_live_user_authz(db, token_data.claims.sub),
                 )
             })
             .map_err(|e| Status::internal(format!("Authorization lookup failed: {}", e)))?;
-            match live_is_admin {
-                Some(db_is_admin) => token_data.claims.is_admin = db_is_admin,
+            match live_authz {
+                Some(authz) => {
+                    token_data.claims.is_admin = authz.is_admin;
+                    token_data.claims.is_service_account = authz.is_service_account;
+                }
                 None => {
                     return Err(Status::unauthenticated(
                         "Token subject is no longer an active user",
@@ -240,6 +243,7 @@ mod tests {
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: chrono::Utc::now().timestamp(),
             iat_ms,

@@ -15,11 +15,12 @@ use std::time::Duration;
 
 use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -43,9 +44,12 @@ use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::queue_push_sync_tasks_for_upload;
 // The bearer challenge is built in the middleware half so this module and
 // `guest_access_guard` emit byte-identical `WWW-Authenticate` values (#3854).
-use crate::api::middleware::auth::{verify_basic_password, BasicPasswordOutcome};
+use crate::api::middleware::auth::{verify_basic_password, AuthExtension, BasicPasswordOutcome};
 use crate::api::middleware::oci_errors::{www_authenticate_header, OCI_TOKEN_SERVICE};
-use crate::api::middleware::rate_limit::LoginRateLimitState;
+use crate::api::middleware::rate_limit::{
+    enforce_registry_rate_limit, full_request_path, rate_limiting_active, LoginRateLimitState,
+    RegistryRateLimitState,
+};
 use crate::api::SharedState;
 use crate::error::AppError;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
@@ -660,13 +664,17 @@ async fn authenticate_oci_read(
     Ok(
         authenticate_oci_read_with_scopes(state, headers, base_url, scope)
             .await?
-            .map(|(claims, _)| claims),
+            .map(|(claims, _, _)| claims),
     )
 }
 
 /// A caller and its API-token action scopes (`None` for a JWT or password
 /// login), as [`authenticate_oci_read_with_scopes`] returns them.
-type OciReadAuth = (crate::services::auth_service::Claims, Option<Vec<String>>);
+type OciReadAuth = (
+    crate::services::auth_service::Claims,
+    Option<Vec<String>>,
+    bool,
+);
 
 /// [`authenticate_oci_read`] that also returns the API-token action scopes,
 /// for a read that must know whether the caller could also push (#5606).
@@ -679,15 +687,15 @@ async fn authenticate_oci_read_with_scopes(
     if is_anonymous_token(headers) {
         return Ok(None);
     }
-    let (claims, token_scopes) =
+    let (claims, token_scopes, is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => return Err(oci_auth_failure(e, base_url, Some(scope))),
         };
     if !oci_scopes_grant(&token_scopes, OCI_SCOPE_READ) {
         return Err(oci_forbidden_scope(OCI_SCOPE_READ));
     }
-    Ok(Some((claims, token_scopes)))
+    Ok(Some((claims, token_scopes, is_service_account)))
 }
 
 /// Whether the caller of a HEAD may push to `repo` (#5606): a hosted
@@ -707,7 +715,7 @@ async fn caller_may_push(
     auth: Option<&OciReadAuth>,
     repo: &OciRepoInfo,
 ) -> bool {
-    let Some((claims, token_scopes)) = auth else {
+    let Some((claims, token_scopes, _is_service_account)) = auth else {
         return false;
     };
     stores_own_manifests(&repo.repo_type)
@@ -717,9 +725,16 @@ async fn caller_may_push(
             .is_ok()
 }
 
-/// The outcome of one `/v2` credential verification.
-type OciAuthResult =
-    Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError>;
+/// The outcome of one `/v2` credential verification:
+/// `(claims, token_scopes, is_service_account)`.
+type OciAuthResult = Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+>;
 
 /// A credential the quota pre-check already verified for this request, with
 /// the `Authorization` value it verified.
@@ -782,7 +797,7 @@ pub(crate) async fn check_write_repository(
         authorization,
         result: result.clone(),
     });
-    let Ok((claims, token_scopes)) = result else {
+    let Ok((claims, token_scopes, _is_service_account)) = result else {
         return refused(preverified);
     };
     if !oci_scopes_grant(&token_scopes, OCI_SCOPE_WRITE) {
@@ -816,25 +831,40 @@ pub(crate) async fn run_with_preverified<F: std::future::Future>(
 /// The verification [`check_write_repository`] made for this request, when
 /// it verified the same `Authorization` value.
 fn preverified_result(headers: &HeaderMap) -> Option<OciAuthResult> {
+    preverified_for_request(headers).map(|preverified| preverified.result)
+}
+
+/// The full preverified credential, so the rate-limit layer can reuse the
+/// quota pre-check's verification instead of verifying a Basic password twice.
+fn preverified_for_request(headers: &HeaderMap) -> Option<PreverifiedOci> {
     PREVERIFIED_OCI
-        .try_with(|p| {
-            (headers.get(AUTHORIZATION) == Some(&p.authorization)).then(|| p.result.clone())
+        .try_with(|preverified| {
+            (headers.get(AUTHORIZATION) == Some(&preverified.authorization))
+                .then(|| preverified.clone())
         })
         .ok()
         .flatten()
 }
 
 /// Authenticate an OCI request and also return the API-token scopes if the
-/// caller presented one. Returns `(claims, None)` when the caller authenticated
-/// via JWT or password (no scope restriction), and `(claims, Some(scopes))`
-/// when they presented an API token. Used by write/delete handlers that must
-/// enforce GHSA-vvc3-h39c-mrq5 scope gating (`pull,push` for writes,
-/// `pull,push,delete` for destructive operations).
+/// caller presented one. Returns `(claims, None, is_service_account)` when the
+/// caller authenticated via JWT or password (no scope restriction), and
+/// `(claims, Some(scopes), is_service_account)` when they presented an API
+/// token. Used by write/delete handlers that must enforce GHSA-vvc3-h39c-mrq5
+/// scope gating (`pull,push` for writes, `pull,push,delete` for destructive
+/// operations).
 async fn authenticate_oci_with_scopes(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+> {
     let result = match preverified_result(headers) {
         Some(result) => result,
         None => verify_oci_credential(db, config, headers).await,
@@ -842,7 +872,7 @@ async fn authenticate_oci_with_scopes(
     // The OCI surface authenticates in the handler rather than through the
     // auth middleware; note the principal for the `Request completed` log
     // line's `user` field all the same (#4674).
-    if let Ok((claims, _)) = &result {
+    if let Ok((claims, _, _)) = &result {
         crate::api::middleware::request_span::record_user(&claims.username);
     }
     result
@@ -853,7 +883,14 @@ async fn verify_oci_credential(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+> {
     let credential = extract_oci_credential(headers).ok_or(OciAuthError::Invalid)?;
     // Any attempt that fails because validation could not be completed ends
     // the whole chain with `Unavailable` (#4750): trying the next credential
@@ -874,7 +911,8 @@ async fn verify_oci_credential(
             match auth_service.validate_access_token_async(&token).await {
                 Ok(claims) => {
                     let scopes = claims.scopes.clone();
-                    return Ok((claims, scopes));
+                    let is_service_account = claims.is_service_account;
+                    return Ok((claims, scopes, is_service_account));
                 }
                 Err(e) if unavailable(&e) => return Err(OciAuthError::Unavailable),
                 Err(_) => {}
@@ -920,7 +958,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, Some(scopes)));
+                return Ok((claims, Some(scopes), validation.user.is_service_account));
             }
             Err(OciAuthError::Invalid)
         }
@@ -978,7 +1016,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, Some(scopes)));
+                return Ok((claims, Some(scopes), validation.user.is_service_account));
             }
 
             // Username/password authentication for a secret that is not
@@ -1011,7 +1049,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, None));
+                return Ok((claims, None, user.is_service_account));
             }
 
             // A JWT-shaped password: accept a valid AK access token as the
@@ -1069,7 +1107,7 @@ async fn verify_oci_credential(
                                 .validate_access_token(&tokens.access_token)
                                 .map_err(|_| OciAuthError::Invalid)
                         })
-                        .map(|claims| (claims, scopes));
+                        .map(|claims| (claims, scopes, user.is_service_account));
                 }
             }
 
@@ -7232,7 +7270,7 @@ async fn handle_head_blob(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let claims = auth.as_ref().map(|(claims, _)| claims.clone());
+    let claims = auth.as_ref().map(|(claims, _, _)| claims.clone());
 
     // Anonymous tokens may only access public repositories, and a key naming
     // no repository answers them with the same challenge (#3730).
@@ -8225,7 +8263,7 @@ async fn handle_start_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -8682,7 +8720,7 @@ async fn handle_patch_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -8926,7 +8964,7 @@ async fn handle_cancel_upload(
     uuid_str: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -9156,7 +9194,7 @@ async fn handle_get_upload_status(
     uuid_str: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -9216,7 +9254,7 @@ async fn handle_complete_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -11340,7 +11378,7 @@ async fn handle_head_manifest(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let claims = auth.as_ref().map(|(claims, _)| claims.clone());
+    let claims = auth.as_ref().map(|(claims, _, _)| claims.clone());
 
     // Anonymous tokens may only access public repositories, and a key naming
     // no repository answers them with the same challenge (#3730).
@@ -14150,7 +14188,7 @@ async fn handle_put_manifest(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -15382,7 +15420,7 @@ async fn handle_catalog(
     query: Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let base_url = base_url.as_str();
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, &headers).await {
             Ok(pair) => pair,
             Err(e) => return oci_auth_failure(e, base_url, None),
@@ -15652,7 +15690,7 @@ async fn handle_delete_manifest(
     reference: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -16574,6 +16612,107 @@ async fn catch_all(
 }
 
 // ---------------------------------------------------------------------------
+// Request-rate limiting (#6401)
+// ---------------------------------------------------------------------------
+
+/// State for the OCI request-rate layer. The limiter policy is shared with the
+/// native package routes; `shared` is needed to turn a verified credential
+/// into a principal for the per-user bucket.
+#[derive(Clone)]
+pub(crate) struct OciRegistryRateLimitState {
+    pub(crate) registry: RegistryRateLimitState,
+    pub(crate) shared: SharedState,
+}
+
+/// Paths the content limiter does not charge.
+///
+/// `/v2/token` already has its own credential-exchange limiter; charging the
+/// content limiter there would spend a fresh token's first request budget.
+///
+/// The bare `/v2/` version check is every `docker login` and `docker pull`'s
+/// first request. Its credential handling does not go through
+/// [`preverified_result`], so it could only be charged to the shared client-IP
+/// bucket; behind an ingress without `RATE_LIMIT_TRUSTED_PROXY_CIDRS` that is
+/// one bucket for the whole deployment, and an anonymous flood would make
+/// every authenticated login fail at the ping. The ping serves no content, and
+/// failed Basic password attempts on it are budgeted per (username, IP) by the
+/// Basic password limiter (#5485).
+fn oci_rate_limit_bypassed(path: &str) -> bool {
+    matches!(path, "/v2/token" | "/v2" | "/v2/")
+}
+
+/// Build the principal used by the registry limiter from a verified OCI
+/// credential. The service-account flag comes from credential verification so
+/// the limiter does not issue an extra query on every request (#6401 review).
+fn registry_auth_from_claims(
+    claims: crate::services::auth_service::Claims,
+    is_service_account: bool,
+) -> AuthExtension {
+    let mut auth = AuthExtension::from(claims);
+    auth.is_service_account = is_service_account;
+    auth
+}
+
+/// `/v2` authenticates in handlers rather than in auth middleware, so this
+/// layer verifies the credential once and scopes the result through
+/// [`PREVERIFIED_OCI`]. Handlers then reuse it; a Basic password is never
+/// bcrypt-verified twice for one request. When the quota pre-check already
+/// verified the credential, its preverified result is reused instead.
+pub(crate) async fn oci_registry_rate_limit_middleware(
+    State(state): State<OciRegistryRateLimitState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = full_request_path(&request);
+    if !rate_limiting_active(state.registry.enabled) || oci_rate_limit_bypassed(&path) {
+        return next.run(request).await;
+    }
+
+    let headers = request.headers().clone();
+    let preverified = preverified_for_request(&headers);
+
+    let mut auth = None;
+    if let Some((claims, _, is_service_account)) = preverified
+        .as_ref()
+        .and_then(|preverified| preverified.result.as_ref().ok())
+    {
+        auth = Some(registry_auth_from_claims(
+            claims.clone(),
+            *is_service_account,
+        ));
+    }
+
+    let mut newly_preverified = None;
+    if auth.is_none()
+        && preverified.is_none()
+        && headers.contains_key(AUTHORIZATION)
+        && !is_anonymous_token(&headers)
+    {
+        let authorization = headers
+            .get(AUTHORIZATION)
+            .cloned()
+            .expect("Authorization header was checked above");
+        let result = verify_oci_credential(&state.shared.db, &state.shared.config, &headers).await;
+        if let Ok((claims, _, is_service_account)) = result.as_ref() {
+            auth = Some(registry_auth_from_claims(
+                claims.clone(),
+                *is_service_account,
+            ));
+        }
+        newly_preverified = Some(PreverifiedOci {
+            authorization,
+            result,
+        });
+    }
+
+    let limited = enforce_registry_rate_limit(state.registry, auth, request, next);
+    match newly_preverified.or(preverified) {
+        Some(preverified) => PREVERIFIED_OCI.scope(preverified, limited).await,
+        None => limited.await,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
@@ -16706,6 +16845,371 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Registry request-rate limiting (#6401)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn oci_rate_limit_bypass_paths_are_narrow() {
+        assert!(oci_rate_limit_bypassed("/v2/token"));
+        assert!(oci_rate_limit_bypassed("/v2/"));
+        assert!(oci_rate_limit_bypassed("/v2"));
+        assert!(!oci_rate_limit_bypassed("/v2/repo/blobs/sha256:abc"));
+        assert!(!oci_rate_limit_bypassed("/v2/repo/manifests/latest"));
+        assert!(!oci_rate_limit_bypassed("/v2/_catalog"));
+        assert!(!oci_rate_limit_bypassed("/v2/token/extra"));
+    }
+
+    fn rate_limit_test_state(
+        enabled: bool,
+    ) -> (
+        OciRegistryRateLimitState,
+        crate::services::auth_service::Claims,
+    ) {
+        rate_limit_test_state_with(1, 1, false, enabled)
+    }
+
+    /// OCI limiter state over a lazy (never connected) pool: a test that
+    /// passes proves the middleware reused the preverified credential, since
+    /// verifying it again would fail against the pool and fall back to the
+    /// anonymous IP bucket.
+    fn rate_limit_test_state_with(
+        principal_cap: u32,
+        ip_cap: u32,
+        exempt_service_accounts: bool,
+        enabled: bool,
+    ) -> (
+        OciRegistryRateLimitState,
+        crate::services::auth_service::Claims,
+    ) {
+        let pool = crate::api::handlers::test_db_helpers::lazy_pool();
+        let shared = crate::api::handlers::test_db_helpers::build_state(pool, "/tmp/ak-oci-rl");
+        let registry = RegistryRateLimitState {
+            principal: Arc::new(
+                crate::api::middleware::rate_limit::RateLimiter::new(principal_cap, 60)
+                    .named("registry_principal"),
+            ),
+            ip: Arc::new(
+                crate::api::middleware::rate_limit::RateLimiter::new(ip_cap, 60)
+                    .named("registry_ip"),
+            ),
+            exemptions: Arc::new(
+                crate::api::middleware::rate_limit::RateLimitExemptions::new(
+                    Vec::new(),
+                    exempt_service_accounts,
+                ),
+            ),
+            enabled,
+            trusted_proxies: Arc::new(Vec::new()),
+        };
+        (
+            OciRegistryRateLimitState { registry, shared },
+            claims_with_scan_scope(None),
+        )
+    }
+
+    #[tokio::test]
+    async fn registry_auth_from_verified_claims_uses_the_user_id() {
+        let (_state, claims) = rate_limit_test_state(true);
+        let expected = claims.sub;
+        let auth = registry_auth_from_claims(claims, false);
+        assert_eq!(auth.user_id, expected);
+        assert_eq!(auth.username, "_ak_scanner");
+    }
+
+    #[tokio::test]
+    async fn preverified_credential_is_reused_for_the_same_authorization() {
+        let (_, claims) = rate_limit_test_state(true);
+        let authorization = HeaderValue::from_static("Bearer token-value");
+        let result = Ok((claims.clone(), None, false));
+        let headers = HeaderMap::new();
+        assert!(preverified_for_request(&headers).is_none());
+
+        PREVERIFIED_OCI
+            .scope(
+                PreverifiedOci {
+                    authorization: authorization.clone(),
+                    result,
+                },
+                async {
+                    let mut matching = HeaderMap::new();
+                    matching.insert(AUTHORIZATION, authorization);
+                    let preverified = preverified_for_request(&matching)
+                        .expect("matching Authorization must reuse the verification");
+                    let reused = preverified
+                        .result
+                        .expect("the fixture credential verifies")
+                        .0;
+                    assert_eq!(reused.sub, claims.sub);
+                },
+            )
+            .await;
+    }
+
+    const RL_BLOB: &str = "/v2/repo/blobs/sha256:abc";
+
+    fn oci_rate_limited_blob_app(state: OciRegistryRateLimitState) -> Router {
+        Router::new().route(RL_BLOB, get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, oci_registry_rate_limit_middleware),
+        )
+    }
+
+    /// One blob GET from `203.0.113.7`, run inside a [`PREVERIFIED_OCI`]
+    /// scope holding `claims` as the verified credential, as the quota
+    /// pre-check leaves it.
+    async fn send_preverified_blob(
+        app: &Router,
+        claims: &crate::services::auth_service::Claims,
+        is_service_account: bool,
+    ) -> Response {
+        use tower::ServiceExt;
+        let authorization = HeaderValue::from_str(&format!("Bearer token-{}", claims.sub)).unwrap();
+        let request = Request::builder()
+            .uri(RL_BLOB)
+            .header(AUTHORIZATION, authorization.clone())
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(Body::empty())
+            .unwrap();
+        PREVERIFIED_OCI
+            .scope(
+                PreverifiedOci {
+                    authorization,
+                    result: Ok((claims.clone(), None, is_service_account)),
+                },
+                app.clone().oneshot(request),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_charges_preverified_credential_to_principal_bucket() {
+        // Principal bucket 1, IP bucket 100: only the principal bucket can
+        // refuse the second request. Re-verifying instead of reusing the
+        // preverified result fails on the lazy pool, leaves the caller
+        // anonymous and charges the roomy IP bucket, so this would pass.
+        let (state, claims) = rate_limit_test_state_with(1, 100, false, true);
+        let app = oci_rate_limited_blob_app(state);
+
+        let first = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers().get("X-RateLimit-Limit").unwrap(), "1");
+
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get("X-RateLimit-Limit").unwrap(),
+            "1",
+            "the per-principal bucket must be the one that refused"
+        );
+        assert!(refused.headers().contains_key("Retry-After"));
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_exempts_preverified_service_account() {
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        for n in 0..3 {
+            let response = send_preverified_blob(&app, &claims, true).await;
+            assert_eq!(response.status(), StatusCode::OK, "request {n}");
+            assert_eq!(
+                response.headers().get("X-RateLimit-Exempt").unwrap(),
+                "true",
+                "request {n}: a service account must be exempt when \
+                 RATE_LIMIT_EXEMPT_SERVICE_ACCOUNTS is on"
+            );
+        }
+
+        // Control: the same caller without the service-account flag is
+        // limited, so the exemption above came from the carried flag.
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        assert_eq!(
+            send_preverified_blob(&app, &claims, false).await.status(),
+            StatusCode::OK
+        );
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!refused.headers().contains_key("X-RateLimit-Exempt"));
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_gives_preverified_principals_behind_one_ip_separate_budgets() {
+        let (state, alice) = rate_limit_test_state_with(1, 1, false, true);
+        let mut bob = alice.clone();
+        bob.sub = uuid::Uuid::new_v4();
+        bob.username = "bob".to_string();
+        let app = oci_rate_limited_blob_app(state);
+
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &bob, false).await.status(),
+            StatusCode::OK,
+            "a second principal behind the same IP must have its own budget"
+        );
+    }
+
+    /// The `/v2/` ping is not charged to the content limiter: behind an
+    /// ingress without trusted proxies it could only use the shared IP
+    /// bucket, so an anonymous flood would fail every `docker login`.
+    #[tokio::test]
+    async fn oci_limiter_does_not_charge_the_version_ping() {
+        use tower::ServiceExt;
+        let (state, _) = rate_limit_test_state_with(1, 1, false, true);
+        let app = Router::new()
+            .route("/v2/", get(|| async { "ok" }))
+            .nest(
+                "/v2",
+                Router::new()
+                    .route("/", get(|| async { "ok" }))
+                    .route("/repo/blobs/sha256:abc", get(|| async { "ok" })),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                oci_registry_rate_limit_middleware,
+            ));
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Spend the shared IP bucket on content, then ping repeatedly.
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for uri in ["/v2/", "/v2", "/v2/", "/v2"] {
+            assert_eq!(
+                app.clone().oneshot(anon(uri)).await.unwrap().status(),
+                StatusCode::OK,
+                "{uri} must not be refused by the content limiter"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_bypasses_token_exchange_and_master_switch() {
+        use tower::ServiceExt;
+        let (enabled_state, _) = rate_limit_test_state(true);
+        let token_app = Router::new().nest(
+            "/v2",
+            Router::new().route("/token", get(|| async { "ok" })).layer(
+                axum::middleware::from_fn_with_state(
+                    enabled_state,
+                    oci_registry_rate_limit_middleware,
+                ),
+            ),
+        );
+        for _ in 0..3 {
+            let response = token_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/token")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let (disabled_state, _) = rate_limit_test_state(false);
+        let disabled_app = Router::new()
+            .route("/v2/repo/blobs/sha256:abc", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                disabled_state,
+                oci_registry_rate_limit_middleware,
+            ));
+        for _ in 0..3 {
+            let response = disabled_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/repo/blobs/sha256:abc")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_uses_full_path_inside_nested_router() {
+        use tower::ServiceExt;
+        let (state, _) = rate_limit_test_state(true);
+        let app = Router::new().nest(
+            "/v2",
+            Router::new()
+                .route("/token", get(|| async { "ok" }))
+                .route("/repo/blobs/sha256:abc", get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    oci_registry_rate_limit_middleware,
+                )),
+        );
+
+        // The nested router sees `/token`, so token-exchange bypass must read
+        // the full path from `OriginalUri` or these requests would spend the
+        // content bucket (#6401).
+        for _ in 0..3 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/token")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let blob = || {
+            Request::builder()
+                .uri("/v2/repo/blobs/sha256:abc")
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(blob()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let refused = app.clone().oneshot(blob()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+    }
+
+    // -----------------------------------------------------------------------
     // enforce_scan_pull_scope (#2093)
     // -----------------------------------------------------------------------
 
@@ -16715,6 +17219,7 @@ mod tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
@@ -16763,6 +17268,7 @@ mod tests {
             username: "ci-bot".to_string(),
             email: "ci-bot@artifact-keeper.internal".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids,
             iat: 0,
             iat_ms: None,
@@ -18927,6 +19433,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -21353,7 +21860,7 @@ mod tests {
                     v2_status(&state, headers.clone()).await,
                     verify_oci_credential(&state.db, &state.config, &headers)
                         .await
-                        .map(|(claims, _)| claims.sub)
+                        .map(|(claims, _, _)| claims.sub)
                         .ok(),
                     token_status(&state, headers).await,
                 ));
@@ -23660,10 +24167,16 @@ mod token_lockout_regression_tests {
         assert!(
             matches!(password, Err(OciAuthError::Invalid)),
             "a TOTP account's password must be refused: {:?}",
-            password.map(|(c, _)| c.sub)
+            password.map(|(c, _, _)| c.sub)
         );
-        assert_eq!(token.expect("API token as the password").0.sub, user_id);
-        assert_eq!(plain.expect("password without TOTP").0.sub, plain_id);
+        let (token_claims, token_scopes, token_is_sa) = token.expect("API token as the password");
+        assert_eq!(token_claims.sub, user_id);
+        assert!(token_scopes.is_some());
+        assert!(!token_is_sa);
+        let (plain_claims, plain_scopes, plain_is_sa) = plain.expect("password without TOTP");
+        assert_eq!(plain_claims.sub, plain_id);
+        assert!(plain_scopes.is_none());
+        assert!(!plain_is_sa);
     }
 
     #[tokio::test]
@@ -41382,6 +41895,7 @@ mod proxy_scan_block_tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
@@ -51137,7 +51651,7 @@ mod direct_credential_repo_scope_regression_3316 {
         let auth = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
-        let (claims, grant) =
+        let (claims, grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate scoped bearer token");
@@ -51200,7 +51714,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("mint unscoped API token");
 
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate unscoped token");
@@ -51234,7 +51748,7 @@ mod direct_credential_repo_scope_regression_3316 {
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
         // Username is deliberately NOT the token owner — it is ignored.
-        let (claims, grant) = authenticate_oci_with_scopes(
+        let (claims, grant, _) = authenticate_oci_with_scopes(
             &state.db,
             &state.config,
             &basic_headers("nobody", &token),
@@ -51288,7 +51802,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("set deny-all repo_selector");
 
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate deny-all token");
@@ -51341,7 +51855,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .access_token;
 
         // Present the JWT as the Basic password with a non-token-owner username.
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &basic_headers("nobody", &jwt))
                 .await
                 .expect("authenticate JWT-as-password");
@@ -51612,7 +52126,7 @@ mod oci_catalog_read_scope_tests {
         let bearer = f.bearer(f.member_id).await;
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, bearer.parse().expect("bearer header"));
-        let (mut claims, _scopes) =
+        let (mut claims, _scopes, _) =
             authenticate_oci_with_scopes(&f.state.db, &f.state.config, &headers)
                 .await
                 .expect("authenticate member bearer");
@@ -53628,7 +54142,7 @@ mod token_exchange_bearer_api_token_4903 {
 
         // The minted bearer authenticates on the content surface and preserves
         // the API token's action ceiling (#2430).
-        let (claims, scopes) =
+        let (claims, scopes, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&minted))
                 .await
                 .expect("minted bearer validates");
