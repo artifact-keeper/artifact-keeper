@@ -140,6 +140,7 @@ impl MockIdp {
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
             "jwks_uri": format!("{issuer}/jwks"),
+            "end_session_endpoint": format!("{issuer}/logout"),
         });
 
         Mock::given(method("GET"))
@@ -1872,13 +1873,36 @@ async fn exchange_code_for(
 #[tokio::test]
 #[ignore = "requires DATABASE_URL + non-loopback IP"]
 async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
+    oidc_callback_challenges_a_totp_enrolled_user(json!({})).await;
+}
+
+/// #5484 with RP-initiated logout on (#6505): the challenge still sets no
+/// cookie before the second factor, the logout hint included, so an OIDC user
+/// who enrolled Artifact Keeper TOTP gets a local logout only (#6744). The
+/// control login, without TOTP, does store the hint.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_challenges_a_totp_enrolled_user_with_rp_logout_5484() {
+    oidc_callback_challenges_a_totp_enrolled_user(json!({ "rp_initiated_logout": true })).await;
+}
+
+async fn oidc_callback_challenges_a_totp_enrolled_user(attr_extra: Value) {
     let Some(pool) = try_pool().await else {
         return;
     };
     let Some(idp) = MockIdp::start().await else {
         return;
     };
-    let provider_id = create_provider(&pool, &idp).await;
+    let rp_logout = attr_extra["rp_initiated_logout"] == true;
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra,
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
     let external_id = format!("oidc-sub-5484-{}", Uuid::new_v4().as_simple());
     let state = build_state(pool.clone());
 
@@ -1900,29 +1924,36 @@ async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
         let resp = do_callback_state(&pool, provider_id, &sso_state).await;
         let status = resp.status();
         let cookies = resp.headers().get_all("set-cookie").iter().count();
+        let hint = set_cookie_value(&resp, "ak_oidc_logout_hint");
         let location = resp.headers()["location"].to_str().unwrap().to_string();
         let code = url_decode_query(location.split_once('?').map(|(_, q)| q).unwrap_or(""))
             .remove("code")
             .expect("exchange code on the frontend redirect");
         let cookie = sso_binding_cookie(&state, &sso_state);
         let exchanged = exchange_code_for(state.clone(), &code, &cookie).await;
-        outcomes.push((status, cookies, exchanged));
+        outcomes.push((status, cookies, hint, exchanged));
     }
     let user_id = get_user(&pool, &external_id).await.map(|u| u.0);
     delete_user_by_sub(&pool, &external_id).await;
     delete_provider(&pool, provider_id).await;
 
-    let (status, cookies, (ex_status, ex_cookies, body)) = &outcomes[0];
+    let (status, cookies, hint, (ex_status, ex_cookies, body)) = &outcomes[0];
     assert_eq!(*status, StatusCode::TEMPORARY_REDIRECT, "control");
     assert!(*cookies > 0, "control: the callback sets session cookies");
+    assert_eq!(
+        hint.as_deref().is_some_and(|h| !h.is_empty()),
+        rp_logout,
+        "control: the id_token is kept as the hint only with RP-initiated logout"
+    );
     assert_eq!(*ex_status, StatusCode::OK);
     assert!(*ex_cookies > 0);
     assert!(body["access_token"].as_str().is_some_and(|t| !t.is_empty()));
     assert!(body.get("totp_required").is_none(), "{body}");
 
-    let (status, cookies, (ex_status, ex_cookies, body)) = &outcomes[1];
+    let (status, cookies, hint, (ex_status, ex_cookies, body)) = &outcomes[1];
     assert_eq!(*status, StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(*cookies, 0, "no session cookies before the second factor");
+    assert_eq!(*hint, None, "no logout hint before the second factor");
+    assert_eq!(*cookies, 0, "no cookies at all before the second factor");
     assert_eq!(*ex_status, StatusCode::OK, "{body}");
     assert_eq!(
         *ex_cookies, 0,
@@ -2301,4 +2332,476 @@ async fn test_oidc_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
 
     delete_user_by_sub(&pool, &external_id).await;
     delete_provider(&pool, provider_id).await;
+}
+
+// ===========================================================================
+// RP-initiated logout (#6505)
+// ===========================================================================
+
+/// `POST /logout` behind the optional auth middleware, as the app mounts it.
+fn logout_app(state: SharedState) -> axum::Router {
+    let auth_service = std::sync::Arc::new(
+        artifact_keeper_backend::services::auth_service::AuthService::new(
+            state.db.clone(),
+            std::sync::Arc::new(state.config.clone()),
+        ),
+    );
+    artifact_keeper_backend::api::handlers::auth::logout_router()
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            auth_service,
+            artifact_keeper_backend::api::middleware::auth::optional_auth_middleware,
+        ))
+}
+
+/// The last `Set-Cookie` line a response sends for cookie `name` (the one a
+/// browser keeps).
+fn set_cookie_line(resp: &axum::response::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .rfind(|c| c.starts_with(&format!("{name}=")))
+        .map(str::to_string)
+}
+
+/// The value the response's last `Set-Cookie` for `name` gives it.
+fn set_cookie_value(resp: &axum::response::Response, name: &str) -> Option<String> {
+    set_cookie_line(resp, name).map(|c| {
+        c[name.len() + 1..]
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+/// `POST /logout` with an optional Bearer and an optional hint cookie.
+#[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+async fn post_logout(
+    state: SharedState,
+    bearer: Option<&str>,
+    hint: Option<&str>,
+) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let mut req = Request::builder().method("POST").uri("/logout");
+    if let Some(bearer) = bearer {
+        req = req.header("authorization", format!("Bearer {bearer}"));
+    }
+    if let Some(hint) = hint {
+        req = req.header("cookie", format!("ak_oidc_logout_hint={hint}"));
+    }
+    let resp = logout_app(state)
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .expect("logout oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&body).expect("json body"),
+        headers,
+    )
+}
+
+/// Signing out ends the IdP session only for a provider that enables
+/// RP-initiated logout: the browser gets the provider's end_session_endpoint
+/// with `client_id`, the login's id_token as `id_token_hint` (kept in an
+/// HttpOnly cookie scoped to logout), and the configured
+/// `post_logout_redirect_uri` only when it is on an allowed origin.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_rp_initiated_logout_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    // The pinned redirect_uri puts https://ak.example.test on the allow-list.
+    const ALLOWED: &str = "https://ak.example.test/login";
+    // (attribute_mapping, expected: None = no IdP logout, Some(redirect))
+    for (attr_extra, expected) in [
+        (
+            json!({ "rp_initiated_logout": true, "post_logout_redirect_uri": ALLOWED }),
+            Some(Some(ALLOWED)),
+        ),
+        (
+            json!({
+                "rp_initiated_logout": true,
+                "post_logout_redirect_uri": "https://evil.example/landing",
+            }),
+            Some(None),
+        ),
+        (json!({ "post_logout_redirect_uri": ALLOWED }), None),
+    ] {
+        let provider_id = create_provider_with(
+            &pool,
+            &idp,
+            ProviderOpts {
+                attr_extra: attr_extra.clone(),
+                ..ProviderOpts::default()
+            },
+        )
+        .await;
+        let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+        let external_id = format!("oidc-sub-logout-{}", Uuid::new_v4().as_simple());
+        let id_token = idp.sign_id_token(
+            &nonce,
+            json!({ "sub": external_id, "preferred_username": external_id }),
+        );
+        idp.mount_id_token_once(id_token.clone()).await;
+        let callback = do_callback_state(&pool, provider_id, &sso_state).await;
+        assert_eq!(
+            callback.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "{attr_extra}"
+        );
+        let access_token = set_cookie_value(&callback, "ak_access_token").expect("session");
+        // Every browser login sets the hint: the id_token for an opted-in
+        // provider, otherwise the empty value that removes an earlier one.
+        let hint = set_cookie_value(&callback, "ak_oidc_logout_hint").filter(|h| !h.is_empty());
+        assert_eq!(
+            hint.as_deref(),
+            expected.map(|_| id_token.as_str()),
+            "the id_token is kept only for RP-initiated logout ({attr_extra})"
+        );
+        let hint_cookie = set_cookie_line(&callback, "ak_oidc_logout_hint").expect("hint cookie");
+        for attr in ["HttpOnly", "SameSite=Strict", "Path=/api/v1/auth/logout"] {
+            assert!(hint_cookie.contains(attr), "{hint_cookie} lacks {attr}");
+        }
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .header("authorization", format!("Bearer {access_token}"));
+        if let Some(hint) = &hint {
+            req = req.header("cookie", format!("ak_oidc_logout_hint={hint}"));
+        }
+        let resp = logout_app(build_state(pool.clone()))
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .expect("logout oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            set_cookie_value(&resp, "ak_oidc_logout_hint").as_deref(),
+            Some(""),
+            "logout clears the hint"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+
+        match expected {
+            None => assert_eq!(body, json!({}), "{attr_extra}"),
+            Some(redirect) => {
+                let url = body["end_session_url"].as_str().expect("end_session_url");
+                let (endpoint, query) = url.split_once('?').expect("query");
+                assert_eq!(endpoint, format!("{}/logout", idp.issuer()));
+                let params = url_decode_query(query);
+                assert_eq!(
+                    params.get("client_id").map(String::as_str),
+                    Some(TEST_CLIENT_ID)
+                );
+                assert_eq!(
+                    params.get("id_token_hint").map(String::as_str),
+                    Some(id_token.as_str())
+                );
+                assert_eq!(
+                    params.get("post_logout_redirect_uri").map(String::as_str),
+                    redirect,
+                    "{attr_extra}"
+                );
+            }
+        }
+
+        delete_user_by_sub(&pool, &external_id).await;
+        delete_provider(&pool, provider_id).await;
+    }
+}
+
+/// A hint left in the browser by user A's OIDC login is never sent for
+/// anyone else (#6505 review): B's password login removes it, and a logout
+/// that still carries it under B's session does not reach the IdP. With no
+/// session at all (the access token expired), A's own hint still signs A out
+/// of the IdP.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_logout_hint_is_never_sent_for_another_user_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra: json!({ "rp_initiated_logout": true }),
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
+
+    // User A signs in through the OIDC provider and gets the hint.
+    let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+    let external_id = format!("oidc-sub-hint-a-{}", Uuid::new_v4().as_simple());
+    let id_token = idp.sign_id_token(
+        &nonce,
+        json!({ "sub": external_id, "preferred_username": external_id }),
+    );
+    idp.mount_id_token_once(id_token.clone()).await;
+    let callback = do_callback_state(&pool, provider_id, &sso_state).await;
+    assert_eq!(callback.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        set_cookie_value(&callback, "ak_oidc_logout_hint").as_deref(),
+        Some(id_token.as_str())
+    );
+
+    // User B, a local admin (break-glass past the enabled SSO provider),
+    // signs in with a password in the same browser.
+    let b_name = format!("hint-b-{}", Uuid::new_v4().as_simple());
+    let b_password = "Hint-B-password-6505!";
+    let hash =
+        artifact_keeper_backend::services::auth_service::AuthService::hash_password(b_password)
+            .await
+            .expect("hash");
+    sqlx::query(
+        "INSERT INTO users (username, email, password_hash, auth_provider, is_admin) \
+         VALUES ($1, $1 || '@test.local', $2, 'local', true)",
+    )
+    .bind(&b_name)
+    .bind(&hash)
+    .execute(&pool)
+    .await
+    .expect("seed user B");
+    let login = artifact_keeper_backend::api::handlers::auth::login_router()
+        .with_state(build_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": b_name, "password": b_password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("login oneshot");
+    assert_eq!(login.status(), StatusCode::OK);
+    assert_eq!(
+        set_cookie_value(&login, "ak_oidc_logout_hint").as_deref(),
+        Some(""),
+        "a password login removes the earlier OIDC login's hint"
+    );
+    let b_token = set_cookie_value(&login, "ak_access_token").expect("B's session");
+
+    // Even if the browser still sent A's hint, B's logout does not use it.
+    let (status, body, _) =
+        post_logout(build_state(pool.clone()), Some(&b_token), Some(&id_token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({}), "A's id_token must not be sent for B");
+
+    // A, idle past the access-token lifetime (no session presented), still
+    // signs out of the IdP with A's own hint.
+    let (status, body, headers) =
+        post_logout(build_state(pool.clone()), None, Some(&id_token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let url = body["end_session_url"].as_str().expect("end_session_url");
+    let params = url_decode_query(url.split_once('?').expect("query").1);
+    assert_eq!(
+        params.get("id_token_hint").map(String::as_str),
+        Some(id_token.as_str())
+    );
+    assert!(headers.get_all("set-cookie").iter().any(|c| c
+        .to_str()
+        .unwrap_or_default()
+        .starts_with("ak_oidc_logout_hint=;")));
+
+    // A hint naming a provider that is not configured is ignored.
+    let (_, body, _) = post_logout(build_state(pool.clone()), None, Some("e30.e30.sig")).await;
+    assert_eq!(body, json!({}));
+
+    let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        .bind(&b_name)
+        .execute(&pool)
+        .await;
+    delete_user_by_sub(&pool, &external_id).await;
+    delete_provider(&pool, provider_id).await;
+}
+
+/// What a browser holds in the logout hint cookie after a response with
+/// `headers` (#6505): the last `Set-Cookie` for it wins, and an empty value
+/// (`Max-Age=0`) removes it.
+fn apply_hint_cookie(jar: &mut Option<String>, headers: &axum::http::HeaderMap) {
+    if let Some(line) = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .rfind(|c| c.starts_with("ak_oidc_logout_hint="))
+    {
+        let value = line["ak_oidc_logout_hint=".len()..]
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        *jar = (!value.is_empty()).then(|| value.to_string());
+    }
+}
+
+/// #6505 (option A, #6744): user A signs in through an OIDC provider with
+/// RP-initiated logout and leaves without signing out. User B then signs in
+/// on the same browser with a password and a TOTP code. TOTP verify issues
+/// B's session, so it removes A's hint, and B's logout once the access token
+/// has expired (no session, only the cookies the browser still holds) answers
+/// `{}` and never sends A's id_token to the IdP.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_totp_sign_in_removes_an_earlier_oidc_logout_hint_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra: json!({ "rp_initiated_logout": true }),
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
+    let mut jar: Option<String> = None;
+
+    // User A signs in through the OIDC provider; the browser keeps the hint.
+    let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+    let external_id = format!("oidc-sub-totp-a-{}", Uuid::new_v4().as_simple());
+    let id_token = idp.sign_id_token(
+        &nonce,
+        json!({ "sub": external_id, "preferred_username": external_id }),
+    );
+    idp.mount_id_token_once(id_token.clone()).await;
+    let callback = do_callback_state(&pool, provider_id, &sso_state).await;
+    assert_eq!(callback.status(), StatusCode::TEMPORARY_REDIRECT);
+    apply_hint_cookie(&mut jar, callback.headers());
+    assert_eq!(jar.as_deref(), Some(id_token.as_str()), "A's hint is kept");
+
+    // User B, a local admin who enrolled TOTP, signs in with a password.
+    const B_SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let b_name = format!("hint-totp-b-{}", Uuid::new_v4().as_simple());
+    let b_password = "Hint-TOTP-B-password-6505!";
+    let hash =
+        artifact_keeper_backend::services::auth_service::AuthService::hash_password(b_password)
+            .await
+            .expect("hash");
+    let b_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+             totp_enabled, totp_secret) \
+         VALUES ($1, $1 || '@test.local', $2, 'local', true, true, $3) RETURNING id",
+    )
+    .bind(&b_name)
+    .bind(&hash)
+    .bind(B_SECRET)
+    .fetch_one(&pool)
+    .await
+    .expect("seed user B");
+    let login = artifact_keeper_backend::api::handlers::auth::login_router()
+        .with_state(build_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": b_name, "password": b_password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("login oneshot");
+    assert_eq!(login.status(), StatusCode::OK);
+    assert_eq!(
+        login.headers().get_all("set-cookie").iter().count(),
+        0,
+        "the TOTP challenge sets no cookie before the second factor (#5484)"
+    );
+    apply_hint_cookie(&mut jar, login.headers());
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(login.into_body(), 64 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json body");
+    assert_eq!(body["totp_required"], true, "{body}");
+    let totp_token = body["totp_token"].as_str().expect("totp_token").to_string();
+
+    // B completes the second factor: this issues B's session.
+    let code = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        totp_rs::Secret::Encoded(B_SECRET.to_string())
+            .to_bytes()
+            .expect("secret"),
+        Some("ArtifactKeeper".to_string()),
+        b_name.clone(),
+    )
+    .expect("totp")
+    .generate_current()
+    .expect("code");
+    let verify = artifact_keeper_backend::api::handlers::totp::public_router()
+        .with_state(build_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "totp_token": totp_token, "code": code }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("verify oneshot");
+    assert_eq!(verify.status(), StatusCode::OK);
+    assert!(
+        set_cookie_value(&verify, "ak_access_token").is_some_and(|t| !t.is_empty()),
+        "TOTP verify issues B's session"
+    );
+    apply_hint_cookie(&mut jar, verify.headers());
+    let a_hint_left = jar.clone();
+
+    // B, idle past the access-token lifetime: no session, only the cookies
+    // the browser still holds.
+    let (status, body, _) = post_logout(build_state(pool.clone()), None, jar.as_deref()).await;
+
+    for cleanup in [
+        "DELETE FROM totp_pending_jti WHERE user_id = $1",
+        "DELETE FROM refresh_token_jti WHERE user_id = $1",
+    ] {
+        let _ = sqlx::query(cleanup).bind(b_id).execute(&pool).await;
+    }
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(b_id)
+        .execute(&pool)
+        .await;
+    delete_user_by_sub(&pool, &external_id).await;
+    delete_provider(&pool, provider_id).await;
+
+    assert_eq!(a_hint_left, None, "TOTP verify removes A's hint");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({}), "A's id_token must not be sent for B");
 }

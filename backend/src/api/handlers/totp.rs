@@ -15,7 +15,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::api::extractors::request_scheme_is_https;
-use crate::api::handlers::auth::set_auth_cookies;
+use crate::api::handlers::auth::set_signed_in_cookies;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -543,7 +543,7 @@ pub async fn verify_totp(
     };
 
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -810,7 +810,7 @@ pub async fn enroll_complete(
         backup_codes,
     };
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -1853,6 +1853,48 @@ mod totp_verify_hardening_tests {
         assert!(
             replay.is_err(),
             "reusing a consumed pending token must be rejected (#1820)"
+        );
+    }
+
+    /// #6505: TOTP verify issues a browser session, so like every other
+    /// completed sign-in it removes an OIDC logout hint an earlier sign-in in
+    /// this browser left behind.
+    #[tokio::test]
+    async fn verify_removes_an_earlier_oidc_logout_hint_6505() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user, state, secret_bytes, pending, dir) = setup_totp_user(&pool, &[]).await;
+        let user_id = user.id;
+        let totp = build_totp(secret_bytes, format!("test-{user_id}")).expect("build totp");
+        let code = totp.generate_current().expect("code");
+        let response = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code,
+            }),
+        )
+        .await;
+        cleanup(&pool, user_id, &dir).await;
+
+        let response = response.expect("verify succeeds");
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            cookies.iter().any(|c| c.starts_with("ak_access_token=")),
+            "{cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("ak_oidc_logout_hint=;") && c.contains("Max-Age=0")),
+            "verify must remove the earlier OIDC logout hint: {cookies:?}"
         );
     }
 
