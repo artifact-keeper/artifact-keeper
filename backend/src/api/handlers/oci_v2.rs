@@ -13858,20 +13858,12 @@ pub async fn replicate_oci_blob(
         );
     }
 
-    let bytes = match tokio::fs::read(staged.path()).await {
-        Ok(b) => b,
-        Err(e) => {
-            return oci_internal_error(crate::api::handlers::storage_err_message(&e));
-        }
-    };
-    let size_bytes = bytes.len() as i64;
+    // Streamed from the staged file into storage (#6637): the blob is never
+    // read into memory whole. The digest was checked while it was staged.
+    let size_bytes = staged.size_bytes();
     let storage_key = blob_storage_key(&digest);
-    if let Err(e) = storage.put(&storage_key, Bytes::from(bytes)).await {
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+    if let Err(e) = storage.put_file(&storage_key, staged.path()).await {
+        return oci_internal_error(crate::api::handlers::storage_err_message(&e));
     }
 
     // Commit the `oci_blobs` row on a transaction whose quota admission is the
@@ -54328,6 +54320,79 @@ mod oci_push_replication_4790_tests {
         assert!(
             queued.is_empty(),
             "a replicated write must not be queued for this node's peers: {queued:?}"
+        );
+    }
+
+    /// #6637: a replicated blob is written to storage from the staged file in
+    /// bounded chunks, never read back into memory whole. The 4 MiB layer is
+    /// sixteen times the 256 KiB chunk. Storage must get every byte under the
+    /// blob's key through `put_stream`, with no whole-object `put`, and the
+    /// largest buffer written must stay at the chunk size. Before, the
+    /// receiver read the staged file with `tokio::fs::read` and called `put`.
+    #[tokio::test]
+    async fn oci_replicated_blob_is_stored_in_bounded_chunks_6637() {
+        const BLOB_BYTES: usize = 4 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 256 * 1024;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let layer: Vec<u8> = (0..BLOB_BYTES).map(|i| (i % 251) as u8).collect();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let storage_path: String =
+            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("repo storage");
+        let fs: Arc<dyn crate::storage::StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(&storage_path),
+        );
+        let recording = Arc::new(crate::storage::recording::RecordingStorage::new(fs.clone()));
+        sqlx::query("UPDATE repositories SET storage_backend = 'recording' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("route the repository to the recording backend");
+        let mut state = (*fx.state).clone();
+        state.storage_registry = Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::from([(
+                "recording".to_string(),
+                recording.clone() as Arc<dyn crate::storage::StorageBackend>,
+            )]),
+            "filesystem".to_string(),
+        ));
+        let status = replicate_oci_blob(
+            State(Arc::new(state)),
+            Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Path((fx.repo_key.clone(), digest.clone())),
+            replication_headers(&[]),
+            Body::from(layer.clone()),
+        )
+        .await
+        .status();
+        let stored = fs.get(&blob_storage_key(&digest)).await;
+        let size: Option<i64> = sqlx::query_scalar(
+            "SELECT size_bytes FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .fetch_optional(&fx.pool)
+        .await
+        .expect("blob row");
+        cleanup_oci_rows(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            stored.is_ok_and(|bytes| bytes == layer),
+            "storage holds the layer intact"
+        );
+        assert_eq!(size, Some(BLOB_BYTES as i64));
+        assert_eq!(recording.whole_object_calls(), 0, "no whole-object put");
+        assert!(
+            recording.largest_buffer() <= CHUNK_BYTES,
+            "largest buffer {} for a {BLOB_BYTES}-byte layer",
+            recording.largest_buffer()
         );
     }
 

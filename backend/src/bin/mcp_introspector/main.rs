@@ -350,6 +350,14 @@ async fn sandbox_probe_job(
 
 #[tokio::main]
 async fn main() {
+    // The same provider selection as the server (#6731), before any client.
+    let tls_selection = match artifact_keeper_backend::tls_provider::install_process_provider() {
+        Ok(selection) => selection,
+        Err(e) => {
+            eprintln!("ak-mcp-introspector: TLS crypto provider: {e}");
+            std::process::exit(1);
+        }
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -357,6 +365,7 @@ async fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
+    artifact_keeper_backend::tls_provider::log_selection(tls_selection);
     if let Err(e) = dispatch(Cli::parse()).await {
         eprintln!("ak-mcp-introspector: {e}");
         std::process::exit(1);

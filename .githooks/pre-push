@@ -2,24 +2,33 @@
 #
 # Artifact Keeper pre-push hook.
 #
-# Runs `cargo check --workspace --all-targets`, so a compile error is caught
-# here instead of in a red PR. SQLX_OFFLINE=true matches CI and uses the
-# committed .sqlx/ query cache. This needs cargo and nothing else, and it passes
-# on a clean checkout.
+# Compile-checks what you are pushing, so a compile error is caught here
+# instead of in a red PR (#6738):
 #
-# The unit tests are opt-in, and CI runs them on every PR either way:
+#   0. the layering ratchet (scripts/ci/layering.py check, ~2 s)
+#   1. cargo check -p artifact-keeper-backend --lib --bins
+#
+# (`scripts/dev/t --check --lib-only`). The touched shards' tests are not
+# compile-checked by default: one shard's test check peaks at 16-19 GiB,
+# more than the 16 GB laptops many contributors use. AK_PRE_PUSH_TESTS=1
+# (below) builds and runs them. SQLX_OFFLINE=true
+# matches CI and uses the committed .sqlx/ query cache. This needs cargo and
+# python3 and passes on a clean checkout; without python3 it runs step 1 only.
+#
+# It used to run `cargo check --workspace --all-targets`: every shard's
+# tests in one rustc: 226 s and 18 GiB on greyhorn, on every push (#6736).
+#
+# The tests themselves are opt-in, and CI runs them on every PR either way:
 #
 #   AK_PRE_PUSH_TESTS=1 git push
 #
-# They are not on by default because they cannot pass without setup (#5182).
-# They need cargo-nextest, since many of them rely on its one process per test,
+# That runs the touched tests (scripts/dev/t, the runner is cargo nextest).
+# They need cargo-nextest, since many tests rely on its one process per test,
 # and a migrated throwaway database, since the presigned-redirect tests fail
-# closed without one. A full test build also peaks around 20 GB of rustc memory,
-# which is too much to spend on every push. See "Git hooks" in CONTRIBUTING.md.
+# closed without one. See "Git hooks" in CONTRIBUTING.md.
 #
 # Clippy (-D warnings), the 70% new-line coverage gate, and the 3% duplication
-# gate are also enforced in CI and are not run here. Run clippy manually before
-# large changes: cargo clippy --workspace --all-targets -- -D warnings
+# gate are also enforced in CI and are not run here.
 #
 # Bypass in an emergency with `git push --no-verify`.
 
@@ -30,12 +39,62 @@ fi
 
 export SQLX_OFFLINE=true
 
-echo "pre-push: cargo check --workspace --all-targets"
-if ! cargo check --workspace --all-targets; then
-    echo >&2
-    echo "Build failed. Fix the compile errors above before pushing." >&2
-    echo "(Bypass with 'git push --no-verify' only if you know what you are doing.)" >&2
-    exit 1
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+devt="$root/scripts/dev/t"
+
+# git feeds "<local ref> <local sha> <remote ref> <remote sha>" per pushed
+# ref. Diff from what the remote has (or, for a new branch, from where it
+# left main) to what is being pushed. The last ref pushed wins; a multi-ref
+# push is rare and CI checks every ref anyway.
+zero=0000000000000000000000000000000000000000
+base=""
+head=""
+while read -r _lref lsha _rref rsha; do
+    [ "$lsha" = "$zero" ] && continue # a delete pushes nothing to check
+    head="$lsha"
+    # The remote tip is the base only when the push extends it. After a
+    # rebase it is not an ancestor, and diffing from it would check every
+    # file main changed since; use where the branch leaves main instead.
+    if [ "$rsha" != "$zero" ] && git cat-file -e "$rsha^{commit}" 2>/dev/null \
+        && git merge-base --is-ancestor "$rsha" "$lsha" 2>/dev/null; then
+        base="$rsha"
+    else
+        # upstream/main first: in a fork, origin/main may be far behind.
+        base=""
+        for ref in upstream/main origin/main; do
+            if git rev-parse --verify -q "$ref^{commit}" >/dev/null; then
+                base="$(git merge-base "$lsha" "$ref")" || {
+                    echo "pre-push: git merge-base $lsha $ref failed" >&2
+                    exit 1
+                }
+                break
+            fi
+        done
+    fi
+done
+
+devt_args=""
+if [ -n "$base" ] && [ -n "$head" ]; then
+    devt_args="--base $base --head $head"
+fi
+
+if command -v python3 >/dev/null 2>&1 && [ -x "$devt" ]; then
+    echo "pre-push: scripts/dev/t --check --lib-only $devt_args"
+    # shellcheck disable=SC2086 # two flags and two SHAs, no spaces
+    if ! "$devt" --check --lib-only $devt_args; then
+        echo >&2
+        echo "pre-push checks failed (the layering ratchet or a compile error, above). Fix them before pushing." >&2
+        echo "(Bypass with 'git push --no-verify' only if you know what you are doing.)" >&2
+        exit 1
+    fi
+else
+    echo "pre-push: cargo check -p artifact-keeper-backend --lib --bins (no python3: touched test shards not checked)"
+    if ! cargo check -p artifact-keeper-backend --lib --bins; then
+        echo >&2
+        echo "Build failed. Fix the compile errors above before pushing." >&2
+        echo "(Bypass with 'git push --no-verify' only if you know what you are doing.)" >&2
+        exit 1
+    fi
 fi
 
 if [ "${AK_PRE_PUSH_TESTS:-}" != "1" ]; then
@@ -58,14 +117,21 @@ if [ -z "${DATABASE_URL:-}" ]; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    echo >&2
+    echo "AK_PRE_PUSH_TESTS=1 needs python3 to pick the touched tests (scripts/dev/t)." >&2
+    exit 1
+fi
+
 # Without this a database that cannot be reached makes the DB-backed tests skip
 # and report success. JWT_SECRET is what the auth tests sign with; any value of
 # at least 32 bytes does, and CI sets one of its own the same way.
 export AK_TESTS_REQUIRE_DB=1
 export JWT_SECRET="${JWT_SECRET:-pre-push-hook-secret-at-least-32-bytes-long}"
 
-echo "pre-push: cargo nextest run --workspace --lib --test-threads 8"
-if ! cargo nextest run --workspace --lib --test-threads 8; then
+echo "pre-push: scripts/dev/t $devt_args (cargo nextest run on the touched tests)"
+# shellcheck disable=SC2086
+if ! "$devt" $devt_args; then
     echo >&2
     echo "Unit tests failed. Fix them before pushing." >&2
     echo "If many fail at once, check that the database in DATABASE_URL is migrated:" >&2

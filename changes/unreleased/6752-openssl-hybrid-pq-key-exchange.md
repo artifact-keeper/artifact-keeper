@@ -1,0 +1,7 @@
+---
+section: Security
+issues: [#6752, #6728]
+---
+- **The UBI image now offers hybrid post-quantum key exchange (X25519MLKEM768) first on outbound TLS through OpenSSL** (#6752, #6728). Upstream proxy fetches, sync, webhooks, object storage (S3, Azure, GCS), OpenSearch, LDAP and SMTP run on native-tls, which in the image is the system OpenSSL 3.5. Its groups came from the RHEL DEFAULT crypto policy, which lists no ML-KEM group, so these connections used classical key exchange only. The image now sets `OPENSSL_CONF=/etc/pki/tls/openssl-artifact-keeper.cnf`, which includes the stock `openssl.cnf` and puts X25519MLKEM768 ahead of the policy's own group list, so X25519, P-256 and P-384 remain fallbacks and a classical server is still reached in the same round trip. Where ML-KEM is unavailable (a FIPS-enabled host) the image falls back to the classical groups. The unreferenced `[algorithm_sect] default_properties = fips=yes` section that was appended to `openssl.cnf` is removed; it had no effect.
+
+  New: `artifact-keeper tls-probe [--ca-file PEM] [--print-body] https://HOST/` makes one request through the backend's outbound client, so an operator can check what a deployment offers. CI runs it in every built UBI image against a hybrid-only and a classical-only peer. To return to the stock policy, set `OPENSSL_CONF=/etc/pki/tls/openssl.cnf`. Windows (SChannel) and macOS use the operating system's groups. See `docs/security/outbound-tls-key-exchange.md`.

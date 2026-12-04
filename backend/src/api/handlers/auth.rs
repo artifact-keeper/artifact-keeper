@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::http::header::{COOKIE, SET_COOKIE};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::{
     extract::{Extension, State},
     response::{IntoResponse, Response},
@@ -55,11 +55,13 @@ async fn audit_auth<T: serde::Serialize>(
 ///
 /// `client_is_https` carries the per-request HTTPS signal (see
 /// [`request_scheme_is_https`]) so the cookie `Secure` flag auto-follows a
-/// TLS-terminating reverse proxy.
+/// TLS-terminating reverse proxy. `new_sign_in` is true for a login and false
+/// for a refresh, which keeps the sign-in's OIDC logout hint (#6505).
 fn login_response(
     tokens: &crate::services::auth_service::TokenPair,
     must_change_password: bool,
     client_is_https: bool,
+    new_sign_in: bool,
 ) -> Response {
     let body = LoginResponse {
         access_token: tokens.access_token.clone(),
@@ -72,7 +74,12 @@ fn login_response(
         totp_token: None,
     };
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    let set_cookies = if new_sign_in {
+        set_signed_in_cookies
+    } else {
+        set_auth_cookies
+    };
+    set_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -435,6 +442,7 @@ pub async fn login(
         &tokens,
         user.must_change_password,
         client_is_https,
+        true,
     ))
 }
 
@@ -465,6 +473,22 @@ fn presenting_session_family(
     claims.family_id
 }
 
+/// Response body of `POST /api/v1/auth/logout`.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct LogoutResponse {
+    /// Where to send the browser to end the identity provider's session too
+    /// (OIDC RP-initiated logout, #6505). Present only when this browser
+    /// signed in through an OIDC provider whose `attribute_mapping` sets
+    /// `rp_initiated_logout: true` (it then holds that login's id_token in an
+    /// HttpOnly cookie) and the provider's discovery document advertises an
+    /// `end_session_endpoint`. It carries `client_id`, the login's
+    /// `id_token_hint`, and the provider's `post_logout_redirect_uri` when
+    /// that URI is on an allowed origin. Also answered when the access token
+    /// has already expired. The local session is ended either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_session_url: Option<String>,
+}
+
 /// Logout current session
 #[utoipa::path(
     post,
@@ -472,15 +496,17 @@ fn presenting_session_family(
     context_path = "/api/v1/auth",
     tag = "auth",
     responses(
-        (status = 200, description = "Logout successful, auth cookies cleared"),
+        (status = 200, description = "Logout successful, auth cookies cleared. `end_session_url` is set when the browser should also be sent to the OIDC provider to end its session (#6505).", body = LogoutResponse),
     )
 )]
 pub async fn logout(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    base_url: super::sso::OidcBaseUrl,
     Extension(auth): Extension<Option<AuthExtension>>,
     body: Option<Json<RefreshTokenRequest>>,
 ) -> Result<Response> {
+    let mut signed_in = None;
     if let Some(auth) = auth {
         // Revoke the refresh-token family for THIS session so the presented
         // refresh token (and its rotation lineage) stop working after logout
@@ -524,10 +550,27 @@ pub async fn logout(
             serde_json::json!({}),
         )
         .await;
+
+        signed_in = Some(auth.user_id);
     }
 
-    let mut response = ().into_response();
-    clear_auth_cookies(response.headers_mut(), request_scheme_is_https(&headers));
+    // #6505: end the IdP session too, when the provider opts in. Driven by the
+    // hint cookie, so a session whose access token already expired (no
+    // `auth`) still signs out of the IdP.
+    let end_session_url = super::sso::oidc_end_session_url(
+        &state.db,
+        signed_in,
+        extract_cookie(&headers, OIDC_LOGOUT_HINT_COOKIE),
+        base_url.as_str(),
+    )
+    .await;
+
+    let client_is_https = request_scheme_is_https(&headers);
+    let mut response = Json(LogoutResponse { end_session_url }).into_response();
+    clear_auth_cookies(response.headers_mut(), client_is_https);
+    response
+        .headers_mut()
+        .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
     Ok(response)
 }
 
@@ -571,6 +614,7 @@ pub async fn refresh_token(
         &tokens,
         user.must_change_password,
         request_scheme_is_https(&headers),
+        false,
     ))
 }
 
@@ -832,6 +876,105 @@ pub(crate) fn set_auth_cookies(
     );
     headers.append(SET_COOKIE, access_cookie.parse().unwrap());
     headers.append(SET_COOKIE, refresh_cookie.parse().unwrap());
+}
+
+/// Set the cookies of a browser sign-in that has just completed: the auth
+/// cookies, and the removal of any OIDC logout hint an earlier sign-in in this
+/// browser left behind (#6505), so a later logout never sends another user's
+/// id_token to an IdP.
+///
+/// Every browser session issuance goes through here: password and LDAP login,
+/// the OIDC callback, the SAML completion, TOTP verify and TOTP enrollment.
+/// The OIDC callback of a provider with RP-initiated logout then replaces the
+/// removal with its own login's hint ([`replace_oidc_logout_hint`]). A TOTP
+/// challenge sets no cookie at all (#5484). A token refresh, and
+/// `/sso/exchange` (which re-sets the cookies of a sign-in the callback
+/// already completed), use [`set_auth_cookies`] alone and keep the hint.
+pub(crate) fn set_signed_in_cookies(
+    headers: &mut HeaderMap,
+    access_token: &str,
+    refresh_token: &str,
+    expires_in: u64,
+    client_is_https: bool,
+) {
+    set_auth_cookies(
+        headers,
+        access_token,
+        refresh_token,
+        expires_in,
+        client_is_https,
+    );
+    headers.append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
+}
+
+/// Replace the OIDC logout hint `Set-Cookie` that [`set_signed_in_cookies`]
+/// put on `headers` with `cookie` (#6505). Returns false, and changes
+/// nothing, when `headers` set no hint, i.e. when they issued no session.
+pub(crate) fn replace_oidc_logout_hint(headers: &mut HeaderMap, cookie: HeaderValue) -> bool {
+    let prefix = format!("{OIDC_LOGOUT_HINT_COOKIE}=");
+    let is_hint = |c: &HeaderValue| c.as_bytes().starts_with(prefix.as_bytes());
+    if !headers.get_all(SET_COOKIE).iter().any(is_hint) {
+        return false;
+    }
+    let kept: Vec<HeaderValue> = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter(|c| !is_hint(c))
+        .cloned()
+        .collect();
+    headers.remove(SET_COOKIE);
+    for c in kept {
+        headers.append(SET_COOKIE, c);
+    }
+    headers.append(SET_COOKIE, cookie);
+    true
+}
+
+/// Cookie holding the id_token of this browser's OIDC login, sent back to the
+/// provider as `id_token_hint` on RP-initiated logout (#6505). HttpOnly and
+/// scoped to the logout endpoint, so script cannot read the cookie and no
+/// other request carries it; set only for providers that enable RP-initiated
+/// logout. The token does reach the web client once, inside the logout's
+/// `end_session_url`: front-channel logout sends it through the browser to
+/// the IdP by design. Every other browser login clears it, so a later user of
+/// the browser never inherits it.
+pub(crate) const OIDC_LOGOUT_HINT_COOKIE: &str = "ak_oidc_logout_hint";
+
+/// Browsers drop a cookie over about 4 KiB. A larger id_token is not stored,
+/// and that session's logout does not reach the IdP.
+const MAX_OIDC_LOGOUT_HINT_BYTES: usize = 3800;
+
+fn oidc_logout_hint_cookie_value(
+    id_token: &str,
+    max_age: u64,
+    client_is_https: bool,
+) -> HeaderValue {
+    format!(
+        "{OIDC_LOGOUT_HINT_COOKIE}={id_token}; HttpOnly;{} SameSite=Strict; Path=/api/v1/auth/logout; Max-Age={max_age}",
+        secure_flag(client_is_https)
+    )
+    .parse()
+    .expect("a compact JWS is a valid cookie value")
+}
+
+/// The `Set-Cookie` value that removes the logout hint: every browser login
+/// that does not store a new one sends it.
+fn clear_oidc_logout_hint_cookie(client_is_https: bool) -> HeaderValue {
+    oidc_logout_hint_cookie_value("", 0, client_is_https)
+}
+
+/// The `Set-Cookie` value storing `id_token` as the logout hint, or `None`
+/// when it is too large for a cookie or is not a compact JWS.
+pub(crate) fn oidc_logout_hint_cookie(
+    id_token: &str,
+    client_is_https: bool,
+) -> Option<HeaderValue> {
+    let compact_jws = !id_token.is_empty()
+        && id_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (compact_jws && id_token.len() <= MAX_OIDC_LOGOUT_HINT_BYTES)
+        .then(|| oidc_logout_hint_cookie_value(id_token, 7 * 24 * 3600, client_is_https))
 }
 
 /// Clear auth cookies by setting Max-Age=0.
@@ -1113,6 +1256,7 @@ pub async fn create_download_ticket(
         SetupStatusResponse,
         LoginRequest,
         LoginResponse,
+        LogoutResponse,
         RefreshTokenRequest,
         UserResponse,
         CreateApiTokenRequest,
@@ -2226,6 +2370,56 @@ mod tests {
         headers.insert(COOKIE, "other_cookie=value".parse().unwrap());
         let result = extract_cookie(&headers, "ak_access_token");
         assert!(result.is_none());
+    }
+
+    /// #6505: a completed sign-in sets the auth cookies and removes an
+    /// earlier OIDC logout hint; only such a response can take a new hint.
+    #[test]
+    fn signed_in_cookies_remove_the_logout_hint_and_only_they_take_a_new_one_6505() {
+        let lines = |headers: &HeaderMap| -> Vec<String> {
+            headers
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        let mut headers = HeaderMap::new();
+        set_signed_in_cookies(&mut headers, "acc", "ref", 1800, true);
+        let cookies = lines(&headers);
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+        assert!(cookies[0].starts_with("ak_access_token=acc;"));
+        assert!(cookies[1].starts_with("ak_refresh_token=ref;"));
+        assert_eq!(
+            cookies[2],
+            "ak_oidc_logout_hint=; HttpOnly; Secure; SameSite=Strict; \
+             Path=/api/v1/auth/logout; Max-Age=0"
+        );
+
+        let hint = oidc_logout_hint_cookie("aGVhZA.cGF5bG9hZA.c2ln", true).expect("hint");
+        assert!(replace_oidc_logout_hint(&mut headers, hint.clone()));
+        let cookies = lines(&headers);
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+        assert_eq!(
+            cookies
+                .iter()
+                .filter(|c| c.starts_with("ak_oidc_logout_hint="))
+                .count(),
+            1,
+            "{cookies:?}"
+        );
+        assert_eq!(cookies[2], hint.to_str().unwrap());
+
+        // No session issued (a TOTP challenge): no hint is added.
+        let mut challenge = HeaderMap::new();
+        assert!(!replace_oidc_logout_hint(&mut challenge, hint));
+        assert_eq!(challenge.get_all(SET_COOKIE).iter().count(), 0);
+
+        // A refresh keeps the hint: it sets the auth cookies only.
+        let mut refresh = HeaderMap::new();
+        set_auth_cookies(&mut refresh, "acc", "ref", 1800, true);
+        assert!(lines(&refresh)
+            .iter()
+            .all(|c| !c.starts_with("ak_oidc_logout_hint=")));
     }
 
     #[test]

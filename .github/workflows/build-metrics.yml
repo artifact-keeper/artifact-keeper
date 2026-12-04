@@ -1,0 +1,60 @@
+name: Build Metrics
+
+# Nightly build and test time report for ci.yml (#6739). Reads the last 7
+# days of successful CI runs from the Actions API and reports p50/p90 per
+# unit-test leg (build step, test step, job), Check Rust's clippy, the run
+# wall time and which Rust job (unit leg or Check Rust) finished last, with fork pull requests reported
+# apart from same-repo ones. Each p50 is compared with
+# scripts/ci/build-metrics-baseline.json: 1.10x or more is a warning
+# annotation, 1.25x or more fails this run. Memory per leg is in each CI
+# run's `build-metrics-<leg>` artifacts (scripts/ci/leg-metrics.py).
+#
+# Refresh the baseline deliberately, in a pull request, after a change that
+# is meant to move build times (scripts/ci/build-metrics-report.py
+# --write-baseline). Never automatically: a baseline that follows the data
+# never fails.
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days of CI runs to read
+        default: '7'
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: build-metrics
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: 📈 Build Metrics Report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report p50/p90 and compare with the baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || '7' }}
+        run: |
+          python3 scripts/ci/build-metrics-report.py --days "$DAYS" \
+            --baseline scripts/ci/build-metrics-baseline.json --enforce \
+            --json build-metrics-report.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-metrics-report
+          path: build-metrics-report.json
+          if-no-files-found: ignore
+          retention-days: 90

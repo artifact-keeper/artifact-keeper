@@ -2118,12 +2118,41 @@ pub async fn proxy_fetch_parsed_budgeted(
     max: usize,
     format: RepositoryFormat,
 ) -> Result<(Bytes, Option<String>, OwnedSemaphorePermit), Response> {
+    proxy_fetch_parsed_budgeted_raw(
+        proxy_service,
+        repo_id,
+        repo_key,
+        upstream_url,
+        fetch_path,
+        cache_path,
+        accept,
+        max,
+        format,
+    )
+    .await
+    .map_err(|e| map_proxy_error(repo_key, fetch_path, e))
+}
+
+/// [`proxy_fetch_parsed_budgeted`] returning the unmapped [`AppError`], so a
+/// caller can tell a body over `max` ([`is_parsed_over_cap_error`]) from any
+/// other failure (#6627).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_parsed_budgeted_raw(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    fetch_path: &str,
+    cache_path: &str,
+    accept: Option<&str>,
+    max: usize,
+    format: RepositoryFormat,
+) -> Result<(Bytes, Option<String>, OwnedSemaphorePermit), AppError> {
     let permit = proxy_metadata_budget().reserve(max).await;
     let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
     let body = proxy_service
         .fetch_parsed_document_capped(&repo, fetch_path, cache_path, accept, max)
-        .await
-        .map_err(|e| map_proxy_error(repo_key, fetch_path, e))?;
+        .await?;
     Ok((body.content, body.content_type, permit))
 }
 
@@ -12419,6 +12448,15 @@ pub(crate) fn scan_identity_unestablished_response(filename: &str) -> Response {
 /// so a 404 stays a 404.
 pub(crate) fn is_over_cap_error(e: &AppError) -> bool {
     matches!(e, AppError::BadGateway(m) if m.contains("exceeded") && m.contains("limit"))
+}
+
+/// [`is_over_cap_error`] for a parsed-document fetch
+/// ([`proxy_fetch_parsed_budgeted_raw`]), which also fails when the body is
+/// within the cap on the wire but decodes (gzip) to more than it (#6627).
+pub(crate) fn is_parsed_over_cap_error(e: &AppError) -> bool {
+    is_over_cap_error(e)
+        || matches!(e, AppError::BadGateway(m)
+            if m.contains("could not be decoded") && m.contains("exceeds the maximum allowed size"))
 }
 
 /// HOW the inline proxy gate must scan the buffered bytes (#3003 PR-2).

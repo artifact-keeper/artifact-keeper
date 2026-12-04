@@ -638,6 +638,7 @@ pub mod email_subscriptions;
 pub mod environments;
 pub mod events;
 pub mod general;
+pub mod generic_query_forwarding;
 pub mod gitlfs;
 pub mod goproxy;
 pub mod groups;

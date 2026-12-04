@@ -14,7 +14,33 @@ hold, and allowed by the origin policy and the stored scan verdict. Otherwise
 the download is answered as it would be with redirects off, so a held entry is
 still `409`. Index files, packuments and other metadata always stream.
 
-That URL is only useful if the **client** can reach the host in it.
+## Turning redirects on
+
+A redirect needs two switches, and with only one of them set every download
+streams through Artifact Keeper (#6633):
+
+| Setting | What it does |
+| --- | --- |
+| `PRESIGNED_DOWNLOADS_ENABLED=true` | Download handlers answer with a redirect when the backend can sign. |
+| `S3_REDIRECT_DOWNLOADS=true` (S3), `GCS_REDIRECT_DOWNLOADS=true` with a service account key (GCS), `AZURE_REDIRECT_DOWNLOADS=true` with Shared Key auth (Azure) | The storage backend signs URLs. |
+| `PRESIGNED_DOWNLOAD_EXPIRY_SECS` (default `300`) | How long each signed URL is valid, in seconds. S3 and GCS cap it at 7 days. |
+
+`S3_PRESIGN_EXPIRY_SECS` is a deprecated alias for
+`PRESIGNED_DOWNLOAD_EXPIRY_SECS`. It is read only when
+`PRESIGNED_DOWNLOAD_EXPIRY_SECS` is unset, and the backend logs a warning
+asking you to rename it.
+
+At startup the backend logs one line with the result, for example:
+
+```
+Presigned download redirects on: s3 downloads redirect to URLs valid for 300s (PRESIGNED_DOWNLOAD_EXPIRY_SECS)
+Presigned download redirects off: S3_REDIRECT_DOWNLOADS=true is set, but redirects also need PRESIGNED_DOWNLOADS_ENABLED=true; downloads stream through the backend
+```
+
+The second form is a warning. The line describes the primary storage backend
+(`STORAGE_BACKEND`).
+
+The signed URL is only useful if the **client** can reach the host in it.
 
 ## The problem: an internal storage endpoint
 
@@ -75,11 +101,43 @@ Use it when something between clients and S3 can only match on hostname, for
 example a TLS-inspecting corporate proxy whose bypass list cannot single out
 one bucket on the shared regional host. Bucket names containing dots do not
 fit AWS's wildcard certificate under virtual-hosted style, so leave it off for
-those. Default: `false`.
+those. Default: `false`, except on Alibaba Cloud OSS (below).
 
 With a custom `S3_ENDPOINT` the backend uses that host as is, so
 `BACKUP_S3_BUCKET` is not honoured: backup requests keep the primary bucket's
-endpoint host and land in the primary bucket.
+endpoint host and land in the primary bucket. Regional OSS endpoints are the
+exception, see below.
+
+### Alibaba Cloud OSS
+
+OSS rejects path-style requests with `403 SecondLevelDomainForbidden`, so with
+an `*.aliyuncs.com` `S3_ENDPOINT` virtual-hosted style is on unless
+`S3_VIRTUAL_HOSTED_STYLE` says otherwise (#6644). `S3_PROVIDER=oss` on its own
+does not change addressing, so an OSS-compatible gateway on another hostname
+keeps path-style. Point `S3_ENDPOINT` at the regional endpoint from the OSS
+console; the backend addresses the bucket's own host from it:
+
+```bash
+S3_BUCKET=artifacts
+S3_REGION=cn-zhangjiakou
+S3_ENDPOINT=https://oss-cn-zhangjiakou-internal.aliyuncs.com
+# requests and presigned URLs go to
+# https://artifacts.oss-cn-zhangjiakou-internal.aliyuncs.com/<key>
+```
+
+The bucket host itself (`https://artifacts.oss-cn-zhangjiakou-internal.aliyuncs.com`)
+and a custom domain bound to the bucket are used as is. A regional
+`S3_PUBLIC_ENDPOINT` (for example the public `oss-cn-zhangjiakou.aliyuncs.com`
+next to an `-internal` `S3_ENDPOINT`) gets the bucket host the same way, and so
+does `BACKUP_S3_BUCKET`.
+
+Upgrading a deployment that worked around the old behaviour by setting
+`S3_ENDPOINT` to the bucket host: path-style requests stored every object under
+a `<bucket>/` key prefix, and virtual-hosted style reads from the bucket root.
+Move the objects to the bucket root (for example with `ossutil`), or set
+`S3_VIRTUAL_HOSTED_STYLE=false` to keep the old layout. The backend logs a
+warning at startup for this configuration until `S3_VIRTUAL_HOSTED_STYLE` is
+set either way.
 
 ## Azure: `AZURE_STORAGE_PUBLIC_ENDPOINT`
 

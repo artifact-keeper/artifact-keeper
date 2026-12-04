@@ -269,6 +269,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "axum 0.7.9",
  "axum-test",
  "base64 0.22.1",

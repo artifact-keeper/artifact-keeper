@@ -19,6 +19,14 @@
 # Everything runs on throwaway trees; no cargo, ~1s.
 set -euo pipefail
 
+# bash 4 (associative arrays, mapfile) and GNU sed (`sed -i` without a
+# suffix). macOS ships bash 3.2 and BSD sed, where this used to stop after 3
+# of 50 cases and still exit 0. Fail loudly instead.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || ! sed --version >/dev/null 2>&1; then
+  echo "test-test-shards.sh needs bash 4+ and GNU sed (on macOS: brew install bash gnu-sed, then run it with that bash and \$(brew --prefix)/opt/gnu-sed/libexec/gnubin first on PATH)" >&2
+  exit 2
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARDS_PY="$HERE/test-shards.py"
 MERGE_PY="$HERE/merge-lcov.py"
@@ -47,7 +55,7 @@ open(f"{d}/backend/build.rs", "w").write(f"const TEST_SHARDS: &[&str] = &[{names
 main_shard = ts.shard_for("main.rs", "")
 open(f"{d}/.github/workflows/ci.yml", "w").write(
     "jobs:\n  u:\n    strategy:\n      matrix:\n"
-    f"        shard: [{', '.join(ts.SHARDS)}]\n    env:\n      BIN_SHARD: {main_shard}\n")
+    f"        shard: [{', '.join(ts.LEGS)}]\n    env:\n      BIN_SHARD: {main_shard}\n")
 PY
   cat >"$d/backend/src/api/handlers/alpha.rs" <<'EOF'
 pub fn alpha() {}
@@ -277,6 +285,17 @@ run_check "$r" && bad "wrong BIN_SHARD must fail" || {
   grep -q "BIN_SHARD is 'services-2'" "$tmp/out" && ok "BIN_SHARD not matching main.rs's shard is refused" \
     || { bad "BIN_SHARD message"; cat "$tmp/out"; }
 }
+
+# The bin-target tests have a leg of their own (#6737). A matrix without it
+# builds `--bins` nowhere, so main.rs's tests never run.
+r="$tmp/r2b"; mkrepo "$r"; python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
+sed -i 's/, bins\]/]/' "$r/.github/workflows/ci.yml"
+run_check "$r" && bad "matrix without the bins leg must fail" || {
+  grep -q "unit-test matrix .* != SHARDS + \[BIN_LEG\]" "$tmp/out" && ok "matrix without the bins leg is refused" \
+    || { bad "bins leg message"; cat "$tmp/out"; }
+}
+[ "$(python3 "$SHARDS_PY" legs | tail -1)" = bins ] && [ "$(python3 "$SHARDS_PY" legs | head -n -1)" = "$(python3 "$SHARDS_PY" shards)" ] \
+  && ok "legs is every shard, then the bins leg" || bad "legs output"
 
 r="$tmp/r3"; mkrepo "$r"; python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
 sed -i 's/test-shard-router = \[\]//' "$r/backend/Cargo.toml"

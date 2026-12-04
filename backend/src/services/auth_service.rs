@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::models::user::{AuthProvider, User};
+use crate::services::password_pbkdf2;
 
 /// Federated authentication credentials
 #[derive(Debug, Clone)]
@@ -3517,12 +3518,21 @@ impl AuthService {
     /// saturation this returns `AppError::ServiceUnavailable` immediately,
     /// fast-shedding load so the rest of the API does not starve the
     /// blocking-thread pool (#991, #1088).
+    ///
+    /// A stored `$pbkdf2-sha256$` / `$pbkdf2-sha512$` hash is verified with
+    /// PBKDF2 instead, on the same blocking path under the same permit
+    /// (#6730, see [`password_pbkdf2`]). Nothing writes one yet; a later
+    /// FIPS build will, and every build must be able to read it back. Every
+    /// other hash goes to bcrypt exactly as before.
     pub async fn verify_password(password: &str, hash: &str) -> Result<bool> {
         #[cfg(test)]
         bcrypt_verify_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pwd = password.to_string();
         let h = hash.to_string();
         run_bcrypt_under_permit(move || {
+            if password_pbkdf2::is_pbkdf2(&h) {
+                return password_pbkdf2::verify(&pwd, &h);
+            }
             verify(&pwd, &h)
                 .map_err(|e| AppError::Internal(format!("Password verification failed: {}", e)))
         })
@@ -12488,5 +12498,248 @@ mod tests {
         assert_eq!(first, Some(token_id), "cache miss");
         assert_eq!(cached, Some(token_id), "cache hit");
         assert_eq!(refused, None, "a refused token records nothing");
+    }
+
+    // -----------------------------------------------------------------------
+    // #6730: read-only PBKDF2 verification through `verify_password`.
+    // -----------------------------------------------------------------------
+
+    use crate::services::password_pbkdf2::{self, phc_for_tests, Digest as Pbkdf2Digest};
+
+    fn pbkdf2_hash_6730(digest: Pbkdf2Digest, secret: &str) -> String {
+        phc_for_tests(digest, password_pbkdf2::MIN_ITERATIONS, &[0x5a; 16], secret)
+    }
+
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_password_accepts_both_digests() {
+        for digest in [Pbkdf2Digest::Sha256, Pbkdf2Digest::Sha512] {
+            let stored = pbkdf2_hash_6730(digest, "Correct-Horse-Battery-2026");
+            assert!(
+                AuthService::verify_password("Correct-Horse-Battery-2026", &stored)
+                    .await
+                    .expect("verify"),
+                "{digest:?}"
+            );
+            assert!(
+                !AuthService::verify_password("correct-horse-battery-2026", &stored)
+                    .await
+                    .expect("verify"),
+                "{digest:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_password_rejects_malformed_and_out_of_range() {
+        let good = pbkdf2_hash_6730(Pbkdf2Digest::Sha256, "pw");
+        for stored in [
+            good.replace("$i=1000$", "$i=999$"),
+            good.replace("$i=1000$", "$i=10000001$"),
+            good.replace("$pbkdf2-sha256$", "$pbkdf2-sha1$"),
+            format!("{good}="),
+            "$pbkdf2-sha512$".to_string(),
+        ] {
+            let err = AuthService::verify_password("pw", &stored)
+                .await
+                .expect_err(&stored);
+            assert!(
+                matches!(&err, AppError::Internal(m) if m.contains("malformed PBKDF2 hash")),
+                "{stored}: {err:?}"
+            );
+        }
+    }
+
+    /// bcrypt verification is byte-for-byte what it was before #6730: the
+    /// same results as calling the `bcrypt` crate directly, the same error
+    /// text for a hash it cannot parse, and the timing pad is still bcrypt.
+    #[tokio::test]
+    async fn bcrypt_6730_verification_is_unchanged() {
+        // OpenBSD / John the Ripper bcrypt vector, and fresh `$2b$` hashes at
+        // the test cost and at the legacy cost 10.
+        let mut cases = vec![(
+            "U*U".to_string(),
+            "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW".to_string(),
+        )];
+        for cost in [4, 10] {
+            cases.push((
+                format!("pw-{cost}"),
+                bcrypt::hash(format!("pw-{cost}"), cost).expect("hash"),
+            ));
+        }
+        for (password, stored) in &cases {
+            for candidate in [password.as_str(), "not-the-password", ""] {
+                assert_eq!(
+                    AuthService::verify_password(candidate, stored)
+                        .await
+                        .expect("verify"),
+                    bcrypt::verify(candidate, stored).expect("bcrypt verify"),
+                    "{stored} / {candidate}"
+                );
+            }
+            assert!(AuthService::verify_password(password, stored)
+                .await
+                .expect("verify"));
+        }
+
+        // A hash neither scheme can parse keeps bcrypt's error. The last two
+        // pin the routing: only a `$pbkdf2-` prefix goes to PBKDF2, so a
+        // string without the leading `$` or without the `-` stays on bcrypt.
+        for stored in [
+            "",
+            "plaintext",
+            "$2b$04$short",
+            "pbkdf2-sha256$i=1000$a$b",
+            "$pbkdf2$i=1000$a$b",
+        ] {
+            let expected = bcrypt::verify("pw", stored).expect_err(stored).to_string();
+            let err = AuthService::verify_password("pw", stored)
+                .await
+                .expect_err(stored);
+            assert!(
+                matches!(&err, AppError::Internal(m)
+                    if *m == format!("Password verification failed: {expected}")),
+                "{stored}: {err:?}"
+            );
+        }
+
+        // The unknown-user timing pad is still a bcrypt hash at the bcrypt
+        // cost, not PBKDF2.
+        let pad = AuthService::dummy_bcrypt_hash();
+        assert!(!password_pbkdf2::is_pbkdf2(pad));
+        assert!(
+            pad.starts_with(&format!("$2b${:02}$", bcrypt_cost())),
+            "{pad}"
+        );
+        // And `hash_password` still writes bcrypt only.
+        let written = AuthService::hash_password("pw").await.expect("hash");
+        assert!(written.starts_with("$2b$"), "{written}");
+    }
+
+    /// A PBKDF2 verify takes the same auth permit as bcrypt: with the only
+    /// slot held elsewhere it sheds to 503 like a bcrypt verify does, and
+    /// once the slot frees it runs and returns it.
+    ///
+    /// Installs a one-slot cap; nextest's process-per-test isolation keeps
+    /// the `OnceLock` private to this test.
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_takes_the_auth_permit() {
+        let sem = Arc::new(Semaphore::new(1));
+        install_global_auth_semaphore(Some(sem.clone()));
+        let installed = installed_global_auth_semaphore().expect("a cap is installed");
+        assert!(
+            Arc::ptr_eq(&installed, &sem),
+            "another cap was installed first in this process"
+        );
+        let stored = pbkdf2_hash_6730(Pbkdf2Digest::Sha512, "pw");
+
+        let held = sem.clone().acquire_owned().await.expect("permit");
+        let shed = AuthService::verify_password("pw", &stored).await;
+        assert!(
+            matches!(shed, Err(AppError::ServiceUnavailable(_))),
+            "a PBKDF2 verify must queue on the auth cap and shed: {shed:?}"
+        );
+        drop(held);
+
+        assert!(AuthService::verify_password("pw", &stored)
+            .await
+            .expect("verify"));
+        assert_eq!(sem.available_permits(), 1, "the permit came back");
+    }
+
+    /// Login against a stored PBKDF2 password hash, and the hash is never
+    /// rewritten by a successful login.
+    #[tokio::test]
+    async fn pbkdf2_6730_login_with_a_pbkdf2_password_hash() {
+        let Some((pool, svc)) = login_test_service().await else {
+            return;
+        };
+        for digest in [Pbkdf2Digest::Sha256, Pbkdf2Digest::Sha512] {
+            let username = format!("pbkdf2_{}", &Uuid::new_v4().to_string()[..8]);
+            let user_id = insert_test_user(&pool, &username).await;
+            let password = "Correct-Horse-Battery-2026";
+            let stored = pbkdf2_hash_6730(digest, password);
+            sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+                .bind(&stored)
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("store PBKDF2 hash");
+
+            let wrong = svc.authenticate(&username, "wrong-password").await;
+            let ok = svc.authenticate(&username, password).await;
+            let login = svc
+                .authenticate_for_login(&username, password, TimingPad::On)
+                .await;
+            let after: Option<String> =
+                sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read hash");
+            drop_test_user(&pool, user_id).await;
+
+            assert!(wrong.is_err(), "{digest:?}: wrong password accepted");
+            assert!(ok.is_ok(), "{digest:?}: login failed: {:?}", ok.err());
+            assert!(login.is_ok(), "{digest:?}: login endpoint path failed");
+            assert_eq!(
+                after.as_deref(),
+                Some(stored.as_str()),
+                "{digest:?}: the PBKDF2 hash must not be rewritten"
+            );
+        }
+    }
+
+    /// An API token whose stored hash is PBKDF2 validates, a token with the
+    /// same prefix and a different secret does not, and the row is not
+    /// rewritten.
+    #[tokio::test]
+    async fn pbkdf2_6730_api_token_with_a_pbkdf2_hash() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let minter = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, token_id) = minter
+            .generate_api_token(user_id, "pbkdf2-6730", vec!["read:artifacts".into()], None)
+            .await
+            .expect("mint API token");
+        let stored = pbkdf2_hash_6730(Pbkdf2Digest::Sha256, &token);
+        sqlx::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
+            .bind(&stored)
+            .bind(token_id)
+            .execute(&pool)
+            .await
+            .expect("store PBKDF2 token hash");
+
+        // Same 8-byte prefix, different secret.
+        let mut forged = token.clone();
+        let last = forged.pop().expect("non-empty token");
+        forged.push(if last == '0' { '1' } else { '0' });
+
+        let forged_result = AuthService::new(pool.clone(), Arc::new(Config::test_config()))
+            .validate_api_token(&forged)
+            .await;
+        let valid = AuthService::new(pool.clone(), Arc::new(Config::test_config()))
+            .validate_api_token(&token)
+            .await;
+        let after: String = sqlx::query_scalar("SELECT token_hash FROM api_tokens WHERE id = $1")
+            .bind(token_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read token hash");
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(
+            forged_result.is_err(),
+            "a different secret must not validate"
+        );
+        assert!(
+            valid.is_ok(),
+            "PBKDF2 token hash must validate: {:?}",
+            valid.err()
+        );
+        assert_eq!(after, stored, "the token hash must not be rewritten");
     }
 }

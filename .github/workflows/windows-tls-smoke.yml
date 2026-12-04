@@ -1,0 +1,123 @@
+name: Windows TLS Smoke
+
+# ---------------------------------------------------------------------
+# Windows start / fetch / stop smoke per TLS provider mode (#6754, A2 of
+# the FIPS/PQC rollout #6728; the switch is #6731).
+#
+# scripts/ci/windows-tls-smoke.ps1 runs artifact-keeper.exe on
+# windows-latest against the runner's PostgreSQL, once per mode (default
+# aws-lc-rs with X25519MLKEM768 first, AK_TLS_PQ=off, AK_TLS_PROVIDER=ring):
+# health, the startup provider line, ak_tls_crypto_provider_info, one
+# proxied fetch from a public HTTPS upstream, and termination (Stop-Process:
+# the process was alive and stoppable; not a graceful shutdown).
+#
+# The binary is either a published release asset or a cross-build of this
+# ref for x86_64-pc-windows-gnu with the release's feature set
+# (vendored-openssl) and the `ci` profile, which differs from `release` only
+# in optimisation. The release asset is used when release_tag is set:
+# release.yml dispatches this workflow with release_tag=<tag> for every tag
+# once its Release exists (a Release created with GITHUB_TOKEN fires no
+# `release:` event), and `release: published` covers a Release published by
+# hand. release.yml does not wait for the verdict.
+#
+# ADVISORY: not a required check, and both jobs are continue-on-error.
+# ---------------------------------------------------------------------
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - '.github/workflows/windows-tls-smoke.yml'
+      - 'scripts/ci/windows-tls-smoke.ps1'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag whose artifact-keeper-windows-amd64.zip to smoke (e.g. v1.13.0-rc.1). Empty = build this ref.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tls-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag || '' }}
+
+jobs:
+  build:
+    name: Cross-build artifact-keeper.exe
+    if: ${{ github.event_name != 'release' && (inputs.release_tag || '') == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    continue-on-error: true
+    env:
+      CARGO_NET_RETRY: "10"
+      CARGO_INCREMENTAL: "0"
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
+        with:
+          toolchain: 1.98.0
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install protoc and the x86_64 mingw-w64 cross compilers
+        timeout-minutes: 20
+        run: APT_ATTEMPT_TIMEOUT=6m bash scripts/ci/apt-install-bounded.sh protobuf-compiler libprotobuf-dev pkg-config libssl-dev gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /ak-ci-swapfile && sudo chmod 600 /ak-ci-swapfile \
+            && sudo mkswap /ak-ci-swapfile >/dev/null && sudo swapon /ak-ci-swapfile || true
+          free -m
+
+      - name: Build
+        run: cargo build --locked --profile ci --target x86_64-pc-windows-gnu --features vendored-openssl --bin artifact-keeper
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifact-keeper-windows-exe
+          path: target/x86_64-pc-windows-gnu/ci/artifact-keeper.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  smoke:
+    name: Windows TLS smoke (advisory)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the built binary
+        if: env.RELEASE_TAG == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifact-keeper-windows-exe
+          path: ak-bin
+
+      - name: Fetch the release binary
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9A-Za-z.\-]+$') { throw "unexpected release tag $env:RELEASE_TAG" }
+          gh release download $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY -p 'artifact-keeper-windows-amd64.zip' -D ak-zip
+          Expand-Archive ak-zip/artifact-keeper-windows-amd64.zip -DestinationPath ak-bin
+          Rename-Item ak-bin/artifact-keeper-windows-amd64.exe artifact-keeper.exe
+
+      - name: Start / fetch / stop in each TLS mode
+        shell: pwsh
+        run: ./scripts/ci/windows-tls-smoke.ps1 -Exe (Resolve-Path ak-bin/artifact-keeper.exe) -ReleaseTag "$env:RELEASE_TAG"

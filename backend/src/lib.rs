@@ -34,6 +34,19 @@ mod ci_test_surface;
 /// `ci_test_surface` — `--lib` runs it in every CI Rust-test job.
 mod migration_safety;
 
+/// Crypto regression harness (#6729): the provider the entry points install,
+/// loopback TLS handshakes from the backend's clients, and data written by
+/// v1.12.4 that must still read. Every later FIPS/PQC change is measured
+/// against it (epic #6728).
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod crypto_regression_tests;
+
+/// The shared TLS test init and loopback peers the harness uses; not
+/// shard-gated so a TLS test in any shard can use them.
+#[cfg(test)]
+pub(crate) mod tls_test_support;
+
 pub mod api;
 pub mod build_info;
 pub mod cli;
@@ -48,6 +61,7 @@ pub mod models;
 pub mod services;
 pub mod storage;
 pub mod telemetry;
+pub mod tls_provider;
 // Test-harness plumbing (DB skip-vs-fail decision, #2924). Always compiled so
 // both the crate's `#[cfg(test)]` unit tests and the out-of-crate integration
 // tests under `backend/tests/` (which see the library without `cfg(test)`) can

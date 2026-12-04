@@ -665,6 +665,27 @@ names the same commit.
    `SECURITY.md` carries the same commands written out for a user who does
    not have the repository checked out; keep the two in step.
 
+   **TLS provider canary (1.13.0 and later, #6728).** Before and after the
+   canary soak on Rocky (a full release gate plus 48 hours on the rc), assert
+   that the canary instance runs the provider and group list the release
+   ships. The password is read from the environment and sent on stdin, never
+   on the command line:
+
+   ```bash
+   ADMIN_USER=admin ADMIN_PASS="$(cat /path/to/canary-admin-password)" \
+     scripts/ci/assert-tls-crypto-provider.sh https://<canary-host> aws-lc-rs on \
+     X25519MLKEM768,X25519,secp256r1,secp384r1
+   ```
+
+   Exit 0 is a match, 1 a mismatch or a missing metric, 2 a usage or fetch
+   error (including an unset `ADMIN_PASS`). A 1 after the soak means the
+   instance was rolled back (`AK_TLS_PQ=off` or `AK_TLS_PROVIDER=ring`) or
+   restarted on another image: find out which before tagging.
+
+   The Windows TLS Smoke workflow (`windows-tls-smoke.yml`) is dispatched by
+   `release.yml` for every tag once the Release exists. It is advisory: the
+   release does not wait for it. Check its run in the Actions tab.
+
 ## Cut from a nightly-green commit
 
 A Release Candidate runs the full gate (1.5–3 hours). It used to be the first

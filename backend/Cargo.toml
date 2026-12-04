@@ -74,6 +74,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # Authentication
 jsonwebtoken.workspace = true
 bcrypt.workspace = true
+# PBKDF2 for the read-only verifier (#6730). A direct, non-optional
+# dependency: it was already in the graph through jsonwebtoken and rustls, and
+# the FIPS build (#6728 step D) needs it as one.
+aws-lc-rs = "1.18"
 
 # Checksums
 sha2.workspace = true
@@ -96,7 +100,10 @@ http-body.workspace = true
 http-body-util.workspace = true
 
 # TLS (explicit provider selection for rustls 0.23+)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# `aws_lc_rs` is already on through reqwest; naming it here is what lets
+# `tls_provider` build the default aws-lc-rs provider (#6731) without relying
+# on that. `ring` stays compiled in for the AK_TLS_PROVIDER=ring rollback.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std"] }
 
 # Logging/Tracing
 tracing.workspace = true
@@ -282,6 +289,11 @@ windows-service = "0.8"
 # (#1966, services/iso_rootfs). Already in the tree transitively.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# The linked OpenSSL's version: native-tls is OpenSSL on Linux, and its
+# version decides whether the outbound client can offer ML-KEM (3.5+). Read
+# by `/health` `crypto` (#6733) and asserted by the handshake tests in
+# cli/tls_probe.rs (#6752). Already in the tree through native-tls.
+openssl = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build.workspace = true
@@ -306,6 +318,15 @@ rcgen = "0.14"
 # Serve the CI OIDC e2e mock issuer over TLS (`ci_oidc_exchange_e2e_tests`):
 # the exchange refuses a non-https issuer, and axum 0.7's `serve` is plain TCP.
 # Both are already in the tree transitively (hyper-util is also a normal
-# dependency); `ring`, not the default aws-lc-rs, matches the provider the
-# backend's own rustls is built with.
+# dependency). The `ring` feature is what this test server uses; it is
+# independent of the provider the backend installs (aws-lc-rs by default,
+# ring under AK_TLS_PROVIDER=ring, #6731).
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The crypto regression harness (#6729) runs post-quantum loopback peers,
+# which need rustls's aws-lc-rs provider (X25519MLKEM768). reqwest already
+# enables it in the normal graph, so this adds no crate and changes no
+# feature; it only stops the tests from depending on that coincidence.
+# The outbound handshake tests in cli/tls_probe.rs (#6752) use the same
+# hybrid-only and classical-only peers; `std` and `tls12` (also already on
+# in the normal graph) are for their TLS 1.2 classical peer.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

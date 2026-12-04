@@ -7,8 +7,8 @@ This document covers the testing infrastructure for Artifact Keeper, including u
 ### Run All Tests Locally
 
 ```bash
-# Backend unit tests (needs a migrated database; see "Pre-push Quality Checklist" in CLAUDE.md)
-cargo nextest run --workspace --lib --test-threads 8
+# The backend tests of what you changed (one shard; see "The local test loop" below)
+scripts/dev/t
 
 # E2E tests with Docker (fully automated, no human in the loop)
 ./scripts/run-e2e-tests.sh
@@ -45,17 +45,64 @@ Tests run automatically on push/PR via GitHub Actions. See `.github/workflows/ci
 
 ## Backend Tests
 
-### Running Backend Tests
+### The local test loop: `scripts/dev/t`
+
+Do not run the whole unit suite locally: one rustc holding every shard's tests
+does not fit a 32 GB machine, and CI takes 18-26 min. Run the tests of what you
+changed instead:
 
 ```bash
-# Run the backend unit tests (use nextest, not plain `cargo test`; see CLAUDE.md)
-cargo nextest run --workspace --lib --test-threads 8
+scripts/dev/t                       # files changed vs upstream/main (else origin/main), worktree included
+scripts/dev/t backend/src/services/foo_service.rs
+scripts/dev/t --shard services-1    # every test in one shard (or `bins`)
+scripts/dev/t --print               # show what would run
+scripts/dev/t -- --no-capture       # anything after -- goes to cargo nextest
+```
+
+It maps each changed file to the CI shard that owns its tests (the gate above
+the test module, see "Test shards" below), builds that one shard uninstrumented
+and incrementally in a target dir of its own (`target/t/<shard>`), and runs the
+file's test modules with `cargo nextest`. A production file with no tests of
+its own runs the test modules that name it by path (`crate::services::foo`);
+`backend/tests/<name>.rs` runs that integration target; `main.rs` and `bin/**`
+run the bin-target tests. The first build of a shard costs about one CI leg's
+build; after that an edit recompiles the backend crate once.
+
+Resource cost, measured on greyhorn (docs/development/build-performance.md):
+
+- After a one-line test edit, about 66 s with incremental compilation and
+  about 370 s without it. `scripts/dev/t` asks for incremental through the
+  profile variables (they work under sccache too); an exported
+  `CARGO_INCREMENTAL=0` turns it off, and the script says so.
+- A shard's target dir is about 13 GB incremental (5 GB without), and each
+  worktree has its own. `rm -rf target/t/<shard>` is always safe; it only
+  costs that shard's next build.
+- One shard's test build peaks at 16-19 GiB. On a 16 GB machine, use
+  `scripts/dev/t --check --lib-only` (what the pre-push hook runs) and let CI
+  run the tests; for a test-heavy change, `scripts/dev/t --check` compiles
+  the touched shards' tests without running them.
+
+DB-backed tests skip and report PASS without `DATABASE_URL`. With it set,
+`scripts/dev/t` exports `AK_TESTS_REQUIRE_DB=1`, so an unreachable database
+fails instead:
+
+```bash
+./scripts/dev.sh start
+set -a; . ./.env.local-dev; set +a
+scripts/dev/t
+```
+
+### Running Backend Tests by hand
+
+```bash
+# One shard, as one CI leg runs it (use nextest, not plain `cargo test`; see CLAUDE.md)
+cargo nextest run --workspace --lib --features test-shard-services-1 --test-threads 8
 
 # Run with test output shown
-cargo nextest run --workspace --lib --no-capture
+cargo nextest run --workspace --lib --features test-shard-services-1 --no-capture
 
-# Run specific test
-cargo nextest run --workspace --lib test_create_repository
+# Run specific tests: name the file and scripts/dev/t picks the shard and filter
+scripts/dev/t backend/src/services/fd_limit.rs
 
 # Run one integration suite (#[ignore]d; requires PostgreSQL and DATABASE_URL)
 cargo nextest run --workspace --run-ignored ignored-only --test integration_tests
@@ -156,9 +203,10 @@ Tests run automatically via `.github/workflows/ci.yml`:
 ### Jobs
 
 1. **check-rust** - `cargo fmt` and `cargo clippy`
-2. **test-backend-unit-shard** - the unit tests (lib + bins) as a matrix of
-   test shards on GitHub-hosted runners, each leg one `cargo llvm-cov`-instrumented
-   build of one shard plus its `lcov.info` (see "Test shards" below)
+2. **test-backend-unit-shard** - the unit tests as a matrix on GitHub-hosted
+   runners: one leg per test shard (`--lib`), plus a `bins` leg for the
+   bin-target tests (`--bins`). Each leg is one `cargo llvm-cov`-instrumented
+   build plus its `lcov.info` (see "Test shards" below)
 3. **test-backend-integration** - the PostgreSQL-backed integration suites
    (pushes and backend-touching PRs)
 4. **test-backend-unit** - the required `🧪 Backend Unit Tests` check: passes
@@ -169,6 +217,42 @@ Tests run automatically via `.github/workflows/ci.yml`:
 7. **smoke-e2e** - Native client smoke tests
 8. **security-audit** - Dependency audit
 
+### Build and test time metrics
+
+Every Rust CI leg uploads a `build-metrics-<leg>` artifact: the build and test
+step walls, and `memory.peak` / `memory.swap.peak` of the build's cgroup and of
+the job (`scripts/ci/leg-metrics.py`). The nightly **Build Metrics** workflow
+(`.github/workflows/build-metrics.yml`) reports p50/p90 per leg over the last 7
+days from the Actions API, same-repo and fork pull requests apart, and fails
+when a p50 reaches 1.25x of `scripts/ci/build-metrics-baseline.json` (a warning
+from 1.10x). Refresh the baseline in a pull request after a change meant to move
+build times:
+
+```bash
+python3 scripts/ci/build-metrics-report.py --days 7 --write-baseline scripts/ci/build-metrics-baseline.json
+```
+
+The local loop has its own benchmark: `scripts/perf/loop-bench.sh` edits one
+line in a test body, re-runs a command (normally `scripts/dev/t <file>`) five
+times after a warm-up, and reports the median, optionally pinned to 4 CPUs and
+16 GiB (`--pin`, a hosted runner's shape).
+
+### Flaky tests: the quarantine
+
+The blocking unit-test run never retries (`--profile ci`, `retries = 0`): past
+"flakes" were real races. A test that is flaky for a reason outside the change
+under review goes into `.config/quarantine.toml` with its issue, an owner and an
+expiry (format in the file's header). It then leaves the blocking run and runs
+in the non-blocking "Run quarantined tests" step of its leg, with the `nightly`
+profile's retries, after the leg's coverage report, so they add nothing to
+coverage. An entry past its `expires` date drops out of the filters (its test
+is blocking again) and `check` warns. `python3 scripts/ci/quarantine.py check`
+(Check Rust) fails on a malformed id, a security test (a best-effort name
+denylist), a lifetime over 30 days from the first quarantine, more
+than two renewals or ten entries, or a test that no longer exists. On a pull
+request, `quarantine.py report` annotates every entry it adds or extends, and
+warns when the same pull request also edits `backend/src`.
+
 ### Test shards
 
 Every inline `#[cfg(test)]` test module in `backend/src` carries a shard
@@ -176,7 +260,8 @@ gate directly above it, e.g. `#[cfg(ak_test_shard = "services-1")]`, so CI can
 compile and run the ~17.5k unit tests in several smaller pieces (one rustc
 holding all of them peaks at ~16.7 GiB instrumented). A plain
 `cargo nextest run` / `cargo test` / clippy enables no shard feature and
-compiles every test, exactly as before. To reproduce one CI leg:
+compiles every test, which needs more memory than most machines have; use
+`scripts/dev/t` (above) instead. To reproduce one CI leg exactly:
 
 ```bash
 cargo nextest run --workspace --lib --features test-shard-handlers-1 \

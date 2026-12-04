@@ -1,0 +1,698 @@
+{
+ "schema": 1,
+ "generated": "2026-12-03",
+ "local_loop": {
+  "id": "bl2-lbi3",
+  "host": "greyhorn",
+  "slot": "akbuild, 8 CPUs, 32 GiB cgroup cap, nothing else on akbuild (host log: only akb-bl2-lbi3 in 131 of 131 samples)",
+  "window": "2026-12-03T08:31:04-06:00 to 09:36:49-06:00",
+  "source_sha": "094fcce7",
+  "rustc": "1.98.0",
+  "edit": "one line inserted into the first test fn of backend/src/api/handlers/alpine.rs, with a per-run nonce (a test-body edit, the best case)",
+  "sccache": "off (RUSTC_WRAPPER unset) for both modes",
+  "commands": {
+   "devt": "scripts/dev/t backend/src/api/handlers/alpine.rs  (cargo check --lib --bins, then the handlers-1 shard's test build and its 145 alpine tests)",
+   "check": "cargo check -p artifact-keeper-backend --lib"
+  },
+  "modes": {
+   "off": "CARGO_INCREMENTAL=0, CARGO_TARGET_DIR=/target/off",
+   "on": "CARGO_INCREMENTAL=1, CARGO_TARGET_DIR=/target/on"
+  },
+  "samples": [
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "cold",
+    "seconds": 507.7,
+    "rc": 0,
+    "loadavg_before": "0.48 0.78 1.30",
+    "peak_bytes_job": 21802913792
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "cold",
+    "seconds": 555.9,
+    "rc": 0,
+    "loadavg_before": "2.54 2.32 1.99",
+    "peak_bytes_job": 30622093312
+   },
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "1",
+    "seconds": 372.3,
+    "rc": 0,
+    "loadavg_before": "2.83 2.60 2.40",
+    "peak_bytes_job": 32009945088
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "1",
+    "seconds": 69.1,
+    "rc": 0,
+    "loadavg_before": "2.45 2.03 2.17",
+    "peak_bytes_job": 32009945088
+   },
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "2",
+    "seconds": 370.2,
+    "rc": 0,
+    "loadavg_before": "1.75 1.90 2.11",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "2",
+    "seconds": 69.9,
+    "rc": 0,
+    "loadavg_before": "2.77 1.98 2.04",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "3",
+    "seconds": 385.4,
+    "rc": 0,
+    "loadavg_before": "2.05 1.92 2.01",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "3",
+    "seconds": 65.3,
+    "rc": 0,
+    "loadavg_before": "3.26 2.04 1.98",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "4",
+    "seconds": 364.9,
+    "rc": 0,
+    "loadavg_before": "2.13 1.95 1.96",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "4",
+    "seconds": 66.1,
+    "rc": 0,
+    "loadavg_before": "3.90 2.22 2.03",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "devt",
+    "sample": "5",
+    "seconds": 364.4,
+    "rc": 0,
+    "loadavg_before": "2.41 2.09 1.99",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "devt",
+    "sample": "5",
+    "seconds": 66.3,
+    "rc": 0,
+    "loadavg_before": "2.33 1.93 1.93",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "check",
+    "sample": "1",
+    "seconds": 109.4,
+    "rc": 0,
+    "loadavg_before": "1.78 1.84 1.89",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "check",
+    "sample": "1",
+    "seconds": 26.0,
+    "rc": 0,
+    "loadavg_before": "1.48 1.72 1.85",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "check",
+    "sample": "2",
+    "seconds": 108.1,
+    "rc": 0,
+    "loadavg_before": "1.38 1.68 1.83",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "check",
+    "sample": "2",
+    "seconds": 23.7,
+    "rc": 0,
+    "loadavg_before": "1.37 1.59 1.78",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "check",
+    "sample": "3",
+    "seconds": 108.1,
+    "rc": 0,
+    "loadavg_before": "1.44 1.59 1.77",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "check",
+    "sample": "3",
+    "seconds": 23.6,
+    "rc": 0,
+    "loadavg_before": "1.57 1.60 1.76",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "check",
+    "sample": "4",
+    "seconds": 107.7,
+    "rc": 0,
+    "loadavg_before": "1.54 1.59 1.75",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "check",
+    "sample": "4",
+    "seconds": 23.5,
+    "rc": 0,
+    "loadavg_before": "1.57 1.59 1.73",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "off",
+    "cmd": "check",
+    "sample": "5",
+    "seconds": 108.5,
+    "rc": 0,
+    "loadavg_before": "1.59 1.59 1.73",
+    "peak_bytes_job": 34359738368
+   },
+   {
+    "mode": "on",
+    "cmd": "check",
+    "sample": "5",
+    "seconds": 23.6,
+    "rc": 0,
+    "loadavg_before": "1.52 1.57 1.71",
+    "peak_bytes_job": 34359738368
+   }
+  ],
+  "target_dir_bytes": {
+   "off": "4.9G",
+   "on": "13G"
+  },
+  "rerun": "FILE=backend/src/api/handlers/alpine.rs N=5 RUSTC_WRAPPER= scripts/perf/loop-bench-interleaved.sh (one akbuild slot, nothing else running)",
+  "source_script": "scripts/perf/loop-bench-interleaved.sh"
+ },
+ "ci": {
+  "baseline": "scripts/ci/build-metrics-baseline.json (7 days of completed ci.yml runs before #6736)",
+  "branch_runs": [
+   {
+    "run": 47043470735,
+    "sha": "41ec03f0",
+    "conclusion": "failure (a services-2 test pin, fixed)",
+    "wall_min": 17.3,
+    "router_build_s": 459,
+    "bins_build_s": 483,
+    "clippy_s": 641
+   },
+   {
+    "run": 47056376627,
+    "sha": "53502916",
+    "conclusion": "success",
+    "wall_min": 18.6,
+    "router_build_s": 596,
+    "bins_build_s": 618,
+    "clippy_s": 898
+   },
+   {
+    "run": 47059747553,
+    "sha": "01633299",
+    "conclusion": "failure (integration runner lost in its build step)",
+    "wall_min": null,
+    "router_build_s": 488,
+    "bins_build_s": 626,
+    "clippy_s": 910
+   },
+   {
+    "run": 47094843401,
+    "sha": "c780710a",
+    "conclusion": "success",
+    "wall_min": 24.9,
+    "router_build_s": 713,
+    "bins_build_s": 612,
+    "clippy_s": 689
+   },
+   {
+    "run": 47102967521,
+    "sha": "eb2eeb7d",
+    "conclusion": "success",
+    "wall_min": 18.4,
+    "router_build_s": 737,
+    "bins_build_s": 489,
+    "clippy_s": 708
+   }
+  ]
+ },
+ "stage2_invariants": {
+  "base": "43208288",
+  "commits": [
+   "302ebebd",
+   "3a50f7fe",
+   "b9d236ea",
+   "26449088"
+  ],
+  "tests_per_leg_base": {
+   "router": 1029,
+   "bins": 122,
+   "handlers-1": 3071,
+   "handlers-2": 4494,
+   "handlers-3": 2239,
+   "services-1": 5849,
+   "services-2": 6812
+  },
+  "total_base": 23616,
+  "total_each_commit": 23618,
+  "names_removed": 0,
+  "names_added": [
+   "api::app_state_builder_tests::clones_share_every_component",
+   "api::app_state_builder_tests::each_build_owns_its_components_but_the_auth_cap_is_process_wide"
+  ],
+  "openapi_sha256_prefix": "f84289d6eaa910bd",
+  "openapi_bytes": 1715975,
+  "openapi_identical_all": true
+ },
+ "g1_replay": {
+  "rev": "ffe770a173f5acc2087496e56e9a1f407ad2bf25",
+  "results": [
+   {
+    "layout": "today",
+    "commits": 300,
+    "crates": {
+     "backend": {
+      "bytes": 54022212,
+      "tests": 23574
+     },
+     "itests": {
+      "bytes": 1835405,
+      "tests": 569
+     }
+    },
+    "rebuild": {
+     "median": 100.0,
+     "p25": 100.0,
+     "share_le_25": 0.7,
+     "share_full": 99.3
+    },
+    "test_build": {
+     "median": 100.0,
+     "p25": 100.0,
+     "share_le_25": 0.7,
+     "share_full": 99.3
+    },
+    "g1": {
+     "median_le_50": false,
+     "share_le_25_ge_35": false,
+     "pass": false
+    }
+   },
+   {
+    "layout": "leaves",
+    "commits": 300,
+    "crates": {
+     "ak-core": {
+      "bytes": 1079818,
+      "tests": 570
+     },
+     "ak-formats": {
+      "bytes": 1561515,
+      "tests": 1246
+     },
+     "ak-migrations": {
+      "bytes": 1037472,
+      "tests": 51
+     },
+     "ak-proto": {
+      "bytes": 21121,
+      "tests": 0
+     },
+     "ak-storage": {
+      "bytes": 1092157,
+      "tests": 634
+     },
+     "backend": {
+      "bytes": 49230129,
+      "tests": 21073
+     },
+     "itests": {
+      "bytes": 1835405,
+      "tests": 569
+     }
+    },
+    "rebuild": {
+     "median": 91.4,
+     "p25": 91.4,
+     "share_le_25": 0.7,
+     "share_full": 20.7
+    },
+    "test_build": {
+     "median": 91.5,
+     "p25": 91.5,
+     "share_le_25": 0.7,
+     "share_full": 20.7
+    },
+    "g1": {
+     "median_le_50": false,
+     "share_le_25_ge_35": false,
+     "pass": false
+    }
+   },
+   {
+    "layout": "siblings-v1",
+    "commits": 300,
+    "crates": {
+     "ak-core": {
+      "bytes": 1079818,
+      "tests": 570
+     },
+     "ak-formats": {
+      "bytes": 1561515,
+      "tests": 1246
+     },
+     "ak-migrations": {
+      "bytes": 1037472,
+      "tests": 51
+     },
+     "ak-proto": {
+      "bytes": 21121,
+      "tests": 0
+     },
+     "ak-storage": {
+      "bytes": 1092157,
+      "tests": 634
+     },
+     "api-core": {
+      "bytes": 3371080,
+      "tests": 1508
+     },
+     "app": {
+      "bytes": 422834,
+      "tests": 207
+     },
+     "bin": {
+      "bytes": 520071,
+      "tests": 122
+     },
+     "h-admin": {
+      "bytes": 4015204,
+      "tests": 1271
+     },
+     "h-jsjvm": {
+      "bytes": 1940903,
+      "tests": 672
+     },
+     "h-linuxpkg": {
+      "bytes": 1140594,
+      "tests": 537
+     },
+     "h-misc": {
+      "bytes": 11241838,
+      "tests": 5377
+     },
+     "h-oci": {
+      "bytes": 2274888,
+      "tests": 809
+     },
+     "h-python": {
+      "bytes": 2868347,
+      "tests": 974
+     },
+     "itests": {
+      "bytes": 1835405,
+      "tests": 569
+     },
+     "svc-identity": {
+      "bytes": 2570318,
+      "tests": 1403
+     },
+     "svc-ops": {
+      "bytes": 9829400,
+      "tests": 4572
+     },
+     "svc-proxy": {
+      "bytes": 4395871,
+      "tests": 1503
+     },
+     "svc-security": {
+      "bytes": 4638781,
+      "tests": 2118
+     }
+    },
+    "rebuild": {
+     "median": 42.7,
+     "p25": 22.6,
+     "share_le_25": 32.7,
+     "share_full": 20.7
+    },
+    "test_build": {
+     "median": 91.5,
+     "p25": 91.5,
+     "share_le_25": 10.3,
+     "share_full": 20.7
+    },
+    "g1": {
+     "median_le_50": false,
+     "share_le_25_ge_35": false,
+     "pass": false
+    }
+   },
+   {
+    "layout": "siblings-v2",
+    "commits": 300,
+    "crates": {
+     "ak-core": {
+      "bytes": 1079818,
+      "tests": 570
+     },
+     "ak-formats": {
+      "bytes": 1561515,
+      "tests": 1246
+     },
+     "ak-migrations": {
+      "bytes": 1037472,
+      "tests": 51
+     },
+     "ak-proto": {
+      "bytes": 21121,
+      "tests": 0
+     },
+     "ak-storage": {
+      "bytes": 1092157,
+      "tests": 634
+     },
+     "api-core": {
+      "bytes": 3371080,
+      "tests": 1508
+     },
+     "app": {
+      "bytes": 422834,
+      "tests": 207
+     },
+     "bin": {
+      "bytes": 520071,
+      "tests": 122
+     },
+     "h-admin": {
+      "bytes": 4015204,
+      "tests": 1271
+     },
+     "h-jsjvm": {
+      "bytes": 1940903,
+      "tests": 672
+     },
+     "h-linuxpkg": {
+      "bytes": 1140594,
+      "tests": 537
+     },
+     "h-misc": {
+      "bytes": 11241838,
+      "tests": 5377
+     },
+     "h-oci": {
+      "bytes": 2274888,
+      "tests": 809
+     },
+     "h-python": {
+      "bytes": 2868347,
+      "tests": 974
+     },
+     "itests": {
+      "bytes": 1835405,
+      "tests": 569
+     },
+     "svc-identity": {
+      "bytes": 2570318,
+      "tests": 1403
+     },
+     "svc-ops": {
+      "bytes": 9829400,
+      "tests": 4572
+     },
+     "svc-proxy": {
+      "bytes": 4395871,
+      "tests": 1503
+     },
+     "svc-security": {
+      "bytes": 4638781,
+      "tests": 2118
+     }
+    },
+    "rebuild": {
+     "median": 42.7,
+     "p25": 22.6,
+     "share_le_25": 32.7,
+     "share_full": 20.7
+    },
+    "test_build": {
+     "median": 91.5,
+     "p25": 27.6,
+     "share_le_25": 18.3,
+     "share_full": 20.7
+    },
+    "g1": {
+     "median_le_50": false,
+     "share_le_25_ge_35": false,
+     "pass": false
+    }
+   },
+   {
+    "layout": "siblings-v3",
+    "commits": 300,
+    "crates": {
+     "ak-core": {
+      "bytes": 1079818,
+      "tests": 570
+     },
+     "ak-formats": {
+      "bytes": 1561515,
+      "tests": 1246
+     },
+     "ak-migrations": {
+      "bytes": 1037472,
+      "tests": 51
+     },
+     "ak-proto": {
+      "bytes": 21121,
+      "tests": 0
+     },
+     "ak-storage": {
+      "bytes": 1092157,
+      "tests": 634
+     },
+     "api-core": {
+      "bytes": 1683459,
+      "tests": 1058
+     },
+     "app": {
+      "bytes": 422834,
+      "tests": 207
+     },
+     "bin": {
+      "bytes": 520071,
+      "tests": 122
+     },
+     "h-admin": {
+      "bytes": 4015204,
+      "tests": 1271
+     },
+     "h-jsjvm": {
+      "bytes": 1940903,
+      "tests": 672
+     },
+     "h-linuxpkg": {
+      "bytes": 1140594,
+      "tests": 537
+     },
+     "h-misc": {
+      "bytes": 11241838,
+      "tests": 5377
+     },
+     "h-oci": {
+      "bytes": 2274888,
+      "tests": 809
+     },
+     "h-python": {
+      "bytes": 2868347,
+      "tests": 974
+     },
+     "itests": {
+      "bytes": 1835405,
+      "tests": 569
+     },
+     "proxy-glue": {
+      "bytes": 1463649,
+      "tests": 447
+     },
+     "svc-identity": {
+      "bytes": 2570318,
+      "tests": 1403
+     },
+     "svc-ops": {
+      "bytes": 9829400,
+      "tests": 4572
+     },
+     "svc-proxy": {
+      "bytes": 4395871,
+      "tests": 1503
+     },
+     "svc-security": {
+      "bytes": 4638781,
+      "tests": 2118
+     },
+     "testkit": {
+      "bytes": 223972,
+      "tests": 3
+     }
+    },
+    "rebuild": {
+     "median": 38.2,
+     "p25": 19.7,
+     "share_le_25": 33.7,
+     "share_full": 20.7
+    },
+    "test_build": {
+     "median": 49.9,
+     "p25": 25.1,
+     "share_le_25": 20.3,
+     "share_full": 20.7
+    },
+    "g1": {
+     "median_le_50": true,
+     "share_le_25_ge_35": false,
+     "pass": false
+    }
+   }
+  ]
+ }
+}

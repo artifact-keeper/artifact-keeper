@@ -788,7 +788,7 @@ pub fn forget_decision_memos(repository_id: Uuid, virtual_ids: Option<&[Uuid]>) 
 /// nested Virtuals (#3840), the reverse of the walk in
 /// `proxy_helpers::virtual_has_age_gated_member`. `None` when the lookup
 /// fails, which callers read as "every Virtual".
-async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
+pub(crate) async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
     sqlx::query_scalar::<_, Uuid>(
         "WITH RECURSIVE up(repo_id) AS ( \
             SELECT vrm.virtual_repo_id FROM virtual_repo_members vrm \
@@ -1369,6 +1369,29 @@ impl AgeGateService {
         package_name: &str,
         versions: &[(String, Option<DateTime<Utc>>)],
     ) -> Result<std::collections::HashSet<String>> {
+        self.evaluate_versions_batch_except(
+            repo,
+            package_name,
+            versions,
+            &std::collections::HashSet::new(),
+        )
+        .await
+    }
+
+    /// [`Self::evaluate_versions_batch`] that records no review request for
+    /// the versions in `unreviewed` (#6786). They are classified (and withheld)
+    /// exactly as before; only the pending review is left out. For a listing
+    /// that left versions undated only because it did not try to read their
+    /// dates (past the Maven POM probe budget, or a checksum request): such a
+    /// review would say nothing an admin could act on, and a download of the
+    /// version still dates it and records its own review when it is too young.
+    pub(crate) async fn evaluate_versions_batch_except(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        versions: &[(String, Option<DateTime<Utc>>)],
+        unreviewed: &std::collections::HashSet<String>,
+    ) -> Result<std::collections::HashSet<String>> {
         let blocked = std::collections::HashSet::new();
         if !Self::gating_requested(repo) || versions.is_empty() {
             return Ok(blocked);
@@ -1382,7 +1405,7 @@ impl AgeGateService {
             .listing_basis_times(repo, package_name, versions)
             .await?;
 
-        let classification = classify_versions_for_metadata_listing(
+        let mut classification = classify_versions_for_metadata_listing(
             &versions,
             &existing,
             repo.age_gate_min_age_days,
@@ -1390,6 +1413,16 @@ impl AgeGateService {
             &current_fingerprint,
             now,
         );
+        if !unreviewed.is_empty() {
+            let (request_versions, request_times) = classification
+                .request_versions
+                .into_iter()
+                .zip(classification.request_times)
+                .filter(|(version, _)| !unreviewed.contains(version))
+                .unzip();
+            classification.request_versions = request_versions;
+            classification.request_times = request_times;
+        }
 
         if !classification.request_versions.is_empty() {
             self.request_reviews_batch(

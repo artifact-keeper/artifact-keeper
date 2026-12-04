@@ -281,6 +281,28 @@ pub fn is_placeholder_catalog_row(size_bytes: i64, checksum_sha256: Option<&str>
     size_bytes == 0 && checksum_sha256.is_none()
 }
 
+/// SQL twin of [`is_placeholder_catalog_row`], negated: true for a catalog row
+/// that names a cached object (#6580). A fill that never commits leaves its
+/// placeholder behind, and the row has to stay because download history links
+/// to it, so the storage figures and the listings of cached objects skip it
+/// with this one predicate. `not_placeholder_sql!()` reads the bare columns,
+/// `not_placeholder_sql!("p.")` those of alias `p`
+macro_rules! not_placeholder_sql {
+    () => {
+        "NOT (size_bytes = 0 AND checksum_sha256 IS NULL)"
+    };
+    ($prefix:literal) => {
+        concat!(
+            "NOT (",
+            $prefix,
+            "size_bytes = 0 AND ",
+            $prefix,
+            "checksum_sha256 IS NULL)"
+        )
+    };
+}
+pub(crate) use not_placeholder_sql;
+
 /// Lazy backfill for a pre-existing, un-cataloged cached object discovered on a
 /// cache HIT.
 ///
@@ -646,7 +668,8 @@ pub async fn has_rows(db: &PgPool, repository_id: Uuid) -> Result<bool> {
 /// the npm family packuments, #4305) are excluded: they are cache entries,
 /// not artifacts, and listing them produced rows with an empty name (or, for
 /// a packument, a "package" that could not be deleted). They remain in the
-/// table and in storage accounting.
+/// table and in storage accounting. Placeholders are skipped as well
+/// ([`not_placeholder_sql!`], #6580): they name no cached object.
 #[allow(clippy::too_many_arguments)]
 pub async fn browse_page(
     db: &PgPool,
@@ -669,10 +692,12 @@ pub async fn browse_page(
           AND ($3::TEXT IS NULL OR path ILIKE $3 ESCAPE '\')
           AND ($4::TEXT IS NULL OR path > $4)
           AND {not_index}
+          AND {not_placeholder}
         ORDER BY path
         LIMIT $5 OFFSET $6
         "#,
         not_index = not_cached_metadata_sql(format, "path"),
+        not_placeholder = not_placeholder_sql!(),
     )))
     .bind(repository_id)
     .bind(prefix_like)
@@ -692,8 +717,8 @@ pub async fn browse_page(
 /// index-only scan of this repository's range of the `(repository_id,
 /// path)` unique index, O(rows in the repository).
 ///
-/// Excludes cached index responses on the same terms as [`browse_page`], so
-/// the count matches the rows the listing actually returns.
+/// Excludes cached index responses and placeholders on the same terms as
+/// [`browse_page`], so the count matches the rows the listing actually returns.
 pub async fn browse_count(
     db: &PgPool,
     repository_id: Uuid,
@@ -709,8 +734,10 @@ pub async fn browse_count(
           AND ($2::TEXT IS NULL OR path LIKE $2 ESCAPE '\')
           AND ($3::TEXT IS NULL OR path ILIKE $3 ESCAPE '\')
           AND {not_index}
+          AND {not_placeholder}
         "#,
         not_index = not_cached_metadata_sql(format, "path"),
+        not_placeholder = not_placeholder_sql!(),
     )))
     .bind(repository_id)
     .bind(prefix_like)
@@ -732,7 +759,7 @@ pub async fn browse_count(
 /// prefix in Rust, so an artifactId containing a `LIKE` wildcard (`_` is
 /// legal in Maven coordinates) can only over-fetch, never mis-attribute; the
 /// patterns are wrapped in [`crate::api::handlers::like_any_overmatch_accepted`]
-/// to say so in code (#3557).
+/// to say so in code (#3557). Placeholders are skipped (#6580).
 pub async fn paths_under_prefixes(
     db: &PgPool,
     repository_id: Uuid,
@@ -749,16 +776,12 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT path
-        FROM proxy_cache_artifacts
-        WHERE repository_id = $1
-          AND path LIKE ANY($2)
-        ORDER BY path
-        LIMIT $3
-        "#,
-    )
+    let paths: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT path FROM proxy_cache_artifacts \
+         WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
+        not_placeholder_sql!(),
+        " ORDER BY path LIMIT $3",
+    ))
     .bind(repository_id)
     .bind(&patterns[..])
     .bind(limit)
@@ -2628,6 +2651,104 @@ mod tests {
                 "{held:?} {released:?}"
             );
         }
+        cleanup_repo(&pool, repo).await;
+    }
+
+    // --- #6580: placeholders are no cached object ---------------------------
+
+    /// The SQL predicate and [`is_placeholder_catalog_row`] agree on every
+    /// combination, so the walkers and the Rust helper cannot drift apart.
+    #[tokio::test]
+    async fn not_placeholder_sql_mirrors_the_rust_predicate_6580() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        for (size, checksum) in [
+            (0i64, None),
+            (4096, None),
+            (0, Some("abc")),
+            (4096, Some("abc")),
+        ] {
+            let real: bool = sqlx::query_scalar(concat!(
+                "SELECT ",
+                not_placeholder_sql!("t."),
+                " FROM (SELECT $1::BIGINT AS size_bytes, $2::TEXT AS checksum_sha256) t"
+            ))
+            .bind(size)
+            .bind(checksum)
+            .fetch_one(&pool)
+            .await
+            .expect("evaluate predicate");
+            assert_eq!(
+                real,
+                !is_placeholder_catalog_row(size, checksum),
+                "size {size}, checksum {checksum:?}"
+            );
+        }
+    }
+
+    /// A fill that never committed leaves the serve's placeholder behind
+    /// (#6580). The catalog walkers must not list it as a cached object, while
+    /// the row itself stays for the download history linked to it.
+    #[tokio::test]
+    async fn catalog_walkers_skip_an_unfilled_placeholder_6580() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let cached = "pkg/a/a-1.0.tar.gz";
+        let unfilled = "pkg/a/a-2.0.tar.gz";
+        upsert(
+            &pool,
+            repo,
+            cached,
+            "k1",
+            "m1",
+            10,
+            Some("c1"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("authoritative row");
+        record_proxy_download(&pool, repo, unfilled, "k2", "m2", None, None, None)
+            .await
+            .expect("serve records its placeholder");
+
+        let listed: Vec<String> = browse_page(
+            &pool,
+            repo,
+            &RepositoryFormat::Generic,
+            None,
+            None,
+            None,
+            0,
+            50,
+        )
+        .await
+        .expect("browse")
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+        assert_eq!(listed, vec![cached.to_string()]);
+        assert_eq!(
+            browse_count(&pool, repo, &RepositoryFormat::Generic, None, None)
+                .await
+                .expect("count"),
+            1
+        );
+        assert_eq!(
+            paths_under_prefixes(&pool, repo, &["pkg/a/".to_string()], 50)
+                .await
+                .expect("prefix walk"),
+            vec![cached.to_string()]
+        );
+        assert_eq!(
+            download_count_by_repo(&pool, repo).await.expect("history"),
+            1,
+            "the placeholder's serve keeps counting"
+        );
         cleanup_repo(&pool, repo).await;
     }
 }
