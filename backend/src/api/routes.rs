@@ -49,6 +49,26 @@ fn spawn_rate_limiter_cleanup(limiters: Vec<Arc<RateLimiter>>) {
     });
 }
 
+/// Warn at startup when the registry per-IP bucket is on without trusted
+/// proxy CIDRs (#6401). Behind an ingress or load balancer every request then
+/// carries the proxy's address, so ALL anonymous registry traffic shares one
+/// IP bucket deployment-wide and one anonymous client can exhaust it for
+/// everyone else's anonymous pulls. Authenticated callers are not charged to
+/// the IP bucket in that setup, only to their own principal bucket.
+fn warn_if_registry_ip_bucket_is_shared(config: &crate::config::Config) {
+    if config.rate_limit_enabled && config.rate_limit_trusted_proxy_cidrs.is_empty() {
+        tracing::warn!(
+            per_ip_per_window = config.rate_limit_registry_per_ip_per_window,
+            window_secs = config.rate_limit_window_secs,
+            "Registry rate limiting is enabled but RATE_LIMIT_TRUSTED_PROXY_CIDRS is empty: \
+             behind a reverse proxy or load balancer every anonymous package/OCI request \
+             is charged to one shared per-IP bucket (RATE_LIMIT_REGISTRY_PER_IP_PER_MIN). \
+             Set RATE_LIMIT_TRUSTED_PROXY_CIDRS to your proxy ranges so clients are \
+             attributed by X-Forwarded-For."
+        );
+    }
+}
+
 /// Create the main API router
 pub fn create_router(state: SharedState) -> Router {
     // Build OpenAPI spec once at startup
@@ -157,6 +177,7 @@ pub fn create_router(state: SharedState) -> Router {
         registry: registry_rate_limit_state.clone(),
         shared: state.clone(),
     };
+    warn_if_registry_ip_bucket_is_shared(&state.config);
     spawn_rate_limiter_cleanup(vec![
         Arc::clone(&registry_principal_limiter),
         Arc::clone(&registry_ip_limiter),
@@ -317,13 +338,9 @@ pub fn create_router(state: SharedState) -> Router {
             )),
         )
         // Docker Registry V2 API (OCI Distribution Spec)
-        .route(
-            "/v2/",
-            handlers::oci_v2::version_check_handler().layer(middleware::from_fn_with_state(
-                oci_registry_rate_limit_state.clone(),
-                handlers::oci_v2::oci_registry_rate_limit_middleware,
-            )),
-        )
+        // The version ping is not behind the content limiter (#6401): see
+        // `oci_rate_limit_bypassed`.
+        .route("/v2/", handlers::oci_v2::version_check_handler())
         // `/v2/token` shares the login limiter's global backstop and failed-
         // verify pad budget (#4020) but has its own, larger per-(username, IP)
         // bucket: an OCI client re-exchanges credentials for every scope it
@@ -2085,32 +2102,153 @@ mod tests {
 
     const ROUTES_RS_SRC: &str = include_str!("routes.rs");
 
+    /// The source text following the first occurrence of `marker`, which
+    /// must occur exactly once so the ordering checks below cannot anchor on
+    /// an import, a doc comment or a different route.
+    fn after_unique_marker<'a>(src: &'a str, marker: &str) -> &'a str {
+        let first = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("`{marker}` not found in routes.rs"));
+        assert!(
+            src[first + marker.len()..].find(marker).is_none(),
+            "`{marker}` must occur exactly once in routes.rs"
+        );
+        &src[first + marker.len()..]
+    }
+
+    /// The call named by the `.layer(` that follows `src`'s start, i.e. the
+    /// next layer applied outside the one just matched.
+    fn next_layer_call(src: &str) -> &str {
+        let next = src
+            .find(".layer(")
+            .expect("another .layer( must follow the limiter");
+        let rest = &src[next..];
+        &rest[..rest.find("\n        ))").unwrap_or(rest.len())]
+    }
+
     /// The registry limiter must sit inside the visibility/auth layer:
     /// Tower applies the last `.layer()` first, so a source-order regression
     /// would key package routes by IP and collapse all users behind one egress
-    /// address (#6401).
+    /// address (#6401). Anchored on the layer call itself; the next `.layer(`
+    /// in source order is the one that wraps it.
     #[test]
     fn registry_limiter_runs_after_visibility_auth() {
-        let limiter = ROUTES_RS_SRC
-            .find("registry_rate_limit_middleware")
-            .expect("format routes must apply the registry limiter");
-        let visibility = ROUTES_RS_SRC[limiter..]
-            .find("repo_visibility_middleware")
-            .expect("visibility auth must wrap the registry limiter");
-        assert!(visibility > 0);
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "            registry_rate_limit_state.clone(),\n",
+                "            registry_rate_limit_middleware,\n",
+                "        ))",
+            ),
+        );
+        let wrapper = next_layer_call(after);
+        assert!(
+            wrapper.contains("repo_visibility_middleware"),
+            "the layer right outside the registry limiter must be the visibility \
+             middleware, found: {wrapper}"
+        );
     }
 
     /// The OCI limiter must sit inside the quota pre-check so the credential
     /// the pre-check verified can be reused by both limiter and handler (#6401).
     #[test]
     fn oci_registry_limiter_runs_inside_quota_precheck() {
-        let limiter = ROUTES_RS_SRC
-            .find("oci_registry_rate_limit_middleware")
-            .expect("the OCI nest must apply the registry limiter");
-        let quota = ROUTES_RS_SRC[limiter..]
-            .find("quota::http::upload_admission")
-            .expect("quota admission must wrap the OCI limiter");
-        assert!(quota > 0);
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "                    oci_registry_rate_limit_state,\n",
+                "                    handlers::oci_v2::oci_registry_rate_limit_middleware,\n",
+                "                ))",
+            ),
+        );
+        let next = after
+            .find(".layer(")
+            .expect("another .layer( must follow the OCI limiter");
+        let rest = &after[next..];
+        let wrapper = &rest[..rest.find("\n                ))").unwrap_or(rest.len())];
+        assert!(
+            wrapper.contains("crate::services::quota::http::upload_admission"),
+            "the layer right outside the OCI limiter must be the quota pre-check, \
+             found: {wrapper}"
+        );
+    }
+
+    /// The registry limiters through the production router (#6401): with a
+    /// 1/min budget the second anonymous request to a native format route and
+    /// to an OCI blob is refused, while the `/v2/` ping stays unlimited so a
+    /// spent shared IP bucket cannot fail `docker login`. Fails if either
+    /// limiter layer is dropped from `create_router`.
+    #[tokio::test]
+    async fn registry_limiters_refuse_through_the_production_router_6401() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let limited = |pool: sqlx::PgPool| {
+            tdh::build_state_with(pool, "/tmp/registry-rate-limit-6401", |c| {
+                c.rate_limit_enabled = true;
+                c.rate_limit_registry_per_window = 1;
+                c.rate_limit_registry_per_ip_per_window = 1;
+                c.rate_limit_trusted_proxy_cidrs = Vec::new();
+                c.rate_limit_trusted_cidrs = Vec::new();
+            })
+        };
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.61")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Native format route: a public PyPI repository, so the visibility
+        // layer lets the anonymous caller through to the limiter.
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "pypi").await;
+        tdh::publish_repo(&pool, repo_id).await;
+        let app = super::create_router(limited(pool.clone()));
+        let pypi = format!("/pypi/{key}/simple/");
+        let (first, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let (second, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first PyPI request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second PyPI request must be refused by the registry limiter"
+        );
+
+        // OCI content route. The handler's own answer (401 challenge, 404)
+        // does not matter; only the limiter in front of it does.
+        let app = super::create_router(limited(pool.clone()));
+        let blob = "/v2/ratelimit-6401/blobs/sha256:\
+                    0000000000000000000000000000000000000000000000000000000000000000";
+        let (first, _) = tdh::send(app.clone(), anon(blob)).await;
+        let (second, body) = tdh::send(app.clone(), anon(blob)).await;
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first blob request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second blob request must be refused by the OCI limiter"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("OCI error body");
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+
+        // The IP bucket is spent; the version ping must still answer.
+        for _ in 0..3 {
+            let (status, _) = tdh::send(app.clone(), anon("/v2/")).await;
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "the /v2/ ping must not be charged to the content limiter"
+            );
+        }
     }
 
     fn plugin_test_state(plugins_enabled: bool) -> SharedState {

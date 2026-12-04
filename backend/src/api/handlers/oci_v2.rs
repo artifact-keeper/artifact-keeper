@@ -16624,17 +16624,21 @@ pub(crate) struct OciRegistryRateLimitState {
     pub(crate) shared: SharedState,
 }
 
+/// Paths the content limiter does not charge.
+///
 /// `/v2/token` already has its own credential-exchange limiter; charging the
 /// content limiter there would spend a fresh token's first request budget.
+///
+/// The bare `/v2/` version check is every `docker login` and `docker pull`'s
+/// first request. Its credential handling does not go through
+/// [`preverified_result`], so it could only be charged to the shared client-IP
+/// bucket; behind an ingress without `RATE_LIMIT_TRUSTED_PROXY_CIDRS` that is
+/// one bucket for the whole deployment, and an anonymous flood would make
+/// every authenticated login fail at the ping. The ping serves no content, and
+/// failed Basic password attempts on it are budgeted per (username, IP) by the
+/// Basic password limiter (#5485).
 fn oci_rate_limit_bypassed(path: &str) -> bool {
-    path == "/v2/token"
-}
-
-/// The version check has bespoke credential handling that does not reuse
-/// [`preverified_result`], so pre-verifying here would verify a Basic password
-/// twice. It is still rate limited, but by client IP only.
-fn oci_preverify_skipped(path: &str) -> bool {
-    path == "/v2" || path == "/v2/"
+    matches!(path, "/v2/token" | "/v2" | "/v2/")
 }
 
 /// Build the principal used by the registry limiter from a verified OCI
@@ -16665,12 +16669,7 @@ pub(crate) async fn oci_registry_rate_limit_middleware(
     }
 
     let headers = request.headers().clone();
-    let skip_preverify = oci_preverify_skipped(&path);
-    let preverified = if skip_preverify {
-        None
-    } else {
-        preverified_for_request(&headers)
-    };
+    let preverified = preverified_for_request(&headers);
 
     let mut auth = None;
     if let Some((claims, _, is_service_account)) = preverified
@@ -16686,7 +16685,6 @@ pub(crate) async fn oci_registry_rate_limit_middleware(
     let mut newly_preverified = None;
     if auth.is_none()
         && preverified.is_none()
-        && !skip_preverify
         && headers.contains_key(AUTHORIZATION)
         && !is_anonymous_token(&headers)
     {
@@ -16853,13 +16851,31 @@ mod tests {
     #[test]
     fn oci_rate_limit_bypass_paths_are_narrow() {
         assert!(oci_rate_limit_bypassed("/v2/token"));
+        assert!(oci_rate_limit_bypassed("/v2/"));
+        assert!(oci_rate_limit_bypassed("/v2"));
         assert!(!oci_rate_limit_bypassed("/v2/repo/blobs/sha256:abc"));
-        assert!(!oci_rate_limit_bypassed("/v2/"));
-        assert!(oci_preverify_skipped("/v2/"));
-        assert!(!oci_preverify_skipped("/v2/repo/manifests/latest"));
+        assert!(!oci_rate_limit_bypassed("/v2/repo/manifests/latest"));
+        assert!(!oci_rate_limit_bypassed("/v2/_catalog"));
+        assert!(!oci_rate_limit_bypassed("/v2/token/extra"));
     }
 
     fn rate_limit_test_state(
+        enabled: bool,
+    ) -> (
+        OciRegistryRateLimitState,
+        crate::services::auth_service::Claims,
+    ) {
+        rate_limit_test_state_with(1, 1, false, enabled)
+    }
+
+    /// OCI limiter state over a lazy (never connected) pool: a test that
+    /// passes proves the middleware reused the preverified credential, since
+    /// verifying it again would fail against the pool and fall back to the
+    /// anonymous IP bucket.
+    fn rate_limit_test_state_with(
+        principal_cap: u32,
+        ip_cap: u32,
+        exempt_service_accounts: bool,
         enabled: bool,
     ) -> (
         OciRegistryRateLimitState,
@@ -16869,14 +16885,18 @@ mod tests {
         let shared = crate::api::handlers::test_db_helpers::build_state(pool, "/tmp/ak-oci-rl");
         let registry = RegistryRateLimitState {
             principal: Arc::new(
-                crate::api::middleware::rate_limit::RateLimiter::new(1, 60)
+                crate::api::middleware::rate_limit::RateLimiter::new(principal_cap, 60)
                     .named("registry_principal"),
             ),
             ip: Arc::new(
-                crate::api::middleware::rate_limit::RateLimiter::new(1, 60).named("registry_ip"),
+                crate::api::middleware::rate_limit::RateLimiter::new(ip_cap, 60)
+                    .named("registry_ip"),
             ),
             exemptions: Arc::new(
-                crate::api::middleware::rate_limit::RateLimitExemptions::new(Vec::new(), false),
+                crate::api::middleware::rate_limit::RateLimitExemptions::new(
+                    Vec::new(),
+                    exempt_service_accounts,
+                ),
             ),
             enabled,
             trusted_proxies: Arc::new(Vec::new()),
@@ -16923,6 +16943,166 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    const RL_BLOB: &str = "/v2/repo/blobs/sha256:abc";
+
+    fn oci_rate_limited_blob_app(state: OciRegistryRateLimitState) -> Router {
+        Router::new().route(RL_BLOB, get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, oci_registry_rate_limit_middleware),
+        )
+    }
+
+    /// One blob GET from `203.0.113.7`, run inside a [`PREVERIFIED_OCI`]
+    /// scope holding `claims` as the verified credential, as the quota
+    /// pre-check leaves it.
+    async fn send_preverified_blob(
+        app: &Router,
+        claims: &crate::services::auth_service::Claims,
+        is_service_account: bool,
+    ) -> Response {
+        use tower::ServiceExt;
+        let authorization = HeaderValue::from_str(&format!("Bearer token-{}", claims.sub)).unwrap();
+        let request = Request::builder()
+            .uri(RL_BLOB)
+            .header(AUTHORIZATION, authorization.clone())
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(Body::empty())
+            .unwrap();
+        PREVERIFIED_OCI
+            .scope(
+                PreverifiedOci {
+                    authorization,
+                    result: Ok((claims.clone(), None, is_service_account)),
+                },
+                app.clone().oneshot(request),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_charges_preverified_credential_to_principal_bucket() {
+        // Principal bucket 1, IP bucket 100: only the principal bucket can
+        // refuse the second request. Re-verifying instead of reusing the
+        // preverified result fails on the lazy pool, leaves the caller
+        // anonymous and charges the roomy IP bucket, so this would pass.
+        let (state, claims) = rate_limit_test_state_with(1, 100, false, true);
+        let app = oci_rate_limited_blob_app(state);
+
+        let first = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers().get("X-RateLimit-Limit").unwrap(), "1");
+
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get("X-RateLimit-Limit").unwrap(),
+            "1",
+            "the per-principal bucket must be the one that refused"
+        );
+        assert!(refused.headers().contains_key("Retry-After"));
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_exempts_preverified_service_account() {
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        for n in 0..3 {
+            let response = send_preverified_blob(&app, &claims, true).await;
+            assert_eq!(response.status(), StatusCode::OK, "request {n}");
+            assert_eq!(
+                response.headers().get("X-RateLimit-Exempt").unwrap(),
+                "true",
+                "request {n}: a service account must be exempt when \
+                 RATE_LIMIT_EXEMPT_SERVICE_ACCOUNTS is on"
+            );
+        }
+
+        // Control: the same caller without the service-account flag is
+        // limited, so the exemption above came from the carried flag.
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        assert_eq!(
+            send_preverified_blob(&app, &claims, false).await.status(),
+            StatusCode::OK
+        );
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!refused.headers().contains_key("X-RateLimit-Exempt"));
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_gives_preverified_principals_behind_one_ip_separate_budgets() {
+        let (state, alice) = rate_limit_test_state_with(1, 1, false, true);
+        let mut bob = alice.clone();
+        bob.sub = uuid::Uuid::new_v4();
+        bob.username = "bob".to_string();
+        let app = oci_rate_limited_blob_app(state);
+
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &bob, false).await.status(),
+            StatusCode::OK,
+            "a second principal behind the same IP must have its own budget"
+        );
+    }
+
+    /// The `/v2/` ping is not charged to the content limiter: behind an
+    /// ingress without trusted proxies it could only use the shared IP
+    /// bucket, so an anonymous flood would fail every `docker login`.
+    #[tokio::test]
+    async fn oci_limiter_does_not_charge_the_version_ping() {
+        use tower::ServiceExt;
+        let (state, _) = rate_limit_test_state_with(1, 1, false, true);
+        let app = Router::new()
+            .route("/v2/", get(|| async { "ok" }))
+            .nest(
+                "/v2",
+                Router::new()
+                    .route("/", get(|| async { "ok" }))
+                    .route("/repo/blobs/sha256:abc", get(|| async { "ok" })),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                oci_registry_rate_limit_middleware,
+            ));
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Spend the shared IP bucket on content, then ping repeatedly.
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for uri in ["/v2/", "/v2", "/v2/", "/v2"] {
+            assert_eq!(
+                app.clone().oneshot(anon(uri)).await.unwrap().status(),
+                StatusCode::OK,
+                "{uri} must not be refused by the content limiter"
+            );
+        }
     }
 
     #[tokio::test]
