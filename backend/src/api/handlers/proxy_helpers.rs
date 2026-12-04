@@ -7654,7 +7654,7 @@ pub async fn try_authorize_virtual_members_or_challenge(
     let had_members = !members.is_empty();
     let readable = try_authorize_virtual_members(db, auth, virtual_repo_id, members).await?;
     if auth.is_none() && had_members && readable.is_empty() {
-        return Err(crate::api::middleware::auth::unauthorized_response());
+        return Err(crate::api::middleware::auth::negotiable_unauthorized_response());
     }
     Ok(readable)
 }

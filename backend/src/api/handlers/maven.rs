@@ -10840,6 +10840,97 @@ mod tests {
         );
     }
 
+    /// #6494: the anonymous challenge of a public virtual over private members,
+    /// through `repo_visibility_middleware` in front of the Maven router (the
+    /// quota, transfer and upload layers left out). A browser
+    /// (Fetch Metadata) gets Bearer only, a package client and the JDK default
+    /// Accept (Maven wagon, Ivy, sbt) keep Basic
+    #[tokio::test]
+    async fn virtual_challenge_through_visibility_middleware_6494() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::api::middleware::auth::{repo_visibility_middleware, RepoVisibilityState};
+        use tower::ServiceExt;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (hosted_id, _, hosted_dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::link_virtual_member(&pool, virtual_id, hosted_id, 1).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+
+        let state = tdh::build_state(pool.clone(), hosted_dir.to_str().unwrap());
+        let vis_state = RepoVisibilityState {
+            auth_service: Arc::new(crate::services::auth_service::AuthService::new(
+                pool.clone(),
+                Arc::new(state.config.clone()),
+            )),
+            db: pool.clone(),
+            repo_cache: state.repo_cache.clone(),
+            repo_miss_cache: state.repo_miss_cache.clone(),
+            permission_service: state.permission_service.clone(),
+        };
+        let app = axum::Router::new()
+            .nest("/maven", super::router())
+            .with_state(state)
+            .layer(axum::middleware::from_fn_with_state(
+                vis_state,
+                repo_visibility_middleware,
+            ));
+        let uri = format!("/maven/{virtual_key}/com/example/anon6494/lib/1.0/lib-1.0.jar");
+        let challenges = |headers: &[(&str, &str)]| {
+            let mut req = axum::http::Request::builder().uri(uri.clone());
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let set: Vec<String> = resp
+                    .headers()
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(String::from))
+                    .collect();
+                (resp.status(), set)
+            }
+        };
+
+        let browser = challenges(&[("sec-fetch-mode", "navigate"), ("accept", "text/html")]).await;
+        let plain = challenges(&[]).await;
+        let jdk = challenges(&[(
+            "accept",
+            "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+        )])
+        .await;
+
+        tdh::cleanup_member_repo(&pool, hosted_id, &hosted_dir).await;
+        tdh::cleanup(&pool, virtual_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&virtual_dir);
+
+        let basic = "Basic realm=\"artifact-keeper\"".to_string();
+        let bearer = "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"".to_string();
+        assert_eq!(browser.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            browser.1,
+            vec![bearer.clone()],
+            "a browser gets Bearer only"
+        );
+        assert_eq!(plain.0, StatusCode::UNAUTHORIZED);
+        assert!(
+            plain.1.contains(&basic) && plain.1.contains(&bearer),
+            "a package client gets Basic and Bearer: {:?}",
+            plain.1
+        );
+        assert_eq!(
+            jdk.1, plain.1,
+            "the JDK default Accept is a package client, not a browser"
+        );
+    }
+
     /// #4286: every read of a hosted Maven artifact, direct or through a
     /// virtual, must pass that artifact's full download gate (quarantine AND
     /// scan policy).
