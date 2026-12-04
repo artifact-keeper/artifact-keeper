@@ -62,7 +62,10 @@ run exclude; expect "exclude refuses a security test too, so no leg drops it" 1 
 for sec in api::handlers::security::tests::x services::encryption::tests::x services::a::rejects_expired_tokens api::handlers::repo_tokens::tests::x services::password_policy::tests::x \
   api::handlers::admin::tests::x services::a::returns_forbidden services::a::rejects_unauthorized_upload \
   services::session_store::tests::x services::a::path_traversal_rejected services::tenant_isolation::tests::x \
-  services::a::privilege_escalation_blocked services::a::checks_scopes services::a::enforces_scope; do
+  services::a::privilege_escalation_blocked services::a::checks_scopes services::a::enforces_scope \
+  services::a::rejects_unauthenticated services::a::login_fails services::a::verify_hmac services::a::tls_required \
+  services::a::cert_chain_invalid services::a::xss_escaped services::a::sql_injection services::a::roles_enforced \
+  services::a::apikey_rejected services::a::upload_bypass_blocked; do
   { cat "$tmp/head"; entry "$sec" 2026-12-01 2026-12-20 0; } >"$tmp/q.toml"
   run check
   if grep -qF "a security test" "$tmp/out"; then ok "denylist: $sec"; else ko "denylist misses $sec"; cat "$tmp/out"; fi
@@ -114,6 +117,12 @@ report HEAD; expect "report annotates a new entry" 0 "::warning file=.config/qua
 expect "report annotates a renewal" 0 "services::a::flaky_one extended from 2026-12-20: issue #123, added 2026-12-01, expires 2026-12-30, renewals 1"
 grep -qF "with a code change" "$tmp/out" && ko "no code change, no code warning" || ok "no code change, no code warning"
 grep -qF "| \`services::a::flaky_two\` | quarantined | #456 |" "$tmp/summary" && ok "report writes the step summary" || { ko "summary"; cat "$tmp/summary"; }
+{ cat "$tmp/head"; entry services::a::flaky_one 2026-12-01 2026-12-25 0; } >"$r/.config/quarantine.toml"
+report HEAD; expect "report annotates a later expires with the same renewals" 0 "services::a::flaky_one extended from 2026-12-20"
+{ cat "$tmp/head"; printf '[[test]]\nid = "services::a::x\\n::stop-commands::tok"\nissue = 1\nowner = "o"\nadded = 2026-12-01\nexpires = 2026-12-20\nrenewals = 0\n\n'; } >"$r/.config/quarantine.toml"
+report HEAD
+if grep -q '^::stop-commands::' "$tmp/out"; then ko "a newline in a field starts a workflow command"; cat "$tmp/out"; else ok "a newline in a field cannot start a workflow command"; fi
+grep -qF 'services::a::x%0A::stop-commands::tok' "$tmp/out" && ok "report encodes a newline as %0A" || { ko "newline encoding"; cat "$tmp/out"; }
 echo 'fn y() {}' >>"$r/backend/src/lib.rs"
 report HEAD; expect "report warns when the change also edits backend/src" 0 "title=Test quarantine with a code change::this change also edits 1 file(s) under backend/src"
 git -C "$r" checkout -q -- backend/src/lib.rs

@@ -44,7 +44,8 @@ DENY = re.compile(
     r"(^|::|_)(auth\w*|oauth\w*|sso|saml|oidc|ldap|jwt|totp|mfa|tokens?|permissions?|rbac"
     r"|acl|access|security|signing|signatures?|crypto\w*|encrypt\w*|decrypt\w*|password\w*"
     r"|credentials?|secrets?|attest\w*|keys?|ssrf|csrf|cors|unauthori[sz]\w*|forbidden"
-    r"|privilege\w*|sessions?|tenan\w*|traversal|admin\w*|scopes?)(_|::|$)")
+    r"|privilege\w*|sessions?|tenan\w*|traversal|admin\w*|scopes?|unauthent\w*|login\w*"
+    r"|logout\w*|hmac|tls|certs?|certificates?|xss|injection|roles?|apikeys?|bypass\w*)(_|::|$)")
 
 
 def load(path):
@@ -145,6 +146,17 @@ def filterset(test_ids, include):
     return union if include else f"not ({union})"
 
 
+def wc(value):
+    """A value as workflow-command text: % CR LF encoded the way @actions/core
+    does, so a field cannot end the annotation and start a command of its own."""
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def md(value):
+    """A value as one markdown table cell: no newline, no `|`, no backtick."""
+    return re.sub(r"[\r\n|`]", " ", str(value))
+
+
 def report(path, base):
     """Annotate every entry this change adds or extends relative to `base`, so a
     quarantine shows on the pull request, not only in the TOML diff."""
@@ -177,9 +189,9 @@ def report(path, base):
         print("quarantine: this change adds or extends no entry")
         return 0
     for t, what in rows:
-        print(f"::warning file=.config/quarantine.toml,title=Test quarantine::{t.get('id')} "
-              f"{what}: issue #{t.get('issue')}, added {t.get('added')}, expires "
-              f"{t.get('expires')}, renewals {t.get('renewals')}")
+        print(f"::warning file=.config/quarantine.toml,title=Test quarantine::{wc(t.get('id'))} "
+              f"{wc(what)}: issue #{wc(t.get('issue'))}, added {wc(t.get('added'))}, expires "
+              f"{wc(t.get('expires'))}, renewals {wc(t.get('renewals'))}")
     code = [f for f in git("diff", "--name-only", base, "--", "backend/src").splitlines() if f]
     if code:
         print(f"::warning file=.config/quarantine.toml,title=Test quarantine with a code change::"
@@ -191,8 +203,8 @@ def report(path, base):
             fh.write("### Test quarantine changes\n\n| test | change | issue | added | expires |\n"
                      "|---|---|---|---|---|\n")
             for t, what in rows:
-                fh.write(f"| `{t.get('id')}` | {what} | #{t.get('issue')} | {t.get('added')} "
-                         f"| {t.get('expires')} |\n")
+                fh.write(f"| `{md(t.get('id'))}` | {md(what)} | #{md(t.get('issue'))} "
+                         f"| {md(t.get('added'))} | {md(t.get('expires'))} |\n")
             if code:
                 fh.write(f"\nAlso edits {len(code)} file(s) under backend/src.\n")
     return 0

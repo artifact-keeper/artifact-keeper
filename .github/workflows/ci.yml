@@ -912,10 +912,13 @@ jobs:
       - name: Report test quarantine changes
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
-          BASE_REF: ${{ github.base_ref }}
+          # The base the merge commit was built on, not the branch's tip now:
+          # a newer tip (a rerun days later) would count main's own
+          # backend/src changes as this pull request's.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
-            echo "::warning title=Test quarantine changes not checked::could not fetch $BASE_REF"
+          if ! git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            echo "::warning title=Test quarantine changes not checked::could not fetch $BASE_SHA"
           else
             python3 scripts/ci/quarantine.py report --base FETCH_HEAD
           fi
