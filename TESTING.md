@@ -249,7 +249,9 @@ coverage. An entry past its `expires` date drops out of the filters (its test
 is blocking again) and `check` warns. `python3 scripts/ci/quarantine.py check`
 (Check Rust) fails on a malformed id, a security test (a best-effort name
 denylist), a lifetime over 30 days from the first quarantine, more
-than two renewals or ten entries, or a test that no longer exists.
+than two renewals or ten entries, or a test that no longer exists. On a pull
+request, `quarantine.py report` annotates every entry it adds or extends, and
+warns when the same pull request also edits `backend/src`.
 
 ### Test shards
 

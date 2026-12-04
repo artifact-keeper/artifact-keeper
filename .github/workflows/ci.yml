@@ -903,6 +903,20 @@ jobs:
             echo "the base branch has no layering baseline yet"
           fi
 
+      # A pull request that quarantines a test, or extends a quarantine,
+      # says so on the pull request, and warns when it also edits
+      # backend/src.
+      - name: Report test quarantine changes
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::warning title=Test quarantine changes not checked::could not fetch $BASE_REF"
+          else
+            python3 scripts/ci/quarantine.py report --base FETCH_HEAD
+          fi
+
       # Memory and disk headroom on the hosted VM, recorded on every run so
       # a drift toward the 16 GB / free-disk ceilings shows before it fails
       # a required check. memory.peak is the job's cgroup high-water mark
