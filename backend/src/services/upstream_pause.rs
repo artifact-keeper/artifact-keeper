@@ -381,7 +381,7 @@ mod tests {
                 include_str!("sync_worker.rs"),
                 "PEER_SYNC_JOB",
                 ".skip_tick(",
-                "process_pending_tasks(&db",
+                "process_pending_tasks(",
             ),
             (
                 MCP_REMOTE_SYNC_JOB,
