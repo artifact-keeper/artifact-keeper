@@ -43,7 +43,8 @@ ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+$")
 DENY = re.compile(
     r"(^|::|_)(auth\w*|oauth\w*|sso|saml|oidc|ldap|jwt|totp|mfa|tokens?|permissions?|rbac"
     r"|acl|access|security|signing|signatures?|crypto\w*|encrypt\w*|decrypt\w*|password\w*"
-    r"|credentials?|secrets?|attest\w*|keys?|ssrf|csrf|cors)(_|::|$)")
+    r"|credentials?|secrets?|attest\w*|keys?|ssrf|csrf|cors|unauthori[sz]\w*|forbidden"
+    r"|privilege\w*|sessions?|tenan\w*|traversal|admin\w*|scopes?)(_|::|$)")
 
 
 def load(path):
@@ -111,7 +112,7 @@ def check(doc, src):
             continue
         if DENY.search(t["id"]):
             problems.append(f"{where}: a security test (auth, tokens, SSO, crypto, permissions, "
-                            "SSRF ...) is fixed, never quarantined")
+                            "SSRF, admin, sessions ...) is fixed, never quarantined")
         if t["id"] in seen:
             problems.append(f"{where}: listed twice")
         seen.add(t["id"])
