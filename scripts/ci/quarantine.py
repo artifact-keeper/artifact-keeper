@@ -6,6 +6,10 @@
                             every test except the live quarantined ones
     quarantine.py include   nextest filterset for the non-blocking run:
                             only the live quarantined ones (`none()` if none)
+    quarantine.py report --base <ref>
+                            annotate every entry added or extended since
+                            <ref> (the pull request's base), and warn when
+                            the same change touches backend/src
 
 ci.yml's unit-test legs AND `exclude` with the leg's shard filter, then run
 `include` in a step that cannot fail the job. The file's header says what
@@ -21,6 +25,7 @@ entry cannot reach a nextest filterset.
 import datetime
 import os
 import re
+import subprocess
 import sys
 
 if sys.version_info < (3, 11):
@@ -139,8 +144,63 @@ def filterset(test_ids, include):
     return union if include else f"not ({union})"
 
 
+def report(path, base):
+    """Annotate every entry this change adds or extends relative to `base`, so a
+    quarantine shows on the pull request, not only in the TOML diff."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True,
+                              check=True).stdout
+
+    doc = load(path)
+    try:
+        git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    except subprocess.CalledProcessError:
+        print(f"::warning title=Test quarantine changes not checked::no commit {base}")
+        return 0
+    try:
+        old = tomllib.loads(git("show", f"{base}:.config/quarantine.toml"))
+    except (subprocess.CalledProcessError, tomllib.TOMLDecodeError):
+        old = {}
+    before = {t.get("id"): t for t in old.get("test", [])}
+    rows = []
+    for t in doc.get("test", []):
+        b = before.get(t.get("id"))
+        if b is None:
+            rows.append((t, "quarantined"))
+        elif (str(t.get("expires")) > str(b.get("expires"))
+              or str(t.get("renewals")) != str(b.get("renewals"))):
+            rows.append((t, f"extended from {b.get('expires')}"))
+    if not rows:
+        print("quarantine: this change adds or extends no entry")
+        return 0
+    for t, what in rows:
+        print(f"::warning file=.config/quarantine.toml,title=Test quarantine::{t.get('id')} "
+              f"{what}: issue #{t.get('issue')}, added {t.get('added')}, expires "
+              f"{t.get('expires')}, renewals {t.get('renewals')}")
+    code = [f for f in git("diff", "--name-only", base, "--", "backend/src").splitlines() if f]
+    if code:
+        print(f"::warning file=.config/quarantine.toml,title=Test quarantine with a code change::"
+              f"this change also edits {len(code)} file(s) under backend/src; a quarantine "
+              f"next to a code change can hide a test the change broke")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("### Test quarantine changes\n\n| test | change | issue | added | expires |\n"
+                     "|---|---|---|---|---|\n")
+            for t, what in rows:
+                fh.write(f"| `{t.get('id')}` | {what} | #{t.get('issue')} | {t.get('added')} "
+                         f"| {t.get('expires')} |\n")
+            if code:
+                fh.write(f"\nAlso edits {len(code)} file(s) under backend/src.\n")
+    return 0
+
+
 def main(argv):
     path = os.environ.get("AK_QUARANTINE_FILE", os.path.join(REPO, ".config", "quarantine.toml"))
+    if len(argv) == 4 and argv[1] == "report" and argv[2] == "--base":
+        return report(path, argv[3])
     if len(argv) != 2 or argv[1] not in ("check", "exclude", "include"):
         print(__doc__, file=sys.stderr)
         return 2
