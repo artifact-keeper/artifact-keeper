@@ -45,6 +45,23 @@
 -- whole transaction on `40P01` (#6321); reordering every entry point up front
 -- is a larger design change than this migration.
 --
+-- Two consequences are new with this migration and tracked in #6745:
+--
+--   * Admission no longer waits behind raw (non-admission) writers. Before
+--     446 a raw INSERT took its ledger row at INSERT, so an admission's
+--     `FOR UPDATE` queued behind it and then read its charge. Now the raw
+--     writer locks only at its COMMIT flush, so an admission running while
+--     it is in flight reads a ledger row without its bytes, and the ledger
+--     can overshoot a quota by at most the raw writers' in-flight bytes.
+--     Admission-vs-admission is unchanged: both still take the row
+--     `FOR UPDATE` before writing, and the apply lands before that lock is
+--     released.
+--   * Counted writers must run at READ COMMITTED. The flush UPDATEs ledger
+--     rows at COMMIT, after the transaction's snapshot was taken, so a
+--     REPEATABLE READ or SERIALIZABLE writer whose ledger row was changed by
+--     a concurrent commit now fails at COMMIT with `40001`
+--     (serialization_failure) instead of at its INSERT.
+--
 -- `reconcile_usage_ledger_in_tx` continues to write an absolute recompute. It
 -- now also discards that transaction's pending delta for the repository (see
 -- the application change in this PR), so a reconcile inside a transaction that
