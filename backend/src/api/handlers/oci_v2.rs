@@ -22185,6 +22185,42 @@ mod remote_blob_repair_tests {
             .expect("read check timestamp")
         }
 
+        async fn blob_id(&self) -> Uuid {
+            sqlx::query_scalar("SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+                .bind(self.fx.repo_id)
+                .bind(&self.digest)
+                .fetch_one(&self.fx.pool)
+                .await
+                .expect("read blob id")
+        }
+
+        /// Record the last background check as `age_secs` ago.
+        async fn set_check_age(&self, age_secs: f64) {
+            sqlx::query(
+                "UPDATE oci_blobs \
+                 SET presign_repair_checked_at = NOW() - make_interval(secs => $1) \
+                 WHERE repository_id = $2 AND digest = $3",
+            )
+            .bind(age_secs)
+            .bind(self.fx.repo_id)
+            .bind(&self.digest)
+            .execute(&self.fx.pool)
+            .await
+            .expect("set check timestamp");
+        }
+
+        /// Upstream GETs of this blob so far.
+        async fn upstream_hits(&self) -> usize {
+            let path = self.upstream_path();
+            self.server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path() == path)
+                .count()
+        }
+
         /// Route the repository to a signable backend and enable presigned
         /// redirects, without giving up the filesystem bytes the repair writes.
         async fn presigned_state(&self) -> SharedState {
@@ -22246,12 +22282,17 @@ mod remote_blob_repair_tests {
         }
 
         async fn pull_with_state(&self, state: SharedState) -> axum::response::Response {
+            self.pull_key_with_state(state, &self.fx.repo_key).await
+        }
+
+        async fn pull_key_with_state(
+            &self,
+            state: SharedState,
+            repo_key: &str,
+        ) -> axum::response::Response {
             let req = Request::builder()
                 .method("GET")
-                .uri(format!(
-                    "/{}/myimage/blobs/{}",
-                    self.fx.repo_key, self.digest
-                ))
+                .uri(format!("/{repo_key}/myimage/blobs/{}", self.digest))
                 .header(AUTHORIZATION, format!("Bearer {ANONYMOUS_TOKEN}"))
                 .body(Body::empty())
                 .unwrap();
@@ -22286,6 +22327,26 @@ mod remote_blob_repair_tests {
     async fn wait_for_object(t: &Corrupt, expected: &[u8]) -> bool {
         for _ in 0..1200 {
             if t.stored().await.as_ref() == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    async fn wait_for_check_timestamp(t: &Corrupt) -> Option<chrono::DateTime<chrono::Utc>> {
+        for _ in 0..1200 {
+            if let Some(checked) = t.check_timestamp().await {
+                return Some(checked);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        None
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..1200 {
+            if done() {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -22453,8 +22514,8 @@ mod remote_blob_repair_tests {
     }
 
     /// FAILS ON MAIN: a presigned redirect handed out the corrupt object with
-    /// no check and no repair. Two redirects start at most one background
-    /// check, so the layer is not read on every pull (#5217).
+    /// no check and no repair. A second redirect inside the interval starts no
+    /// new check, so the layer is not read on every pull (#5217).
     #[tokio::test]
     async fn presigned_remote_repairs_a_corrupt_blob_once_per_interval_5217() {
         let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
@@ -22467,19 +22528,260 @@ mod remote_blob_repair_tests {
             t.pull_with_state(state.clone()).await.status(),
             StatusCode::TEMPORARY_REDIRECT
         );
-        assert_eq!(
-            t.pull_with_state(state).await.status(),
-            StatusCode::TEMPORARY_REDIRECT
-        );
-
         assert!(
             wait_for_object(&t, GOOD).await,
             "the background check must repair the object for the retry"
         );
-        let first_checked = t.check_timestamp().await.expect("the check was claimed");
+        // The timestamp is written after the object, so poll for it too.
+        let first_checked = wait_for_check_timestamp(&t)
+            .await
+            .expect("the check was recorded");
+
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "a repaired blob is redirected again"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(t.check_timestamp().await, Some(first_checked));
+        assert_eq!(
+            t.upstream_hits().await,
+            1,
+            "one upstream fetch per interval"
+        );
         t.fx.teardown().await;
+    }
+
+    /// The DB timestamp gates the check, not only the in-process cache: a
+    /// replica (or a restarted process) that has never seen the blob skips a
+    /// blob checked within the interval and checks it again once the
+    /// interval has passed (#5217).
+    #[tokio::test]
+    async fn presigned_check_honours_the_db_interval_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 1).await;
+        let state = t.presigned_state().await;
+        let blob_id = t.blob_id().await;
+        t.set_check_age(0.0).await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the not-due answer is cached in-process"
+        );
+        assert_eq!(t.upstream_hits().await, 0, "checked within the interval");
+        assert_eq!(&t.stored().await[..], &t.corrupt[..]);
+
+        let interval = presigned_repair_check_interval(&state).as_secs_f64();
+        t.set_check_age(interval + 60.0).await;
+        let backdated = t.check_timestamp().await.expect("back-dated timestamp");
+        PRESIGNED_REPAIR_RECENTLY_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&blob_id);
+
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_object(&t, GOOD).await,
+            "an expired interval starts the check again"
+        );
+        let mut rechecked = None;
+        for _ in 0..1200 {
+            rechecked = t.check_timestamp().await.filter(|c| *c > backdated);
+            if rechecked.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(rechecked.is_some(), "the new check is recorded");
+        assert_eq!(t.upstream_hits().await, 1);
+        t.fx.teardown().await;
+    }
+
+    /// An intact blob is recorded as checked and never sent upstream (#5217).
+    #[tokio::test]
+    async fn presigned_intact_blob_records_the_check_without_an_upstream_call_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.storage()
+            .put(&t.key, Bytes::from(t.good.clone()))
+            .await
+            .expect("store the intact object");
+        t.upstream(body_of(GOOD), 0).await;
+        let state = t.presigned_state().await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_check_timestamp(&t).await.is_some(),
+            "an intact blob records its check"
+        );
+        assert_eq!(t.upstream_hits().await, 0);
+        assert!(!presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+        assert_eq!(&t.stored().await[..], GOOD);
+        t.fx.teardown().await;
+    }
+
+    /// A repair that fails is not retried on every pull: inside the
+    /// in-process window a second check is not started, so the upstream is
+    /// not fetched again, and the DB timestamp stays unwritten (#5217).
+    #[tokio::test]
+    async fn presigned_failed_repair_is_backed_off_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        // Same length, wrong bytes: the repair refuses them.
+        let wrong = vec![b'x'; GOOD.len()];
+        t.upstream(body_of(&wrong), 1).await;
+        let state = t.presigned_state().await;
+        let repo = resolve_repo(&state.db, &format!("{}/myimage", t.fx.repo_key))
+            .await
+            .ok()
+            .expect("resolve repo");
+        let storage = state.storage_for_repo(&repo.location).expect("storage");
+        let blob_id = t.blob_id().await;
+        let schedule = || {
+            schedule_presigned_repair_check(
+                &state,
+                &repo,
+                storage.clone(),
+                blob_id,
+                &t.key,
+                &t.digest,
+                t.good.len() as i64,
+            )
+        };
+
+        schedule();
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the failed repair backs off in-process"
+        );
+        assert_eq!(t.upstream_hits().await, 1);
+
+        schedule();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(t.upstream_hits().await, 1, "no second upstream fetch");
+        assert!(
+            t.check_timestamp().await.is_none(),
+            "a failed repair must not record the check"
+        );
+        assert_eq!(&t.stored().await[..], &t.corrupt[..]);
+        t.fx.teardown().await;
+    }
+
+    /// A blob the background check found corrupt is not redirected to again
+    /// while its repair is pending: the GET takes the verified streaming
+    /// serve, which refuses the bad bytes. Once a repair succeeds the blob is
+    /// redirected again (#5217).
+    #[tokio::test]
+    async fn presigned_remote_skips_the_redirect_while_a_repair_is_pending_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        let wrong = vec![b'x'; GOOD.len()];
+        t.upstream(body_of(&wrong), 1..).await;
+        let state = t.presigned_state().await;
+        let blob_id = t.blob_id().await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the background check and its failed repair finish"
+        );
+        assert!(presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+
+        let (status, body, _) = tdh::collect_response(t.pull_with_state(state.clone()).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "no redirect to bad bytes");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains(crate::storage::verify::STORED_OBJECT_INTEGRITY_CODE),
+            "the verified serve refused the object"
+        );
+
+        // The upstream recovers: the verified serve repairs, which clears the
+        // mark, and the next pull is offloaded again.
+        t.server.reset().await;
+        t.upstream(body_of(GOOD), 1).await;
+        let (status, body, _) = tdh::collect_response(t.pull_with_state(state.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], GOOD);
+        assert!(!presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        t.fx.teardown().await;
+    }
+
+    /// A Virtual over the presigned Remote schedules the same check for the
+    /// member's blob (#5217).
+    #[tokio::test]
+    async fn presigned_virtual_over_remote_repairs_the_members_blob_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 1).await;
+        let state = t.presigned_state().await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&t.fx.pool, "virtual", "docker").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(virtual_id)
+            .execute(&t.fx.pool)
+            .await
+            .expect("make virtual public");
+        tdh::link_virtual_member(&t.fx.pool, virtual_id, t.fx.repo_id, 1).await;
+
+        assert_eq!(
+            t.pull_key_with_state(state, &virtual_key).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_object(&t, GOOD).await,
+            "the Virtual's redirect must schedule the member's check"
+        );
+        assert!(wait_for_check_timestamp(&t).await.is_some());
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virtual_id)
+            .execute(&t.fx.pool)
+            .await;
+        t.fx.teardown().await;
+    }
+
+    #[test]
+    fn presigned_repair_check_interval_is_clamped_5217() {
+        assert_eq!(clamp_presigned_repair_check_interval_secs(0), 1);
+        assert_eq!(clamp_presigned_repair_check_interval_secs(86_400), 86_400);
+        assert_eq!(
+            clamp_presigned_repair_check_interval_secs(u64::MAX),
+            365 * 24 * 60 * 60
+        );
     }
 
     /// A hosted repository has no upstream to repair from, so a presigned
