@@ -1379,12 +1379,12 @@ impl AgeGateService {
     }
 
     /// [`Self::evaluate_versions_batch`] that records no review request for
-    /// the versions in `unreviewed` (#6599). They are classified (and withheld)
+    /// the versions in `unreviewed` (#6786). They are classified (and withheld)
     /// exactly as before; only the pending review is left out. For a listing
-    /// that left versions undated only because it did not read their dates
-    /// yet (the Maven POM probe budget): such a review would say nothing an
-    /// admin could act on, and a download of the version still dates it and
-    /// records its own review when it is too young.
+    /// that left versions undated only because it did not try to read their
+    /// dates (past the Maven POM probe budget, or a checksum request): such a
+    /// review would say nothing an admin could act on, and a download of the
+    /// version still dates it and records its own review when it is too young.
     pub(crate) async fn evaluate_versions_batch_except(
         &self,
         repo: &AgeGateRepoParams,
