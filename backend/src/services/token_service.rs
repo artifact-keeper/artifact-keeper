@@ -108,6 +108,11 @@ pub(crate) const ALLOWED_SCOPES: &[&str] = &[
     // results). Dedicated so no other token can feed observed capability
     // snapshots, and admin-only to mint.
     "mcp:introspect",
+    // #5516: receiver-side peer replication. Only a peer-bound token minted
+    // for one registered peer and an explicit repository allow-list may carry
+    // it; a generic mint with this scope is refused at the generation choke
+    // point. It deliberately grants no action scope on its own.
+    "replicate",
     "admin",
     "*",
 ];
@@ -151,6 +156,10 @@ pub(crate) fn validate_scopes_pure(scopes: &[String]) -> std::result::Result<(),
 ///     repository (#2357); privileged because it drives outbound fetches and
 ///     mutates the synced catalog, so only an admin may mint a token that
 ///     carries it (the holder still passes the per-repo tenant gate).
+///   * `replicate` — the receiver-side peer credential (#5516). Mint-time
+///     binding to a registered peer and repository allow-list is enforced in
+///     `AuthService`; listing it here only stops a non-admin from requesting
+///     it through a generic token endpoint.
 ///
 /// `write:artifacts` and `write:repositories` are deliberately NOT on
 /// this list: artifact publishing is a routine non-admin action and
@@ -167,6 +176,7 @@ pub(crate) const ADMIN_ONLY_SCOPES: &[&str] = &[
     "write:users",
     "write:findings",
     "mcp:introspect",
+    "replicate",
 ];
 
 /// Enforce that a non-admin caller may not grant any admin-class scope
@@ -262,6 +272,12 @@ pub(crate) fn is_token_revoked(revoked_at: Option<DateTime<Utc>>) -> bool {
 /// repository settings) and does NOT satisfy `write:repositories`. Widening
 /// either of those directions would let a least-privilege resource token cross
 /// into other resources.
+/// Whether a scope set carries the peer-replication credential marker (#5516).
+/// Kept beside the scope vocabulary so mint-time and auth-time checks agree.
+pub(crate) fn has_replicate_scope(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "replicate")
+}
+
 pub(crate) fn scopes_grant_access(scopes: &[String], required_scope: &str) -> bool {
     // `*` / `admin` wildcard policy, in the #1316-canonical form (the
     // `check-no-legacy-admin-scope.sh` gate forbids `.any(...)` closures that

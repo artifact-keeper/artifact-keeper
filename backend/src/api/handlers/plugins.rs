@@ -1776,6 +1776,8 @@ mod tests {
     /// Build an [`AuthExtension`] with the given admin flag.
     fn config_auth(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: if is_admin { "admin" } else { "glen.globex" }.to_string(),
             email: "plugin-config-test@example.com".to_string(),

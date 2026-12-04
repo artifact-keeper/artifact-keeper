@@ -50,14 +50,30 @@ disconnected. The low side pushes artifacts to the high side; the high side
 never opens a connection out.
 
 Set `PEER_INSTANCE_NAME`, `PEER_PUBLIC_ENDPOINT` and `PEER_API_KEY` on both
-instances. Then, on the low side, register the high side and subscribe a
+instances. On the high side, register the low side as a peer, then mint the
+credential that low-side peer will push with:
+
+```bash
+# On the high side: register the low side as a peer.
+curl -X POST "$HIGH/api/v1/peers" \
+  -H "Authorization: Bearer $HIGH_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "low-side", "endpoint_url": "https://ak.low.example", "api_key": "unused"}'
+
+# Mint the receiver-side replication credential for that peer.
+curl -X POST "$HIGH/api/v1/peers/<low-side-peer-id>/replication-token" \
+  -H "Authorization: Bearer $HIGH_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "low-side-push", "repository_ids": ["<repo-uuid>"]}'
+```
+
+Use the returned `token` as `api_key` in the low side's registration of the
+high side. Then, on the low side, register the high side and subscribe a
 repository to it:
 
 ```bash
 # On the low side: register the high side as a peer.
 curl -X POST "$LOW/api/v1/peers" \
   -H "Authorization: Bearer $LOW_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name": "high-side", "endpoint_url": "https://ak.high.example", "api_key": "<token issued on the high side>"}'
+  -d '{"name": "high-side", "endpoint_url": "https://ak.high.example", "api_key": "<replication-token from the high side>"}'
 
 # Subscribe a repository. The high side needs a repository with the same key.
 curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories" \
@@ -75,22 +91,29 @@ curl "$LOW/api/v1/peers/<peer-id>/sync/tasks" -H "Authorization: Bearer $LOW_ADM
 Notes:
 
 - The low side sends `api_key` to the high side as a bearer token on every
-  transfer, so issue it on the high side with write access to the target
-  repositories. Issue it as an instance administrator's token, with the
-  `admin` (or `*`) scope: the high side honors the replication exemptions
-  (quota, the source's metadata, mirrored deletes of released artifacts, MCP
-  registries) only for an administrator sending the replication header
-  (#5455). A service-account token, or an administrator token without the
-  `admin` scope, replicates as an ordinary writer: its mirrored deletes of
-  released artifacts and its writes over a quota are refused and fail those
+  transfer. The recommended credential is minted on the high side with
+  `POST /api/v1/peers/{id}/replication-token`: it is bound to one registered
+  peer, carries only the `replicate` scope, and is pinned to repositories that
+  are assigned to that peer for `push` or `mirror` replication. The token is
+  owned by a dedicated per-peer service principal, not the minting admin, and
+  it takes replication exemptions (quota, the source's metadata, mirrored
+  deletes of released artifacts, MCP registries) only on pinned replication
+  receive paths when the transfer sends the replication header. An empty or
+  out-of-scope repository list is refused, and deleting the peer revokes its
+  tokens immediately.
+- An instance administrator's token with the `admin` (or `*`) scope remains a
+  deprecated fallback for the exemptions. A service-account token, or a generic
+  token without a bound `replicate` peer credential, replicates as an ordinary
+  writer: its mirrored deletes
+  of released artifacts and its writes over a quota are refused and fail those
   tasks, and the high side logs `replication header from non-admin principal
   ignored` (at most once a minute).
-- Restrict that administrator token to the replicated repositories when you
-  mint it (`repository_ids`), so it cannot write anywhere else. Even so it is
-  an administrator's credential: whoever reads the low side's database (where
-  `peer_instances.api_key` is stored) holds administrator access to every
-  instance it pushes to. Protect the low side's database accordingly. A
-  credential bound to replication alone is tracked in #5516.
+- Protect the low side's database: `peer_instances.api_key` stores the
+  replication bearer there. With a peer-bound token, a reader of that database
+  gains write access to the pinned repositories on the high side, not instance
+  administrator access. An exchanged `/v2/token` bearer can carry the same
+  peer binding as the validated peer replication credential; treat it with the
+  same care and short expiry.
 - Each artifact is written to the high side at the same repository key and
   path, with `PUT /api/v1/repositories/{key}/artifacts/{path}`. Create the
   matching repositories on the high side first. The usual pattern is to

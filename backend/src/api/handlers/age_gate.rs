@@ -933,6 +933,8 @@ mod tests {
 
     fn auth(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "age-gate-admin".to_string(),
             email: "age-gate-admin@example.invalid".to_string(),

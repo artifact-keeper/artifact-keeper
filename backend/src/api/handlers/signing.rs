@@ -910,6 +910,8 @@ mod tests {
         // not apply and the admin gate is the only thing standing between the
         // caller and a key mint / config write.
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "victor".to_string(),
             email: "victor@example.com".to_string(),
@@ -983,6 +985,8 @@ mod tests {
 
     fn admin_jwt() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),

@@ -3576,6 +3576,8 @@ package:
 
     fn make_policy_auth(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "policy-tester".to_string(),
             email: "policy-tester@example.com".to_string(),
@@ -3688,6 +3690,8 @@ package:
 
     fn make_auth(allowed: Option<Vec<Uuid>>, is_api_token: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::nil(),
             username: "test".to_string(),
             email: "test@example.com".to_string(),

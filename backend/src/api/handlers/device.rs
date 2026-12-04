@@ -1051,7 +1051,9 @@ async fn audit_token_rejected(
 /// a fresh, refreshable session family: the laundering #2430 and #3460
 /// closed for the other credential exchanges.
 fn refusal_reason(auth: &AuthExtension, via_download_ticket: bool) -> Option<&'static str> {
-    if auth.is_api_token {
+    if auth.is_peer_replication_credential() {
+        Some("peer_replication_credential")
+    } else if auth.is_api_token {
         Some("api_token")
     } else if auth.is_service_account {
         Some("service_account")

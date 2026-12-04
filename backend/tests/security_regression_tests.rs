@@ -390,6 +390,7 @@ mod credential_change_grpc {
             family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            replication_peer_id: None,
         };
         encode(
             &Header::default(),
@@ -532,6 +533,8 @@ mod qc_metadata_leak_2437 {
     /// real `auth_middleware` injects for a JWT-authenticated local user).
     fn auth_for(user_id: Uuid) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("u-{}", &user_id.to_string()[..8]),
             email: "u@test.local".to_string(),
@@ -792,6 +795,8 @@ mod age_gate_config_2264 {
     /// [`non_admin`] for a known principal, so a grant can be attached to it.
     fn non_admin_as(user_id: Uuid, scopes: Option<Vec<String>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: "ag2264-caller".to_string(),
             email: "ag2264@test.local".to_string(),
@@ -1029,6 +1034,8 @@ mod scan_sbom_leak_2439 {
 
     fn auth_for(user_id: Uuid) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("u-{}", &user_id.to_string()[..8]),
             email: "u@test.local".to_string(),
@@ -1442,6 +1449,8 @@ mod xrepo_authz_2443 {
 
     fn auth_for(user_id: Uuid) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: format!("u-{}", &user_id.to_string()[..8]),
             email: "u@test.local".to_string(),

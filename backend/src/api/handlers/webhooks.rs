@@ -5231,6 +5231,8 @@ mod tests {
         /// Build an `AuthExtension` for a JWT-style (non-token) caller.
         fn auth_for(user_id: Uuid, is_admin: bool) -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id,
                 username: format!("u-{}", &user_id.to_string()[..8]),
                 email: format!("{}@test.local", &user_id.to_string()[..8]),
