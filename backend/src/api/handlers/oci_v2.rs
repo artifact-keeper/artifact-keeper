@@ -22649,10 +22649,9 @@ mod remote_blob_repair_tests {
         let wrong = vec![b'x'; GOOD.len()];
         t.upstream(body_of(&wrong), 1).await;
         let state = t.presigned_state().await;
-        let repo = resolve_repo(&state.db, &format!("{}/myimage", t.fx.repo_key))
-            .await
-            .ok()
-            .expect("resolve repo");
+        let Ok(repo) = resolve_repo(&state.db, &format!("{}/myimage", t.fx.repo_key)).await else {
+            panic!("resolve repo");
+        };
         let storage = state.storage_for_repo(&repo.location).expect("storage");
         let blob_id = t.blob_id().await;
         let schedule = || {
