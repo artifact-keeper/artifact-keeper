@@ -2068,6 +2068,43 @@ jobs:
             echo "- announce run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # ════════════════════════════════════════════════════════════════════════════
+  # WINDOWS TLS SMOKE  (issue #6754, advisory)
+  #
+  # windows-tls-smoke.yml starts the release's Windows binary once per TLS
+  # provider mode (default aws-lc-rs with X25519MLKEM768 first, AK_TLS_PQ=off,
+  # AK_TLS_PROVIDER=ring): health, the provider line and metric, one HTTPS
+  # fetch, termination. Like release-announce it listens for
+  # `release: published`, which never fires for the Release this workflow
+  # creates with GITHUB_TOKEN, so it is dispatched here on the tag with
+  # release_tag=<tag>. ADVISORY, unlike the downstream workflows in
+  # scripts/ci/check-release-downstream-dispatch.sh: nothing follows the run
+  # and a failed dispatch is a warning, so it never holds a release. Its
+  # verdict is in the Actions tab (RELEASING.md step 9).
+  # ════════════════════════════════════════════════════════════════════════════
+
+  windows-tls-smoke:
+    name: 🪟 Dispatch the Windows TLS smoke (advisory)
+    runs-on: ubuntu-latest
+    needs: [release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    continue-on-error: true
+    permissions:
+      actions: write   # dispatch windows-tls-smoke.yml
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch windows-tls-smoke.yml on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh workflow run windows-tls-smoke.yml --repo "${GITHUB_REPOSITORY}" \
+               --ref "${GITHUB_REF_NAME}" -f release_tag="${GITHUB_REF_NAME}"; then
+            echo "Dispatched windows-tls-smoke.yml on ${GITHUB_REF_NAME} (advisory; not followed)."
+          else
+            echo "::warning title=Windows TLS smoke not dispatched::the release is unaffected. Dispatch it by hand: gh workflow run windows-tls-smoke.yml --ref ${GITHUB_REF_NAME} -f release_tag=${GITHUB_REF_NAME}"
+          fi
+
   ami-build:
     name: 🖥️ Build the AMI
     runs-on: ubuntu-latest

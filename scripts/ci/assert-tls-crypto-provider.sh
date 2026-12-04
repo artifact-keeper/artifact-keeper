@@ -11,6 +11,9 @@
 #   ADMIN_USER=admin ADMIN_PASS=... \
 #     scripts/ci/assert-tls-crypto-provider.sh https://ak.example aws-lc-rs on
 #
+# RELEASING.md step 9 is where the canary operator runs it. The password and
+# the session token go to curl on stdin (--data @-, -K -), never in argv.
+#
 # Usage: assert-tls-crypto-provider.sh BASE_URL PROVIDER [PQ] [KX_GROUPS]
 #   PROVIDER   aws-lc-rs | ring
 #   PQ         on | off              (optional)
@@ -30,12 +33,19 @@ case "$WANT_PQ" in ""|on|off) ;; *) echo "PQ must be on or off" >&2; exit 2 ;; e
 if [ -n "${METRICS_FILE:-}" ]; then
   body="$(cat "$METRICS_FILE" 2>/dev/null)" || { echo "cannot read ${METRICS_FILE}" >&2; exit 2; }
 else
-  : "${ADMIN_PASS:?set ADMIN_PASS (or METRICS_FILE)}"
-  tok="$(curl -sf --max-time 20 -X POST "${BASE}/api/v1/auth/login" -H 'Content-Type: application/json' \
-    -d "$(jq -nc --arg u "${ADMIN_USER:-admin}" --arg p "$ADMIN_PASS" '{username:$u,password:$p}')" \
+  if [ -z "${ADMIN_PASS:-}" ]; then
+    echo "set ADMIN_PASS (or METRICS_FILE)" >&2
+    exit 2
+  fi
+  # jq reads the password from its environment, not argv; curl reads the
+  # body from stdin.
+  tok="$(ADMIN_USER="${ADMIN_USER:-admin}" jq -nc '{username:env.ADMIN_USER,password:env.ADMIN_PASS}' \
+    | curl -sf --max-time 20 -X POST "${BASE}/api/v1/auth/login" -H 'Content-Type: application/json' --data @- \
     | jq -r '.access_token // empty')"
   [ -n "$tok" ] || { echo "login to ${BASE} failed" >&2; exit 2; }
-  body="$(curl -sf --max-time 30 -H "Authorization: Bearer ${tok}" "${BASE}/api/v1/admin/metrics")" \
+  # The bearer token goes in a curl config read from stdin.
+  body="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" \
+    | curl -sf --max-time 30 -K - "${BASE}/api/v1/admin/metrics")" \
     || { echo "GET ${BASE}/api/v1/admin/metrics failed" >&2; exit 2; }
 fi
 

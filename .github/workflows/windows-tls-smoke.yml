@@ -8,13 +8,17 @@ name: Windows TLS Smoke
 # windows-latest against the runner's PostgreSQL, once per mode (default
 # aws-lc-rs with X25519MLKEM768 first, AK_TLS_PQ=off, AK_TLS_PROVIDER=ring):
 # health, the startup provider line, ak_tls_crypto_provider_info, one
-# proxied fetch from a public HTTPS upstream, and a clean stop.
+# proxied fetch from a public HTTPS upstream, and termination (Stop-Process:
+# the process was alive and stoppable; not a graceful shutdown).
 #
-# The binary is either a published release asset (the release_tag input,
-# or the release that triggered the run, so every rc is smoked) or a
-# cross-build of this ref for x86_64-pc-windows-gnu with the release's
-# feature set (vendored-openssl) and the `ci` profile, which differs from
-# `release` only in optimisation.
+# The binary is either a published release asset or a cross-build of this
+# ref for x86_64-pc-windows-gnu with the release's feature set
+# (vendored-openssl) and the `ci` profile, which differs from `release` only
+# in optimisation. The release asset is used when release_tag is set:
+# release.yml dispatches this workflow with release_tag=<tag> for every tag
+# once its Release exists (a Release created with GITHUB_TOKEN fires no
+# `release:` event), and `release: published` covers a Release published by
+# hand. release.yml does not wait for the verdict.
 #
 # ADVISORY: not a required check, and both jobs are continue-on-error.
 # ---------------------------------------------------------------------
@@ -116,4 +120,4 @@ jobs:
 
       - name: Start / fetch / stop in each TLS mode
         shell: pwsh
-        run: ./scripts/ci/windows-tls-smoke.ps1 -Exe (Resolve-Path ak-bin/artifact-keeper.exe)
+        run: ./scripts/ci/windows-tls-smoke.ps1 -Exe (Resolve-Path ak-bin/artifact-keeper.exe) -ReleaseTag "$env:RELEASE_TAG"

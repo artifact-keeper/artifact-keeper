@@ -83,8 +83,8 @@ If a TLS connection from Redis fails after the upgrade:
 
 `scripts/ci/assert-tls-crypto-provider.sh` reads `ak_tls_crypto_provider_info`
 from a running instance and fails unless it names the expected provider, PQ
-setting and group list. It is the assertion the 1.13.0 canary runs before and
-after its soak:
+setting and group list. It is the assertion the canary operator runs before and
+after the soak (RELEASING.md, step 9):
 
 ```bash
 ADMIN_USER=admin ADMIN_PASS=... \
@@ -103,7 +103,10 @@ release:
   StartTLS, SMTP 465 and 587, and a mesh peer on `ring`.
 - The Windows TLS Smoke workflow starts the Windows binary in each mode, checks
   the startup line and the metric, fetches through a remote repository, and
-  stops it. It runs on every published release and on demand.
+  terminates it (a forced stop, not a graceful shutdown). `release.yml`
+  dispatches it with the release's Windows asset for every tag, without
+  waiting for its verdict; it also runs by hand and on pull requests that
+  change it, against a cross-build.
 
 ## What this is not
 

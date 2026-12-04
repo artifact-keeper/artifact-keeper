@@ -9,10 +9,12 @@
 #   fetch    proxy one file from a public HTTPS upstream (repo1.maven.org)
 #            through a Generic Remote repository (outbound HTTPS is Schannel
 #            through native-tls on Windows, in every mode)
-#   stop     exit when stopped
-# Usage: windows-tls-smoke.ps1 -Exe <path to artifact-keeper.exe>
+#   stop     the process is terminated (Stop-Process, TerminateProcess): this
+#            proves the process was still alive and could be stopped, not a
+#            graceful shutdown; Windows service stops are not exercised
+# Usage: windows-tls-smoke.ps1 -Exe <path to artifact-keeper.exe> [-ReleaseTag vX.Y.Z]
 # =============================================================================
-param([Parameter(Mandatory = $true)][string]$Exe)
+param([Parameter(Mandatory = $true)][string]$Exe, [string]$ReleaseTag = '')
 $ErrorActionPreference = 'Stop'
 $failures = @()
 
@@ -62,10 +64,22 @@ foreach ($m in $modes) {
     continue
   }
 
+  # A release from before 1.13.0 (#6731) has no provider switch: for such a
+  # release_tag the provider checks do not apply and the run proves only the
+  # release-asset path (download, start, fetch, termination). Judged by the
+  # tag, not /health: an unreleased build reports the previous version.
+  $preSwitch = $false
+  if ($ReleaseTag -match '^v(\d+)\.(\d+)\.') { $preSwitch = ([int]$Matches[1] -lt 1) -or ([int]$Matches[1] -eq 1 -and [int]$Matches[2] -lt 13) }
+  if ($preSwitch) { Write-Host "release $ReleaseTag predates 1.13.0: provider checks not applicable" }
+
   $log = (Get-Content $out, $err -Raw -ErrorAction SilentlyContinue) -join "`n"
   $line = ($log -split "`n" | Where-Object { $_ -match 'crypto provider installed' } | Select-Object -Last 1)
   Write-Host "log: $line"
-  if (-not ($line -match [regex]::Escape($m.WantP) -and $line -match [regex]::Escape($m.WantG))) {
+  # Anchored on the field and its delimiter: "ring" and the classical list
+  # are substrings of other modes' lines.
+  $wantP = 'tls_provider="' + [regex]::Escape($m.WantP) + '"'
+  $wantG = 'tls_kx_groups=' + [regex]::Escape($m.WantG) + '(\s|$)'
+  if (-not $preSwitch -and -not ($line -match $wantP -and $line -match $wantG)) {
     $failures += "$($m.Name): startup log does not name $($m.WantP) / $($m.WantG)"
   }
 
@@ -76,7 +90,7 @@ foreach ($m in $modes) {
   $metric = ($metrics -split "`n" | Where-Object { $_ -match '^ak_tls_crypto_provider_info' } | Select-Object -First 1)
   Write-Host "metric: $metric"
   foreach ($kv in @("provider=`"$($m.WantP)`"", "pq=`"$($m.WantPq)`"", "kx_groups=`"$($m.WantG)`"")) {
-    if (-not ($metric -and $metric.Contains($kv))) { $failures += "$($m.Name): metric lacks $kv" }
+    if (-not $preSwitch -and -not ($metric -and $metric.Contains($kv))) { $failures += "$($m.Name): metric lacks $kv" }
   }
 
   $key = "win-tls-$($m.Name)"
@@ -90,13 +104,14 @@ foreach ($m in $modes) {
     if ($r.StatusCode -ne 200 -or -not ($r.Content -match '<artifactId>junit</artifactId>')) { $failures += "$($m.Name): upstream fetch returned unexpected content" }
   } catch { $failures += "$($m.Name): upstream fetch failed: $($_.Exception.Message)" }
 
+  if ($proc.HasExited) { $failures += "$($m.Name): the process exited on its own before the stop" }
   Stop-Process -Id $proc.Id
-  if (-not $proc.WaitForExit(30000)) { $failures += "$($m.Name): did not exit within 30 s of stop"; Stop-Process -Id $proc.Id -Force }
-  Write-Host "stopped"
+  if (-not $proc.WaitForExit(30000)) { $failures += "$($m.Name): still running 30 s after termination"; Stop-Process -Id $proc.Id -Force }
+  Write-Host "stopped (terminated)"
 }
 
 if ($failures.Count -gt 0) {
   $failures | ForEach-Object { Write-Host "::error::$_" }
   exit 1
 }
-Write-Host 'Windows TLS smoke: every mode started, fetched and stopped.'
+Write-Host 'Windows TLS smoke: every mode started, fetched and was terminated.'

@@ -37,5 +37,15 @@ case_ "a zero gauge fails" 1 "${DEFAULT% 1} 0" aws-lc-rs
 case_ "an unknown provider is a usage error" 2 "$DEFAULT" openssl
 case_ "a bad pq value is a usage error" 2 "$DEFAULT" aws-lc-rs maybe
 
+# No METRICS_FILE and no ADMIN_PASS: a usage error, before any network call.
+( unset ADMIN_PASS METRICS_FILE; bash "$SCRIPT" http://127.0.0.1:9 aws-lc-rs >"${WORK}/out" 2>&1 ); got=$?
+if [ "$got" = 2 ] && grep -q ADMIN_PASS "${WORK}/out"; then pass "a missing ADMIN_PASS exits 2"; else fail "a missing ADMIN_PASS: want exit 2, got $got"; fi
+# The password never reaches argv: no curl or jq argument carries it.
+if grep -nE 'curl[^|]*ADMIN_PASS|--arg[^|]*ADMIN_PASS' "$SCRIPT" >"${WORK}/argv"; then
+  fail "ADMIN_PASS appears in a curl/jq argument"; cat "${WORK}/argv"
+else
+  pass "ADMIN_PASS is not passed in argv"
+fi
+
 [ "$fails" -eq 0 ] || { echo "$fails case(s) failed"; exit 1; }
 echo "all cases passed"
