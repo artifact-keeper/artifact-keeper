@@ -980,19 +980,28 @@ async fn warm_item_with<O: WarmOps>(
     {
         // Idempotent: a fresh entry is not fetched again.
         if let Some(entry) = ops.cached(remote, &cache_key).await {
+            // Bytes metered on an earlier Remote of this item still reach
+            // the item row, whatever this lookup decides (#6488).
             if entry.held {
-                return (ItemStatus::Held, Some(remote.id), None, None);
+                return (
+                    ItemStatus::Held,
+                    Some(remote.id),
+                    metered_bytes(&meter),
+                    None,
+                );
             }
             match expected {
                 // A mismatch left by a late commit from an earlier attempt of
                 // this item is safe to remove now: this lookup proves the
-                // entry is fully present (#6488). An item whose first claim
-                // never fetched (restart, lapsed lease, budget-spent requeue)
-                // may have attempts > 1 without ever writing, so key eviction on
-                // bytes recorded for this item from the same remote. A mismatch
-                // in an entry this job did not write (e.g. cached by a client
-                // pull) is reported but not evicted, so a read-only warm cannot
-                // delete cache entries it does not own.
+                // entry is fully present (#6488). Neither attempts > 1 nor
+                // recorded bytes prove this item wrote the entry (a restart,
+                // lapsed lease, budget-spent requeue or a failed fetch can
+                // leave either), so eviction is keyed on the unconfirmed-commit
+                // marker in the item's detail, which only a 2xx mismatch whose
+                // commit was not confirmed writes, from the same Remote. A
+                // mismatch in an entry this job did not write (e.g. cached by
+                // a client pull) is reported but not evicted, so a read-only
+                // warm cannot delete cache entries it does not own.
                 Some(want) if !entry.sha256.is_empty() && entry.sha256 != want => {
                     let wrote_it = item
                         .detail
@@ -1010,7 +1019,7 @@ async fn warm_item_with<O: WarmOps>(
                     return (
                         ItemStatus::ChecksumMismatch,
                         Some(remote.id),
-                        None,
+                        metered_bytes(&meter),
                         Some(format!(
                             "cached sha256 {}, the lockfile pins {want}; {evicted}",
                             entry.sha256
@@ -1020,7 +1029,12 @@ async fn warm_item_with<O: WarmOps>(
                 // The entry is already cached: its size is not bytes this job
                 // fetched, so it must not reach the budget (#6488).
                 _ if !entry.sha256.is_empty() => {
-                    return (ItemStatus::Cached, Some(remote.id), None, None)
+                    return (
+                        ItemStatus::Cached,
+                        Some(remote.id),
+                        metered_bytes(&meter),
+                        None,
+                    )
                 }
                 _ => {}
             }
@@ -1143,7 +1157,7 @@ async fn warm_item_with<O: WarmOps>(
     (
         ItemStatus::Failed,
         None,
-        None,
+        metered_bytes(&meter),
         last_detail.or(Some("no Remote serves it".into())),
     )
 }
@@ -1649,6 +1663,140 @@ mod tests {
             "{detail}"
         );
         assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recorded_bytes_without_the_marker_do_not_evict() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // An earlier attempt fetched bytes from this Remote but failed with a
+        // retryable answer: recorded bytes and ownership alone do not prove it
+        // wrote the cached entry, only the unconfirmed-commit marker does.
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item_with_detail(
+                URL,
+                Some(SHA),
+                2,
+                Some(1024),
+                Some(id),
+                Some("HTTP 503 from fleet; retried"),
+            ),
+            T,
+            &job_bytes(),
+        )
+        .await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(
+            detail.contains("not removed from the cache because this job did not write it"),
+            "{detail}"
+        );
+        assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_served_without_caching_is_final() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            fetch: [(id, ok(OTHER))].into(),
+            commit: Some(Err(
+                "served without caching: the body exceeds the cache size cap".into(),
+            )),
+            ..Fake::default()
+        };
+        let out = run(&fake, &s, Some(SHA)).await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        assert_eq!(out.2, Some(42));
+        let detail = out.3.unwrap();
+        assert!(detail.contains("served without caching"), "{detail}");
+        assert!(!detail.contains(UNCONFIRMED_MISMATCH_MARKER), "{detail}");
+        assert!(fake.evicted.lock().unwrap().is_empty());
+        assert_eq!(fake.events.lock().unwrap().as_slice(), &["commit"]);
+    }
+
+    #[tokio::test]
+    async fn bytes_metered_on_an_earlier_remote_reach_the_item() {
+        let v = virtual_scope();
+        let (r1, r2) = (v.candidates[0].id, v.candidates[1].id);
+        // r1 answers 404 with a body; r2 already caches the entry.
+        let cached = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: false,
+                    sha256: SHA.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&cached, &v, Some(SHA)).await;
+        assert_eq!(
+            (out.0, out.1, out.2),
+            (ItemStatus::Cached, Some(r2), Some(10))
+        );
+        assert_eq!(cached.fetched.lock().unwrap().len(), 1);
+        // A held entry on r2 keeps r1's bytes too.
+        let held = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: true,
+                    sha256: SHA.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&held, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.2), (ItemStatus::Held, Some(10)));
+        // A mismatched entry on r2 this job did not write keeps them as well.
+        let other = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&other, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.2), (ItemStatus::ChecksumMismatch, Some(10)));
+        // Every Remote answers 404 with a body: all of it is recorded.
+        let none = Fake {
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&none, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.1, out.2), (ItemStatus::Failed, None, Some(20)));
+        assert_eq!(
+            none.fetched
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.0)
+                .collect::<Vec<_>>(),
+            vec![r1, r2]
+        );
     }
 
     #[tokio::test]
