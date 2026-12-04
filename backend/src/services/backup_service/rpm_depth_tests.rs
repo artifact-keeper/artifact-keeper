@@ -245,7 +245,7 @@ async fn depth_restore_waits_for_an_in_flight_layout_writer_6391() {
     tokio::pin!(restore);
     tokio::select! {
         result = &mut restore => panic!("restore must wait for the layout writer: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        _ = wait_for_queued_layout_lock(&f.pool, f.repo_id) => {}
     }
     writer.rollback().await.unwrap();
     let restored = tokio::time::timeout(std::time::Duration::from_secs(10), restore)
@@ -312,6 +312,72 @@ async fn hold_shared_layout_lock(
     .await
     .unwrap();
     tx
+}
+
+/// Resolves once some session is waiting (not granted) on `repo_id`'s layout
+/// lock, so a test releases the holder only after the waiter is queued.
+/// Panics after 5 seconds.
+async fn wait_for_queued_layout_lock(pool: &sqlx::PgPool, repo_id: Uuid) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+               AND ((classid::bigint << 32) | objid::bigint) \
+                   = hashtextextended('rpm-depth:' || $1::text, 0)",
+        )
+        .bind(repo_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no session queued on the layout lock within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn restore_lock_wait_cancellations_map_to_conflict_6517() {
+    assert!(super::is_lock_wait_cancelled_code("55P03"));
+    assert!(super::is_lock_wait_cancelled_code("57014"));
+    assert!(!super::is_lock_wait_cancelled_code("40P01"));
+    assert!(!super::is_lock_wait_cancelled_code("25P02"));
+}
+
+#[tokio::test]
+async fn depth_restore_statement_timeout_maps_to_conflict_6517() {
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    rpm_layout::set_depth(&mut conn, f.repo_id, 1)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let writer = hold_shared_layout_lock(&f.pool, f.repo_id).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '100ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut layouts = std::collections::BTreeMap::new();
+    layouts.insert(f.repo_id, 1u32);
+    let err = super::validate_restore_layouts_with_timeout(&mut tx, &layouts, true, "5s")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::Conflict(ref message) if message == "Repository layout is being changed; retry the operation"),
+        "statement timeout should map to the existing Conflict: {err:?}"
+    );
+    tx.rollback().await.unwrap();
+    writer.rollback().await.unwrap();
+    f.teardown().await;
 }
 
 #[tokio::test]
