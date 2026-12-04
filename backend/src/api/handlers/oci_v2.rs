@@ -4393,24 +4393,15 @@ async fn try_resolve_virtual_blob(
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
-        let lookup_digest = canonical_blob_lookup_digest(digest);
-        let local = match sqlx::query(
+        let local = match sqlx::query!(
             "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            member.id,
+            digest
         )
-        .bind(member.id)
-        .bind(&lookup_digest)
         .fetch_optional(&state.db)
         .await
         {
-            Ok(Some(row)) => {
-                use sqlx::Row;
-                Some((
-                    row.get::<Uuid, _>("id"),
-                    row.get::<i64, _>("size_bytes"),
-                    row.get::<String, _>("storage_key"),
-                ))
-            }
-            Ok(None) => None,
+            Ok(row) => row.map(|row| (row.id, row.size_bytes, row.storage_key)),
             Err(e) => {
                 warn!(member = %member.key, digest = %digest, "virtual blob lookup failed: {}", e);
                 lookup_failed.get_or_insert_with(|| oci_db_error(&e));
@@ -7546,8 +7537,19 @@ const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Interval between presigned background integrity checks for one blob (#5217).
 /// `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` overrides the default at runtime.
+/// Clamped to 1 second ..= 365 days, so a huge value cannot overflow
+/// `make_interval` and fail the due query on every pull.
 fn presigned_repair_check_interval(state: &SharedState) -> Duration {
-    Duration::from_secs(state.config.oci_presign_repair_check_interval_secs.max(1))
+    Duration::from_secs(clamp_presigned_repair_check_interval_secs(
+        state.config.oci_presign_repair_check_interval_secs,
+    ))
+}
+
+/// Upper bound of `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` (#5217).
+const PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn clamp_presigned_repair_check_interval_secs(secs: u64) -> u64 {
+    secs.clamp(1, PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS)
 }
 
 /// Upper bound on concurrent presigned background blob reads (#5217). After a
@@ -7585,6 +7587,59 @@ fn mark_presigned_repair_recently_checked(blob_id: Uuid) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(blob_id, std::time::Instant::now());
+}
+
+/// Process-local set of Remote blobs a background check found corrupt and
+/// whose repair has not succeeded yet (#5217), keyed by repository id and
+/// canonical digest (one `oci_blobs` row). A presigned redirect for one of
+/// these would hand the client the bytes just found bad, so the GET skips
+/// the redirect and takes the verified streaming serve instead. Cleared by
+/// any successful repair of the blob; the entry also lapses after the check
+/// interval so a blob repaired elsewhere (another replica) is redirected again.
+static PRESIGNED_REPAIR_KNOWN_CORRUPT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(Uuid, String), std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn mark_presigned_blob_known_corrupt(repo_id: Uuid, digest: &str) {
+    let mut map = PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > 8192 {
+        let now = std::time::Instant::now();
+        map.retain(|_, seen| {
+            now.duration_since(*seen)
+                < Duration::from_secs(PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS)
+        });
+    }
+    map.insert(
+        (repo_id, canonical_blob_lookup_digest(digest)),
+        std::time::Instant::now(),
+    );
+}
+
+fn clear_presigned_blob_known_corrupt(repo_id: Uuid, digest: &str) {
+    PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(repo_id, canonical_blob_lookup_digest(digest)));
+}
+
+/// Whether a presigned redirect for this blob must be skipped because a
+/// background check found it corrupt and no repair has succeeded since.
+fn presigned_blob_known_corrupt(state: &SharedState, repo_id: Uuid, digest: &str) -> bool {
+    let window = presigned_repair_check_interval(state);
+    let key = (repo_id, canonical_blob_lookup_digest(digest));
+    let mut map = PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match map.get(&key) {
+        Some(seen) if seen.elapsed() < window => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
 }
 
 /// The corrupt stored blob of a Remote repository, and where to refetch it
@@ -7724,6 +7779,7 @@ impl BlobRepair {
     async fn run_logged(&self, state: &SharedState) -> bool {
         match self.run(state).await {
             Ok(()) => {
+                clear_presigned_blob_known_corrupt(self.repo_id, &self.digest);
                 info!(repo = %self.repo_key, digest = %self.digest, storage_key = %self.storage_key, "Repaired a corrupt stored blob from upstream");
                 true
             }
@@ -7845,6 +7901,9 @@ fn schedule_presigned_repair_check(
             Ok(due) => due,
             Err(e) => {
                 warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check due query failed: {}", e);
+                // Back off in-process; the DB timestamp stays unwritten so
+                // the next window (or another replica) retries.
+                mark_presigned_repair_recently_checked(blob_id);
                 return;
             }
         };
@@ -7888,12 +7947,20 @@ fn schedule_presigned_repair_check(
         }
         warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned blob failed the background integrity check; repairing from upstream");
         crate::services::metrics_service::record_stored_object_integrity_failure("presigned");
+        // Until a repair succeeds, presigned GETs of this blob stream through
+        // the verified serve instead of redirecting to the bad bytes.
+        mark_presigned_blob_known_corrupt(repair.repo_id, &repair.digest);
         if repair.run_logged(&state).await {
             if let Err(e) = mark_presigned_repair_checked(&state.db, blob_id).await {
                 warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check timestamp write failed after repair: {}", e);
             } else {
                 mark_presigned_repair_recently_checked(blob_id);
             }
+        } else {
+            // A failed repair is not retried (or the upstream re-fetched) on
+            // every pull: back off in-process and leave the DB timestamp
+            // unwritten so the next window or another replica retries.
+            mark_presigned_repair_recently_checked(blob_id);
         }
     });
 }
@@ -8032,20 +8099,19 @@ async fn handle_get_blob(
         return resp;
     }
 
-    let blob = sqlx::query(
+    let blob = sqlx::query!(
         "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        repo.id,
+        lookup_digest
     )
-    .bind(repo.id)
-    .bind(&lookup_digest)
     .fetch_optional(&state.db)
     .await;
 
     match blob {
         Ok(Some(b)) => {
-            use sqlx::Row;
-            let blob_id: Uuid = b.get("id");
-            let size_bytes: i64 = b.get("size_bytes");
-            let storage_key: String = b.get("storage_key");
+            let blob_id = b.id;
+            let size_bytes = b.size_bytes;
+            let storage_key = b.storage_key;
             let storage = match state.storage_for_repo(&repo.location) {
                 Ok(s) => s,
                 Err(e) => {
@@ -8059,7 +8125,11 @@ async fn handle_get_blob(
             // #2894: offload the transfer to the object store with a 307 to a
             // presigned URL when enabled. A remote repo probes for the object
             // first, because a missing one is re-fetched from upstream below.
-            if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
+            // #5217: a blob the background check found corrupt, with its
+            // repair still pending, is streamed and verified instead.
+            if presigned_blob_known_corrupt(state, repo.id, digest) {
+                tracing::debug!(repo = %repo.key, digest = %digest, "GET blob: blob found corrupt, repair pending; streaming verified instead of redirecting");
+            } else if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
                 state,
                 storage.as_ref(),
                 &storage_key,
@@ -8153,8 +8223,12 @@ async fn handle_get_blob(
                             )
                         }
                     };
-                    // #2894: presigned 307 for a local member's blob.
-                    if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
+                    // #2894: presigned 307 for a local member's blob, unless
+                    // the background check found it corrupt and its repair is
+                    // still pending (#5217): that one streams verified.
+                    if presigned_blob_known_corrupt(state, member.id, digest) {
+                        tracing::debug!(repo = %member.key, digest = %digest, "GET blob: member blob found corrupt, repair pending; streaming verified instead of redirecting");
+                    } else if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
                         state,
                         storage.as_ref(),
                         &storage_key,
