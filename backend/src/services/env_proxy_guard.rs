@@ -118,9 +118,10 @@ pub(crate) type Lookup = Arc<
         + Sync,
 >;
 
-/// Most proxied-destination lookups in flight at once. A lookup runs on the
-/// blocking pool and keeps its thread until the system resolver gives up,
-/// even after [`LOOKUP_TIMEOUT`] drops the future, so the count is bounded.
+/// Most proxied-destination lookups waiting on the system resolver at once.
+/// A slot is released when [`LOOKUP_TIMEOUT`] drops the lookup, while its
+/// blocking-pool thread keeps running until the resolver gives up, so this
+/// bounds the lookups in flight within the budget, not those threads.
 const MAX_CONCURRENT_LOOKUPS: usize = 32;
 
 /// The system resolver, bounded by [`MAX_CONCURRENT_LOOKUPS`]. The check
