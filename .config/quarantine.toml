@@ -10,7 +10,8 @@
 #     whose fn is not in the backend/src file its module path names;
 #   - a security test, by a best-effort name denylist (auth, tokens, SSO,
 #     crypto, encryption, passwords, permissions, access, keys, SSRF,
-#     admin, sessions, tenants, scopes, traversal, ...);
+#     admin, sessions, tenants, scopes, traversal, login, TLS, roles,
+#     injection, bypass, ...);
 #   - `expires` more than max_lifetime_days after `added` (counted from the
 #     first quarantine, so renewing cannot keep a test here for good);
 #   - more renewals than max_renewals, or more entries than max_entries.
