@@ -89,7 +89,8 @@ pub(crate) enum BlockReason {
     /// A host name that did not resolve, where an unresolvable destination
     /// is refused rather than left to connect time (a proxied destination,
     /// #5459).
-    Unresolved(String, UnresolvedCause),
+    /// The cause is `None` when no lookup ran (an unreadable destination).
+    Unresolved(String, Option<UnresolvedCause>),
 }
 
 /// Why a [`BlockReason::Unresolved`] host did not resolve, for the log line
@@ -98,12 +99,11 @@ pub(crate) enum BlockReason {
 pub(crate) enum UnresolvedCause {
     /// The lookup did not finish within its budget.
     TimedOut,
-    /// The resolver answered with an error (NXDOMAIN, SERVFAIL, ...).
+    /// The resolver failed, with its text ("Name or service not known",
+    /// "Temporary failure in name resolution").
     ResolverError(String),
     /// The resolver answered without an address.
     NoAddresses,
-    /// The destination could not be read from the request.
-    UnreadableDestination,
 }
 
 impl std::fmt::Display for UnresolvedCause {
@@ -112,7 +112,6 @@ impl std::fmt::Display for UnresolvedCause {
             UnresolvedCause::TimedOut => f.write_str("lookup timed out"),
             UnresolvedCause::ResolverError(err) => write!(f, "resolver error: {err}"),
             UnresolvedCause::NoAddresses => f.write_str("no addresses"),
-            UnresolvedCause::UnreadableDestination => f.write_str("unreadable destination"),
         }
     }
 }
@@ -130,7 +129,7 @@ impl BlockReason {
     /// Why the host did not resolve, for an [`BlockReason::Unresolved`].
     pub(crate) fn unresolved_cause(&self) -> Option<&UnresolvedCause> {
         match self {
-            BlockReason::Unresolved(_, cause) => Some(cause),
+            BlockReason::Unresolved(_, cause) => cause.as_ref(),
             _ => None,
         }
     }
@@ -606,14 +605,14 @@ fn is_blocked_host_str_with(
             if fail_closed && ips.is_empty() {
                 return Some(BlockReason::Unresolved(
                     host.to_string(),
-                    UnresolvedCause::NoAddresses,
+                    Some(UnresolvedCause::NoAddresses),
                 ));
             }
             first_blocked_ip(ips, ctx)
         }
         Err(err) if fail_closed => Some(BlockReason::Unresolved(
             host.to_string(),
-            UnresolvedCause::ResolverError(err.to_string()),
+            Some(UnresolvedCause::ResolverError(err.to_string())),
         )),
         // A direct request resolves again at connect time, through the
         // SSRF resolver, so an unresolvable name fails there.
@@ -1024,7 +1023,6 @@ fn record_block(label: &str, reason: &BlockReason, surface: &'static str) {
         target: "security",
         label = label,
         reason = reason.metric_label(),
-        cause = reason.unresolved_cause().map(tracing::field::display),
         target_address = %detail,
         "outbound URL blocked"
     );
