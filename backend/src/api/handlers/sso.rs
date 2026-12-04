@@ -24,7 +24,8 @@ use crate::api::extractors::{
     request_scheme_is_https, trusted_external_url, Json,
 };
 use crate::api::handlers::auth::{
-    clear_oidc_logout_hint_cookie, oidc_logout_hint_cookie, secure_flag, set_auth_cookies,
+    oidc_logout_hint_cookie, replace_oidc_logout_hint, secure_flag, set_auth_cookies,
+    set_signed_in_cookies,
 };
 use crate::api::handlers::sso_binding;
 use crate::api::validation::validate_outbound_sso_url;
@@ -953,25 +954,21 @@ async fn oidc_callback_inner(
     .await?;
 
     // 9. #6505: keep the id_token in this browser for the RP-initiated
-    //    logout's `id_token_hint`, when the provider enables it.
-    //    Any other browser login replaces a hint an earlier login left.
-    //    A TOTP challenge (#5484) sets no cookie it does not have to: the
-    //    sign-in is not complete yet.
+    //    logout's `id_token_hint`, when the provider enables it. Only a
+    //    completed sign-in does: its session cookies came with the removal of
+    //    any earlier hint (`set_signed_in_cookies`), which this login's own
+    //    hint replaces. A TOTP challenge (#5484) sets no cookie before the
+    //    second factor, the hint included, and TOTP verify then removes any
+    //    hint, so an OIDC user who enrolled Artifact Keeper TOTP gets a local
+    //    logout only (#6744).
     if let FederatedHandoff::Callback { client_is_https } = handoff {
-        let signed_in = response
-            .headers()
-            .get_all(axum::http::header::SET_COOKIE)
-            .iter()
-            .any(|c| c.as_bytes().starts_with(b"ak_access_token="));
         let hint = rp_initiated_logout_enabled(attr)
             .then(|| oidc_logout_hint_cookie(id_token, client_is_https))
             .flatten();
-        if let Some(cookie) =
-            hint.or_else(|| signed_in.then(|| clear_oidc_logout_hint_cookie(client_is_https)))
-        {
-            response
-                .headers_mut()
-                .append(axum::http::header::SET_COOKIE, cookie);
+        if let Some(hint) = hint {
+            // Sets the hint only where a session was issued (the removal is
+            // there to replace); on a TOTP challenge it sets nothing.
+            replace_oidc_logout_hint(response.headers_mut(), hint);
         }
     }
     Ok(response)
@@ -1357,14 +1354,13 @@ pub async fn ldap_login(
     });
 
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
         tokens.expires_in,
         client_is_https,
     );
-    drop_oidc_logout_hint(&mut response, client_is_https);
     Ok(response)
 }
 
@@ -1719,24 +1715,13 @@ pub async fn sso_complete(
         chrono::Utc::now().timestamp(),
         (state.config.jwt_access_token_expiry_minutes.max(0) as u64) * 60,
     );
-    let mut response = build_sso_callback_redirect(
+    build_sso_callback_redirect(
         &build_frontend_callback_url(&query.code),
         &access_token,
         &refresh_token,
         expires_in,
         client_is_https,
-    )?;
-    // #6505: a SAML sign-in drops an earlier OIDC login's logout hint.
-    drop_oidc_logout_hint(&mut response, client_is_https);
-    Ok(response)
-}
-
-/// Append the `Set-Cookie` that removes the OIDC logout hint (#6505).
-fn drop_oidc_logout_hint(response: &mut Response, client_is_https: bool) {
-    response.headers_mut().append(
-        axum::http::header::SET_COOKIE,
-        clear_oidc_logout_hint_cookie(client_is_https),
-    );
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,6 +1837,9 @@ pub async fn exchange_code(
     };
 
     let mut response = Json(body).into_response();
+    // The callback or `/complete` redirect already set this sign-in's cookies
+    // (and its OIDC logout hint, #6505); these re-set the auth cookies only,
+    // so the hint the OIDC callback just stored is kept.
     set_auth_cookies(
         response.headers_mut(),
         &access_token,
@@ -2070,7 +2058,7 @@ pub(crate) fn build_sso_callback_redirect(
     client_is_https: bool,
 ) -> Result<Response> {
     let mut response = Redirect::temporary(frontend_url).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         access_token,
         refresh_token,
@@ -3924,8 +3912,15 @@ mod tests {
             .collect();
         assert_eq!(
             cookies.len(),
-            2,
-            "must set both access and refresh cookies on the redirect, got {cookies:?}"
+            3,
+            "must set both access and refresh cookies on the redirect, and remove \
+             an earlier sign-in's OIDC logout hint (#6505), got {cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("ak_oidc_logout_hint=;") && c.contains("Max-Age=0")),
+            "a completed sign-in removes an earlier OIDC logout hint, got {cookies:?}"
         );
         let access = cookies
             .iter()

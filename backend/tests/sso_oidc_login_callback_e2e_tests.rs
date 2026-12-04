@@ -1873,13 +1873,36 @@ async fn exchange_code_for(
 #[tokio::test]
 #[ignore = "requires DATABASE_URL + non-loopback IP"]
 async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
+    oidc_callback_challenges_a_totp_enrolled_user(json!({})).await;
+}
+
+/// #5484 with RP-initiated logout on (#6505): the challenge still sets no
+/// cookie before the second factor, the logout hint included, so an OIDC user
+/// who enrolled Artifact Keeper TOTP gets a local logout only (#6744). The
+/// control login, without TOTP, does store the hint.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_challenges_a_totp_enrolled_user_with_rp_logout_5484() {
+    oidc_callback_challenges_a_totp_enrolled_user(json!({ "rp_initiated_logout": true })).await;
+}
+
+async fn oidc_callback_challenges_a_totp_enrolled_user(attr_extra: Value) {
     let Some(pool) = try_pool().await else {
         return;
     };
     let Some(idp) = MockIdp::start().await else {
         return;
     };
-    let provider_id = create_provider(&pool, &idp).await;
+    let rp_logout = attr_extra["rp_initiated_logout"] == true;
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra,
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
     let external_id = format!("oidc-sub-5484-{}", Uuid::new_v4().as_simple());
     let state = build_state(pool.clone());
 
@@ -1901,29 +1924,36 @@ async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
         let resp = do_callback_state(&pool, provider_id, &sso_state).await;
         let status = resp.status();
         let cookies = resp.headers().get_all("set-cookie").iter().count();
+        let hint = set_cookie_value(&resp, "ak_oidc_logout_hint");
         let location = resp.headers()["location"].to_str().unwrap().to_string();
         let code = url_decode_query(location.split_once('?').map(|(_, q)| q).unwrap_or(""))
             .remove("code")
             .expect("exchange code on the frontend redirect");
         let cookie = sso_binding_cookie(&state, &sso_state);
         let exchanged = exchange_code_for(state.clone(), &code, &cookie).await;
-        outcomes.push((status, cookies, exchanged));
+        outcomes.push((status, cookies, hint, exchanged));
     }
     let user_id = get_user(&pool, &external_id).await.map(|u| u.0);
     delete_user_by_sub(&pool, &external_id).await;
     delete_provider(&pool, provider_id).await;
 
-    let (status, cookies, (ex_status, ex_cookies, body)) = &outcomes[0];
+    let (status, cookies, hint, (ex_status, ex_cookies, body)) = &outcomes[0];
     assert_eq!(*status, StatusCode::TEMPORARY_REDIRECT, "control");
     assert!(*cookies > 0, "control: the callback sets session cookies");
+    assert_eq!(
+        hint.as_deref().is_some_and(|h| !h.is_empty()),
+        rp_logout,
+        "control: the id_token is kept as the hint only with RP-initiated logout"
+    );
     assert_eq!(*ex_status, StatusCode::OK);
     assert!(*ex_cookies > 0);
     assert!(body["access_token"].as_str().is_some_and(|t| !t.is_empty()));
     assert!(body.get("totp_required").is_none(), "{body}");
 
-    let (status, cookies, (ex_status, ex_cookies, body)) = &outcomes[1];
+    let (status, cookies, hint, (ex_status, ex_cookies, body)) = &outcomes[1];
     assert_eq!(*status, StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(*cookies, 0, "no session cookies before the second factor");
+    assert_eq!(*hint, None, "no logout hint before the second factor");
+    assert_eq!(*cookies, 0, "no cookies at all before the second factor");
     assert_eq!(*ex_status, StatusCode::OK, "{body}");
     assert_eq!(
         *ex_cookies, 0,
@@ -2607,4 +2637,171 @@ async fn test_oidc_logout_hint_is_never_sent_for_another_user_6505() {
         .await;
     delete_user_by_sub(&pool, &external_id).await;
     delete_provider(&pool, provider_id).await;
+}
+
+/// What a browser holds in the logout hint cookie after a response with
+/// `headers` (#6505): the last `Set-Cookie` for it wins, and an empty value
+/// (`Max-Age=0`) removes it.
+fn apply_hint_cookie(jar: &mut Option<String>, headers: &axum::http::HeaderMap) {
+    if let Some(line) = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .rfind(|c| c.starts_with("ak_oidc_logout_hint="))
+    {
+        let value = line["ak_oidc_logout_hint=".len()..]
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        *jar = (!value.is_empty()).then(|| value.to_string());
+    }
+}
+
+/// #6505 (option A, #6744): user A signs in through an OIDC provider with
+/// RP-initiated logout and leaves without signing out. User B then signs in
+/// on the same browser with a password and a TOTP code. TOTP verify issues
+/// B's session, so it removes A's hint, and B's logout once the access token
+/// has expired (no session, only the cookies the browser still holds) answers
+/// `{}` and never sends A's id_token to the IdP.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_totp_sign_in_removes_an_earlier_oidc_logout_hint_6505() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    let provider_id = create_provider_with(
+        &pool,
+        &idp,
+        ProviderOpts {
+            attr_extra: json!({ "rp_initiated_logout": true }),
+            ..ProviderOpts::default()
+        },
+    )
+    .await;
+    let mut jar: Option<String> = None;
+
+    // User A signs in through the OIDC provider; the browser keeps the hint.
+    let (sso_state, nonce) = login_state_nonce(&pool, provider_id).await;
+    let external_id = format!("oidc-sub-totp-a-{}", Uuid::new_v4().as_simple());
+    let id_token = idp.sign_id_token(
+        &nonce,
+        json!({ "sub": external_id, "preferred_username": external_id }),
+    );
+    idp.mount_id_token_once(id_token.clone()).await;
+    let callback = do_callback_state(&pool, provider_id, &sso_state).await;
+    assert_eq!(callback.status(), StatusCode::TEMPORARY_REDIRECT);
+    apply_hint_cookie(&mut jar, callback.headers());
+    assert_eq!(jar.as_deref(), Some(id_token.as_str()), "A's hint is kept");
+
+    // User B, a local admin who enrolled TOTP, signs in with a password.
+    const B_SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let b_name = format!("hint-totp-b-{}", Uuid::new_v4().as_simple());
+    let b_password = "Hint-TOTP-B-password-6505!";
+    let hash =
+        artifact_keeper_backend::services::auth_service::AuthService::hash_password(b_password)
+            .await
+            .expect("hash");
+    let b_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+             totp_enabled, totp_secret) \
+         VALUES ($1, $1 || '@test.local', $2, 'local', true, true, $3) RETURNING id",
+    )
+    .bind(&b_name)
+    .bind(&hash)
+    .bind(B_SECRET)
+    .fetch_one(&pool)
+    .await
+    .expect("seed user B");
+    let login = artifact_keeper_backend::api::handlers::auth::login_router()
+        .with_state(build_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": b_name, "password": b_password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("login oneshot");
+    assert_eq!(login.status(), StatusCode::OK);
+    assert_eq!(
+        login.headers().get_all("set-cookie").iter().count(),
+        0,
+        "the TOTP challenge sets no cookie before the second factor (#5484)"
+    );
+    apply_hint_cookie(&mut jar, login.headers());
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(login.into_body(), 64 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json body");
+    assert_eq!(body["totp_required"], true, "{body}");
+    let totp_token = body["totp_token"].as_str().expect("totp_token").to_string();
+
+    // B completes the second factor: this issues B's session.
+    let code = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        totp_rs::Secret::Encoded(B_SECRET.to_string())
+            .to_bytes()
+            .expect("secret"),
+        Some("ArtifactKeeper".to_string()),
+        b_name.clone(),
+    )
+    .expect("totp")
+    .generate_current()
+    .expect("code");
+    let verify = artifact_keeper_backend::api::handlers::totp::public_router()
+        .with_state(build_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "totp_token": totp_token, "code": code }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("verify oneshot");
+    assert_eq!(verify.status(), StatusCode::OK);
+    assert!(
+        set_cookie_value(&verify, "ak_access_token").is_some_and(|t| !t.is_empty()),
+        "TOTP verify issues B's session"
+    );
+    apply_hint_cookie(&mut jar, verify.headers());
+    let a_hint_left = jar.clone();
+
+    // B, idle past the access-token lifetime: no session, only the cookies
+    // the browser still holds.
+    let (status, body, _) = post_logout(build_state(pool.clone()), None, jar.as_deref()).await;
+
+    for cleanup in [
+        "DELETE FROM totp_pending_jti WHERE user_id = $1",
+        "DELETE FROM refresh_token_jti WHERE user_id = $1",
+    ] {
+        let _ = sqlx::query(cleanup).bind(b_id).execute(&pool).await;
+    }
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(b_id)
+        .execute(&pool)
+        .await;
+    delete_user_by_sub(&pool, &external_id).await;
+    delete_provider(&pool, provider_id).await;
+
+    assert_eq!(a_hint_left, None, "TOTP verify removes A's hint");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({}), "A's id_token must not be sent for B");
 }

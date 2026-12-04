@@ -44,4 +44,9 @@ before, but sets no session cookies. `POST /api/v1/auth/sso/exchange` with that
 code returns the challenge above instead of tokens. The web UI must send the
 user to its TOTP step when `totp_required` is `true`.
 
+An OIDC sign-in that stops at this challenge also leaves no RP-initiated
+logout hint, so signing out ends only the Artifact Keeper session for an OIDC
+user who enrolled Artifact Keeper TOTP. See
+[session-sign-out.md](session-sign-out.md#signing-out-of-the-oidc-provider).
+
 [#5484]: https://github.com/artifact-keeper/artifact-keeper/issues/5484

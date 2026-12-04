@@ -55,11 +55,13 @@ async fn audit_auth<T: serde::Serialize>(
 ///
 /// `client_is_https` carries the per-request HTTPS signal (see
 /// [`request_scheme_is_https`]) so the cookie `Secure` flag auto-follows a
-/// TLS-terminating reverse proxy.
+/// TLS-terminating reverse proxy. `new_sign_in` is true for a login and false
+/// for a refresh, which keeps the sign-in's OIDC logout hint (#6505).
 fn login_response(
     tokens: &crate::services::auth_service::TokenPair,
     must_change_password: bool,
     client_is_https: bool,
+    new_sign_in: bool,
 ) -> Response {
     let body = LoginResponse {
         access_token: tokens.access_token.clone(),
@@ -72,7 +74,12 @@ fn login_response(
         totp_token: None,
     };
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    let set_cookies = if new_sign_in {
+        set_signed_in_cookies
+    } else {
+        set_auth_cookies
+    };
+    set_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -285,32 +292,6 @@ pub async fn login(
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response> {
     let client_is_https = request_scheme_is_https(&headers);
-    let mut response = password_login(state, headers, pad_budget, payload).await?;
-    // #6505: a completed password login is a new sign-in in this browser, so
-    // an OIDC logout hint an earlier login left is dropped. A TOTP challenge
-    // sets no cookie before the second factor (#5484); a hint it leaves is
-    // still never sent for this user (logout matches it to the user).
-    let signed_in = response
-        .headers()
-        .get_all(SET_COOKIE)
-        .iter()
-        .any(|c| c.as_bytes().starts_with(b"ak_access_token="));
-    if signed_in {
-        response
-            .headers_mut()
-            .append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
-    }
-    Ok(response)
-}
-
-/// [`login`] without the logout-hint clearing.
-async fn password_login(
-    state: SharedState,
-    headers: HeaderMap,
-    pad_budget: Option<Extension<crate::api::middleware::rate_limit::LoginPadBudget>>,
-    payload: LoginRequest,
-) -> Result<Response> {
-    let client_is_https = request_scheme_is_https(&headers);
     // The bcrypt-bound auth-concurrency cap (#991, #1088) is enforced
     // inside `AuthService::verify_password` itself, so every entry point
     // that runs bcrypt (local login, API-token verify, basic-auth
@@ -461,6 +442,7 @@ async fn password_login(
         &tokens,
         user.must_change_password,
         client_is_https,
+        true,
     ))
 }
 
@@ -632,6 +614,7 @@ pub async fn refresh_token(
         &tokens,
         user.must_change_password,
         request_scheme_is_https(&headers),
+        false,
     ))
 }
 
@@ -895,6 +878,58 @@ pub(crate) fn set_auth_cookies(
     headers.append(SET_COOKIE, refresh_cookie.parse().unwrap());
 }
 
+/// Set the cookies of a browser sign-in that has just completed: the auth
+/// cookies, and the removal of any OIDC logout hint an earlier sign-in in this
+/// browser left behind (#6505), so a later logout never sends another user's
+/// id_token to an IdP.
+///
+/// Every browser session issuance goes through here: password and LDAP login,
+/// the OIDC callback, the SAML completion, TOTP verify and TOTP enrollment.
+/// The OIDC callback of a provider with RP-initiated logout then replaces the
+/// removal with its own login's hint ([`replace_oidc_logout_hint`]). A TOTP
+/// challenge sets no cookie at all (#5484). A token refresh, and
+/// `/sso/exchange` (which re-sets the cookies of a sign-in the callback
+/// already completed), use [`set_auth_cookies`] alone and keep the hint.
+pub(crate) fn set_signed_in_cookies(
+    headers: &mut HeaderMap,
+    access_token: &str,
+    refresh_token: &str,
+    expires_in: u64,
+    client_is_https: bool,
+) {
+    set_auth_cookies(
+        headers,
+        access_token,
+        refresh_token,
+        expires_in,
+        client_is_https,
+    );
+    headers.append(SET_COOKIE, clear_oidc_logout_hint_cookie(client_is_https));
+}
+
+/// Replace the OIDC logout hint `Set-Cookie` that [`set_signed_in_cookies`]
+/// put on `headers` with `cookie` (#6505). Returns false, and changes
+/// nothing, when `headers` set no hint, i.e. when they issued no session.
+pub(crate) fn replace_oidc_logout_hint(headers: &mut HeaderMap, cookie: HeaderValue) -> bool {
+    let prefix = format!("{OIDC_LOGOUT_HINT_COOKIE}=");
+    let is_hint = |c: &HeaderValue| c.as_bytes().starts_with(prefix.as_bytes());
+    if !headers.get_all(SET_COOKIE).iter().any(is_hint) {
+        return false;
+    }
+    let kept: Vec<HeaderValue> = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter(|c| !is_hint(c))
+        .cloned()
+        .collect();
+    headers.remove(SET_COOKIE);
+    for c in kept {
+        headers.append(SET_COOKIE, c);
+    }
+    headers.append(SET_COOKIE, cookie);
+    true
+}
+
 /// Cookie holding the id_token of this browser's OIDC login, sent back to the
 /// provider as `id_token_hint` on RP-initiated logout (#6505). HttpOnly and
 /// scoped to the logout endpoint, so script cannot read the cookie and no
@@ -924,7 +959,7 @@ fn oidc_logout_hint_cookie_value(
 
 /// The `Set-Cookie` value that removes the logout hint: every browser login
 /// that does not store a new one sends it.
-pub(crate) fn clear_oidc_logout_hint_cookie(client_is_https: bool) -> HeaderValue {
+fn clear_oidc_logout_hint_cookie(client_is_https: bool) -> HeaderValue {
     oidc_logout_hint_cookie_value("", 0, client_is_https)
 }
 
@@ -2335,6 +2370,56 @@ mod tests {
         headers.insert(COOKIE, "other_cookie=value".parse().unwrap());
         let result = extract_cookie(&headers, "ak_access_token");
         assert!(result.is_none());
+    }
+
+    /// #6505: a completed sign-in sets the auth cookies and removes an
+    /// earlier OIDC logout hint; only such a response can take a new hint.
+    #[test]
+    fn signed_in_cookies_remove_the_logout_hint_and_only_they_take_a_new_one_6505() {
+        let lines = |headers: &HeaderMap| -> Vec<String> {
+            headers
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        let mut headers = HeaderMap::new();
+        set_signed_in_cookies(&mut headers, "acc", "ref", 1800, true);
+        let cookies = lines(&headers);
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+        assert!(cookies[0].starts_with("ak_access_token=acc;"));
+        assert!(cookies[1].starts_with("ak_refresh_token=ref;"));
+        assert_eq!(
+            cookies[2],
+            "ak_oidc_logout_hint=; HttpOnly; Secure; SameSite=Strict; \
+             Path=/api/v1/auth/logout; Max-Age=0"
+        );
+
+        let hint = oidc_logout_hint_cookie("aGVhZA.cGF5bG9hZA.c2ln", true).expect("hint");
+        assert!(replace_oidc_logout_hint(&mut headers, hint.clone()));
+        let cookies = lines(&headers);
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+        assert_eq!(
+            cookies
+                .iter()
+                .filter(|c| c.starts_with("ak_oidc_logout_hint="))
+                .count(),
+            1,
+            "{cookies:?}"
+        );
+        assert_eq!(cookies[2], hint.to_str().unwrap());
+
+        // No session issued (a TOTP challenge): no hint is added.
+        let mut challenge = HeaderMap::new();
+        assert!(!replace_oidc_logout_hint(&mut challenge, hint));
+        assert_eq!(challenge.get_all(SET_COOKIE).iter().count(), 0);
+
+        // A refresh keeps the hint: it sets the auth cookies only.
+        let mut refresh = HeaderMap::new();
+        set_auth_cookies(&mut refresh, "acc", "ref", 1800, true);
+        assert!(lines(&refresh)
+            .iter()
+            .all(|c| !c.starts_with("ak_oidc_logout_hint=")));
     }
 
     #[test]
