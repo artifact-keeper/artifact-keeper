@@ -1115,16 +1115,6 @@ pub(crate) async fn fetch_live_user_authz(
     }))
 }
 
-/// Read the live server-side admin role for a user from the DB.
-///
-/// Compatibility wrapper around [`fetch_live_user_authz`].
-#[allow(dead_code)]
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    Ok(fetch_live_user_authz(db, user_id)
-        .await?
-        .map(|authz| authz.is_admin))
-}
-
 /// Global record of users whose API-token cache entries have been forcibly
 /// invalidated (e.g. when an admin sets `is_active=false`). The value is the
 /// Unix timestamp of the invalidation so cache entries inserted before that
@@ -2510,7 +2500,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
-            is_service_account: false,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: access.iat_secs,
             iat_ms: Some(access.iat_ms),
@@ -7677,7 +7667,7 @@ mod tests {
     /// `validate_access_token_async` end-to-end. Since the async validator now
     /// re-stamps `is_admin` from the live `users` row (the admin-authz fix), the
     /// subject must be a real active DB row; an invalid/lazy pool would fail the
-    /// `fetch_live_is_admin` read. Inserts an active NON-admin user with the
+    /// `fetch_live_user_authz` read. Inserts an active NON-admin user with the
     /// given `user_id` (matching `make_test_user`'s default `is_admin = false`)
     /// and backdated watermarks so the credential-change check starts permissive
     /// and the *invalidation ordering* under test is the only discriminator.
@@ -9946,7 +9936,7 @@ mod tests {
         let cfg = make_test_config();
         let svc = AuthService::new(pool.clone(), cfg.clone());
 
-        // An inactive user. fetch_live_is_admin returns None (no active row),
+        // An inactive user. fetch_live_user_authz returns None (no active row),
         // so validation must FAIL — never silently grant (or even authenticate).
         let username = format!("restamp_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
@@ -9983,7 +9973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_live_is_admin_reads_db_role() {
+    async fn test_fetch_live_user_authz_reads_db_flags() {
         let url = match std::env::var("DATABASE_URL") {
             Ok(v) => v,
             Err(_) => return,
@@ -9993,17 +9983,38 @@ mod tests {
             Err(_) => return,
         };
 
-        // Non-admin active user => Some(false).
+        // Non-admin, non-service-account active user.
         let username = format!("fla_low_{}", &Uuid::new_v4().to_string()[..8]);
         let low_id = insert_test_user(&pool, &username).await;
         assert_eq!(
-            fetch_live_is_admin(&pool, low_id).await.expect("query ok"),
-            Some(false)
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: false,
+                is_service_account: false,
+            })
+        );
+
+        // Both flags come from the live row, not from any token claim.
+        sqlx::query("UPDATE users SET is_admin = true, is_service_account = true WHERE id = $1")
+            .bind(low_id)
+            .execute(&pool)
+            .await
+            .expect("promote test user");
+        assert_eq!(
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: true,
+                is_service_account: true,
+            })
         );
 
         // Unknown subject => None.
         assert_eq!(
-            fetch_live_is_admin(&pool, Uuid::new_v4())
+            fetch_live_user_authz(&pool, Uuid::new_v4())
                 .await
                 .expect("query ok"),
             None
@@ -11721,7 +11732,7 @@ mod tests {
     /// Meta-test: assert that `validate_access_token_async` re-stamps `is_admin`
     /// from the live DB role. Admin authorization MUST derive from
     /// `users.is_admin`, not the client-supplied JWT claim. A future refactor
-    /// that drops the `fetch_live_is_admin` re-stamp would silently reopen the
+    /// that drops the `fetch_live_user_authz` re-stamp would silently reopen the
     /// "forged is_admin=true for a real low-priv subject grants admin" gap.
     ///
     /// Implemented as a source-text search (mirroring
@@ -11730,30 +11741,56 @@ mod tests {
     /// to observe.
     #[test]
     fn test_validate_async_restamps_is_admin_from_db() {
+        /// The body of the `fn` whose signature starts with `signature`, up to
+        /// its closing brace at four-space indentation (rustfmt layout). The
+        /// checks below are scoped to it so a match elsewhere in the file (the
+        /// helper's own definition, a comment, this test) cannot satisfy them.
+        fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("`{signature}` not found"));
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("end of `{signature}` not found"));
+            &src[start..start + len]
+        }
+
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
+        let validator = fn_body(&src, "pub async fn validate_access_token_async(");
 
-        // The validator must call the live-role helper.
+        // The validator must call the live-authz helper.
         assert!(
-            src.contains("fetch_live_is_admin"),
-            "validate_access_token_async MUST consult fetch_live_is_admin so \
+            validator.contains("fetch_live_user_authz("),
+            "validate_access_token_async MUST consult fetch_live_user_authz so \
              admin authorization derives from the DB role, not the JWT claim."
         );
         // And it must assign the result back onto the claims (the re-stamp).
         assert!(
-            src.contains("token_data.claims.is_admin = "),
+            validator.contains("token_data.claims.is_admin = authz.is_admin;"),
             "validate_access_token_async MUST overwrite token_data.claims.is_admin \
              with the live DB role; do not return the client-supplied claim."
+        );
+        assert!(
+            validator.contains("token_data.claims.is_service_account = authz.is_service_account;"),
+            "validate_access_token_async MUST overwrite is_service_account with the \
+             live DB flag; the rate-limit exemption reads it (#6401)."
         );
 
         // The gRPC interceptor must do the same when a DB pool is wired.
         let grpc_path = std::path::Path::new(manifest_dir).join("src/grpc/auth_interceptor.rs");
         let grpc = std::fs::read_to_string(&grpc_path).expect("read auth_interceptor.rs");
+        let intercept = fn_body(&grpc, "pub fn intercept(");
         assert!(
-            grpc.contains("fetch_live_is_admin"),
+            intercept.contains("fetch_live_user_authz("),
             "the gRPC interceptor MUST re-stamp is_admin from the DB role before \
              the require_admin gate when a DB pool is present."
+        );
+        assert!(
+            intercept.contains("token_data.claims.is_admin = authz.is_admin;"),
+            "the gRPC interceptor MUST overwrite token_data.claims.is_admin with \
+             the live DB role before the require_admin gate."
         );
     }
 
