@@ -43,7 +43,7 @@ const CANCEL_SUPERSEDED_PUSH_TASKS_SQL: &str = r#"
 ///
 /// Each task carries the peer address (repository key and path) so it still
 /// reaches the peer after the row is purged (#5624).
-const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
+pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
                 INSERT INTO sync_tasks (
                     id, peer_instance_id, artifact_id, task_type, status, priority,
                     target_repository_id, target_repository_key, target_path
@@ -60,6 +60,8 @@ const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
                     retry_count = 0,
+                    redrive_count = 0,
+                    redrive_after = NULL,
                     unreachable_since = NULL,
                     error_message = NULL,
                     started_at = NULL,
@@ -117,6 +119,8 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL: &str = r#"
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
                     retry_count = 0,
+                    redrive_count = 0,
+                    redrive_after = NULL,
                     unreachable_since = NULL,
                     error_message = NULL,
                     started_at = NULL,
