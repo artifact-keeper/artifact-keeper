@@ -2514,7 +2514,10 @@ async fn execute_chunked_transfer(
             .unwrap_or_else(|_| unreadable_response_body());
         let msg =
             format_peer_response_failure("Chunked upload init returned", status.as_u16(), &body);
-        handle_transfer_failure(db, task, &msg, retry_policy).await;
+        // A refusal of this item at init (the receiver's version policy) must
+        // not back off the whole peer
+        let scope = failure_scope_for_peer_response(status.as_u16(), &body);
+        handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
         return Err(msg);
     }
 
@@ -3165,6 +3168,7 @@ pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> Failur
             body.contains("checksum mismatch")
                 || body.contains("already exists and is immutable")
                 || body.contains("cannot delete an immutable/released artifact")
+                || body.contains("\"code\":\"version_policy_refused\"")
         }
         403 | 413 | 507 => {
             body.contains("storage quota exceeded")
@@ -6799,6 +6803,36 @@ mod tests {
     // #4921: protobuf commit pushes and item-scoped failures
     // -----------------------------------------------------------------------
 
+    /// #5872: a peer whose Maven version policy refuses this version refuses
+    /// the item, the other versions still replicate to it
+    #[test]
+    fn peer_response_scope_version_policy_is_item_5872() {
+        for kind in ["release", "snapshot"] {
+            let body = serde_json::json!({
+                "code": crate::services::maven_version_policy::REFUSED_CODE,
+                "message": format!("Repository 'libs' accepts {kind} versions only"),
+            })
+            .to_string();
+            assert_eq!(
+                failure_scope_for_peer_response(400, &body),
+                FailureScope::Item,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            failure_scope_for_peer_response(400, r#"{"message":"bad request"}"#),
+            FailureScope::Peer
+        );
+        // the code decides, not the wording
+        assert_eq!(
+            failure_scope_for_peer_response(
+                400,
+                r#"{"code":"VALIDATION_ERROR","message":"Repository 'libs' accepts release versions only"}"#
+            ),
+            FailureScope::Peer
+        );
+    }
+
     #[test]
     fn peer_response_scope_separates_item_rejections_4921() {
         assert_eq!(
@@ -8031,6 +8065,45 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(sessions, 1, "the push took the upload-session path once");
         assert_eq!(outcome, ("completed".to_string(), 0, None, 0, 0));
+    }
+
+    /// #5872: a peer whose version policy refuses the item answers 400 at
+    /// upload-session init already. That fails the item, the peer keeps
+    /// delivering
+    #[tokio::test]
+    async fn chunked_init_version_policy_refusal_is_item_scoped_5872() {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        store_fixture_artifact_5627(&f, true).await;
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(url_path("/api/v1/uploads"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": crate::services::maven_version_policy::REFUSED_CODE,
+                "message": "Repository 'libs' accepts release versions only",
+            })))
+            .mount(&server)
+            .await;
+
+        let result = run_claimed_transfer(&f, &server).await;
+        let (status, _, _, consecutive, failures) = push_outcome_5627(&f).await;
+        let backoff: bool = sqlx::query_scalar(
+            "SELECT backoff_until IS NOT NULL AND backoff_until > NOW() \
+             FROM peer_instances WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("peer");
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_err());
+        assert_eq!(status, "failed");
+        assert_eq!((consecutive, failures), (0, 1), "an item rejection");
+        assert!(!backoff, "the refusal must not back the peer off");
     }
 
     /// #4921: a protobuf commit row written before the fix still pushes. The
