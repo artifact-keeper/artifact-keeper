@@ -367,6 +367,67 @@ pub struct ListBuildsQuery {
     pub search: Option<String>,
     pub sort_by: Option<String>,
     pub sort_order: Option<String>,
+    /// Exact build name. An empty value (`?name=`) is no filter, as for the
+    /// other filters below
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub name: Option<String>,
+    /// Exact VCS branch, matched on the caller's own builds unless the caller
+    /// is an administrator with an unrestricted credential. A repository-scoped
+    /// administrator token can read every build's branch but this filter
+    /// matches only its own builds
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub branch: Option<String>,
+    /// Exact agent
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub agent: Option<String>,
+    /// Builds created at or after this time (RFC 3339). Send a `+hh:mm`
+    /// offset percent-encoded (`%2B02:00`) or use `Z`: a bare `+` in a query
+    /// string decodes to a space and the value is refused with 400
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub created_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Builds created before this time (RFC 3339, `+` percent-encoded as for
+    /// `created_after`)
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A cleared form field arrives as `?name=`, read it as no filter
+fn empty_as_none<'de, D, T>(de: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match Option::<String>::deserialize(de)? {
+        Some(s) if !s.is_empty() => s.parse().map(Some).map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
+}
+
+/// The list's `WHERE`, shared by the page and the count: `$1` status, `$2`
+/// search pattern, `$3` to `$7` the exact filters, `$8` the creator a branch
+/// filter is limited to (NULL for an administrator). `vcs_branch` is owner or
+/// admin only on read (#6240), so filtering another user's builds by it would
+/// let a caller guess a hidden branch. The exact `name` match is served by
+/// `idx_builds_name_owner_created` (#6132), whose leading column is `name`;
+/// none of the list's orders can be read off an index once the rows are
+/// filtered, so a `(name, created_at)` index would add nothing
+const LIST_FILTER: &str = r#"
+        WHERE ($1::text IS NULL OR status = $1)
+          AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\')
+          AND ($3::text IS NULL OR name = $3)
+          AND ($4::text IS NULL OR (vcs_branch = $4 AND ($8::uuid IS NULL OR created_by = $8)))
+          AND ($5::text IS NULL OR agent = $5)
+          AND ($6::timestamptz IS NULL OR created_at >= $6)
+          AND ($7::timestamptz IS NULL OR created_at < $7)
+"#;
+
+/// The creator whose builds a branch filter may match: the caller, or nobody
+/// in particular for an administrator with an unrestricted credential. A
+/// repository-scoped token, even an administrator's, matches only its own
+/// builds, the same rule as [`mutate_as_admin`]
+fn branch_filter_owner(auth: &AuthExtension) -> Option<Uuid> {
+    (!mutate_as_admin(auth)).then_some(auth.user_id)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -495,6 +556,7 @@ pub struct BuildListResponse {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "List of builds", body = BuildListResponse),
+        (status = 400, description = "A query parameter is not valid, e.g. created_after or created_before is not RFC 3339 (a `+` offset must be sent as `%2B`)"),
         (status = 401, description = "Authentication required"),
     )
 )]
@@ -538,6 +600,7 @@ pub async fn list_builds(
     }
 
     let order_clause = list_order_clause(query.sort_by.as_deref(), sort_desc);
+    let branch_owner = branch_filter_owner(&auth);
 
     let sql = format!(
         r#"
@@ -546,37 +609,41 @@ pub async fn list_builds(
                vcs_url, vcs_revision, vcs_branch, vcs_message, metadata,
                created_at, updated_at, created_by
         FROM builds
-        WHERE ($1::text IS NULL OR status = $1)
-          AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\')
-        {}
-        OFFSET $3
-        LIMIT $4
-        "#,
-        order_clause
+        {LIST_FILTER}
+        {order_clause}
+        OFFSET $9
+        LIMIT $10
+        "#
     );
 
     let builds: Vec<BuildReadRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
         .bind(&query.status)
         .bind(&search_pattern)
+        .bind(&query.name)
+        .bind(&query.branch)
+        .bind(&query.agent)
+        .bind(query.created_after)
+        .bind(query.created_before)
+        .bind(branch_owner)
         .bind(offset)
         .bind(per_page as i64)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let total: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM builds
-        WHERE ($1::text IS NULL OR status = $1)
-          AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\')
-        "#,
-    )
-    .bind(&query.status)
-    .bind(&search_pattern)
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
+    let count_sql = format!("SELECT COUNT(*) FROM builds {LIST_FILTER}");
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*count_sql))
+        .bind(&query.status)
+        .bind(&search_pattern)
+        .bind(&query.name)
+        .bind(&query.branch)
+        .bind(&query.agent)
+        .bind(query.created_after)
+        .bind(query.created_before)
+        .bind(branch_owner)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let total_pages = ((total as f64) / (per_page as f64)).ceil() as u32;
 
@@ -1465,6 +1532,11 @@ mod tests {
             search: None,
             sort_by: None,
             sort_order: None,
+            name: None,
+            branch: None,
+            agent: None,
+            created_after: None,
+            created_before: None,
         };
         let err = list_builds(State(state), Extension(None), Query(query))
             .await
@@ -2892,6 +2964,228 @@ mod tests {
             .await;
         tdh::cleanup_user(&pool, owner_id).await;
         tdh::cleanup_user(&pool, other_id).await;
+    }
+
+    /// web#618: the list only filtered by status and a name substring. It now
+    /// takes an exact name, branch and agent and a creation time range, and
+    /// the total counts the same rows
+    #[tokio::test]
+    async fn list_builds_filters_by_name_branch_agent_and_time_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-618-filter");
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let app = tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
+        let p = format!("ph-618-filter-{}", Uuid::new_v4());
+        let (app_name, lib_name) = (format!("{p}-app"), format!("{p}-app-lib"));
+
+        // number, name, branch, agent, created hours ago
+        for (number, name, branch, agent, hours) in [
+            (1, &app_name, "main", "runner-a", 50),
+            (2, &app_name, "feat/x", "runner-b", 26),
+            (3, &app_name, "main", "runner-b", 2),
+            (4, &lib_name, "main", "runner-a", 1),
+        ] {
+            let b = send_json(
+                app.clone(),
+                post_json(
+                    "/",
+                    json!({ "name": name, "build_number": number,
+                            "vcs_branch": branch, "agent": agent }),
+                ),
+            )
+            .await;
+            sqlx::query(
+                "UPDATE builds SET created_at = NOW() - make_interval(hours => $2) WHERE id = $1",
+            )
+            .bind(Uuid::parse_str(b["id"].as_str().expect("id")).expect("uuid"))
+            .bind(hours)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        }
+
+        let after = (Utc::now() - chrono::Duration::hours(30)).format("%Y-%m-%dT%H:%M:%SZ");
+        let before = (Utc::now() - chrono::Duration::hours(3)).format("%Y-%m-%dT%H:%M:%SZ");
+        let numbers = |filter: String| {
+            let app = app.clone();
+            let p = p.clone();
+            async move {
+                let list = send_json(
+                    app,
+                    tdh::get(format!("/?search={p}&sort_by=build_number&{filter}")),
+                )
+                .await;
+                let items: Vec<i64> = list["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .map(|b| b["number"].as_i64().expect("number"))
+                    .collect();
+                assert_eq!(list["pagination"]["total"], items.len(), "{list}");
+                items
+            }
+        };
+
+        assert_eq!(numbers(String::new()).await, [1, 2, 3, 4]);
+        assert_eq!(numbers(format!("name={app_name}")).await, [1, 2, 3]);
+        assert_eq!(numbers("branch=main".to_string()).await, [1, 3, 4]);
+        assert_eq!(numbers("branch=feat%2Fx".to_string()).await, [2]);
+        assert_eq!(numbers("agent=runner-b".to_string()).await, [2, 3]);
+        assert_eq!(numbers(format!("created_after={after}")).await, [2, 3, 4]);
+        assert_eq!(numbers(format!("created_before={before}")).await, [1, 2]);
+        assert_eq!(
+            numbers(format!("name={app_name}&branch=main&created_after={after}")).await,
+            [3]
+        );
+        assert!(numbers("name=nope".to_string()).await.is_empty());
+        assert_eq!(
+            numbers("name=&branch=&agent=&created_after=&created_before=".to_string()).await,
+            [1, 2, 3, 4]
+        );
+
+        // A build exactly at the cutoff is in created_after and not in
+        // created_before, and a percent-encoded offset names the same instant
+        sqlx::query(
+            "UPDATE builds SET created_at = '2020-01-01T12:00:00Z' WHERE name = $1 AND build_number = 2",
+        )
+        .bind(&app_name)
+        .execute(&pool)
+        .await
+        .expect("pin build 2 at the cutoff");
+        let cutoff = "2020-01-01T12:00:00Z";
+        assert_eq!(
+            numbers(format!("created_after={cutoff}")).await,
+            [1, 2, 3, 4]
+        );
+        assert!(numbers(format!("created_before={cutoff}")).await.is_empty());
+        assert_eq!(
+            numbers("created_before=2020-01-01T14:00:01%2B02:00".to_string()).await,
+            [2]
+        );
+        for bad in ["not-a-date", "2020-01-01T14:00:00+02:00"] {
+            let (status, _) = tdh::send(
+                app.clone(),
+                tdh::get(format!("/?search={p}&created_after={bad}")),
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::BAD_REQUEST,
+                "created_after={bad}"
+            );
+        }
+
+        let _ = sqlx::query("DELETE FROM builds WHERE name LIKE $1")
+            .bind(format!("{p}-%"))
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, user_id).await;
+    }
+
+    /// #6240: `vcs_branch` reads back only to the build's creator or an
+    /// administrator, so the branch filter matches only the caller's own
+    /// builds. Otherwise a non-owner could guess another user's branch from
+    /// whether the filtered list (or its total) is empty
+    #[tokio::test]
+    async fn list_builds_branch_filter_is_owner_gated_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-6240-branch");
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (other_id, other_name) = tdh::create_user(&pool).await;
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let owner = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            tdh::make_auth(owner_id, &owner_name),
+        );
+        let other = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            tdh::make_auth(other_id, &other_name),
+        );
+        let admin = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            tdh::admin_auth(admin_id, &admin_name),
+        );
+        // The owner's own read-only API token, scoped to no repository: the
+        // branch filter keys on the creator, not on repository access
+        let owner_token = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            AuthExtension {
+                is_api_token: true,
+                scopes: Some(vec!["read:artifacts".to_string()]),
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![]),
+                ..tdh::make_auth(owner_id, &owner_name)
+            },
+        );
+        let admin_scoped = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            AuthExtension {
+                is_api_token: true,
+                scopes: Some(vec!["read:artifacts".to_string()]),
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![]),
+                ..tdh::admin_auth(admin_id, &admin_name)
+            },
+        );
+        let anon = tdh::router_anon(super::router(), state);
+        let p = format!("ph-6240-branch-{}", Uuid::new_v4());
+        let branch = format!("{p}/secret");
+        for (app, number) in [(&owner, 1), (&other, 2)] {
+            send_json(
+                app.clone(),
+                post_json(
+                    "/",
+                    json!({ "name": p, "build_number": number, "vcs_branch": branch }),
+                ),
+            )
+            .await;
+        }
+
+        let numbers = |app: axum::Router, filter: String| {
+            let p = p.clone();
+            async move {
+                let list = send_json(
+                    app,
+                    tdh::get(format!("/?search={p}&sort_by=build_number&{filter}")),
+                )
+                .await;
+                let items: Vec<i64> = list["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .map(|b| b["number"].as_i64().expect("number"))
+                    .collect();
+                assert_eq!(list["pagination"]["total"], items.len(), "{list}");
+                items
+            }
+        };
+        let by_branch = format!("branch={}", branch.replace('/', "%2F"));
+
+        assert_eq!(numbers(other.clone(), String::new()).await, [1, 2]);
+        assert_eq!(numbers(other, by_branch.clone()).await, [2]);
+        assert_eq!(numbers(owner, by_branch.clone()).await, [1]);
+        assert_eq!(numbers(owner_token, by_branch.clone()).await, [1]);
+        assert_eq!(numbers(admin, by_branch.clone()).await, [1, 2]);
+        assert!(numbers(admin_scoped, by_branch.clone()).await.is_empty());
+        let (status, _) = tdh::send(anon, tdh::get(format!("/?search={p}&{by_branch}"))).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+
+        let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
+            .bind(&p)
+            .execute(&pool)
+            .await;
+        for user in [owner_id, other_id, admin_id] {
+            tdh::cleanup_user(&pool, user).await;
+        }
     }
 
     /// #6046: the list parsed `sort_by` and always ordered by build number.
