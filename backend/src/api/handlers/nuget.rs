@@ -518,12 +518,13 @@ fn ak_v3_bases(ak_base: &str, repo_key: &str) -> (String, String) {
     )
 }
 
-/// Rewrite every upstream base URL embedded in a proxied registration document
+/// Rewrite every upstream URL embedded in a proxied registration document
 /// back to this proxy's routes so the client's follow-up requests
 /// (`packageContent` downloads, registration page fetches) come through us
-/// rather than hitting the upstream host directly. Pure + string-based so it
-/// works regardless of the document's shape (inline or paged items) and is
-/// unit-testable.
+/// rather than hitting the upstream host directly. The advertised bases are
+/// replaced by string, which works regardless of the document's shape (inline
+/// or paged items); a feed that advertises no package base gets each leaf's
+/// `packageContent` rebuilt onto our flat container. Pure and unit-testable.
 fn rewrite_v3_registration(
     body: &str,
     resources: &NugetUpstreamResources,
@@ -538,7 +539,72 @@ fn rewrite_v3_registration(
     if let Some(reg) = &resources.registration_base {
         out = out.replace(reg, &ak_reg);
     }
+    // A registration-only upstream has no package base to substitute, so its
+    // leaves' `packageContent` URL is the only download link the client gets.
+    // Point it at this proxy so the download still goes through the proxy
+    // cache, the scan gate and the configured credentials (#6645).
+    if lacks_flat_container(resources) {
+        if let Ok(mut document) = serde_json::from_str::<serde_json::Value>(&out) {
+            if rewrite_registration_package_content(&mut document, &ak_flat) {
+                out = document.to_string();
+            }
+        }
+    }
     out
+}
+
+/// Point every registration leaf's `packageContent` at this proxy's flat
+/// container. The leaf's `catalogEntry` carries the id and version the
+/// flat-container route expects; a leaf that names neither is left as it is.
+/// Returns whether any URL was rewritten.
+fn rewrite_registration_package_content(document: &mut serde_json::Value, ak_flat: &str) -> bool {
+    match document {
+        serde_json::Value::Object(object) => {
+            let mut changed = match registration_package_content_url(object, ak_flat) {
+                Some(url) => {
+                    object.insert("packageContent".to_string(), serde_json::Value::String(url));
+                    true
+                }
+                None => false,
+            };
+            for value in object.values_mut() {
+                changed |= rewrite_registration_package_content(value, ak_flat);
+            }
+            changed
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= rewrite_registration_package_content(item, ak_flat);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// The AK flat-container URL for a leaf's `packageContent`, built from the
+/// leaf's `catalogEntry` id and version (or the leaf's own), in the spelling
+/// the flat-container route expects. `None` when the leaf is not a
+/// package-content link or does not name both.
+fn registration_package_content_url(
+    object: &serde_json::Map<String, serde_json::Value>,
+    ak_flat: &str,
+) -> Option<String> {
+    object.get("packageContent")?.as_str()?;
+    let entry = object.get("catalogEntry");
+    let field = |name: &str| {
+        entry
+            .and_then(|entry| entry.get(name))
+            .or_else(|| object.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    let id = field("id")?.to_ascii_lowercase();
+    let version = flatcontainer_version(field("version")?);
+    Some(format!(
+        "{ak_flat}/{id}/{version}/{}",
+        build_nupkg_filename(&id, &version)
+    ))
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -8395,6 +8461,55 @@ mod read_db_tests {
     }
 
     #[test]
+    fn test_rewrite_v3_registration_points_a_registration_only_feeds_package_content_at_proxy() {
+        // A feed with registrations but no `PackageBaseAddress` names each
+        // package on its own download host. The registration AK serves must
+        // send the client back through AK's flat container (#6645).
+        let resources = NugetUpstreamResources {
+            registration_base: Some(
+                "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata".to_string(),
+            ),
+            package_base: None,
+            search_base: None,
+            autocomplete_base: None,
+        };
+        let download = "https://gitlab.example/api/v4/projects/7/packages/nuget/download";
+        let upstream_doc = serde_json::json!({
+            "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/index.json",
+            "items": [{
+                "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/page/1.json",
+                "items": [{
+                    "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/2.0.0-Beta.json",
+                    "catalogEntry": {
+                        "id": "Demo.Pkg",
+                        "version": "2.0.0-Beta+Build5",
+                        "packageContent": format!("{download}/Demo.Pkg/2.0.0-Beta/demo.pkg.2.0.0-Beta.nupkg"),
+                    },
+                    "packageContent": format!("{download}/Demo.Pkg/2.0.0-Beta/demo.pkg.2.0.0-Beta.nupkg"),
+                }]
+            }]
+        })
+        .to_string();
+        let out =
+            rewrite_v3_registration(&upstream_doc, &resources, "https://ak.example", "myfeed");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let leaf = &parsed["items"][0]["items"][0];
+        let expected = "https://ak.example/nuget/myfeed/v3/flatcontainer/demo.pkg/2.0.0-beta/demo.pkg.2.0.0-beta.nupkg";
+        assert_eq!(leaf["packageContent"], expected);
+        assert_eq!(leaf["catalogEntry"]["packageContent"], expected);
+        assert!(
+            leaf["@id"].as_str().is_some_and(
+                |url| url.starts_with("https://ak.example/nuget/myfeed/v3/registration/")
+            ),
+            "the leaf @id must stay on AK: {out}"
+        );
+        assert!(
+            !out.contains("gitlab.example"),
+            "no upstream host may remain in the rewritten document: {out}"
+        );
+    }
+
+    #[test]
     fn test_odata_arg_parsing() {
         assert_eq!(
             odata_string_arg("id='Newtonsoft.Json'", "id").as_deref(),
@@ -14688,7 +14803,7 @@ mod registration_only_upstream_6645_tests {
 
     fn leaf(base: &str, version: &str) -> serde_json::Value {
         serde_json::json!({
-            "@id": format!("{base}/projects/7/metadata/demo.pkg/{version}.json"),
+            "@id": format!("{base}/metadata/demo.pkg/{version}.json"),
             "catalogEntry": {"id": "Demo.Pkg", "version": version},
             "packageContent": format!("{base}/projects/7/download/Demo.Pkg/{version}/demo.pkg.{version}.nupkg"),
         })
@@ -14910,6 +15025,50 @@ mod registration_only_upstream_6645_tests {
                 .iter()
                 .all(|p| !p.contains("/flat/") && !p.contains("flatcontainer")),
             "no flat container is asked for; upstream saw {requested:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_registration_ak_serves_points_package_content_at_its_flat_container() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration = serde_json::json!({
+            "items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]
+        });
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let repo_key = fx.repo_key.clone();
+
+        let resp = super::registration_index(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((repo_key.clone(), "Demo.Pkg".to_string())),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let up_uri = upstream.uri();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        let expected = format!(
+            "https://ak.example/nuget/{repo_key}/v3/flatcontainer/demo.pkg/1.0.0/demo.pkg.1.0.0.nupkg"
+        );
+        assert_eq!(
+            document["items"][0]["items"][0]["packageContent"], expected,
+            "the served registration must send the download through AK: {document}"
+        );
+        assert!(
+            !body
+                .windows(up_uri.len())
+                .any(|window| window == up_uri.as_bytes()),
+            "no upstream host may leak to the client: {document}"
         );
     }
 
