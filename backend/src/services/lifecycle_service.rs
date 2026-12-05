@@ -170,9 +170,26 @@ macro_rules! version_pattern_predicate {
     };
 }
 
+/// SQL fragment keeping registry-generated bookkeeping rows out of every
+/// policy: a protobuf module's label index (`modules/<owner>/<module>/_labels`,
+/// `version = '_labels'`) is not a release, and sweeping it wipes every label
+/// of the module (#6782). Spelled like the protobuf handler's own exclusion.
+macro_rules! bookkeeping_row_predicate {
+    ($alias:literal) => {
+        concat!(
+            "    AND (",
+            $alias,
+            "version IS DISTINCT FROM '_labels' OR NOT EXISTS (\n        SELECT 1 FROM repositories lr\n        WHERE lr.id = ",
+            $alias,
+            "repository_id AND lr.format = 'protobuf'\n    ))\n"
+        )
+    };
+}
+
 /// Every per-policy row filter that is independent of the policy type: the
-/// exclusion list ([`exclusion_predicate!`]) and the `match` scope
-/// ([`path_prefix_predicate!`], [`version_pattern_predicate!`]).
+/// exclusion list ([`exclusion_predicate!`]), the `match` scope
+/// ([`path_prefix_predicate!`], [`version_pattern_predicate!`]) and the
+/// bookkeeping rows no policy may select ([`bookkeeping_row_predicate!`]).
 ///
 /// This is the one fragment every candidate query and every soft-delete
 /// appends, always bound through [`bind_policy_filters!`] in the same order
@@ -185,7 +202,8 @@ macro_rules! policy_filter_predicate {
         concat!(
             exclusion_predicate!($alias, $versions_param, $patterns_param),
             path_prefix_predicate!($alias, $prefix_param),
-            version_pattern_predicate!($alias, $version_pattern_param)
+            version_pattern_predicate!($alias, $version_pattern_param),
+            bookkeeping_row_predicate!($alias)
         )
     };
 }
@@ -7610,5 +7628,140 @@ mod tests {
         let cte = max_versions_ranked_cte!();
         assert!(cte.contains("version, '') = ANY($3::TEXT[])"));
         assert!(cte.contains("version, '') ~ ANY($4::TEXT[])"));
+    }
+
+    /// #6782: no policy selects a protobuf module's `_labels` index row, in
+    /// the preview or the run, and the row takes no `max_versions` slot. The
+    /// same version in a generic repository is an ordinary row.
+    #[tokio::test]
+    async fn test_policies_skip_the_protobuf_label_index_6782() {
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        async fn repository(conn: &mut sqlx::PgConnection, format: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            let key = format!("labels-6782-{id}");
+            sqlx::query(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
+                 VALUES ($1, $2, $2, $3, 'local', $4::repository_format)",
+            )
+            .bind(id)
+            .bind(&key)
+            .bind(format!("/tmp/{key}"))
+            .bind(format)
+            .execute(conn)
+            .await
+            .expect("insert repository");
+            id
+        }
+        async fn row(
+            conn: &mut sqlx::PgConnection,
+            repository_id: Uuid,
+            path: &str,
+            version: &str,
+            days_ago: i32,
+        ) -> Uuid {
+            sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key, created_at, updated_at) \
+                 VALUES ($1, $2, 'acme/x', $3, 123, repeat('a', 64), 'application/json', $2, \
+                     NOW() - make_interval(days => $4::INT), \
+                     NOW() - make_interval(days => $4::INT)) \
+                 RETURNING id",
+            )
+            .bind(repository_id)
+            .bind(path)
+            .bind(version)
+            .bind(days_ago)
+            .fetch_one(conn)
+            .await
+            .expect("insert artifact")
+        }
+        let repository_id = repository(&mut tx, "protobuf").await;
+        let older = row(&mut tx, repository_id, "modules/acme/x/c1", "c1", 30).await;
+        row(&mut tx, repository_id, "modules/acme/x/c2", "c2", 20).await;
+        let labels = row(
+            &mut tx,
+            repository_id,
+            "modules/acme/x/_labels",
+            "_labels",
+            10,
+        )
+        .await;
+
+        let composite = json!({"conditions": [
+            {"type": "max_age_days", "value": 7},
+            {"type": "no_downloads_days", "value": 7},
+        ]});
+        let mut min_keep_composite = composite.clone();
+        min_keep_composite["min_keep"] = json!(1);
+        // (preview matched, run removed, label index gone, oldest commit gone)
+        let mut wrong = Vec::new();
+        for (policy_type, config, removed) in [
+            ("max_versions", json!({"keep": 1}), 1),
+            ("max_age_days", json!({"days": 7}), 2),
+            ("max_age_days", json!({"days": 7, "min_keep": 1}), 1),
+            ("no_downloads_days", json!({"days": 7}), 2),
+            ("composite", composite.clone(), 2),
+            ("composite", min_keep_composite, 1),
+            ("tag_pattern_delete", json!({"pattern": "^acme/"}), 2),
+            ("tag_pattern_keep", json!({"pattern": "^nothing$"}), 2),
+            ("size_quota_bytes", json!({"quota_bytes": 1}), 2),
+        ] {
+            let mut policy = make_policy(Uuid::new_v4(), "labels", policy_type);
+            policy.repository_id = Some(repository_id);
+            policy.config = config.clone();
+            let preview = LifecycleService::dispatch_execute(&mut tx, &policy, true)
+                .await
+                .expect("preview");
+            let run = LifecycleService::dispatch_execute(&mut tx, &policy, false)
+                .await
+                .expect("run");
+            let (labels_gone, older_gone): (bool, bool) = sqlx::query_as(
+                "SELECT bool_or(is_deleted) FILTER (WHERE id = $1), \
+                        bool_or(is_deleted) FILTER (WHERE id = $2) \
+                 FROM artifacts WHERE repository_id = $3",
+            )
+            .bind(labels)
+            .bind(older)
+            .bind(repository_id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read rows");
+            let got = (
+                preview.artifacts_matched,
+                run.artifacts_removed,
+                labels_gone,
+                older_gone,
+            );
+            if got != (removed, removed, false, true) {
+                wrong.push(format!("{policy_type} {config}: {got:?}"));
+            }
+            sqlx::query("UPDATE artifacts SET is_deleted = false WHERE repository_id = $1")
+                .bind(repository_id)
+                .execute(&mut *tx)
+                .await
+                .expect("restore");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        let generic = repository(&mut tx, "generic").await;
+        let other = row(&mut tx, generic, "modules/acme/x/_labels", "_labels", 10).await;
+        let mut policy = make_policy(Uuid::new_v4(), "generic", "max_age_days");
+        policy.repository_id = Some(generic);
+        policy.config = json!({"days": 7});
+        let run = LifecycleService::dispatch_execute(&mut tx, &policy, false)
+            .await
+            .expect("generic run");
+        assert_eq!(run.artifacts_removed, 1);
+        let gone: bool = sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+            .bind(other)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read row");
+        assert!(gone, "only a protobuf repository's label index is spared");
+
+        tx.rollback().await.expect("rollback");
     }
 }
