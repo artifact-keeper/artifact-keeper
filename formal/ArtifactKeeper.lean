@@ -2,6 +2,9 @@
 import ArtifactKeeper.AgeGate.CheckDecision
 import ArtifactKeeper.AgeGate.PolicyRelaxation
 import ArtifactKeeper.Auth.MintRepoCeiling
+import ArtifactKeeper.Auth.RepoReadGates
+import ArtifactKeeper.Auth.RepoMutationGates
+import ArtifactKeeper.Auth.ExposureClassification
 import ArtifactKeeper.Curation.RuleEvaluation
 import ArtifactKeeper.Proxy.OriginGateMemo
 import ArtifactKeeper.Quarantine.DownloadGate
