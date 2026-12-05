@@ -66,6 +66,14 @@ jobs:
     # a hung suite fails the step, and is reported, well before this ceiling.
     timeout-minutes: 20
     steps:
+      # Checkout first: the failure notification at the end requires
+      # scripts/ci/nightly-failure-issue.js, so when backend-image failed and
+      # the next step stopped the job before a checkout, the notification
+      # itself crashed with MODULE_NOT_FOUND and no issue was filed (runs
+      # 46715135679 through 47507426190).
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Require the backend image
         env:
           IMAGE_RESULT: ${{ needs.backend-image.result }}
@@ -74,9 +82,6 @@ jobs:
             echo "::error::backend-image finished '$IMAGE_RESULT'; there is no image to test (see that job's log)"
             exit 1
           fi
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Login to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -374,8 +379,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Same swap and buildkitd memory cap as ci.yml's build-backend-image
+      # (#6242): the `ci`-profile lib rustc needs about 17.2 GiB and this VM
+      # has 15.6 GiB, so without them rustc was killed ("rustc was terminated
+      # by a deadly signal", ResourceExhausted) on every nightly from
+      # 2026-12-01 (runs 46715135679 through 47507426190). Best effort: a
+      # failed swapfile is a ::warning::, never a red job.
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
