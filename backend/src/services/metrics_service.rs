@@ -1106,12 +1106,9 @@ const KNOWN_EMAIL_EVENT_TYPES: &[&str] = &[
     "artifact.created",
     "artifact.uploaded",
     "artifact.deleted",
-    "scan.completed",
-    "scan.failed",
+    "proxy_scan.vulnerable",
     "repository.created",
     "repository.deleted",
-    "license.violation",
-    "vulnerability.detected",
 ];
 
 /// Collapse an arbitrary event-type string to a bounded label set. See
@@ -1795,10 +1792,13 @@ mod tests {
             bounded_email_event_type("artifact.uploaded"),
             "artifact.uploaded"
         );
-        assert_eq!(bounded_email_event_type("scan.completed"), "scan.completed");
         assert_eq!(
-            bounded_email_event_type("vulnerability.detected"),
-            "vulnerability.detected"
+            bounded_email_event_type("proxy_scan.vulnerable"),
+            "proxy_scan.vulnerable"
+        );
+        assert_eq!(
+            bounded_email_event_type("repository.created"),
+            "repository.created"
         );
     }
 
@@ -1819,6 +1819,9 @@ mod tests {
             bounded_email_event_type("Artifact.Uploaded"),
             "artifact.uploaded"
         );
-        assert_eq!(bounded_email_event_type("SCAN.COMPLETED"), "scan.completed");
+        assert_eq!(
+            bounded_email_event_type("PROXY_SCAN.VULNERABLE"),
+            "proxy_scan.vulnerable"
+        );
     }
 }
