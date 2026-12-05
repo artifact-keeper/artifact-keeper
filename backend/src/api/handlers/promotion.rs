@@ -26,6 +26,7 @@ use crate::services::audit_service::{
 };
 use crate::services::promotion_policy_service::PromotionPolicyService;
 use crate::services::quality_check_service::QualityCheckService;
+use crate::services::quarantine_service::{enforce_hold_gate, GateRow};
 use crate::services::repository_service::RepositoryService;
 
 pub fn router() -> Router<SharedState> {
@@ -755,6 +756,34 @@ async fn fetch_source_artifact(
     .await
 }
 
+/// Refuse to promote a source artifact its own repository would not let be
+/// downloaded, with the download gate's answers: 409 while it is held, 403
+/// when it was rejected or the hold is a scan-policy hold
+/// ([`enforce_hold_gate`]).
+///
+/// The promoted copy is inserted with no quarantine columns, so a held or
+/// rejected artifact promoted anyway would download normally from the target.
+/// `skip_policy_check` does not reach this check: it overrides the promotion
+/// policy, not a hold.
+pub(crate) async fn refuse_held_source(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    quarantine_status: Option<&str>,
+    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    enforce_hold_gate(
+        db,
+        &GateRow {
+            artifact_id,
+            repository_id,
+            quarantine_status,
+            quarantine_until,
+        },
+    )
+    .await
+}
+
 /// Audit context of one promotion request (#4710): who promoted, between
 /// which repositories, and whether the policy check was overridden. Each
 /// artifact's outcome is recorded through [`PromotionAudit::record`].
@@ -1287,6 +1316,16 @@ pub async fn promote_artifact(
         .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
 
+    // A held or rejected source is refused before anything else looks at it.
+    refuse_held_source(
+        &state.db,
+        artifact.id,
+        artifact.repository_id,
+        artifact.quarantine_status.as_deref(),
+        artifact.quarantine_until,
+    )
+    .await?;
+
     // Evaluate the quality gate exactly once per request. The block path and
     // the warn path both branch off this single outcome so we never re-query
     // the gate mid-flight; that closes the TOCTOU window where a gate could
@@ -1759,6 +1798,25 @@ pub async fn promote_artifacts_bulk(
 
         let source_display = build_promotion_source_display(&repo_key, &artifact.path);
         let target_display = build_promotion_target_display(&target_key, &artifact.path);
+        // A held or rejected source fails this item, as the single route
+        // refuses it.
+        if let Err(error) = refuse_held_source(
+            &state.db,
+            artifact.id,
+            artifact.repository_id,
+            artifact.quarantine_status.as_deref(),
+            artifact.quarantine_until,
+        )
+        .await
+        {
+            failed += 1;
+            results.push(failed_response(
+                source_display,
+                target_display,
+                error.to_string(),
+            ));
+            continue;
+        }
         match crate::services::rpm_layout::validate_copy(
             &state.db,
             target_repo.id,
@@ -5423,6 +5481,105 @@ mod tests {
                 queued, expected,
                 "both promoted copies must be queued for the peer"
             );
+        }
+
+        /// A source artifact its own repository holds or has rejected is not
+        /// promoted, on either route and even with `skip_policy_check`: the
+        /// single route answers the download gate's 409 (held) or 403
+        /// (rejected), the bulk route fails the item, and nothing reaches the
+        /// target, where the copy would carry no hold.
+        #[tokio::test]
+        async fn test_promote_refuses_a_held_or_rejected_source() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-held-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-held-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "held-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "held-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "held").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let hold = |id: Uuid, status: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "UPDATE artifacts SET quarantine_status = $2, \
+                         quarantine_until = NOW() + INTERVAL '1 day' WHERE id = $1",
+                    )
+                    .bind(id)
+                    .bind(status)
+                    .execute(&pool)
+                    .await
+                    .expect("hold the artifact");
+                }
+            };
+            let single = |artifact: Uuid| {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+
+            let held = make_artifact(&pool, src, &storage, "heldq").await;
+            hold(held, "quarantined").await;
+            let held_res = single(held).await;
+
+            let rejected = make_artifact(&pool, src, &storage, "heldr").await;
+            hold(rejected, "rejected").await;
+            let rejected_res = single(rejected).await;
+
+            let bulk = make_artifact(&pool, src, &storage, "heldb").await;
+            hold(bulk, "quarantined").await;
+            let bulk_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(held_res, Err(AppError::Conflict(_))),
+                "a held source answers the download gate's 409, got {:?}",
+                held_res.map(|r| r.0.promoted)
+            );
+            assert!(
+                matches!(rejected_res, Err(AppError::Authorization(_))),
+                "a rejected source answers the download gate's 403, got {:?}",
+                rejected_res.map(|r| r.0.promoted)
+            );
+            let bulk_res = bulk_res.expect("bulk answers per item");
+            assert_eq!(
+                (bulk_res.0.promoted, bulk_res.0.failed),
+                (0, 1),
+                "a held source fails its bulk item: {:?}",
+                bulk_res.0.results
+            );
+            assert_eq!(copies, 0, "nothing held may reach the target");
         }
 
         /// #6549: the approval execute path is the third promote route and
