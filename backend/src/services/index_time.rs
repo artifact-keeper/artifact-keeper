@@ -270,6 +270,29 @@ async fn mark_conda_rows_dirty(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::R
     Ok(())
 }
 
+/// Whether the row aliased `$t` is held: a quarantine or a rejection whose
+/// expiry (if any) has not passed, or a status this build does not recognise,
+/// which the download gate refuses the same way (fail closed, #6819). NULL and
+/// the statuses that carry no hold (`released`, `clean`, `unscanned`,
+/// `flagged`) are not held. A macro so callers keep `&'static str` queries.
+macro_rules! pending_row_held_sql {
+    ($t:literal) => {
+        concat!(
+            "(COALESCE(",
+            $t,
+            ".quarantine_status NOT IN ('released', 'clean', 'unscanned', 'flagged'), false) \
+             AND (",
+            $t,
+            ".quarantine_status NOT IN ('quarantined', 'rejected') OR ",
+            $t,
+            ".quarantine_until IS NULL OR ",
+            $t,
+            ".quarantine_until > NOW()))"
+        )
+    };
+}
+pub(crate) use pending_row_held_sql;
+
 /// After a scan policy was created, changed or deleted: mark the stored shard
 /// of every pending hosted conda row for rebuild. The shard store leaves a
 /// pending row out while a policy applies to its repository (it cannot tell a
@@ -283,16 +306,17 @@ pub async fn mark_pending_conda_rows_dirty(db: PgPool) {
     // cannot make it visible, and its release writes the row (which marks it).
     // So the set is the rows a scan policy alone keeps out, found through
     // the `idx_artifacts_index_pending` partial index (migration 428).
-    let result = sqlx::query(
+    let result = sqlx::query(concat!(
         "SELECT conda_mark_artifact_dirty(a.repository_id, a.id, a.path, a.name) \
            FROM artifacts a \
            JOIN repositories r ON r.id = a.repository_id \
           WHERE a.index_pending AND a.is_deleted = false \
-            AND NOT (COALESCE(a.quarantine_status IN ('quarantined', 'rejected'), false) \
-                     AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())) \
+            AND NOT ",
+        crate::services::index_time::pending_row_held_sql!("a"),
+        " \
             AND r.format::text IN ('conda', 'conda_native') \
             AND r.repo_type::text IN ('local', 'staging')",
-    )
+    ))
     .execute(&db)
     .await;
     if let Err(e) = result {
@@ -305,6 +329,59 @@ pub async fn mark_pending_conda_rows_dirty(db: PgPool) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// #6819: a status this build does not recognise is held, like a live
+    /// quarantine or a rejection; NULL, the statuses without a hold and an
+    /// expired timed hold are not. Evaluated over literal rows, so the
+    /// column's CHECK constraint does not get in the way.
+    #[tokio::test]
+    async fn pending_row_held_treats_an_unrecognised_status_as_held() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let held: Vec<(String, bool)> = sqlx::query_as(concat!(
+            "SELECT t.label, ",
+            pending_row_held_sql!("t"),
+            " FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('released', 'released', NULL), \
+               ('clean', 'clean', NULL), \
+               ('unscanned', 'unscanned', NULL), \
+               ('flagged', 'flagged', NULL), \
+               ('permanent', 'quarantined', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('rejected', 'rejected', NULL), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('unrecognised expired', 'pending_review', NOW() - INTERVAL '1 hour'), \
+               ('wrong case', 'CLEAN', NULL) \
+             ) AS t(label, quarantine_status, quarantine_until)"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let is_held = |label: &str| held.iter().find(|(l, _)| l == label).unwrap().1;
+        for label in [
+            "null",
+            "released",
+            "clean",
+            "unscanned",
+            "flagged",
+            "expired timed",
+        ] {
+            assert!(!is_held(label), "{label}");
+        }
+        for label in [
+            "permanent",
+            "live timed",
+            "rejected",
+            "unrecognised",
+            "unrecognised expired",
+            "wrong case",
+        ] {
+            assert!(is_held(label), "{label}");
+        }
+    }
 
     #[test]
     fn served_prefers_the_stamp_and_falls_back_to_creation() {
