@@ -13,6 +13,9 @@ pub mod validation;
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod app_state_builder_tests;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod route_inventory;
 
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
