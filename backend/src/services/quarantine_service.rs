@@ -441,6 +441,37 @@ macro_rules! carries_no_hold_sql {
 }
 pub(crate) use carries_no_hold_sql;
 
+/// Whether a write of `quarantined` may land on the row: anything but a
+/// rejection, an unrecognised status included. A block landing is always safe,
+/// so a policy hold must not be kept out by a status a newer build serves.
+macro_rules! quarantine_may_land_sql {
+    () => {
+        "quarantine_status IS DISTINCT FROM 'rejected'"
+    };
+}
+pub(crate) use quarantine_may_land_sql;
+
+/// The guard of the scanner's post-scan status write of `$status` (#6819):
+/// `clean` or `flagged` land only on a row that carries no hold
+/// ([`carries_no_hold_sql`]), never on a hold, a rejection or a status this
+/// build does not recognise; `quarantined` lands on anything but a quarantine
+/// or a rejection. For the known statuses this is the earlier guard (neither
+/// `quarantined` nor `rejected`).
+macro_rules! scan_status_write_allowed_sql {
+    ($status:literal) => {
+        concat!(
+            "(",
+            $crate::services::quarantine_service::carries_no_hold_sql!(),
+            " OR (",
+            $status,
+            " = 'quarantined' AND quarantine_status IS DISTINCT FROM 'quarantined' AND ",
+            $crate::services::quarantine_service::quarantine_may_land_sql!(),
+            "))"
+        )
+    };
+}
+pub(crate) use scan_status_write_allowed_sql;
+
 /// Set quarantine status and expiry on an artifact.
 ///
 /// Guarded so an upload-time hold can never *downgrade* a stronger state. The
@@ -1611,22 +1642,31 @@ pub fn validate_duration(minutes: i64) -> i64 {
 mod tests {
     use super::*;
 
-    /// #6819: the status-write guards (`set_quarantine`, the scanner's
-    /// post-scan write, and with `quarantined` added the scanner's
-    /// policy-violation hold) never overwrite a rejection or a status this
-    /// build does not recognise. Evaluated over literal rows, so the column's
-    /// CHECK constraint does not get in the way.
+    /// A literal row's label and whether each status-write guard admits it.
+    type StatusGuardRow = (String, bool, bool, bool, bool, bool);
+
+    /// #6819: the status-write guards never write `clean` or `flagged` over
+    /// a hold, a rejection or a status this build does not recognise, while a
+    /// policy or post-scan `quarantined` still lands on an unrecognised status
+    /// (a block landing is always safe). Evaluated over literal rows, so the
+    /// column's CHECK constraint does not get in the way.
     #[tokio::test]
     async fn status_write_guards_leave_an_unrecognised_status_alone() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
-        let rows: Vec<(String, bool, bool)> = sqlx::query_as(concat!(
+        let rows: Vec<StatusGuardRow> = sqlx::query_as(concat!(
             "SELECT label, ",
             carries_no_hold_sql!(),
-            ", (quarantine_status = 'quarantined' OR ",
-            carries_no_hold_sql!(),
-            ") IS TRUE FROM (VALUES \
+            ", ",
+            quarantine_may_land_sql!(),
+            ", ",
+            scan_status_write_allowed_sql!("'clean'"),
+            ", ",
+            scan_status_write_allowed_sql!("'flagged'"),
+            ", ",
+            scan_status_write_allowed_sql!("'quarantined'"),
+            " FROM (VALUES \
                ('null', NULL::text), \
                ('released', 'released'), \
                ('clean', 'clean'), \
@@ -1642,17 +1682,50 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
+        assert_eq!(rows.len(), 10);
         let get = |label: &str| {
-            let (_, no_hold, policy) = rows.iter().find(|(l, _, _)| l == label).unwrap();
-            (*no_hold, *policy)
+            let r = rows.iter().find(|r| r.0 == label).unwrap();
+            (r.1, r.2, r.3, r.4, r.5)
         };
+        // (set_quarantine / no hold, policy hold, post-scan clean,
+        //  post-scan flagged, post-scan quarantined)
         for label in ["null", "released", "clean", "unscanned", "flagged"] {
-            assert_eq!(get(label), (true, true), "{label}");
+            assert_eq!(get(label), (true, true, true, true, true), "{label}");
         }
-        assert_eq!(get("quarantined"), (false, true));
-        for label in ["rejected", "unrecognised", "wrong case", "empty"] {
-            assert_eq!(get(label), (false, false), "{label}");
+        assert_eq!(get("quarantined"), (false, true, false, false, false));
+        assert_eq!(get("rejected"), (false, false, false, false, false));
+        for label in ["unrecognised", "wrong case", "empty"] {
+            assert_eq!(get(label), (false, true, false, false, true), "{label}");
         }
+    }
+
+    /// #6819: the scanner's two status writes go through the guard macros,
+    /// and the OCI tag move's `moved` filter is the hold-rank set, so a revert
+    /// to a hand-written predicate fails here.
+    #[test]
+    fn scanner_writes_and_tag_move_use_the_shared_guards() {
+        let scanner = include_str!("scanner_service.rs");
+        let post_scan = format!(
+            "quarantine_service::{}!(\"$2\")",
+            "scan_status_write_allowed_sql"
+        );
+        let policy = format!("quarantine_service::{}!()", "quarantine_may_land_sql");
+        assert_eq!(
+            scanner.matches(post_scan.as_str()).count(),
+            1,
+            "{post_scan}"
+        );
+        assert_eq!(scanner.matches(policy.as_str()).count(), 1, "{policy}");
+
+        let oci = include_str!("oci_manifests.rs");
+        let call = "$crate::services::oci_manifests::hold_rank_sql!(\"a\"),";
+        let at = oci.find(call).expect("moved filter uses hold_rank_sql");
+        assert!(
+            oci[at + call.len()..]
+                .trim_start()
+                .starts_with("\" IN (1, 3, 4)"),
+            "moved filter is hold_rank IN (1, 3, 4)"
+        );
     }
 
     // -- the laws proved in formal/ArtifactKeeper/Quarantine/DownloadGate.lean --

@@ -12404,17 +12404,17 @@ impl ScannerService {
                 return;
             }
         };
-        // Not over a rejection, nor over a status this build does not
-        // recognise (#6819): the gate already refuses both.
+        // Over anything but a rejection, a status this build does not
+        // recognise included: a block landing is always safe (#6819).
         if let Err(e) = sqlx::query(concat!(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = $2, \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
                                            AND quarantine_until IS NULL \
                                       THEN quarantine_source ELSE $4 END \
-             WHERE id = $1 AND (quarantine_status = 'quarantined' OR ",
-            crate::services::quarantine_service::carries_no_hold_sql!(),
-            ") AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
+             WHERE id = $1 AND ",
+            crate::services::quarantine_service::quarantine_may_land_sql!(),
+            " AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
         ))
         .bind(row_id)
         .bind(&reason)
@@ -12649,9 +12649,10 @@ impl ScannerService {
         } else {
             // Deliberate change from the unguarded pre-enforcement UPDATE: a
             // completing scan must never downgrade a concurrently set admin
-            // quarantine, nor a terminal admin rejection, nor a status this
-            // build does not recognise (the same allow-list as the download
-            // gate, #6819).
+            // quarantine, nor a terminal admin rejection; and `clean` or
+            // `flagged` never lands on a status this build does not recognise
+            // (the same allow-list as the download gate, #6819), while
+            // `quarantined` still does.
             sqlx::query(concat!(
                 "UPDATE artifacts SET quarantine_status = $2, \
                        quarantine_until = CASE WHEN $2 = 'quarantined' THEN NULL ELSE quarantine_until END, \
@@ -12659,7 +12660,7 @@ impl ScannerService {
                        quarantine_source = CASE WHEN $2 = 'quarantined' THEN $5 \
                                                 ELSE quarantine_source END \
                  WHERE id = $1 AND ",
-                crate::services::quarantine_service::carries_no_hold_sql!(),
+                crate::services::quarantine_service::scan_status_write_allowed_sql!("$2"),
                 " AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
             ))
             .bind(artifact_id)

@@ -1286,8 +1286,9 @@ fn should_replace_package_version(
 mod tests {
     use super::*;
 
-    /// #6819: the listing predicates of the six `query!` sites (cocoapods x1,
-    /// terraform x3, this file x2) list the downloadable statuses rather than
+    /// #6819: the listing predicates of the four `query!` macro sites
+    /// (cocoapods x1, terraform x3) and the two runtime queries in this file
+    /// list the downloadable statuses rather than
     /// exclude the held ones, as `check_download_allowed` does. The needles
     /// are built at run time so this test does not count itself.
     #[test]
