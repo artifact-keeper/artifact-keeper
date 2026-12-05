@@ -3442,7 +3442,8 @@ fn hosted_gallery_page(
 /// `quarantine_service::check_download_allowed` in SQL, the predicate conda's
 /// repodata filters on (#4059): a quarantined version whose hold has not
 /// expired, or a rejected one, is not advertised, since installing it would
-/// fail; an expired hold, which the gate serves again, stays listed. It has
+/// fail; an expired hold, which the gate serves again, stays listed. Like the
+/// gate it fails closed: a status this build does not recognise is not listed. It has
 /// to be SQL, not a filter on fetched rows, so paging and `TotalCount` see it.
 /// A macro so both queries stay `&'static str` literals.
 macro_rules! hosted_gallery_listed {
@@ -3450,11 +3451,11 @@ macro_rules! hosted_gallery_listed {
         "a.repository_id = $1
               AND a.is_deleted = false
               AND COALESCE(a.version, '') <> ''
-              AND NOT COALESCE(
-                    a.quarantine_status = 'rejected'
-                    OR (a.quarantine_status = 'quarantined'
-                        AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())),
-                    false)"
+              AND (a.quarantine_status IS NULL
+                   OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
+                   OR (a.quarantine_status = 'quarantined'
+                       AND a.quarantine_until IS NOT NULL
+                       AND a.quarantine_until <= NOW()))"
     };
 }
 
@@ -9829,6 +9830,64 @@ mod virtual_gallery_db_tests {
 mod hosted_gallery_db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::http::StatusCode;
+
+    /// A literal row's label, quarantine status and expiry, and whether the
+    /// gallery lists it.
+    type GateRow = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+    );
+
+    /// #6819: the gallery's quarantine clause lists a row exactly when
+    /// `check_download_allowed` would serve it, for NULL, every known status,
+    /// timed holds either side of their expiry, and unrecognised values.
+    /// Evaluated over literal rows, so the column's CHECK constraint does not
+    /// get in the way.
+    #[tokio::test]
+    async fn hosted_gallery_listed_matches_the_download_gate() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = uuid::Uuid::new_v4();
+        let rows: Vec<GateRow> = sqlx::query_as(concat!(
+            "SELECT a.label, a.quarantine_status, a.quarantine_until, (",
+            hosted_gallery_listed!(),
+            ") IS TRUE FROM (SELECT v.*, $1::uuid AS repository_id, false AS is_deleted, \
+                                    '1.0.0'::text AS version FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('released', 'released', NULL), \
+               ('clean', 'clean', NULL), \
+               ('unscanned', 'unscanned', NULL), \
+               ('flagged', 'flagged', NULL), \
+               ('rejected', 'rejected', NULL), \
+               ('rejected expired', 'rejected', NOW() - INTERVAL '1 hour'), \
+               ('permanent', 'quarantined', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('unrecognised expired', 'pending_review', NOW() - INTERVAL '1 hour'), \
+               ('wrong case', 'CLEAN', NULL), \
+               ('empty', '', NULL) \
+             ) AS v(label, quarantine_status, quarantine_until)) a"
+        ))
+        .bind(repo)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 14);
+        let now = chrono::Utc::now();
+        for (label, status, until, listed) in &rows {
+            let served = crate::services::quarantine_service::check_download_allowed(
+                status.as_deref(),
+                *until,
+                now,
+            )
+            .is_ok();
+            assert_eq!(*listed, served, "{label}");
+        }
+    }
 
     /// One artifact plus the `artifact_metadata` row a publish writes.
     async fn seed_extension(

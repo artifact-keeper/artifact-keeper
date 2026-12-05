@@ -75,7 +75,7 @@ const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
               AND a_live.is_deleted = false
               AND (
                     a_live.quarantine_status IS NULL
-                    OR a_live.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a_live.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a_live.quarantine_status = 'quarantined'
                       AND a_live.quarantine_until IS NOT NULL
@@ -806,7 +806,7 @@ impl PackageService {
                   AND ($4::uuid IS NULL OR a.repository_id = $4)
                   AND (
                     a.quarantine_status IS NULL
-                    OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a.quarantine_status = 'quarantined'
                       AND a.quarantine_until IS NOT NULL
@@ -1285,6 +1285,43 @@ fn should_replace_package_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6819: the listing predicates of the four `query!` macro sites
+    /// (cocoapods x1, terraform x3) and the two runtime queries in this file
+    /// list the downloadable statuses rather than
+    /// exclude the held ones, as `check_download_allowed` does. The needles
+    /// are built at run time so this test does not count itself.
+    #[test]
+    fn listing_predicates_use_the_download_gate_allow_list() {
+        let allow = format!(
+            "quarantine_status IN ({})",
+            "'released', 'clean', 'unscanned', 'flagged'"
+        );
+        let excluded = [
+            format!("NOT IN ('quarantined',{}'rejected')", ""),
+            format!("NOT IN ('quarantined', {})", "'rejected')"),
+            format!("NOT IN ('rejected', {})", "'quarantined')"),
+            format!("NOT IN ('rejected',{}'quarantined')", ""),
+        ];
+        for (file, src, expected) in [
+            (
+                "cocoapods.rs",
+                include_str!("../api/handlers/cocoapods.rs"),
+                1,
+            ),
+            (
+                "terraform.rs",
+                include_str!("../api/handlers/terraform.rs"),
+                3,
+            ),
+            ("package_service.rs", include_str!("package_service.rs"), 2),
+        ] {
+            assert_eq!(src.matches(allow.as_str()).count(), expected, "{file}");
+            for needle in &excluded {
+                assert!(!src.contains(needle.as_str()), "{file} still has {needle}");
+            }
+        }
+    }
 
     /// #3411: a proxy cache fill is not an upload.
     ///

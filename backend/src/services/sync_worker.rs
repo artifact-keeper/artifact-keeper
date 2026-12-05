@@ -1031,7 +1031,7 @@ async fn claim_pending_sync_tasks(
     // push onto a live path with `409` (immutable), so the push cannot replace
     // them. The push waits for the delete instead (the candidate filter
     // below), and the peer ends with the new artifact.
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         r#"
         WITH candidate AS (
             SELECT st.id
@@ -1052,12 +1052,14 @@ async fn claim_pending_sync_tasks(
               -- (quarantine or rejection) is not pushed: the peer would serve
               -- it with its own receipt time while the source still holds it.
               -- It is claimed once the hold lapses or is released, and
-              -- execute_transfer dates it on the source first.
+              -- execute_transfer dates it on the source first. A status this
+              -- build does not recognise counts as a hold (#6819).
               AND NOT (
                   st.task_type <> 'delete'
                   AND COALESCE(a.index_pending, false)
-                  AND COALESCE(a.quarantine_status IN ('quarantined', 'rejected'), false)
-                  AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())
+                  AND "#,
+        crate::services::index_time::pending_row_held_sql!("a"),
+        r#"
               )
               AND (
                   st.task_type = 'delete'
@@ -1182,7 +1184,7 @@ async fn claim_pending_sync_tasks(
            AND prs.repository_id = r.id
         ORDER BY c.priority DESC, c.created_at ASC
         "#,
-    )
+    ))
     .bind(peer_id)
     .bind(available_slots)
     .bind(concurrent_limit)
