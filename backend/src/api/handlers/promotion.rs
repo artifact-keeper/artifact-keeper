@@ -778,12 +778,11 @@ impl SourceHoldScope {
         path: &str,
         checksum_sha256: &str,
     ) -> Self {
-        let manifest_hexes =
-            if crate::services::oci_promotion::parse_manifest_artifact_path(path).is_some() {
-                vec![checksum_sha256.trim().to_string()]
-            } else {
-                Vec::new()
-            };
+        let manifest_hexes = if is_manifest_shaped_path(path) {
+            vec![checksum_sha256.trim().to_string()]
+        } else {
+            Vec::new()
+        };
         Self {
             artifact_id,
             repository_id,
@@ -807,6 +806,19 @@ impl SourceHoldScope {
         }
         self
     }
+}
+
+/// Whether `path` has one of the manifest shapes the alias rows are matched
+/// on ([`crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql`]):
+/// the canonical `v2/<image>/manifests/<reference>` and the source-layout
+/// `<image>/<reference>/manifest.json` / `list.manifest.json` rows older
+/// imports wrote. A legacy row is one of the manifest's aliases (the download
+/// gate holds it with the others), and the startup reindex registers a
+/// migrated legacy row, the promoted copy included, so it is pullable.
+fn is_manifest_shaped_path(path: &str) -> bool {
+    path.ends_with("/manifest.json")
+        || path.ends_with("/list.manifest.json")
+        || path.contains("/manifests/")
 }
 
 /// The rows of a [`SourceHoldScope`], rejected first, then held, so the
@@ -887,6 +899,35 @@ pub(crate) async fn refuse_held_source_in_tx(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     refuse_held_rows(db, &rows).await
+}
+
+/// Audit an approval's execution refused by a hold on its source
+/// (`PROMOTION_REFUSED`, as the single and bulk routes record it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn audit_hold_refusal(
+    state: &SharedState,
+    auth: &AuthExtension,
+    source_key: &str,
+    target_key: &str,
+    skip_policy_check: bool,
+    artifact_id: Uuid,
+    artifact_path: &str,
+    error: &AppError,
+) {
+    let audit = PromotionAudit {
+        state,
+        auth,
+        source_repository: source_key,
+        target_repository: target_key,
+        skip_policy_check,
+        bulk: false,
+    };
+    let refusal = failed_response(
+        build_promotion_source_display(source_key, artifact_path),
+        build_promotion_target_display(target_key, artifact_path),
+        error.to_string(),
+    );
+    audit.record(artifact_id, artifact_path, &refusal).await;
 }
 
 /// Whether `error` is the download gate's refusal of a held (409) or rejected
@@ -1235,6 +1276,9 @@ enum PromotedInsertError {
     /// The source, or an alias of its manifest digest, came under a hold
     /// before the row was inserted: the download gate's refusal.
     Held(AppError),
+    /// The approval this promotion requires was spent (or withdrawn) while
+    /// the bytes were copied: the approval gate's 409.
+    ApprovalNotConsumable(AppError),
 }
 
 impl From<sqlx::Error> for PromotedInsertError {
@@ -1269,6 +1313,7 @@ async fn insert_promoted_artifact_row(
     oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
     mcp_server_name: Option<&str>,
     hold_scope: Option<&SourceHoldScope>,
+    consume_approval: bool,
 ) -> std::result::Result<(), PromotedInsertError> {
     // The row, its metadata and (for a Docker/OCI manifest) the rows that make
     // the image pullable commit together (#4578).
@@ -1279,6 +1324,19 @@ async fn insert_promoted_artifact_row(
         refuse_held_source_in_tx(&mut tx, db, scope)
             .await
             .map_err(PromotedInsertError::Held)?;
+    }
+    // The approval an approval-required source needs is spent here, with the
+    // copy it authorizes: a refusal or failure below rolls it back.
+    if consume_approval {
+        super::approval::require_and_consume_approval(
+            &mut *tx,
+            db,
+            artifact.id,
+            artifact.repository_id,
+            target_repo_id,
+        )
+        .await
+        .map_err(PromotedInsertError::ApprovalNotConsumable)?;
     }
     // #5435: an MCP server version copied into a hosted registry obeys the
     // publish rule against case-only name twins (#5434), under the same
@@ -1684,14 +1742,17 @@ pub async fn promote_artifact(
     }
 
     // Approval gate (promotion-approval-gate-bypass): when the source requires
-    // approval, atomically consume an APPROVED + unconsumed approval row for this
-    // exact (artifact, source, target) pair before copying any bytes. A single-row
-    // UPDATE ... SET consumed_at claim is the concurrency boundary: a miss (no
-    // approval, only a pending request, or a concurrent double-spend) returns 409
-    // and the target is constrained to the approved pair. Done after the
-    // gate/policy/rule checks so a rejected promotion never spends the approval.
+    // approval, an APPROVED + unconsumed approval row for this exact
+    // (artifact, source, target) pair must exist before any bytes are copied
+    // (a miss, or only a pending request, returns 409), and it is consumed in
+    // the transaction that records the copy (`insert_promoted_artifact_row`):
+    // a single-row UPDATE ... SET consumed_at claim is the concurrency
+    // boundary, and a promotion refused or failed after its copy (a held
+    // child, a hold placed meanwhile) rolls the claim back and does not spend
+    // the approval. Done after the gate/policy/rule checks so a rejected
+    // promotion never spends the approval.
     if approval_required {
-        super::approval::require_and_consume_approval(
+        super::approval::require_consumable_approval(
             &state.db,
             artifact_id,
             source_repo.id,
@@ -1761,7 +1822,7 @@ pub async fn promote_artifact(
         }
     };
 
-    if crate::services::mcp_write::copy_reuses_recorded_version(
+    let reused = crate::services::mcp_write::copy_reuses_recorded_version(
         &state.db,
         &target_repo.format,
         target_repo.id,
@@ -1769,12 +1830,21 @@ pub async fn promote_artifact(
         &artifact.name,
         artifact.version.as_deref(),
     )
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?
-    {
-        return Err(AppError::Conflict(
-            crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
-        ));
+    .await;
+    if !matches!(reused, Ok(false)) {
+        journal_unrecorded_copy(
+            &state.db,
+            &target_repo,
+            &artifact.storage_key,
+            oci_image.as_ref(),
+        )
+        .await;
+        return Err(match reused {
+            Ok(_) => {
+                AppError::Conflict(crate::services::mcp_write::COPY_REUSES_VERSION.to_string())
+            }
+            Err(e) => AppError::Database(e.to_string()),
+        });
     }
     super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
 
@@ -1785,9 +1855,20 @@ pub async fn promote_artifact(
     // that actually supplied the bytes is lost — the shadowing #4050 exists
     // to expose becomes invisible on the path most content takes into a
     // serving repository. The trigger keeps an explicitly supplied origin.
-    let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
-        .await
-        .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    let source_origin =
+        match crate::services::artifact_origin::recorded_origin(&state.db, artifact.id).await {
+            Ok(origin) => origin,
+            Err(e) => {
+                journal_unrecorded_copy(
+                    &state.db,
+                    &target_repo,
+                    &artifact.storage_key,
+                    oci_image.as_ref(),
+                )
+                .await;
+                return Err(AppError::Database(e.to_string()));
+            }
+        };
 
     let mcp_server_name =
         crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
@@ -1802,6 +1883,7 @@ pub async fn promote_artifact(
         oci_image.as_ref(),
         mcp_server_name,
         Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+        approval_required,
     )
     .await;
     if let Err(e) = inserted {
@@ -1816,6 +1898,7 @@ pub async fn promote_artifact(
             PromotedInsertError::NameCaseConflict(existing) => {
                 PromotedInsertError::name_case_conflict(&artifact.name, existing)
             }
+            PromotedInsertError::ApprovalNotConsumable(error) => error,
             PromotedInsertError::Held(error) => {
                 let refusal = failed_response(
                     build_promotion_source_display(&repo_key, &artifact.path),
@@ -2187,12 +2270,14 @@ pub async fn promote_artifacts_bulk(
             }
         }
 
-        // Approval gate (promotion-approval-gate-bypass): consume this item's
-        // own APPROVED + unconsumed approval row before copying. Runs after the
-        // rule check so a rule-blocked item never spends an approval, and fails
-        // the item (not the batch) when no consumable approval exists.
+        // Approval gate (promotion-approval-gate-bypass): this item's own
+        // APPROVED + unconsumed approval row must exist before copying, and is
+        // consumed where the copy is recorded (see the single route). Runs
+        // after the rule check so a rule-blocked item never spends an approval,
+        // and fails the item (not the batch) when no consumable approval
+        // exists.
         if approval_required {
-            if let Err(e) = super::approval::require_and_consume_approval(
+            if let Err(e) = super::approval::require_consumable_approval(
                 &state.db,
                 *artifact_id,
                 source_repo.id,
@@ -2297,6 +2382,13 @@ pub async fn promote_artifacts_bulk(
         .await;
         if !matches!(reused, Ok(false)) {
             failed += 1;
+            journal_unrecorded_copy(
+                &state.db,
+                &target_repo,
+                &artifact.storage_key,
+                oci_image.as_ref(),
+            )
+            .await;
             let msg = match reused {
                 Ok(_) => crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
                 Err(e) => crate::api::handlers::db_err_message(&e).to_string(),
@@ -2313,6 +2405,13 @@ pub async fn promote_artifacts_bulk(
                 Ok(origin) => origin,
                 Err(e) => {
                     failed += 1;
+                    journal_unrecorded_copy(
+                        &state.db,
+                        &target_repo,
+                        &artifact.storage_key,
+                        oci_image.as_ref(),
+                    )
+                    .await;
                     results.push(failed_response(
                         source_display,
                         target_display,
@@ -2337,6 +2436,7 @@ pub async fn promote_artifacts_bulk(
             oci_image.as_ref(),
             mcp_server_name,
             Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+            approval_required,
         )
         .await;
 
@@ -2355,6 +2455,7 @@ pub async fn promote_artifacts_bulk(
                     false,
                 ),
                 PromotedInsertError::Held(error) => (error.to_string(), true),
+                PromotedInsertError::ApprovalNotConsumable(error) => (error.to_string(), false),
                 PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
                     ("Artifact already exists in target".to_string(), false)
                 }
@@ -3168,6 +3269,7 @@ mod tests {
             None,
             Some(twin.name.as_str()),
             None,
+            false,
         )
         .await
         .expect_err("a case-only twin is refused");
@@ -3202,6 +3304,7 @@ mod tests {
             None,
             Some(same.name.as_str()),
             None,
+            false,
         )
         .await
         .expect("the recorded spelling is not a twin of itself");
@@ -3219,6 +3322,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("a replication path stores the twin");
@@ -3996,8 +4100,15 @@ mod tests {
             .find("check_approval_required(")
             .expect("handler must call check_approval_required");
         let consume_idx = body
-            .find("require_and_consume_approval(")
-            .expect("handler must consume an approved approval row when required");
+            .find("require_consumable_approval(")
+            .expect("handler must require an approved approval row when required");
+        assert!(
+            body.contains("approval_required,") && {
+                let insert = handler_source_body(src, "async fn insert_promoted_artifact_row(");
+                insert.contains("require_and_consume_approval(")
+            },
+            "the approval is consumed in the transaction that records the copy"
+        );
 
         assert!(
             gate_block_idx < consume_idx && check_idx < consume_idx,
@@ -4015,7 +4126,8 @@ mod tests {
 
         assert!(
             body.contains("check_approval_required(")
-                && body.contains("require_and_consume_approval("),
+                && body.contains("require_consumable_approval(")
+                && body.contains("approval_required,"),
             "bulk promote must require and consume an approval per item when required"
         );
     }
@@ -5968,6 +6080,205 @@ mod tests {
             }
             if copies != 0 {
                 failures.push(format!("nothing may reach the target, found {copies} rows"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// A migrated manifest's source-layout row
+        /// (`<image>/<reference>/manifest.json`) is one of its aliases: with
+        /// the canonical `v2/.../manifests/1.0` row rejected, promoting the
+        /// clean legacy row is refused with the rejection's 403, and nothing
+        /// reaches the target (where the startup reindex would register the
+        /// migrated copy and serve it).
+        #[tokio::test]
+        async fn test_promote_refuses_a_clean_legacy_alias_of_a_rejected_manifest() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-legacy-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-legacy-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "legacy-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "legacy-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "legacy").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":2},"layers":[]}"#;
+            let (_, digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "img",
+                Some("1.0"),
+                body,
+                Some("rejected"),
+            )
+            .await;
+            let hex = digest.trim_start_matches("sha256:").to_string();
+            let legacy = Uuid::new_v4();
+            let legacy_path = "img/1.0/manifest.json";
+            storage
+                .put(legacy_path, bytes::Bytes::from_static(body))
+                .await
+                .expect("put legacy object");
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted) \
+                 VALUES ($1, $2, 'img', $3, '1.0', $4, $5, \
+                 'application/vnd.oci.image.manifest.v1+json', $3, false)",
+            )
+            .bind(legacy)
+            .bind(src)
+            .bind(legacy_path)
+            .bind(body.len() as i64)
+            .bind(&hex)
+            .execute(&pool)
+            .await
+            .expect("insert legacy row");
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), legacy)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a clean legacy alias of a rejected manifest answers 403, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if copies != 0 {
+                failures.push(format!("nothing may reach the target, found {copies} rows"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The approval an approval-required source needs is spent only with
+        /// the copy it authorizes: a promotion refused after the approval
+        /// check (here, an index whose child manifest is held, found while
+        /// the image is walked) answers the hold's 409 and leaves the
+        /// approval unconsumed for a later promotion.
+        #[tokio::test]
+        async fn test_a_late_hold_refusal_does_not_spend_the_approval() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-spend-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-spend-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "spend-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "spend-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "spend").await;
+            let requester = make_admin(&pool, "spend-r").await;
+            sqlx::query("UPDATE repositories SET require_approval = true WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("require approval");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let child = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","size":2},"layers":[]}"#;
+            let (_, child_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                None,
+                child,
+                Some("quarantined"),
+            )
+            .await;
+            let index = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{}}}]}}"#,
+                child.len()
+            );
+            let (root, index_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                Some("v1"),
+                index.as_bytes(),
+                None,
+            )
+            .await;
+            tag_manifest(
+                &pool,
+                src,
+                "app",
+                "v1",
+                &index_digest,
+                "application/vnd.oci.image.index.v1+json",
+            )
+            .await;
+            let approval = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check, reviewed_at, consumed_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'approved', true, NOW(), NULL)",
+            )
+            .bind(approval)
+            .bind(root)
+            .bind(src)
+            .bind(tgt)
+            .bind(requester)
+            .execute(&pool)
+            .await
+            .expect("approved approval");
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), root)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let (unspent,): (bool,) =
+                sqlx::query_as("SELECT consumed_at IS NULL FROM promotion_approvals WHERE id = $1")
+                    .bind(approval)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("approval row");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(requester)
+                .execute(&pool)
+                .await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "an index with a held child answers 409, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if !unspent {
+                failures.push("the refused promotion spent the approval".into());
             }
             assert!(failures.is_empty(), "{failures:#?}");
         }

@@ -283,7 +283,7 @@ pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> Ap
 /// exactly once and cannot be replayed. Callers MUST treat a return of `0` as
 /// "no consumable approval" (deny) and `1` as "claimed" (proceed).
 pub(crate) async fn try_consume_approval(
-    db: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
@@ -351,13 +351,20 @@ pub(crate) async fn count_pending_approvals(
 /// (no approval, only a pending request, or a concurrent double-spend) returns a
 /// 409 whose wording distinguishes pending vs absent. On success the row is spent
 /// and cannot be replayed.
+///
+/// `conn` runs the claim: the promotion's own insert transaction, so a
+/// promotion refused or failed after its copy rolls the claim back and does
+/// not spend the approval. `db` reads the pending count for the refusal.
+/// [`require_consumable_approval`] checks the same row exists, without
+/// spending it, before anything is copied.
 pub(crate) async fn require_and_consume_approval(
+    conn: impl sqlx::PgExecutor<'_>,
     db: &sqlx::PgPool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
 ) -> Result<()> {
-    let claimed = try_consume_approval(db, artifact_id, source_repo_id, target_repo_id).await?;
+    let claimed = try_consume_approval(conn, artifact_id, source_repo_id, target_repo_id).await?;
     if claimed == 1 {
         return Ok(());
     }
@@ -365,6 +372,42 @@ pub(crate) async fn require_and_consume_approval(
     let pending = count_pending_approvals(db, artifact_id, source_repo_id, target_repo_id).await?;
     let outcome = classify_approval_consume(0, pending);
     Err(approval_required_conflict(&outcome))
+}
+
+/// Refuse, with [`require_and_consume_approval`]'s 409, an approval-required
+/// promotion that has no APPROVED + unconsumed approval row for its exact
+/// pair, without spending one. Run before the copy, so a promotion that could
+/// not consume an approval writes nothing; the claim itself is made by
+/// [`require_and_consume_approval`] where the copy is recorded.
+pub(crate) async fn require_consumable_approval(
+    db: &sqlx::PgPool,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    let (ready,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)::BIGINT FROM promotion_approvals
+        WHERE artifact_id = $1
+          AND source_repo_id = $2
+          AND target_repo_id = $3
+          AND status = 'approved'
+          AND consumed_at IS NULL
+        "#,
+    )
+    .bind(artifact_id)
+    .bind(source_repo_id)
+    .bind(target_repo_id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if ready > 0 {
+        return Ok(());
+    }
+    let pending = count_pending_approvals(db, artifact_id, source_repo_id, target_repo_id).await?;
+    Err(approval_required_conflict(&classify_approval_consume(
+        0, pending,
+    )))
 }
 
 /// Whether this caller may see WHO requested and reviewed approvals whose
@@ -920,7 +963,32 @@ pub async fn approve_promotion(
         &artifact.path,
         &artifact.checksum_sha256,
     );
-    crate::api::handlers::promotion::refuse_held_source(&state.db, &hold_scope).await?;
+    let audit_hold = |error: AppError| {
+        let state = &state;
+        let auth = &auth;
+        let (source_key, target_key) = (&source_repo_key.0, &target_repo_key.0);
+        let path = artifact.path.clone();
+        let (artifact_id, skip) = (artifact.id, req.skip_policy_check);
+        async move {
+            crate::api::handlers::promotion::audit_hold_refusal(
+                state,
+                auth,
+                source_key,
+                target_key,
+                skip,
+                artifact_id,
+                &path,
+                &error,
+            )
+            .await;
+            error
+        }
+    };
+    if let Err(error) =
+        crate::api::handlers::promotion::refuse_held_source(&state.db, &hold_scope).await
+    {
+        return Err(audit_hold(error).await);
+    }
 
     // Enforce the per-pair promotion_rules (min_staging_hours, require_signature,
     // min_health_score, max_cve_severity, ...) BEFORE copying/inserting. This is
@@ -1062,6 +1130,9 @@ pub async fn approve_promotion(
                 None,
             )
             .await;
+            if crate::api::handlers::promotion::is_hold_refusal(&error) {
+                return Err(audit_hold(error).await);
+            }
             return Err(error);
         }
     };
@@ -1074,9 +1145,20 @@ pub async fn approve_promotion(
     // be stamped `{"kind":"hosted"}` for the TARGET repository, erasing the
     // upstream that actually supplied the bytes. An explicitly supplied
     // origin is kept by the trigger.
-    let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let source_origin =
+        match crate::services::artifact_origin::recorded_origin(&state.db, artifact.id).await {
+            Ok(origin) => origin,
+            Err(e) => {
+                crate::api::handlers::promotion::journal_unrecorded_copy(
+                    &state.db,
+                    &target_repo,
+                    &artifact.storage_key,
+                    oci_image.as_ref(),
+                )
+                .await;
+                return Err(AppError::Database(e.to_string()));
+            }
+        };
 
     // Claim the request and record the copy in one short transaction, after
     // the policy checks and the copy: one guarded statement claims it, so of
@@ -1092,6 +1174,8 @@ pub async fn approve_promotion(
     let new_artifact_id = Uuid::new_v4();
     let promotion_id = Uuid::new_v4();
     let hold_scope = hold_scope.with_image(oci_image.as_ref());
+    // Set when the transaction below is refused by a hold, for the audit.
+    let held = std::sync::atomic::AtomicBool::new(false);
     let recorded: Result<()> = async {
         let mut tx = state
             .db
@@ -1121,7 +1205,8 @@ pub async fn approve_promotion(
         // were copied refuses the promotion here, and one placed after this
         // read waits for the commit.
         crate::api::handlers::promotion::refuse_held_source_in_tx(&mut tx, &state.db, &hold_scope)
-            .await?;
+            .await
+            .inspect_err(|_| held.store(true, std::sync::atomic::Ordering::Relaxed))?;
 
         // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
         // scans gated the approval; it is not an upload (#4166 scope).
@@ -1204,6 +1289,9 @@ pub async fn approve_promotion(
             oci_image.as_ref(),
         )
         .await;
+        if held.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(audit_hold(error).await);
+        }
         return Err(error);
     }
 
@@ -3560,6 +3648,20 @@ mod tests {
                         "a refused approve leaves the request pending, a {status} one left {review:?}"
                     ));
                 }
+                let mut audited = false;
+                for _ in 0..100 {
+                    if tdh::audit_row(&pool, artifact, "PROMOTION_REFUSED")
+                        .await
+                        .is_some()
+                    {
+                        audited = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                if !audited {
+                    failures.push(format!("a {status} source's refusal is not audited"));
+                }
             }
 
             cleanup(&pool, &[src, tgt], reviewer).await;
@@ -4342,7 +4444,8 @@ mod tests {
                 make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
             assert!(!is_consumed(&s.pool, approval).await, "starts unconsumed");
 
-            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let res =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             assert!(res.is_ok(), "an approved+unconsumed row must be consumable");
             assert!(
                 is_consumed(&s.pool, approval).await,
@@ -4362,10 +4465,12 @@ mod tests {
             let _approval =
                 make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
 
-            let first = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let first =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             assert!(first.is_ok(), "first consume must succeed");
 
-            let second = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let second =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             match second {
                 Err(AppError::Conflict(_)) => {}
                 other => panic!(
@@ -4394,7 +4499,8 @@ mod tests {
                 "the seeded pending request must be counted"
             );
 
-            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let res =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             match res {
                 Err(AppError::Conflict(msg)) => assert!(
                     msg.contains("pending"),
@@ -4424,7 +4530,8 @@ mod tests {
                 "no approval exists for this pair"
             );
 
-            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let res =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             assert!(
                 matches!(res, Err(AppError::Conflict(_))),
                 "an absent approval must be a 409 Conflict"
@@ -4448,7 +4555,8 @@ mod tests {
             let _approval =
                 make_approved_approval(&s.pool, s.artifact, s.src, other_target, s.requester).await;
 
-            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            let res =
+                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
             assert!(
                 matches!(res, Err(AppError::Conflict(_))),
                 "an approval for a different target must NOT authorize this pair"
