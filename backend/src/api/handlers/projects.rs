@@ -138,42 +138,45 @@ pub(crate) fn validate_member_grant(principal_type: &str, actions: &[String]) ->
 /// written for project admins.
 pub const PROJECT_ADMIN_ACTIONS: [&str; 4] = ["admin", "read", "write", "delete"];
 
-/// Pure project-admin decision (#2473): a global admin always passes; anyone
-/// else needs an `admin` grant on the project AND a credential that is not
-/// restricted to a repository allowlist (a repo-scoped API token must not
-/// be able to rewrite project-wide membership that reaches beyond the
-/// repositories it was minted for).
+/// Pure project-admin decision (#2473): the credential must not be restricted
+/// to a repository allowlist (a repo-scoped API token must not be able to
+/// rewrite project-wide membership that reaches beyond the repositories it was
+/// minted for); within that, a global admin passes and anyone else needs an
+/// `admin` grant on the project.
+///
+/// The restriction is tested BEFORE the admin arm: token scope binds ahead of
+/// admin (#3901). An admin-owned token carrying the `admin` scope keeps
+/// `is_admin`, so with the admin arm first a repository-restricted admin token
+/// administered every project (GHSA-8jr5-m466-gr96).
 pub(crate) fn project_admin_allowed(auth: &AuthExtension, has_project_admin_grant: bool) -> bool {
-    auth.is_admin
-        || (has_project_admin_grant
-            && matches!(
-                auth.access_scope(),
-                crate::models::access_scope::AccessScope::Admin
-            ))
+    matches!(
+        auth.access_scope(),
+        crate::models::access_scope::AccessScope::Admin
+    ) && (auth.is_admin || has_project_admin_grant)
 }
 
-/// Gate for the per-project management endpoints (#2473): `is_admin` OR an
-/// `admin` grant on `project_id` (direct, service-account or via a group).
+/// Gate for the per-project management endpoints (#2473): an unrestricted
+/// credential that is `is_admin` OR holds an `admin` grant on `project_id`
+/// (direct, service-account or via a group).
 ///
 /// The grant lookup is bound to the path id, so a project admin of P is
 /// denied on project Q. A non-existent project yields 403 for a non-admin
-/// (never a 404 that would confirm the id), and the global-admin bypass runs
-/// before any DB work.
+/// (never a 404 that would confirm the id). Every decision goes through
+/// [`project_admin_allowed`]; the lookup is skipped where it cannot change it.
 pub(crate) async fn require_project_admin(
     state: &SharedState,
     auth: &AuthExtension,
     project_id: Uuid,
 ) -> Result<()> {
-    if auth.is_admin {
-        return Ok(());
-    }
-    // Skip the lookup entirely for a repo-restricted credential: it can never
-    // pass `project_admin_allowed`, whatever grants its principal holds.
+    // Skip the lookup for a repo-restricted credential (it can never pass,
+    // admin or not, whatever grants its principal holds) and for an admin (it
+    // passes without one).
     let scope_ok = matches!(
         auth.access_scope(),
         crate::models::access_scope::AccessScope::Admin
     );
     let has_grant = scope_ok
+        && !auth.is_admin
         && state
             .permission_service
             .check_permission(auth.user_id, "project", project_id, "admin", false)
@@ -1043,6 +1046,26 @@ mod tests {
             ..non_admin_auth()
         };
         assert!(!project_admin_allowed(&restricted, true));
+    }
+
+    /// GHSA-8jr5-m466-gr96. Formal model
+    /// `formal/ArtifactKeeper/Auth/RepoMutationGates.lean`,
+    /// `project_admin_scope_confined`: the repository restriction that refuses
+    /// a scoped non-admin binds a scoped admin too (#3901), with or without a
+    /// project grant.
+    #[test]
+    fn scoped_admin_token_is_not_project_admin() {
+        let scoped_admin = AuthExtension {
+            is_admin: true,
+            is_api_token: true,
+            scopes: Some(vec!["admin".to_string()]),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                Uuid::new_v4(),
+            ]),
+            ..non_admin_auth()
+        };
+        assert!(!project_admin_allowed(&scoped_admin, false));
+        assert!(!project_admin_allowed(&scoped_admin, true));
     }
 
     #[test]
