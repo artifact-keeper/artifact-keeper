@@ -9831,6 +9831,15 @@ mod hosted_gallery_db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::http::StatusCode;
 
+    /// A literal row's label, quarantine status and expiry, and whether the
+    /// gallery lists it.
+    type GateRow = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+    );
+
     /// #6819: the gallery's quarantine clause lists a row exactly when
     /// `check_download_allowed` would serve it, for NULL, every known status,
     /// timed holds either side of their expiry, and unrecognised values.
@@ -9842,12 +9851,7 @@ mod hosted_gallery_db_tests {
             return;
         };
         let repo = uuid::Uuid::new_v4();
-        let rows: Vec<(
-            String,
-            Option<String>,
-            Option<chrono::DateTime<chrono::Utc>>,
-            bool,
-        )> = sqlx::query_as(concat!(
+        let rows: Vec<GateRow> = sqlx::query_as(concat!(
             "SELECT a.label, a.quarantine_status, a.quarantine_until, (",
             hosted_gallery_listed!(),
             ") IS TRUE FROM (SELECT v.*, $1::uuid AS repository_id, false AS is_deleted, \
