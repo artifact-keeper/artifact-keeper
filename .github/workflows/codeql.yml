@@ -57,6 +57,19 @@ jobs:
         language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions","python","go","javascript-typescript"]' || '["actions","python","go","javascript-typescript","rust"]') }}
 
     steps:
+      # Never re-run this workflow (the Rust leg above all) with debug logging
+      # or ACTIONS_STEP_DEBUG. On a public repository codeql-action's debug
+      # mode uploads the CodeQL database and the full SARIF as a downloadable
+      # artifact, which breaks the disclosure rule of epic #6821. Debug in the
+      # private validation mirror instead. codeql-action has no input that
+      # turns the debug artifacts off once runner debug is on (its `debug`
+      # input is forced on by step debug logging), so this step refuses to run.
+      - name: Refuse to run with runner debug logging
+        if: runner.debug == '1'
+        run: |
+          echo "::error::CodeQL must not run with debug logging here: debug mode publishes the database and SARIF as an artifact. Debug in the private mirror."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
