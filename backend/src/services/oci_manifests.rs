@@ -1987,9 +1987,6 @@ mod tests {
         }
     }
 
-    /// The dual write: committing a manifest through the shared writer records
-    /// its row in the same transaction; a re-push keeps `created_at` and
-    /// advances `last_referenced_at`; a delete by digest removes it.
     /// #6819: a status this build does not recognise ranks with a rejection,
     /// so a tag move carries it to the old digest like any refusing hold, and
     /// NULL or an expired timed hold still ranks as no hold. Evaluated over
@@ -2029,6 +2026,9 @@ mod tests {
         assert_eq!(rank("null"), 0);
     }
 
+    /// The dual write: committing a manifest through the shared writer records
+    /// its row in the same transaction; a re-push keeps `created_at` and
+    /// advances `last_referenced_at`; a delete by digest removes it.
     #[tokio::test]
     async fn persist_tag_and_refs_dual_writes_oci_manifests() {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
