@@ -1,4 +1,16 @@
 //! Service for evaluating and managing security policies.
+//!
+//! The download gate's scan-policy half. A match over an enum here names
+//! every variant: a `_` arm would let a variant added later pass a policy
+//! without a decision (#6824). Production code only: tests match on errors
+//! with a catch-all `panic!` arm.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )
+)]
 
 use sqlx::PgPool;
 use uuid::Uuid;
