@@ -8,21 +8,23 @@ result. Every committed vector is the model's own answer.
   download <status> <expiry> <now>   =>  allow | block     (`downloadAllowed`)
   admin <status>                     =>  allow | refuse    (`adminQuarantineAllowed`)
 
-  status   q (quarantined) | r (rejected) | o (any other value, NULL included)
+  status   q (quarantined) | r (rejected) | c (cleared: no hold, NULL included)
+           | u (unrecognised: any value the build does not know)
   expiry   an integer, or `-` for none
   now      an integer
 
 The Rust test maps each abstract status to the concrete column values it
-stands for (`o` covers `released`, `clean`, `unscanned`, `flagged`, NULL and
-values this build does not know) and each integer to a timestamp.
+stands for (`c` covers `released`, `clean`, `unscanned`, `flagged` and NULL;
+`u` covers values this build does not know) and each integer to a timestamp.
 -/
 namespace ArtifactKeeper.Oracle.QuarantineDownloadGate
 open ArtifactKeeper.Quarantine.DownloadGate
 
 def parseStatus : String → Option Status
-  | "q" => some .quarantined | "r" => some .rejected | "o" => some .other | _ => none
+  | "q" => some .quarantined | "r" => some .rejected | "c" => some .cleared
+  | "u" => some .unrecognised | _ => none
 def fmtStatus : Status → String
-  | .quarantined => "q" | .rejected => "r" | .other => "o"
+  | .quarantined => "q" | .rejected => "r" | .cleared => "c" | .unrecognised => "u"
 
 def parseExpiry (s : String) : Option (Option Time) :=
   if s == "-" then some none else s.toInt?.map some
@@ -41,7 +43,7 @@ def answer : List String → String
     | none => "BADARGS"
   | _ => "BADARGS"
 
-def statuses : List Status := [.quarantined, .rejected, .other]
+def statuses : List Status := [.quarantined, .rejected, .cleared, .unrecognised]
 
 /-- Exhaustive over every status, an absent expiry or one in [-3, 3], and
 `now` in [-3, 3]: every ordering of expiry and now, equality included. Then a

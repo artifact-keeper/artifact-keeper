@@ -221,7 +221,7 @@ async fn cdn_all_pods_versions(
           AND left(md5(name), 3) = $2
           AND (
             quarantine_status IS NULL
-            OR quarantine_status NOT IN ('quarantined', 'rejected')
+            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               quarantine_status = 'quarantined'
               AND quarantine_until IS NOT NULL
