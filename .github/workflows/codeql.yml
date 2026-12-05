@@ -12,7 +12,9 @@ name: CodeQL
 #                    (epic #6821, disclosure rules).
 #
 # build-mode none: nothing is compiled, so no database, sqlx cache or system
-# libraries are needed.
+# libraries are needed. The cost is coverage: code generated into OUT_DIR by
+# build scripts (prost/tonic protobuf code) and some macro-expanded code are
+# not analysed.
 
 on:
   push:
