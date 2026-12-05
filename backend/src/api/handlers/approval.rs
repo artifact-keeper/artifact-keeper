@@ -879,6 +879,42 @@ pub async fn approve_promotion(
     )
     .await?;
 
+    // Claim the request before any policy check or copy: one guarded
+    // statement, so of an approve and a reject (or two approves) racing on
+    // the same request exactly one acts and the others answer 409. It runs in
+    // the transaction that inserts the promoted row, so the row lock it takes
+    // is held until that commits: a concurrent claim waits, then finds the
+    // request no longer pending. Any refusal or failure below drops the
+    // transaction, which rolls the claim back and leaves the request pending.
+    // `consumed_at` is stamped in the same claim so the copy made here spends
+    // the request: it cannot then be re-promoted through the /promote routes
+    // (which require an APPROVED + unconsumed row).
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let now = Utc::now();
+    let claimed = sqlx::query(
+        r#"
+        UPDATE promotion_approvals
+        SET status = 'approved', reviewed_by = $1, reviewed_at = $2, review_notes = $3,
+            consumed_at = NOW()
+        WHERE id = $4 AND status = 'pending'
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(now)
+    .bind(&req.notes)
+    .bind(approval_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(lost_review_claim(&state.db, approval_id).await);
+    }
+
     #[derive(sqlx::FromRow)]
     #[allow(dead_code)]
     struct ArtifactRow {
@@ -892,13 +928,15 @@ pub async fn approve_promotion(
         checksum_sha1: Option<String>,
         content_type: String,
         storage_key: String,
+        quarantine_status: Option<String>,
+        quarantine_until: Option<DateTime<Utc>>,
     }
 
     let artifact: ArtifactRow = sqlx::query_as(
         r#"
         SELECT id, path, name, version, size_bytes,
                checksum_sha256, checksum_md5, checksum_sha1,
-               content_type, storage_key
+               content_type, storage_key, quarantine_status, quarantine_until
         FROM artifacts
         WHERE id = $1 AND repository_id = $2 AND is_deleted = false
         "#,
@@ -909,6 +947,16 @@ pub async fn approve_promotion(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+
+    // A held or rejected source is refused as a download of it would be.
+    crate::api::handlers::promotion::refuse_held_source(
+        &state.db,
+        artifact.id,
+        source_repo.id,
+        artifact.quarantine_status.as_deref(),
+        artifact.quarantine_until,
+    )
+    .await?;
 
     // Enforce the per-pair promotion_rules (min_staging_hours, require_signature,
     // min_health_score, max_cve_severity, ...) BEFORE copying/inserting. This is
@@ -1053,13 +1101,8 @@ pub async fn approve_promotion(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Insert artifact in target repo
+    // Insert artifact in target repo, in the claim's transaction.
     let new_artifact_id = Uuid::new_v4();
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
     // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
     // scans gated the approval; it is not an upload (#4166 scope).
     // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
@@ -1105,20 +1148,8 @@ pub async fn approve_promotion(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
     }
-    tx.commit()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let scan_state = super::promotion::carry_scan_state_to_promoted(
-        &state.db,
-        artifact.id,
-        new_artifact_id,
-        target_repo.id,
-        &auth,
-    )
-    .await;
-
-    // Record promotion history
+    // Record promotion history, in the same transaction: the claim, the
+    // promoted row and its history commit together or not at all.
     let promotion_id = Uuid::new_v4();
     sqlx::query(
         r#"
@@ -1136,30 +1167,22 @@ pub async fn approve_promotion(
     .bind(auth.user_id)
     .bind(build_promotion_history_metadata(&approval_id.to_string()))
     .bind(&req.notes)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Update approval status. Stamp `consumed_at = NOW()` in the same UPDATE so
-    // the approve path's own copy/insert above spends the row: an approved
-    // request whose promotion was executed here cannot then be re-promoted via
-    // the /promote routes (which require an APPROVED + unconsumed row).
-    let now = Utc::now();
-    sqlx::query(
-        r#"
-        UPDATE promotion_approvals
-        SET status = 'approved', reviewed_by = $1, reviewed_at = $2, review_notes = $3,
-            consumed_at = NOW()
-        WHERE id = $4
-        "#,
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let scan_state = super::promotion::carry_scan_state_to_promoted(
+        &state.db,
+        artifact.id,
+        new_artifact_id,
+        target_repo.id,
+        &auth,
     )
-    .bind(auth.user_id)
-    .bind(now)
-    .bind(&req.notes)
-    .bind(approval_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .await;
 
     super::promotion::announce_promoted_copy(
         &state,
@@ -1247,24 +1270,15 @@ pub async fn reject_promotion(
         ));
     }
 
-    let current_status: Option<(String,)> =
-        sqlx::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
-            .bind(approval_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-    match current_status {
-        None => return Err(AppError::NotFound("Approval request not found".to_string())),
-        Some((status,)) => check_reviewable(&status).map_err(AppError::Conflict)?,
-    }
-
+    // One guarded statement, like the approve path's claim: a reject never
+    // overwrites a request an approve has claimed or executed, and waits for
+    // an approve still in flight to commit or roll back.
     let now = Utc::now();
-    sqlx::query(
+    let rejected = sqlx::query(
         r#"
         UPDATE promotion_approvals
         SET status = 'rejected', reviewed_by = $1, reviewed_at = $2, review_notes = $3
-        WHERE id = $4
+        WHERE id = $4 AND status = 'pending'
         "#,
     )
     .bind(auth.user_id)
@@ -1273,7 +1287,11 @@ pub async fn reject_promotion(
     .bind(approval_id)
     .execute(&state.db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+    if rejected == 0 {
+        return Err(lost_review_claim(&state.db, approval_id).await);
+    }
 
     tracing::info!(
         approval_id = %approval_id,
@@ -1490,6 +1508,29 @@ fn check_reviewable(current_status: &str) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The answer to a review whose guarded claim updated no row: 404 when the
+/// request does not exist, else the 409 [`check_reviewable`] gives for the
+/// status another review left it in.
+async fn lost_review_claim(db: &sqlx::PgPool, approval_id: Uuid) -> AppError {
+    let current: Option<(String,)> =
+        match sqlx::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
+            .bind(approval_id)
+            .fetch_optional(db)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => return AppError::Database(e.to_string()),
+        };
+    match current {
+        None => AppError::NotFound("Approval request not found".to_string()),
+        Some((status,)) => AppError::Conflict(
+            check_reviewable(&status)
+                .err()
+                .unwrap_or_else(|| "Approval request is being reviewed".to_string()),
+        ),
+    }
 }
 
 /// Build the policy result JSON from an evaluation result.
@@ -3418,6 +3459,197 @@ mod tests {
 
             cleanup(&pool, &[src, tgt], user).await;
             cleanup_user(&pool, requester).await;
+        }
+
+        /// An approval whose source artifact is held is refused with the
+        /// download gate's 409, even with `skip_policy_check`; nothing is
+        /// copied, and the request stays pending for a later review.
+        #[tokio::test]
+        async fn test_approve_refuses_a_held_source() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-aheld-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-aheld-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "aheld-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "aheld-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "aheld").await;
+            let requester = make_requester(&pool, "aheld").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "aheld").await;
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                 quarantine_until = NOW() + INTERVAL '1 day' WHERE id = $1",
+            )
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("hold the artifact");
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                }),
+            )
+            .await;
+            let promoted = target_has_artifact(&pool, tgt, "aheld").await;
+            let status = approval_status(&pool, approval).await;
+
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "a held source answers the download gate's 409, got {:?}",
+                res.map(|r| r.0.status)
+            );
+            assert!(!promoted, "a held source must not reach the target");
+            assert_eq!(
+                status, "pending",
+                "a refused approve leaves the request pending"
+            );
+        }
+
+        /// The approve/reject race: an approve that has passed its status
+        /// check is held up inside its copy (here, its target INSERT waits on
+        /// a conflicting uncommitted row), and a reject arrives meanwhile.
+        /// The reject must not answer 200 for a request the approve then
+        /// promotes anyway: the approve has claimed the request before its
+        /// copy, so the reject answers 409 and the record says `approved`.
+        /// Formal model `formal/ArtifactKeeper/Approval/ConsumeOnce.lean`,
+        /// `original_reject_then_promote` and `fixed_safe`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_reject_racing_an_approve_in_flight_is_refused_formal() {
+            let Some(pool) = crate::testing::try_pool_with(6).await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-race-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-race-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "race-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "race-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let approver = make_admin(&pool, "race-a").await;
+            let rejecter = make_admin(&pool, "race-r").await;
+            let requester = make_requester(&pool, "race").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "race").await;
+            let (path, checksum): (String, String) =
+                sqlx::query_as("SELECT path, checksum_sha256 FROM artifacts WHERE id = $1")
+                    .bind(artifact)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("source path");
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            // An uncommitted row at the same target path: the approve's own
+            // INSERT waits on it, after the approve has checked the request.
+            let mut blocker = pool.begin().await.expect("begin blocker");
+            let (blocker_pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .expect("blocker pid");
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted) \
+                 VALUES ($1, $2, 'race', $3, '1.0.0', 23, $4, 'application/octet-stream', $3, false)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tgt)
+            .bind(&path)
+            .bind(&checksum)
+            .execute(&mut *blocker)
+            .await
+            .expect("blocking row");
+
+            let review = || {
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                })
+            };
+            let approve = tokio::spawn(approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(approver)),
+                Path(approval),
+                review(),
+            ));
+            let mut waited = 0;
+            loop {
+                let (waiting,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker_pid)
+                .fetch_one(&pool)
+                .await
+                .expect("lock waiters");
+                if waiting > 0 {
+                    break;
+                }
+                assert!(
+                    waited < 1500 && !approve.is_finished(),
+                    "the approve never reached its target INSERT"
+                );
+                waited += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+
+            let reject = tokio::spawn(reject_promotion(
+                State(state.clone()),
+                Extension(admin_ext(rejecter)),
+                Path(approval),
+                review(),
+            ));
+            // Long enough for a reject that does not wait on the approve to
+            // answer.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            blocker.rollback().await.expect("release the blocker");
+
+            let approved = tokio::time::timeout(std::time::Duration::from_secs(30), approve)
+                .await
+                .expect("approve finishes")
+                .expect("approve task");
+            let rejected = tokio::time::timeout(std::time::Duration::from_secs(30), reject)
+                .await
+                .expect("reject finishes")
+                .expect("reject task");
+            let promoted = target_has_artifact(&pool, tgt, "race").await;
+            let status = approval_status(&pool, approval).await;
+
+            cleanup(&pool, &[src, tgt], approver).await;
+            cleanup_user(&pool, rejecter).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                !(rejected.is_ok() && promoted),
+                "the reject answered 200 and the promotion it rejected went through \
+                 (record says {status:?})"
+            );
+            assert!(
+                approved.is_ok(),
+                "the approve claimed first: {:?}",
+                approved.err()
+            );
+            assert!(
+                matches!(rejected, Err(AppError::Conflict(_))),
+                "the reject lost the claim and answers 409, got {:?}",
+                rejected.map(|r| r.0.status)
+            );
+            assert!(promoted);
+            assert_eq!(status, "approved");
         }
 
         /// #4710: approving and rejecting a request each write one audit row
