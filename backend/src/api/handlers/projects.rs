@@ -199,11 +199,19 @@ pub(crate) fn update_needs_global_admin(payload: &UpdateProjectRequest) -> bool 
 
 /// Does the caller hold repository-provisioning authority instance-wide?
 /// A global admin, or a holder of `admin` on the system sentinel (the
-/// pre-P2 gate for creating repositories anywhere).
+/// pre-P2 gate for creating repositories anywhere). Instance-wide authority
+/// is never wielded through a repository-restricted credential, admin or not
+/// (#3901), so such a credential is refused before either arm.
 pub(crate) async fn has_system_repo_admin(
     state: &SharedState,
     auth: &AuthExtension,
 ) -> Result<bool> {
+    if !matches!(
+        auth.access_scope(),
+        crate::models::access_scope::AccessScope::Admin
+    ) {
+        return Ok(false);
+    }
     if auth.is_admin {
         return Ok(true);
     }
@@ -393,7 +401,7 @@ pub async fn list_projects(
     Extension(auth): Extension<Option<AuthExtension>>,
 ) -> Result<Json<ProjectListResponse>> {
     let auth = require_auth(auth)?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("the project list")?;
 
     let items: Vec<Project> = sqlx::query_as(
         "SELECT id, key, name, description, quota_bytes, created_at, updated_at \
@@ -431,7 +439,7 @@ pub async fn create_project(
     // an unauthorized caller gets the canonical 401/403, never a body-shape error.
     let auth = require_auth(auth)?;
     auth.require_scope("write")?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("project creation")?;
 
     let payload: CreateProjectRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::Validation(format!("Invalid project payload: {}", e)))?;
@@ -579,7 +587,7 @@ pub async fn delete_project(
 ) -> Result<()> {
     let auth = require_auth(auth)?;
     auth.require_scope("delete")?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("project deletion")?;
 
     // One tx: grants + project row go together, so a failure never leaves
     // orphaned project grants that a recreated project id could never match
@@ -2940,5 +2948,101 @@ mod tests {
             tdh::cleanup_user(&f.pool, repo_admin).await;
             tdh::cleanup_user(&f.pool, global_id).await;
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    /// `require_project_admin` itself, through the router: a
+    /// repository-restricted admin principal is refused a project's member
+    /// list, while an unrestricted admin reads it. Guards the handler gate,
+    /// not only `project_admin_allowed` (an admin early return ahead of the
+    /// scope check would let it through).
+    #[tokio::test]
+    async fn scoped_admin_is_refused_project_members_through_the_router() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let key = format!("sa-proj-{}", Uuid::new_v4().simple());
+        let project: Uuid =
+            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                .bind(&key)
+                .fetch_one(&pool)
+                .await
+                .expect("create project");
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let uri = format!("/{project}/members");
+        let scoped = tdh::send(
+            tdh::router_with_auth(router(), state.clone(), scoped_admin()),
+            tdh::get(uri.clone()),
+        )
+        .await;
+        let open = tdh::send(
+            tdh::router_with_auth(
+                router(),
+                state,
+                tdh::admin_auth(Uuid::new_v4(), "open-admin"),
+            ),
+            tdh::get(uri),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            .bind(project)
+            .execute(&pool)
+            .await;
+        assert!(
+            matches!(
+                scoped.0,
+                axum::http::StatusCode::FORBIDDEN | axum::http::StatusCode::NOT_FOUND
+            ),
+            "scoped admin reads project members: {}",
+            scoped.0
+        );
+        assert_eq!(open.0, axum::http::StatusCode::OK, "unrestricted admin");
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_list_create_or_delete_projects() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool, "/tmp");
+        let list = list_projects(State(state.clone()), Extension(Some(scoped_admin()))).await;
+        let create = create_project(
+            State(state.clone()),
+            Extension(Some(scoped_admin())),
+            Bytes::from_static(br#"{"key":"scoped-admin-p","name":"p"}"#),
+        )
+        .await;
+        let delete = delete_project(
+            State(state),
+            Extension(Some(scoped_admin())),
+            Path(Uuid::new_v4()),
+        )
+        .await;
+        assert!(forbidden(&list), "list: {:?}", list.map(|_| ()));
+        assert!(forbidden(&create), "create: {:?}", create.map(|_| ()));
+        assert!(forbidden(&delete), "delete: {delete:?}");
     }
 }

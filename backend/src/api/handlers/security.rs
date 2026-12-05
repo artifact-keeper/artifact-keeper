@@ -1612,7 +1612,8 @@ async fn trigger_scan(
     // Chosen default: global admin. If a future policy decides repo-write should
     // suffice for a single-artifact scan, narrow this deliberately with a test.
     crate::services::audit_service::enforce_admin_audited(
-        auth.is_admin,
+        // Unrestricted admins only: token scope binds ahead of admin (#3901).
+        auth.require_unscoped_admin("this action").is_ok(),
         state.db.clone(),
         auth.user_id,
         crate::services::audit_service::ResourceType::ScanResult,

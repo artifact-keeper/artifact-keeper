@@ -567,7 +567,7 @@ async fn list_rules(
     let rules = match (scope, repo_id) {
         // Instance-wide baseline view (#2947): only the global rules.
         (Some("global"), None) => {
-            auth.require_admin()?;
+            auth.require_unscoped_admin("curation rules and packages")?;
             svc.list_global_rules().await?
         }
         (Some("global"), Some(_)) => {
@@ -592,7 +592,7 @@ async fn list_rules(
             svc.list_rules(Some(id)).await?
         }
         (_, None) => {
-            auth.require_admin()?;
+            auth.require_unscoped_admin("curation rules and packages")?;
             svc.list_rules(None).await?
         }
     };
@@ -615,7 +615,7 @@ async fn create_rule(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<CreateRuleRequest>,
 ) -> Result<(StatusCode, Json<RuleResponse>), AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     validate_typed_rule_fields(
         &req.action,
         &req.rule_type,
@@ -677,7 +677,7 @@ async fn get_rule(
         Some(repo_id) => {
             require_repo_id_visible(&state.db, &auth, repo_id, "Curation rule not found").await?
         }
-        None => auth.require_admin()?,
+        None => auth.require_unscoped_admin("curation rules and packages")?,
     }
     Ok(Json(rule_to_response(rule)))
 }
@@ -700,7 +700,7 @@ async fn update_rule(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateRuleRequest>,
 ) -> Result<Json<RuleResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     validate_typed_rule_fields(&req.action, &req.rule_type, &req.config, None, None)?;
     let svc = CurationService::new(state.db.clone());
     let mut req = req;
@@ -745,7 +745,7 @@ async fn delete_rule(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     svc.delete_rule(id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -831,7 +831,7 @@ async fn approve_package(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CurationPackageResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let pkg = svc
         .set_package_status(
@@ -866,7 +866,7 @@ async fn block_package(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CurationPackageResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let pkg = svc
         .set_package_status(id, "blocked", "Manually blocked", Some(auth.user_id), None)
@@ -894,7 +894,7 @@ async fn bulk_approve(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<BulkStatusRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .bulk_set_status(&req.ids, "approved", &req.reason, Some(auth.user_id))
@@ -922,7 +922,7 @@ async fn bulk_block(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<BulkStatusRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .bulk_set_status(&req.ids, "blocked", &req.reason, Some(auth.user_id))
@@ -950,7 +950,7 @@ async fn re_evaluate(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<ReEvaluateRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .re_evaluate_pending(req.staging_repo_id, &req.default_action)
@@ -1347,10 +1347,19 @@ async fn authorize_version_action(
         )
         .await?;
     if !sync_tenant_access_allowed(auth.can_access_repo(repo.id), repo.is_public, has_grant) {
-        return Err(AppError::Authorization(format!(
+        // #5458: a caller who cannot read the repository gets the unknown-key
+        // 404, not a 403 that names the key (as in `trigger_sync`).
+        let denied = Err(AppError::Authorization(format!(
             "You are not authorized to manage curated versions for the '{}' repository's tenant",
             repo.key
         )));
+        crate::api::handlers::repositories::hide_write_denial_from_non_readers(
+            denied,
+            auth,
+            &repo,
+            &repo_service,
+        )
+        .await?;
     }
     Ok(repo)
 }
@@ -3256,5 +3265,71 @@ mod tests {
 
         tdh::cleanup(&pool, staging, member).await;
         tdh::cleanup(&pool, remote, outsider).await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_approve_or_create_rules_outside_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_b, _kb, _db) = tdh::create_repo(&pool, "staging", "pypi").await;
+        let (owner, _) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let rule: CreateRuleRequest = serde_json::from_value(serde_json::json!({
+            "staging_repo_id": repo_b,
+            "action": "block",
+            "reason": "scoped admin",
+        }))
+        .expect("rule body");
+        let create = create_rule(State(state.clone()), Extension(scoped_admin()), Json(rule))
+            .await
+            .map(|_| ());
+        let approve = approve_package(
+            State(state.clone()),
+            Extension(scoped_admin()),
+            Path(Uuid::new_v4()),
+        )
+        .await
+        .map(|_| ());
+        let reeval: ReEvaluateRequest = serde_json::from_value(serde_json::json!({
+            "staging_repo_id": repo_b,
+            "default_action": "allow",
+        }))
+        .expect("re-evaluate body");
+        let re_eval = re_evaluate(State(state), Extension(scoped_admin()), Json(reeval))
+            .await
+            .map(|_| ());
+        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(repo_b)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_b, owner).await;
+        assert!(forbidden(&create), "rule create on B: {create:?}");
+        assert!(forbidden(&approve), "approve: {approve:?}");
+        assert!(forbidden(&re_eval), "re-evaluate on B: {re_eval:?}");
     }
 }
