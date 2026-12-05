@@ -906,6 +906,31 @@ jobs:
             echo "the base branch has no layering baseline yet"
           fi
 
+      # Fail-open ratchet (#6824): catch-all arms that allow and swallowed
+      # errors in the download gate modules, and raw SQL copies of the
+      # quarantine status rule outside the blessed macros, may not grow past
+      # scripts/ci/fail-open-baseline.json. Pure text, ~4s.
+      - name: Check the fail-open ratchet
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: python3 scripts/ci/check-fail-open.py check
+
+      # The fail-open baseline only goes down: a pull request that raises a
+      # count in it fails here, so a new site cannot pass by editing the
+      # baseline either.
+      - name: Check the fail-open baseline only shrinks
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::warning title=Fail-open baseline raises not checked::could not fetch $BASE_REF"
+          elif git show FETCH_HEAD:scripts/ci/fail-open-baseline.json > "$RUNNER_TEMP/fail-open-base.json"; then
+            python3 scripts/ci/check-fail-open.py raises "$RUNNER_TEMP/fail-open-base.json"
+          else
+            echo "the base branch has no fail-open baseline yet"
+          fi
+
       # A pull request that quarantines a test, or extends a quarantine,
       # says so on the pull request, and warns when it also edits
       # backend/src.
@@ -2764,6 +2789,9 @@ jobs:
 
       - name: Check the layering ratchet counts what it must
         run: bash scripts/ci/test-layering.sh
+
+      - name: Check the fail-open ratchet fails on each rule
+        run: bash scripts/ci/test-check-fail-open.sh
 
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance
