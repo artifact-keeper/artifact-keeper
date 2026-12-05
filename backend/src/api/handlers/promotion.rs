@@ -26,7 +26,7 @@ use crate::services::audit_service::{
 };
 use crate::services::promotion_policy_service::PromotionPolicyService;
 use crate::services::quality_check_service::QualityCheckService;
-use crate::services::quarantine_service::{enforce_hold_gate, GateRow};
+use crate::services::quarantine_service::{enforce_hold_gate_rows, GateRow};
 use crate::services::repository_service::RepositoryService;
 
 pub fn router() -> Router<SharedState> {
@@ -756,32 +756,183 @@ async fn fetch_source_artifact(
     .await
 }
 
+/// The source rows a promotion of one artifact answers to for holds: the
+/// artifact's own row and, for a Docker/OCI manifest, every live alias (tag
+/// or digest path) of every manifest digest the copy carries. A hold on any
+/// alias of a manifest holds its bytes under every reference (#5457), and an
+/// index's children are copied with it, so each of them must pass too.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceHoldScope {
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    /// Bare sha256 hex of every manifest digest in scope.
+    manifest_hexes: Vec<String>,
+}
+
+impl SourceHoldScope {
+    /// The artifact `artifact_id` at `path` in `repository_id`, whose bytes
+    /// hash to `checksum_sha256`. A manifest path brings its own digest in.
+    pub(crate) fn new(
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        path: &str,
+        checksum_sha256: &str,
+    ) -> Self {
+        let manifest_hexes =
+            if crate::services::oci_promotion::parse_manifest_artifact_path(path).is_some() {
+                vec![checksum_sha256.trim().to_string()]
+            } else {
+                Vec::new()
+            };
+        Self {
+            artifact_id,
+            repository_id,
+            manifest_hexes,
+        }
+    }
+
+    /// This scope with every manifest digest of `image` (the root and the
+    /// children an index names) added.
+    pub(crate) fn with_image(
+        mut self,
+        image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+    ) -> Self {
+        if let Some(image) = image {
+            for digest in image.manifest_lock_digests() {
+                let hex = digest.split_once(':').map_or(digest.as_str(), |(_, h)| h);
+                self.manifest_hexes.push(hex.to_string());
+            }
+            self.manifest_hexes.sort();
+            self.manifest_hexes.dedup();
+        }
+        self
+    }
+}
+
+/// The rows of a [`SourceHoldScope`], rejected first, then held, so the
+/// refusal is the strongest one.
+macro_rules! source_hold_rows_sql {
+    () => {
+        concat!(
+            "SELECT a.id, a.repository_id, a.quarantine_status, a.quarantine_until \
+               FROM artifacts a \
+              WHERE a.repository_id = $1 AND a.is_deleted = false \
+                AND (a.id = $2 OR (a.checksum_sha256 = ANY($3::bpchar[]) AND ",
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            ")) ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
+                     WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
+        )
+    };
+}
+
+type SourceHoldRow = (
+    Uuid,
+    Uuid,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+async fn refuse_held_rows(db: &sqlx::PgPool, rows: &[SourceHoldRow]) -> Result<()> {
+    let gate: Vec<GateRow<'_>> = rows
+        .iter()
+        .map(|(id, repo, status, until)| GateRow {
+            artifact_id: *id,
+            repository_id: *repo,
+            quarantine_status: status.as_deref(),
+            quarantine_until: *until,
+        })
+        .collect();
+    enforce_hold_gate_rows(db, &gate).await
+}
+
 /// Refuse to promote a source artifact its own repository would not let be
 /// downloaded, with the download gate's answers: 409 while it is held, 403
 /// when it was rejected or the hold is a scan-policy hold
-/// ([`enforce_hold_gate`]).
+/// ([`enforce_hold_gate`]). Every row of `scope` must pass.
 ///
 /// The promoted copy is inserted with no quarantine columns, so a held or
 /// rejected artifact promoted anyway would download normally from the target.
 /// `skip_policy_check` does not reach this check: it overrides the promotion
 /// policy, not a hold.
-pub(crate) async fn refuse_held_source(
+///
+/// Read before the copy, so a held artifact is refused without writing
+/// anything; [`refuse_held_source_in_tx`] reads the rows again where the
+/// promoted row is inserted.
+pub(crate) async fn refuse_held_source(db: &sqlx::PgPool, scope: &SourceHoldScope) -> Result<()> {
+    let rows: Vec<SourceHoldRow> = sqlx::query_as(source_hold_rows_sql!())
+        .bind(scope.repository_id)
+        .bind(scope.artifact_id)
+        .bind(&scope.manifest_hexes)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    refuse_held_rows(db, &rows).await
+}
+
+/// [`refuse_held_source`] inside the transaction that inserts the promoted
+/// row, reading the source rows `FOR SHARE`: a hold placed after the first
+/// check and committed before this read is seen, and one placed after it
+/// waits for the promotion to commit (and then holds the source, not the
+/// copy it already made).
+pub(crate) async fn refuse_held_source_in_tx(
+    conn: &mut sqlx::PgConnection,
     db: &sqlx::PgPool,
-    artifact_id: Uuid,
-    repository_id: Uuid,
-    quarantine_status: Option<&str>,
-    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+    scope: &SourceHoldScope,
 ) -> Result<()> {
-    enforce_hold_gate(
-        db,
-        &GateRow {
-            artifact_id,
-            repository_id,
-            quarantine_status,
-            quarantine_until,
-        },
-    )
-    .await
+    let rows: Vec<SourceHoldRow> = sqlx::query_as(concat!(source_hold_rows_sql!(), " FOR SHARE"))
+        .bind(scope.repository_id)
+        .bind(scope.artifact_id)
+        .bind(&scope.manifest_hexes)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    refuse_held_rows(db, &rows).await
+}
+
+/// Whether `error` is the download gate's refusal of a held (409) or rejected
+/// (403) source, the only `Conflict` / `Authorization` that
+/// [`crate::services::oci_promotion::prepare`] returns.
+pub(crate) fn is_hold_refusal(error: &AppError) -> bool {
+    matches!(error, AppError::Conflict(_) | AppError::Authorization(_))
+}
+
+/// Journal the objects a promotion copied into the target storage and then did
+/// not record (the insert was refused or failed) as storage GC candidates.
+/// The sweep keeps any object something still references after its grace
+/// window: the source's own object on a shared backend, or the same bytes a
+/// concurrent promotion did record. Best effort: a failure is logged.
+pub(crate) async fn journal_unrecorded_copy(
+    db: &sqlx::PgPool,
+    target_repo: &crate::models::repository::Repository,
+    storage_key: &str,
+    oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) {
+    let mut keys = vec![storage_key.to_string()];
+    if let Some(image) = oci_image {
+        keys.extend(image.storage_keys());
+    }
+    keys.sort();
+    keys.dedup();
+    let journalled = async {
+        let mut tx = db.begin().await.map_err(AppError::from)?;
+        for key in &keys {
+            crate::services::artifact_service::record_replaced_object_gc_candidate(
+                &mut tx,
+                target_repo,
+                key,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(AppError::from)
+    }
+    .await;
+    if let Err(e) = journalled {
+        tracing::warn!(
+            repository_id = %target_repo.id,
+            error = %e,
+            "failed to journal an unrecorded promotion copy for storage GC"
+        );
+    }
 }
 
 /// Audit context of one promotion request (#4710): who promoted, between
@@ -1081,6 +1232,9 @@ enum PromotedInsertError {
     /// The copy is an MCP server version whose name is a case-only twin of
     /// one the target registry recorded (#5435): the stored spelling.
     NameCaseConflict(String),
+    /// The source, or an alias of its manifest digest, came under a hold
+    /// before the row was inserted: the download gate's refusal.
+    Held(AppError),
 }
 
 impl From<sqlx::Error> for PromotedInsertError {
@@ -1114,10 +1268,18 @@ async fn insert_promoted_artifact_row(
     origin: Option<serde_json::Value>,
     oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
     mcp_server_name: Option<&str>,
+    hold_scope: Option<&SourceHoldScope>,
 ) -> std::result::Result<(), PromotedInsertError> {
     // The row, its metadata and (for a Docker/OCI manifest) the rows that make
     // the image pullable commit together (#4578).
     let mut tx = db.begin().await?;
+    // The source rows again, `FOR SHARE`, where the copy is recorded: a hold
+    // placed while the bytes were copied refuses the promotion here.
+    if let Some(scope) = hold_scope {
+        refuse_held_source_in_tx(&mut tx, db, scope)
+            .await
+            .map_err(PromotedInsertError::Held)?;
+    }
     // #5435: an MCP server version copied into a hosted registry obeys the
     // publish rule against case-only name twins (#5434), under the same
     // lowercased-name lock, so a look-alike cannot reach a Local registry
@@ -1316,15 +1478,23 @@ pub async fn promote_artifact(
         .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
 
-    // A held or rejected source is refused before anything else looks at it.
-    refuse_held_source(
-        &state.db,
+    // A held or rejected source (or, for a manifest, any alias of its digest)
+    // is refused before anything else looks at it.
+    let hold_scope = SourceHoldScope::new(
         artifact.id,
         artifact.repository_id,
-        artifact.quarantine_status.as_deref(),
-        artifact.quarantine_until,
-    )
-    .await?;
+        &artifact.path,
+        &artifact.checksum_sha256,
+    );
+    if let Err(error) = refuse_held_source(&state.db, &hold_scope).await {
+        let refusal = failed_response(
+            build_promotion_source_display(&repo_key, &artifact.path),
+            build_promotion_target_display(&target_key, &artifact.path),
+            error.to_string(),
+        );
+        audit.record(artifact_id, &artifact.path, &refusal).await;
+        return Err(error);
+    }
 
     // Evaluate the quality gate exactly once per request. The block path and
     // the warn path both branch off this single outcome so we never re-query
@@ -1567,14 +1737,29 @@ pub async fn promote_artifact(
     // A Docker/OCI manifest needs its child manifests and blobs in the target
     // too, and the rows a pull resolves through (#4578). `None` for every
     // other artifact.
-    let oci_image = crate::services::oci_promotion::prepare(
+    let oci_image = match crate::services::oci_promotion::prepare(
         &state.db,
         &*source_storage,
         &*target_storage,
         source_repo.id,
         &artifact.path,
     )
-    .await?;
+    .await
+    {
+        Ok(image) => image,
+        Err(error) => {
+            journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
+            if is_hold_refusal(&error) {
+                let refusal = failed_response(
+                    build_promotion_source_display(&repo_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &artifact.path),
+                    error.to_string(),
+                );
+                audit.record(artifact_id, &artifact.path, &refusal).await;
+            }
+            return Err(error);
+        }
+    };
 
     if crate::services::mcp_write::copy_reuses_recorded_version(
         &state.db,
@@ -1607,7 +1792,7 @@ pub async fn promote_artifact(
     let mcp_server_name =
         crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
             .then_some(artifact.name.as_str());
-    insert_promoted_artifact_row(
+    let inserted = insert_promoted_artifact_row(
         &state.db,
         new_artifact_id,
         target_repo.id,
@@ -1616,20 +1801,39 @@ pub async fn promote_artifact(
         source_origin,
         oci_image.as_ref(),
         mcp_server_name,
+        Some(&hold_scope.clone().with_image(oci_image.as_ref())),
     )
-    .await
-    .map_err(|e| match e {
-        PromotedInsertError::NameCaseConflict(existing) => {
-            PromotedInsertError::name_case_conflict(&artifact.name, existing)
-        }
-        PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
-            AppError::Conflict(format!(
-                "Artifact already exists in target repository: {}",
-                artifact.path
-            ))
-        }
-        PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
-    })?;
+    .await;
+    if let Err(e) = inserted {
+        journal_unrecorded_copy(
+            &state.db,
+            &target_repo,
+            &artifact.storage_key,
+            oci_image.as_ref(),
+        )
+        .await;
+        return Err(match e {
+            PromotedInsertError::NameCaseConflict(existing) => {
+                PromotedInsertError::name_case_conflict(&artifact.name, existing)
+            }
+            PromotedInsertError::Held(error) => {
+                let refusal = failed_response(
+                    build_promotion_source_display(&repo_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &artifact.path),
+                    error.to_string(),
+                );
+                audit.record(artifact_id, &artifact.path, &refusal).await;
+                error
+            }
+            PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
+                AppError::Conflict(format!(
+                    "Artifact already exists in target repository: {}",
+                    artifact.path
+                ))
+            }
+            PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
+        });
+    }
 
     let promotion_id = Uuid::new_v4();
     insert_promotion_history_row(
@@ -1800,21 +2004,17 @@ pub async fn promote_artifacts_bulk(
         let target_display = build_promotion_target_display(&target_key, &artifact.path);
         // A held or rejected source fails this item, as the single route
         // refuses it.
-        if let Err(error) = refuse_held_source(
-            &state.db,
+        let hold_scope = SourceHoldScope::new(
             artifact.id,
             artifact.repository_id,
-            artifact.quarantine_status.as_deref(),
-            artifact.quarantine_until,
-        )
-        .await
-        {
+            &artifact.path,
+            &artifact.checksum_sha256,
+        );
+        if let Err(error) = refuse_held_source(&state.db, &hold_scope).await {
             failed += 1;
-            results.push(failed_response(
-                source_display,
-                target_display,
-                error.to_string(),
-            ));
+            let resp = failed_response(source_display, target_display, error.to_string());
+            audit.record(*artifact_id, &artifact.path, &resp).await;
+            results.push(resp);
             continue;
         }
         match crate::services::rpm_layout::validate_copy(
@@ -2066,6 +2266,13 @@ pub async fn promote_artifacts_bulk(
             Ok(image) => image,
             Err(e) => {
                 failed += 1;
+                journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
+                if is_hold_refusal(&e) {
+                    let resp = failed_response(source_display, target_display, e.to_string());
+                    audit.record(*artifact_id, &artifact.path, &resp).await;
+                    results.push(resp);
+                    continue;
+                }
                 results.push(failed_response(
                     source_display,
                     target_display,
@@ -2129,21 +2336,37 @@ pub async fn promote_artifacts_bulk(
             source_origin,
             oci_image.as_ref(),
             mcp_server_name,
+            Some(&hold_scope.clone().with_image(oci_image.as_ref())),
         )
         .await;
 
         if let Err(e) = insert_result {
             failed += 1;
-            let msg = match e {
-                PromotedInsertError::NameCaseConflict(existing) => {
-                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string()
-                }
+            journal_unrecorded_copy(
+                &state.db,
+                &target_repo,
+                &artifact.storage_key,
+                oci_image.as_ref(),
+            )
+            .await;
+            let (msg, held) = match e {
+                PromotedInsertError::NameCaseConflict(existing) => (
+                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string(),
+                    false,
+                ),
+                PromotedInsertError::Held(error) => (error.to_string(), true),
                 PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
-                    "Artifact already exists in target".to_string()
+                    ("Artifact already exists in target".to_string(), false)
                 }
-                PromotedInsertError::Db(e) => crate::api::handlers::db_err_message(&e).to_string(),
+                PromotedInsertError::Db(e) => {
+                    (crate::api::handlers::db_err_message(&e).to_string(), false)
+                }
             };
-            results.push(failed_response(source_display, target_display, msg));
+            let resp = failed_response(source_display, target_display, msg);
+            if held {
+                audit.record(*artifact_id, &artifact.path, &resp).await;
+            }
+            results.push(resp);
             continue;
         }
 
@@ -2944,6 +3167,7 @@ mod tests {
             None,
             None,
             Some(twin.name.as_str()),
+            None,
         )
         .await
         .expect_err("a case-only twin is refused");
@@ -2977,6 +3201,7 @@ mod tests {
             None,
             None,
             Some(same.name.as_str()),
+            None,
         )
         .await
         .expect("the recorded spelling is not a twin of itself");
@@ -2990,6 +3215,7 @@ mod tests {
             target,
             &replicated,
             user,
+            None,
             None,
             None,
             None,
@@ -5539,13 +5765,14 @@ mod tests {
 
             let bulk = make_artifact(&pool, src, &storage, "heldb").await;
             hold(bulk, "quarantined").await;
+            let clean = make_artifact(&pool, src, &storage, "heldc").await;
             let bulk_res = promote_artifacts_bulk(
                 State(state.clone()),
                 Extension(admin_ext(user)),
                 Path(src_key.clone()),
                 Json(BulkPromoteRequest {
                     target_repository: Some(tgt_key.clone()),
-                    artifact_ids: vec![bulk],
+                    artifact_ids: vec![bulk, clean],
                     skip_policy_check: true,
                     notes: None,
                 }),
@@ -5562,24 +5789,308 @@ mod tests {
             let _ = std::fs::remove_dir_all(&sdir);
             let _ = std::fs::remove_dir_all(&tdir);
 
-            assert!(
-                matches!(held_res, Err(AppError::Conflict(_))),
-                "a held source answers the download gate's 409, got {:?}",
-                held_res.map(|r| r.0.promoted)
-            );
-            assert!(
-                matches!(rejected_res, Err(AppError::Authorization(_))),
-                "a rejected source answers the download gate's 403, got {:?}",
-                rejected_res.map(|r| r.0.promoted)
-            );
+            // Every sub-case is checked before failing, so each one's answer
+            // is on record.
+            let mut failures = Vec::new();
+            if !matches!(held_res, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "a held source answers the download gate's 409, got {:?}",
+                    held_res.map(|r| r.0.promoted)
+                ));
+            }
+            if !matches!(rejected_res, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a rejected source answers the download gate's 403, got {:?}",
+                    rejected_res.map(|r| r.0.promoted)
+                ));
+            }
             let bulk_res = bulk_res.expect("bulk answers per item");
-            assert_eq!(
-                (bulk_res.0.promoted, bulk_res.0.failed),
-                (0, 1),
-                "a held source fails its bulk item: {:?}",
-                bulk_res.0.results
+            if (bulk_res.0.promoted, bulk_res.0.failed) != (1, 1) {
+                failures.push(format!(
+                    "a held source fails its bulk item and the clean one is promoted: {:?}",
+                    bulk_res.0.results
+                ));
+            }
+            if copies != 1 {
+                failures.push(format!(
+                    "only the clean bulk item may reach the target, found {copies} rows"
+                ));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// Store `body` as an OCI manifest object of `repo` and record an
+        /// `artifacts` row for it at `v2/<image>/manifests/<reference>`, with
+        /// `status` as its quarantine status. Returns the row id and digest.
+        async fn put_manifest_row(
+            pool: &PgPool,
+            repo: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            image: &str,
+            reference: Option<&str>,
+            body: &[u8],
+            status: Option<&str>,
+        ) -> (Uuid, String) {
+            let hex = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(body))
+            };
+            let digest = format!("sha256:{hex}");
+            let key = crate::api::handlers::oci_v2::manifest_storage_key(&digest);
+            storage
+                .put(&key, bytes::Bytes::copy_from_slice(body))
+                .await
+                .expect("put manifest");
+            let reference = reference.unwrap_or(&digest);
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted, quarantine_status, \
+                 quarantine_until) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, \
+                 'application/vnd.oci.image.manifest.v1+json', $8, false, $9, \
+                 CASE WHEN $9::text IS NULL THEN NULL ELSE NOW() + INTERVAL '1 day' END)",
+            )
+            .bind(id)
+            .bind(repo)
+            .bind(image)
+            .bind(format!("v2/{image}/manifests/{reference}"))
+            .bind(reference)
+            .bind(body.len() as i64)
+            .bind(&hex)
+            .bind(&key)
+            .bind(status)
+            .execute(pool)
+            .await
+            .expect("insert manifest row");
+            (id, digest)
+        }
+
+        async fn tag_manifest(
+            pool: &PgPool,
+            repo: Uuid,
+            image: &str,
+            tag: &str,
+            digest: &str,
+            ct: &str,
+        ) {
+            sqlx::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
+                 manifest_content_type) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(tag)
+            .bind(digest)
+            .bind(ct)
+            .execute(pool)
+            .await
+            .expect("tag manifest");
+        }
+
+        /// A hold on an OCI manifest binds to its bytes, under every reference
+        /// (#5457): with tag `1.0` rejected and tag `latest` naming the same
+        /// digest unheld, promoting `latest` is refused with the rejection's
+        /// 403, on the single and the bulk route, and nothing reaches the
+        /// target, where the copy would carry no hold.
+        #[tokio::test]
+        async fn test_promote_refuses_a_clean_tag_of_a_rejected_manifest() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-alias-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-alias-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "alias-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "alias-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "alias").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":2},"layers":[]}"#;
+            let (_, digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "img",
+                Some("1.0"),
+                body,
+                Some("rejected"),
+            )
+            .await;
+            let (latest, _) =
+                put_manifest_row(&pool, src, &storage, "img", Some("latest"), body, None).await;
+            assert!(digest.starts_with("sha256:"));
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), latest)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![latest],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a clean tag of a rejected manifest answers 403, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            let bulk = bulk.expect("bulk answers per item");
+            if (bulk.0.promoted, bulk.0.failed) != (0, 1) {
+                failures.push(format!("the bulk item fails: {:?}", bulk.0.results));
+            }
+            if copies != 0 {
+                failures.push(format!("nothing may reach the target, found {copies} rows"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// An index's child manifests are copied with it (#4578), so a hold on
+        /// a child holds the promotion: an unheld index tag whose child is
+        /// quarantined is refused with the hold's 409, and nothing (no row,
+        /// no object) reaches the target.
+        #[tokio::test]
+        async fn test_promote_refuses_an_index_with_a_held_child() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-child-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-child-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "child-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "child-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "child").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            // A complete image: the child's config blob is in the source.
+            let config = b"{}";
+            let config_digest = {
+                use sha2::{Digest, Sha256};
+                format!("sha256:{:x}", Sha256::digest(config))
+            };
+            let config_key = format!("oci-blobs/{config_digest}");
+            storage
+                .put(&config_key, bytes::Bytes::from_static(config))
+                .await
+                .expect("put config");
+            sqlx::query(
+                "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+                 VALUES ($1, $2, 2, $3)",
+            )
+            .bind(src)
+            .bind(&config_digest)
+            .bind(&config_key)
+            .execute(&pool)
+            .await
+            .expect("blob row");
+            let child = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":2}},"layers":[]}}"#
             );
-            assert_eq!(copies, 0, "nothing held may reach the target");
+            let child = child.as_bytes();
+            let (_, child_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                None,
+                child,
+                Some("quarantined"),
+            )
+            .await;
+            let index = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{}}}]}}"#,
+                child.len()
+            );
+            let (root, index_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                Some("v1"),
+                index.as_bytes(),
+                None,
+            )
+            .await;
+            tag_manifest(
+                &pool,
+                src,
+                "app",
+                "v1",
+                &index_digest,
+                "application/vnd.oci.image.index.v1+json",
+            )
+            .await;
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), root)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            let child_copied = target_storage
+                .exists(&crate::api::handlers::oci_v2::manifest_storage_key(
+                    &child_digest,
+                ))
+                .await
+                .unwrap_or(false);
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "an index with a held child answers 409, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if copies != 0 {
+                failures.push(format!("no row may reach the target, found {copies}"));
+            }
+            if child_copied {
+                failures.push("the held child's object was copied to the target".into());
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
         }
 
         /// #6549: the approval execute path is the third promote route and
