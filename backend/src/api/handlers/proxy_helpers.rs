@@ -18892,6 +18892,19 @@ mod tests {
         assert_eq!(odd.available_bytes(), U + 1);
     }
 
+    #[test]
+    fn proxy_metadata_budget_shrink_returns_the_excess_6621() {
+        const U: usize = PROXY_METADATA_BUDGET_UNIT_BYTES;
+        let budget = ProxyMetadataBudget::new(10 * U);
+        let mut permit = budget.try_reserve(8 * U).expect("fits");
+        budget.shrink_to(&mut permit, 2 * U + 1);
+        assert_eq!(budget.available_bytes(), 7 * U, "keeps whole units");
+        budget.shrink_to(&mut permit, 9 * U);
+        assert_eq!(budget.available_bytes(), 7 * U, "never grows");
+        drop(permit);
+        assert_eq!(budget.available_bytes(), 10 * U);
+    }
+
     #[tokio::test]
     async fn proxy_metadata_budget_oversized_reservation_holds_whole_large_budget_4881() {
         // The "hold the whole budget, never deadlock" invariant must survive

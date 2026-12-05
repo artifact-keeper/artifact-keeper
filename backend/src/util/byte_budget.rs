@@ -99,6 +99,15 @@ impl ByteBudget {
             .try_acquire_many_owned(self.permits_for(bytes))
             .ok()
     }
+
+    /// Give back the part of `permit` past what `bytes` needs, for a caller
+    /// that reserved a ceiling and now knows the real size. Never grows it.
+    pub fn shrink_to(&self, permit: &mut OwnedSemaphorePermit, bytes: usize) {
+        let keep = self.permits_for(bytes) as usize;
+        if let Some(excess) = permit.num_permits().checked_sub(keep) {
+            drop(permit.split(excess));
+        }
+    }
 }
 
 /// Resolve a byte-budget environment override to the effective budget in
