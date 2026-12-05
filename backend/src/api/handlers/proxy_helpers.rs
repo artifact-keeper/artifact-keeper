@@ -13715,7 +13715,10 @@ pub(crate) fn verdict_from_stored_row(
     if row.verdict == VERDICT_ERROR {
         return Err(ProxyScanInconclusive::ScanFailed);
     }
-    let graded = row.critical_count + row.high_count + row.medium_count + row.low_count > 0;
+    // Mirrors `ProxyScanVerdict::is_vulnerable`: a scored `info` finding makes
+    // a verdict vulnerable with every severity count at zero (#5263).
+    let graded = row.critical_count + row.high_count + row.medium_count + row.low_count > 0
+        || row.max_cvss_score.is_some();
     if row.verdict == VERDICT_VULNERABLE && !graded {
         return Err(ProxyScanInconclusive::ScanFailed);
     }
@@ -17590,6 +17593,23 @@ mod tests {
         );
         let verdict = verdict_from_stored_row(&legacy).expect("converts");
         assert!(!verdict.grade().has_cvss_summary());
+    }
+
+    /// A scored `info` finding is stored as `vulnerable` with no graded counts
+    /// (#5263). A request waiting on that row must get the verdict back, not
+    /// an inconclusive scan.
+    #[test]
+    fn scored_info_only_row_converts_as_vulnerable() {
+        let mut row = verdict_row(
+            crate::services::proxy_scan_service::VERDICT_VULNERABLE,
+            0,
+            Some("info"),
+        );
+        row.findings_count = 1;
+        row.max_cvss_score = Some(9.8);
+        let verdict = verdict_from_stored_row(&row).expect("scored info converts");
+        assert!(verdict.is_vulnerable());
+        assert_eq!(verdict.grade(), row.grade());
     }
 
     /// Scanner applicability and archive extraction are driven by the
