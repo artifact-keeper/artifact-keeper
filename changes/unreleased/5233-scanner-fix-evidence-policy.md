@@ -1,0 +1,5 @@
+---
+section: Added
+issues: [#5233]
+---
+- **Findings now show the scanner's fix state and match type, and repositories can opt into blocking only when an available fix exists** (#5233). An operator could not tell why a distribution package with no upstream fix still blocked enforcement: Grype's `vulnerability.fix.state` and `matchDetails[].type` were discarded, and every `vulnerable` verdict blocked by default. Both tokens are now normalized and returned on findings (and accepted on external-findings ingest), with `unknown` when the scanner did not report them. The new `block_only_if_fix_available` scan-config setting is off by default and keeps the existing block-on-any behavior; when enabled, a verdict blocks only when the scan did not rule out a fix and the severity gate agrees; an explicit no-fix answer or a below-threshold finding serves. Unknown or legacy fix evidence fails closed and keeps blocking, and record-only enforcement is unchanged. The same rule is used by inline and cached proxy gates, OCI blob and referrer checks, and the `proxy-blocked` and `would_block` views.

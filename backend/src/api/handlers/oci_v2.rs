@@ -12198,7 +12198,8 @@ async fn blob_vulnerable_verdict_status(
 ) -> Result<BlobVerdictStatus, sqlx::Error> {
     let refs = sqlx::query_as::<_, BlobVerdictRef>(
         r#"
-        SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity
+        SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
+               psr.has_fix_available
         FROM manifest_blob_refs mbr
         JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
@@ -12247,7 +12248,8 @@ async fn blob_vulnerable_verdict_status_any(
     }
     let refs = sqlx::query_as::<_, BlobVerdictRef>(
         r#"
-        SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity
+        SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
+               psr.has_fix_available
         FROM manifest_blob_refs mbr
         JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
@@ -12282,6 +12284,8 @@ pub(crate) struct BlobVerdictRef {
     /// Highest observed severity of the referencing manifest's verdict, for
     /// the #3243 severity-threshold gate. `None` (legacy rows) fails closed.
     pub max_severity: Option<String>,
+    /// Whether the scan reported an available fix (#5233). `None` fails closed.
+    pub has_fix_available: Option<bool>,
 }
 
 /// What the referencing manifests' verdicts say about serving one blob (#3259).
@@ -12361,10 +12365,11 @@ pub(crate) fn classify_blob_verdicts(
     let in_scope: Vec<&BlobVerdictRef> = refs
         .iter()
         .filter(|r| {
-            severity_gate.blocks(
+            severity_gate.blocks_with_fix(
                 r.max_severity
                     .as_deref()
                     .and_then(crate::models::security::Severity::from_str_loose),
+                r.has_fix_available,
             )
         })
         .collect();
@@ -12580,6 +12585,8 @@ pub(crate) struct BlobReferrer {
     pub scanned_at: Option<chrono::DateTime<chrono::Utc>>,
     pub scanner_version: Option<String>,
     pub max_severity: Option<String>,
+    /// Whether the scan reported an available fix (#5233). `None` fails closed.
+    pub has_fix_available: Option<bool>,
 }
 
 /// How the manifest gate treats an image owned by one repository whose refs
@@ -12653,6 +12660,7 @@ pub(crate) fn manifest_gate_serves_referrer(
             medium_count: 0,
             low_count: 0,
             max_severity: referrer.max_severity.clone(),
+            has_fix_available: referrer.has_fix_available,
             scanner_version: referrer.scanner_version.clone(),
             scanned_at,
         }),
@@ -12679,11 +12687,12 @@ pub(crate) fn manifest_gate_serves_referrer(
         ReferrerPosture::Proxy(action) => {
             match decide_serve(row.as_ref(), current_version, action, ttl, now) {
                 ServeDecision::ServeCached | ServeDecision::ServePendingScanAsync => true,
-                ServeDecision::BlockCached => !severity_gate.blocks(
+                ServeDecision::BlockCached => !severity_gate.blocks_with_fix(
                     referrer
                         .max_severity
                         .as_deref()
                         .and_then(crate::models::security::Severity::from_str_loose),
+                    referrer.has_fix_available,
                 ),
                 ServeDecision::ScanInline => false,
             }
@@ -12714,7 +12723,8 @@ async fn blob_needed_by_servable_image(
     let referrers = sqlx::query_as::<_, BlobReferrer>(
         r#"
         SELECT DISTINCT mbr.repository_id, mbr.manifest_digest,
-               psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity
+               psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
+               psr.has_fix_available
         FROM manifest_blob_refs mbr
         LEFT JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
@@ -42334,6 +42344,7 @@ mod proxy_scan_block_tests {
                 0,
                 0,
                 None,
+                None,
                 Some("grype-1.0.0-test"),
                 Some(fx.repo_id),
                 // The image gate records what it cataloged with a clean image
@@ -44260,6 +44271,7 @@ mod proxy_scan_block_tests {
             scanned_at: verdict.map(|_| chrono::Utc::now() - chrono::Duration::days(age_days)),
             scanner_version: verdict.map(|_| "grype-1.0.0-test".to_string()),
             max_severity: max_severity.map(str::to_string),
+            has_fix_available: None,
         }
     }
 
@@ -44306,6 +44318,60 @@ mod proxy_scan_block_tests {
         // Hosted: only a fresh clean verdict counts; unknown proves nothing.
         assert!(!serves(&unscanned, ReferrerPosture::Hosted, critical));
         assert!(!serves(&clean, ReferrerPosture::Unknown, critical));
+    }
+
+    /// #5233: a fix-less verdict the manifest gate serves under the opt-in is
+    /// also served by the blob seam's referrer check. Unknown or available fix
+    /// evidence keeps blocking, and the record-only action still serves.
+    #[test]
+    fn manifest_gate_serves_referrer_fix_available_opt_in() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
+        let now = chrono::Utc::now();
+        let cur = Some("grype-1.0.0-test");
+        let plain = ProxySeverityGate::Threshold(Severity::High);
+        let fix_only = plain.with_fix_available(true);
+        let mk = |fix: Option<bool>| {
+            let mut r = referrer_4380(Some("vulnerable"), Some("high"), 0);
+            r.has_fix_available = fix;
+            r
+        };
+
+        for action in [ProxyScanAction::FailOpen, ProxyScanAction::FailClosed] {
+            let posture = ReferrerPosture::Proxy(action);
+            assert!(manifest_gate_serves_referrer(
+                &mk(Some(false)),
+                posture,
+                cur,
+                fix_only,
+                now
+            ));
+            for fix in [None, Some(true)] {
+                assert!(!manifest_gate_serves_referrer(
+                    &mk(fix),
+                    posture,
+                    cur,
+                    fix_only,
+                    now
+                ));
+            }
+            assert!(!manifest_gate_serves_referrer(
+                &mk(Some(false)),
+                posture,
+                cur,
+                plain,
+                now
+            ));
+        }
+        // Record-only keeps serving whatever the fix evidence says: its gate
+        // is `RecordOnly`, independent of the opt-in.
+        assert!(manifest_gate_serves_referrer(
+            &mk(Some(true)),
+            ReferrerPosture::Proxy(ProxyScanAction::RecordOnly),
+            cur,
+            ProxySeverityGate::RecordOnly,
+            now
+        ));
     }
 
     /// #4380: through a virtual, the stricter action of the virtual and the
@@ -44553,6 +44619,7 @@ mod proxy_scan_block_tests {
             scanned_at: now - chrono::Duration::days(age_days),
             scanner_version: version.map(|v| v.to_string()),
             max_severity: Some("critical".to_string()),
+            has_fix_available: None,
         };
         let gate = crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny;
 
@@ -44633,6 +44700,7 @@ mod proxy_scan_block_tests {
             scanned_at: now - chrono::Duration::days(1),
             scanner_version: Some("grype-1.0.0".to_string()),
             max_severity: max_severity.map(|v| v.to_string()),
+            has_fix_available: None,
         };
         let high = ProxySeverityGate::Threshold(Severity::High);
 
@@ -44684,6 +44752,51 @@ mod proxy_scan_block_tests {
             classify_blob_verdicts(&[mk(Some("info"))], Some("grype-1.0.0"), high, now),
             BlobVerdictStatus::NoVerdict,
             "a below-threshold ref neither blocks nor withholds"
+        );
+    }
+
+    /// #5233: the blob seam's scope is the manifest gate's own verdict rule,
+    /// so a fix-less verdict the manifest serves is out of scope here too.
+    /// Unknown evidence stays in scope and keeps the blob blocked.
+    #[test]
+    fn classify_blob_verdicts_fix_available_opt_in() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+        let now = chrono::Utc::now();
+        let mk = |fix: Option<bool>| BlobVerdictRef {
+            verdict: "vulnerable".to_string(),
+            scanned_at: now - chrono::Duration::days(1),
+            scanner_version: Some("grype-1.0.0".to_string()),
+            max_severity: Some("high".to_string()),
+            has_fix_available: fix,
+        };
+        let high = ProxySeverityGate::Threshold(Severity::High);
+        let fix_only = high.with_fix_available(true);
+
+        assert_eq!(
+            classify_blob_verdicts(&[mk(Some(false))], Some("grype-1.0.0"), fix_only, now),
+            BlobVerdictStatus::NoVerdict
+        );
+        for fix in [None, Some(true)] {
+            assert_eq!(
+                classify_blob_verdicts(&[mk(fix)], Some("grype-1.0.0"), fix_only, now),
+                BlobVerdictStatus::Blocking
+            );
+        }
+        assert_eq!(
+            classify_blob_verdicts(&[mk(Some(false))], Some("grype-1.0.0"), high, now),
+            BlobVerdictStatus::Blocking,
+            "without the opt-in an unfixable finding still blocks"
+        );
+        // ANY-not-ALL: one still-blocking ref keeps the whole blob withheld.
+        assert_eq!(
+            classify_blob_verdicts(
+                &[mk(Some(false)), mk(Some(true))],
+                Some("grype-1.0.0"),
+                fix_only,
+                now
+            ),
+            BlobVerdictStatus::Blocking
         );
     }
 
@@ -45555,6 +45668,7 @@ mod proxy_scan_block_tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 Some("grype-1.0.0-test"),
                 Some(fx.repo_id),
@@ -46749,6 +46863,7 @@ mod proxy_scan_block_tests {
             0,
             0,
             None,
+            None,
             Some("grype-1.0.0-test"),
             Some(fx.repo_id),
             // The image gate records what it cataloged with a clean image
@@ -47023,6 +47138,8 @@ mod proxy_scan_block_tests {
                     block_on_policy_violation: Some(block),
                     severity_threshold: Some(threshold.to_string()),
                     proxy_scan_action: Some(action.to_string()),
+
+                    block_only_if_fix_available: None,
                 },
             )
             .await

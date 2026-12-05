@@ -626,6 +626,8 @@ impl From<crate::models::security::ScanFinding> for FindingResponse {
             fixed_version: f.fixed_version,
             source: f.source,
             source_url: f.source_url,
+            fix_state: f.fix_state,
+            match_type: f.match_type,
             is_acknowledged: f.is_acknowledged,
             acknowledged_by: f.acknowledged_by,
             acknowledged_reason: f.acknowledged_reason,
@@ -692,6 +694,7 @@ impl From<crate::models::security::ScanConfig> for ScanConfigResponse {
             scan_on_upload: c.scan_on_upload,
             scan_on_proxy: c.scan_on_proxy,
             block_on_policy_violation: c.block_on_policy_violation,
+            block_only_if_fix_available: c.block_only_if_fix_available,
             severity_threshold: c.severity_threshold,
             proxy_scan_action: c.proxy_scan_action,
             // Filled in by the handlers that read the lock (#4363).
@@ -843,6 +846,14 @@ pub struct FindingResponse {
     pub fixed_version: Option<String>,
     pub source: Option<String>,
     pub source_url: Option<String>,
+    /// Scanner-reported fix state (`fixed`, `not-fixed`, `wont-fix`) or
+    /// `unknown` when the scanner did not say (#5233).
+    #[schema(example = "not-fixed")]
+    pub fix_state: String,
+    /// Scanner-reported match type (`exact-direct-match`, `cpe-match`) or
+    /// `unknown` when the scanner did not say (#5233).
+    #[schema(example = "exact-direct-match")]
+    pub match_type: String,
     pub is_acknowledged: bool,
     pub acknowledged_by: Option<Uuid>,
     pub acknowledged_reason: Option<String>,
@@ -1200,6 +1211,10 @@ pub struct ScanConfigResponse {
     /// record_only`. Hosted-artifact blocking remains configured via scan
     /// policies.
     pub block_on_policy_violation: bool,
+    /// Opt-in to #5233: when `true`, the inline gate blocks a `vulnerable`
+    /// verdict only when the scan did not explicitly report that no fix exists.
+    /// Unknown evidence still blocks, and `record_only` remains non-blocking.
+    pub block_only_if_fix_available: bool,
     /// Severity floor for the inline proxy scan gate; live only when
     /// `block_on_policy_violation` is set (#3243/#3246). Findings at or above
     /// it block the pull.
@@ -2084,6 +2099,20 @@ pub struct ExternalFindingInput {
         deserialize_with = "crate::api::extractors::deserialize_nul_free_opt_string"
     )]
     pub source_url: Option<String>,
+    /// Scanner-reported `fix.state`. Normalized to lowercase; omitted means
+    /// `unknown` (#5233).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_nul_free_opt_string"
+    )]
+    pub fix_state: Option<String>,
+    /// Scanner-reported match type. Normalized to lowercase; omitted means
+    /// `unknown` (#5233).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_nul_free_opt_string"
+    )]
+    pub match_type: Option<String>,
 }
 
 /// One external scanner's verdict on one artifact.
@@ -2154,7 +2183,9 @@ fn build_external_findings(
     scanner: &str,
     inputs: Vec<ExternalFindingInput>,
 ) -> Result<Vec<crate::models::security::RawFinding>> {
-    use crate::models::security::{RawFinding, Severity};
+    use crate::models::security::{
+        normalize_evidence_token, RawFinding, Severity, UNKNOWN_EVIDENCE,
+    };
 
     inputs
         .into_iter()
@@ -2179,6 +2210,16 @@ fn build_external_findings(
                 fixed_version: f.fixed_version,
                 source: Some(f.source.unwrap_or_else(|| scanner.to_string())),
                 source_url: f.source_url,
+                fix_state: f
+                    .fix_state
+                    .as_deref()
+                    .map(normalize_evidence_token)
+                    .unwrap_or_else(|| UNKNOWN_EVIDENCE.to_string()),
+                match_type: f
+                    .match_type
+                    .as_deref()
+                    .map(normalize_evidence_token)
+                    .unwrap_or_else(|| UNKNOWN_EVIDENCE.to_string()),
                 finding_class,
             })
         })
@@ -3003,6 +3044,7 @@ fn scan_config_audit_state(
         scan_on_upload: c.scan_on_upload,
         scan_on_proxy: c.scan_on_proxy,
         block_on_policy_violation: c.block_on_policy_violation,
+        block_only_if_fix_available: c.block_only_if_fix_available,
         severity_threshold: c.severity_threshold.clone(),
         proxy_scan_action: c.proxy_scan_action.clone(),
     }
@@ -3020,6 +3062,10 @@ fn scan_config_changed_fields(
         (
             "block_on_policy_violation",
             a.block_on_policy_violation != b.block_on_policy_violation,
+        ),
+        (
+            "block_only_if_fix_available",
+            a.block_only_if_fix_available != b.block_only_if_fix_available,
         ),
         (
             "severity_threshold",
@@ -4692,6 +4738,7 @@ mod tests {
             package_version: Some("0.15.0".to_string()),
             fixed_version: Some("0.15.3".to_string()),
             title: Some("Pallets Werkzeug insecure default".to_string()),
+            ..Default::default()
         }
     }
 
@@ -5624,6 +5671,7 @@ mod tests {
                 0,
                 0,
                 vulnerable.then_some("critical"),
+                None,
                 Some("grype-test"),
                 Some(fx.repo_id),
                 components_cataloged,
@@ -6321,6 +6369,7 @@ mod tests {
                 0,
                 0,
                 Some("critical"),
+                None,
                 Some("grype-test"),
                 Some(fx.repo_id),
                 Some(3),
@@ -7892,6 +7941,8 @@ mod tests {
                         package_version: Some("0.15.0".to_string()),
                         fixed_version: Some("0.15.3".to_string()),
                         title: Some("insecure default".to_string()),
+
+                        ..Default::default()
                     },
                     crate::models::security::ProxyFinding {
                         cve_id: "CVE-2020-28724".to_string(),
@@ -7900,6 +7951,8 @@ mod tests {
                         package_version: Some("0.15.0".to_string()),
                         fixed_version: None,
                         title: None,
+
+                        ..Default::default()
                     },
                 ],
             )
@@ -8259,6 +8312,7 @@ mod tests {
         let body = || UpsertScanConfigRequest {
             scan_enabled: Some(false),
             block_on_policy_violation: Some(false),
+            block_only_if_fix_available: None,
             ..Default::default()
         };
 
@@ -8475,6 +8529,7 @@ mod tests {
         let body = || UpsertScanConfigRequest {
             scan_enabled: Some(false),
             block_on_policy_violation: Some(false),
+            block_only_if_fix_available: None,
             ..Default::default()
         };
 
@@ -9130,6 +9185,7 @@ mod tests {
                             medium_count: 0,
                             low_count: 0,
                             max_severity: None,
+                            has_fix_available: None,
                             scanner_version: None,
                             scanned_at: chrono::Utc::now(),
                         };
@@ -9327,6 +9383,7 @@ mod tests {
             scan_enabled: Some(true),
             scan_on_proxy: Some(true),
             block_on_policy_violation: Some(false),
+            block_only_if_fix_available: None,
             severity_threshold: Some("critical".into()),
             proxy_scan_action: Some(" RECORD_ONLY ".into()),
             ..Default::default()
@@ -9755,6 +9812,8 @@ mod tests {
             affected_component: Some("evil-pkg".to_string()),
             affected_version: Some("1.0.0".to_string()),
             fixed_version: None,
+            fix_state: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
+            match_type: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
             source: Some("osv".to_string()),
             source_url: None,
             is_acknowledged: false,
@@ -11142,6 +11201,8 @@ mod tests {
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+
+            ..Default::default()
         };
         svc.create_findings(source.id, prod_artifact, &[raw])
             .await
@@ -11582,6 +11643,30 @@ mod tests {
         assert!(resp.score.is_none());
     }
 
+    /// #5233: the fix-available opt-in is part of the audit view and is named
+    /// as a changed field, so an operator can see who relaxed the policy.
+    #[test]
+    fn test_scan_config_audit_state_includes_fix_available_opt_in() {
+        let mk = |fix: bool| crate::services::scan_config_service::MergedScanConfig {
+            scan_enabled: true,
+            scan_on_upload: true,
+            scan_on_proxy: true,
+            block_on_policy_violation: true,
+            block_only_if_fix_available: fix,
+            severity_threshold: "high".to_string(),
+            proxy_scan_action: "fail_open".to_string(),
+        };
+        let before = mk(false);
+        let after = mk(true);
+        assert!(!scan_config_audit_state(&before).block_only_if_fix_available);
+        assert!(scan_config_audit_state(&after).block_only_if_fix_available);
+        assert_eq!(
+            scan_config_changed_fields(&before, &after),
+            vec!["block_only_if_fix_available".to_string()]
+        );
+        assert!(scan_config_changed_fields(&before, &mk(false)).is_empty());
+    }
+
     #[test]
     fn test_repo_security_response_with_config_and_score() {
         let now = chrono::Utc::now();
@@ -11593,6 +11678,7 @@ mod tests {
                 scan_on_upload: true,
                 scan_on_proxy: false,
                 block_on_policy_violation: true,
+                block_only_if_fix_available: false,
                 severity_threshold: "high".to_string(),
                 proxy_scan_action: "fail_open".to_string(),
                 instance_locked: false,
@@ -11639,6 +11725,7 @@ mod tests {
             scan_on_upload: false,
             scan_on_proxy: true,
             block_on_policy_violation: false,
+            block_only_if_fix_available: false,
             severity_threshold: "medium".to_string(),
             proxy_scan_action: "fail_closed".to_string(),
             instance_locked: false,
@@ -11825,6 +11912,8 @@ mod tests {
             fixed_version: Some("2.17.1".to_string()),
             source: Some("trivy".to_string()),
             source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2024-12345".to_string()),
+            fix_state: "fixed".to_string(),
+            match_type: "exact-direct-match".to_string(),
             is_acknowledged: false,
             acknowledged_by: None,
             acknowledged_reason: None,
@@ -11840,6 +11929,8 @@ mod tests {
         assert_eq!(json["title"], "CVE-2024-12345");
         assert_eq!(json["cve_id"], "CVE-2024-12345");
         assert_eq!(json["affected_component"], "log4j");
+        assert_eq!(json["fix_state"], "fixed");
+        assert_eq!(json["match_type"], "exact-direct-match");
         assert_eq!(json["is_acknowledged"], false);
     }
 
@@ -11860,6 +11951,8 @@ mod tests {
             fixed_version: None,
             source: None,
             source_url: None,
+            fix_state: "not-fixed".to_string(),
+            match_type: "unknown".to_string(),
             is_acknowledged: true,
             acknowledged_by: Some(user_id),
             acknowledged_reason: Some("False positive".to_string()),
@@ -12759,6 +12852,8 @@ mod tests {
             fixed_version: None,
             source: None,
             source_url: None,
+            fix_state: None,
+            match_type: None,
         };
         let out = build_external_findings("acme", vec![input("MAL-2025-7"), input("CVE-2024-1")])
             .expect("valid findings");
@@ -12779,7 +12874,25 @@ mod tests {
             fixed_version: None,
             source: None,
             source_url: None,
+            fix_state: None,
+            match_type: None,
         }
+    }
+
+    /// #5233: external scanners post the same wire vocabulary AK serves, so
+    /// their evidence is normalized the same way: lowercase tokens, and an
+    /// explicit `unknown` when the scanner omitted either field.
+    #[test]
+    fn test_external_findings_normalize_fix_and_match_evidence() {
+        let mut evidenced = external_input("CVE-2026-32316");
+        evidenced.fix_state = Some("  WONT-FIX ".to_string());
+        evidenced.match_type = Some("Exact-Direct-Match".to_string());
+        let out = build_external_findings("acme", vec![evidenced, external_input("CVE-2026-1")])
+            .expect("valid findings");
+        assert_eq!(out[0].fix_state, "wont-fix");
+        assert_eq!(out[0].match_type, "exact-direct-match");
+        assert_eq!(out[1].fix_state, "unknown");
+        assert_eq!(out[1].match_type, "unknown");
     }
 
     /// #4677: the ingest audit row counts every class and lists the `MAL-*`
@@ -12884,6 +12997,8 @@ mod tests {
                 fixed_version: None,
                 source: None,
                 source_url: None,
+                fix_state: None,
+                match_type: None,
             },
             ExternalFindingInput {
                 severity: "spicy".to_string(),
@@ -12895,6 +13010,8 @@ mod tests {
                 fixed_version: None,
                 source: Some("other-vendor".to_string()),
                 source_url: None,
+                fix_state: None,
+                match_type: None,
             },
         ];
         let out = build_external_findings("acme-scanner", inputs).expect("valid findings");
@@ -12925,6 +13042,8 @@ mod tests {
             fixed_version: None,
             source: None,
             source_url: None,
+            fix_state: None,
+            match_type: None,
         }];
         assert!(matches!(
             build_external_findings("acme", inputs),
@@ -12946,6 +13065,7 @@ mod tests {
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         let counts = tally_severities(&[
             f(Severity::Critical),
@@ -13028,6 +13148,8 @@ mod tests {
             fixed_version: Some("5.6.2".to_string()),
             source: None,
             source_url: None,
+            fix_state: None,
+            match_type: None,
         };
 
         let first = ingest_external_findings(
@@ -13349,6 +13471,7 @@ mod tests {
             source: Some("acme".to_string()),
             source_url: None,
             finding_class: FindingClass::Vulnerability,
+            ..Default::default()
         };
         let svc = ScanResultService::new(fx.pool.clone());
         let failed = svc

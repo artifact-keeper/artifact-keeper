@@ -6710,8 +6710,8 @@ pub(crate) async fn remote_scan_policy(
 
 /// One `scan_configs` row as the proxy scan policy reads it:
 /// `(scan_on_proxy, proxy_scan_action, block_on_policy_violation,
-/// severity_threshold)`.
-type ScanConfigRow = (bool, String, bool, String);
+/// block_only_if_fix_available, severity_threshold)`.
+type ScanConfigRow = (bool, String, bool, bool, String);
 
 /// The DB-free half of [`remote_scan_policy`]: `repo_id`'s own row, if any,
 /// mapped by [`scan_policy_from_row`]; a missing row or a disabled flag is
@@ -6765,12 +6765,12 @@ fn scan_policy_from_row(
     crate::services::proxy_scan_service::ProxySeverityGate,
 ) {
     use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
-    row.map(|(enabled, action, block, threshold)| {
+    row.map(|(enabled, action, block, fix_only, threshold)| {
         (
             *enabled,
             ProxyScanAction::from_db(action),
             crate::services::scan_config_service::proxy_severity_gate_for_row(
-                *block, threshold, action,
+                *block, threshold, action, *fix_only,
             ),
         )
     })
@@ -13230,6 +13230,7 @@ async fn record_verdict_row(
             verdict.medium_count,
             verdict.low_count,
             verdict.max_severity_token(),
+            verdict.has_fix_available,
             verdict.scanner_version.as_deref(),
             Some(repo_id),
             verdict.components_cataloged,
@@ -13496,7 +13497,7 @@ pub(crate) fn stored_verdict_blocks_under_gate(
     });
     match row {
         None => true,
-        Some(_) => severity_gate.blocks(row_max_severity),
+        Some(r) => severity_gate.blocks_with_fix(row_max_severity, r.has_fix_available),
     }
 }
 
@@ -13590,7 +13591,11 @@ fn scan_inline_serve_decision(
     digest: &str,
 ) -> ProxyScanServeOutcome {
     match result {
-        Ok(verdict) if verdict.is_vulnerable() && severity_gate.blocks(verdict.max_severity) => {
+        Ok(verdict)
+            if verdict.is_vulnerable()
+                && severity_gate
+                    .blocks_with_fix(verdict.max_severity, verdict.has_fix_available) =>
+        {
             tracing::warn!(repo_id = %repo_id, file = %filename, digest = %digest, "blocking proxy pull: inline scan found vulnerabilities");
             ProxyScanServeOutcome::Deny(scan_blocked_response(filename))
         }
@@ -13741,6 +13746,7 @@ pub(crate) fn verdict_from_stored_row(
             .max_severity
             .as_deref()
             .and_then(crate::models::security::Severity::from_str_loose),
+        has_fix_available: row.has_fix_available,
         scanner_version: row.scanner_version.clone(),
         packages: Vec::new(),
         scan_completeness: None,
@@ -15040,9 +15046,9 @@ async fn read_scan_config_rows(
     context_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, ScanConfigRow)>, Response> {
-    let rows: Vec<(Uuid, bool, String, bool, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, bool, String, bool, bool, String)> = sqlx::query_as(
         r#"SELECT repository_id, scan_on_proxy, proxy_scan_action,
-                  block_on_policy_violation, severity_threshold
+                  block_on_policy_violation, block_only_if_fix_available, severity_threshold
            FROM scan_configs WHERE repository_id = ANY($1)"#,
     )
     .bind(ids)
@@ -15057,7 +15063,9 @@ async fn read_scan_config_rows(
     })?;
     Ok(rows
         .into_iter()
-        .map(|(id, enabled, action, block, threshold)| (id, (enabled, action, block, threshold)))
+        .map(|(id, enabled, action, block, fix_only, threshold)| {
+            (id, (enabled, action, block, fix_only, threshold))
+        })
         .collect())
 }
 
@@ -16567,6 +16575,8 @@ mod scanned_proxy_file_tests {
                     block_on_policy_violation: Some(block),
                     severity_threshold: Some(threshold.to_string()),
                     proxy_scan_action: Some(action.to_string()),
+
+                    block_only_if_fix_available: None,
                 },
             )
             .await
@@ -16959,6 +16969,8 @@ mod tests {
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+
+                ..Default::default()
             })
             .into_iter()
             .collect();
@@ -17365,6 +17377,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: max_severity.map(str::to_string),
+            has_fix_available: None,
             scanner_version: Some("grype-0.117.0+db-2026-09-01".to_string()),
             scanned_at: Utc::now(),
         }
@@ -17674,6 +17687,8 @@ mod tests {
                     source: None,
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+
+                    ..Default::default()
                 }],
                 ..Default::default()
             })
@@ -17864,6 +17879,7 @@ mod tests {
                     0,
                     0,
                     (verdict == "vulnerable").then_some("critical"),
+                    None,
                     Some("grype-test"),
                     None,
                     Some(1),
@@ -18107,6 +18123,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: None,
+            has_fix_available: None,
             scanner_version: Some("grype-test".to_string()),
             scanned_at: Utc::now(),
         };
@@ -18320,6 +18337,45 @@ mod tests {
         }
     }
 
+    /// #5233: an inline scan knows the fix evidence at the moment it grades
+    /// the bytes, so the same gate consults it. The opt-in releases only an
+    /// explicit "no fix" verdict; unknown evidence fails closed.
+    #[test]
+    fn inline_gate_fix_available_opt_in_direction() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+
+        let verdict = || {
+            let mut v = crate::services::scanner_service::aggregate_proxy_verdict(&[], None);
+            v.high_count = 1;
+            v.max_severity = Some(Severity::High);
+            v
+        };
+        let decide = |fix: Option<bool>, gate| {
+            let mut v = verdict();
+            v.has_fix_available = fix;
+            scan_inline_serve_decision(Ok(v), gate, Uuid::new_v4(), "pkg-1.0.tgz", "deadbeef")
+        };
+        let plain = ProxySeverityGate::Threshold(Severity::High);
+        let fix_only = plain.with_fix_available(true);
+
+        assert!(matches!(
+            decide(Some(false), fix_only),
+            ProxyScanServeOutcome::Serve(ProxyScanServed::Clean)
+        ));
+        for fix in [None, Some(true)] {
+            assert!(matches!(
+                decide(fix, fix_only),
+                ProxyScanServeOutcome::Deny(_)
+            ));
+        }
+        // Without the opt-in, even an explicitly unfixable finding blocks.
+        assert!(matches!(
+            decide(Some(false), plain),
+            ProxyScanServeOutcome::Deny(_)
+        ));
+    }
+
     /// Every inconclusive reason answers the same 423, so the reason must be
     /// in the log (#5473): only `BudgetExceeded` resolves on a retry.
     #[test]
@@ -18466,6 +18522,7 @@ mod tests {
             medium_count: 0,
             low_count: 3,
             max_severity: max_severity.map(|s| s.to_string()),
+            has_fix_available: None,
             scanner_version: Some("grype-1.0.0".to_string()),
             scanned_at: Utc::now(),
         };
@@ -18498,6 +18555,51 @@ mod tests {
             high
         ));
         assert!(stored_verdict_blocks_under_gate(None, high));
+    }
+
+    /// #5233: the fix-available opt-in can only release a verdict that has an
+    /// explicit "no fix" answer. Unknown (legacy NULL), `Some(true)` and a
+    /// missing row all keep the historical block.
+    #[test]
+    fn stored_verdict_fix_available_gate_direction() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::{ProxyScanRow, ProxySeverityGate};
+        let mk = |fix: Option<bool>| ProxyScanRow {
+            checksum_sha256: "deadbeef".to_string(),
+            scan_type: "grype".to_string(),
+            verdict: "vulnerable".to_string(),
+            findings_count: 3,
+            critical_count: 0,
+            high_count: 0,
+            medium_count: 0,
+            low_count: 0,
+            max_severity: Some("high".to_string()),
+            has_fix_available: fix,
+            scanner_version: Some("grype-1.0.0".to_string()),
+            scanned_at: Utc::now(),
+        };
+        let plain = ProxySeverityGate::Threshold(Severity::High);
+        let fix_only = plain.with_fix_available(true);
+
+        assert!(stored_verdict_blocks_under_gate(
+            Some(&mk(Some(false))),
+            plain
+        ));
+        assert!(!stored_verdict_blocks_under_gate(
+            Some(&mk(Some(false))),
+            fix_only
+        ));
+        assert!(stored_verdict_blocks_under_gate(
+            Some(&mk(Some(true))),
+            fix_only
+        ));
+        assert!(stored_verdict_blocks_under_gate(Some(&mk(None)), fix_only));
+        assert!(stored_verdict_blocks_under_gate(None, fix_only));
+        // Record-only still serves unconditionally.
+        assert!(!stored_verdict_blocks_under_gate(
+            Some(&mk(Some(true))),
+            ProxySeverityGate::RecordOnly.with_fix_available(true)
+        ));
     }
 
     // ── Curation fails closed on an unreadable policy ────────────────
@@ -33802,7 +33904,13 @@ mod scan_policy_read_tests {
     use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
 
     fn row(enabled: bool, action: &str) -> ScanConfigRow {
-        (enabled, action.to_string(), false, "critical".to_string())
+        (
+            enabled,
+            action.to_string(),
+            false,
+            false,
+            "critical".to_string(),
+        )
     }
 
     #[test]
