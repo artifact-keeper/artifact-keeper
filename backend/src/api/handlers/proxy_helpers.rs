@@ -3955,6 +3955,13 @@ pub(crate) enum MemberCacheClass {
     DefiniteMiss,
     /// A proxy-cache miss that requires an upstream round-trip to resolve.
     NeedsUpstream,
+    /// The member's cache holds the artifact under a hold (a quarantine or
+    /// Package Age Policy block, #1770). Terminal like a definite hit: Pass 1
+    /// stops here and no lower member is a candidate. The member itself is
+    /// the last Pass-2 candidate, so its own answer (the 409/403) surfaces;
+    /// when Pass 2 cannot ask it (an open download breaker, a missed
+    /// deadline) the walk answers unavailable, never a lower member's copy.
+    Held,
 }
 
 /// Final outcome of resolving a single virtual member, after Pass 1 and (where
@@ -4019,18 +4026,24 @@ impl<T, E> MemberResolveOutcome<T, E> {
 /// definite hit already wins over them by priority — so a warm cache hit on a
 /// high-priority member never triggers upstream traffic on the members behind
 /// it (the regression this two-phase split exists to avoid).
+///
+/// A [`MemberCacheClass::Held`] member ends the list the way a definite hit
+/// does, but is itself the last candidate: its hold surfaces through Pass 2,
+/// and no member below it is ever asked.
 pub(crate) fn upstream_candidate_indices(classes: &[MemberCacheClass]) -> Vec<usize> {
-    let cutoff = classes
-        .iter()
-        .position(|c| *c == MemberCacheClass::DefiniteHit)
-        .unwrap_or(classes.len());
-    classes
-        .iter()
-        .take(cutoff)
-        .enumerate()
-        .filter(|(_, c)| **c == MemberCacheClass::NeedsUpstream)
-        .map(|(i, _)| i)
-        .collect()
+    let mut candidates = Vec::new();
+    for (i, class) in classes.iter().enumerate() {
+        match class {
+            MemberCacheClass::DefiniteHit => break,
+            MemberCacheClass::Held => {
+                candidates.push(i);
+                break;
+            }
+            MemberCacheClass::NeedsUpstream => candidates.push(i),
+            MemberCacheClass::DefiniteMiss => {}
+        }
+    }
+    candidates
 }
 
 /// Upper bound on concurrent upstream fetches a virtual-repository
@@ -4337,10 +4350,14 @@ where
             }
             hit => hit,
         };
-        let is_definite_hit = class == MemberCacheClass::DefiniteHit;
+        // A hold is terminal like a hit: nothing below it is probed.
+        let stops = matches!(
+            class,
+            MemberCacheClass::DefiniteHit | MemberCacheClass::Held
+        );
         classes.push(class);
         pass1_hits.push(hit);
-        if is_definite_hit {
+        if stops {
             break;
         }
     }
@@ -4500,10 +4517,12 @@ where
 /// * `Err(quarantine)` — a *fresh but held* cached entry surfaces from the probe
 ///   as a Package-Age-Policy block (#1770: `Conflict`/`Authorization`). It MUST
 ///   NOT be dropped (that would mask the 409/403 and serve a lower-priority
-///   member or 404). It is classified [`MemberCacheClass::NeedsUpstream`] so
-///   Pass 2 re-resolves it via `fetch_artifact_streaming` — which re-detects the
-///   held cache entry and surfaces the block through `classify_stream_upstream`
-///   WITHOUT contacting upstream (the held entry is a cache hit).
+///   member or 404). It is classified [`MemberCacheClass::Held`]: terminal for
+///   the walk, so no lower member is asked, and the member's own Pass-2 fetch
+///   (`fetch_artifact_streaming`) re-detects the held cache entry and surfaces
+///   the block through `classify_stream_upstream` WITHOUT contacting upstream
+///   (the held entry is a cache hit). When Pass 2 cannot ask it (its download
+///   breaker is open, or it misses the deadline) the walk answers unavailable.
 /// * `Err(other)` — a negative-cached 404 or an unusable cache key: a definite
 ///   miss we must NOT re-fetch. A transient error (#5504: e.g. the database
 ///   read behind the member's origin policy failing) is a definite non-winner
@@ -4522,8 +4541,9 @@ pub(crate) fn classify_cache_probe<T, E>(
             Some(MemberResolveOutcome::Hit(hit)),
         ),
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -4591,8 +4611,9 @@ pub(crate) fn classify_stream_upstream(
 /// ready-to-serve [`Response`] from a cache hit so it can be returned without
 /// touching upstream. A rare header-build failure degrades to
 /// [`MemberCacheClass::NeedsUpstream`] rather than failing the whole virtual. A
-/// quarantine block (#1770) from the probe is classified `NeedsUpstream` so
-/// Pass 2 re-resolves and surfaces the 409/403 (see [`classify_cache_probe`]);
+/// quarantine block (#1770) from the probe is classified `Held`, terminal for
+/// the walk, and Pass 2 re-resolves and surfaces the 409/403 (see
+/// [`classify_cache_probe`]);
 /// a negative-cached 404 / unusable key is a definite miss.
 pub(crate) fn classify_streaming_cache_probe(
     probe: Result<Option<StreamingFetchResult>, crate::error::AppError>,
@@ -4615,8 +4636,9 @@ pub(crate) fn classify_streaming_cache_probe(
             Err(_) => (MemberCacheClass::NeedsUpstream, None),
         },
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -19301,6 +19323,22 @@ mod tests {
     }
 
     #[test]
+    fn upstream_candidates_end_at_a_held_member_and_include_it() {
+        use MemberCacheClass::*;
+        // A held member is the last candidate: its own Pass-2 answer
+        // surfaces the hold, and nothing below it is ever asked.
+        let classes = [
+            NeedsUpstream,
+            DefiniteMiss,
+            Held,
+            NeedsUpstream,
+            DefiniteHit,
+        ];
+        assert_eq!(upstream_candidate_indices(&classes), vec![0, 2]);
+        assert_eq!(upstream_candidate_indices(&[Held, DefiniteHit]), vec![0]);
+    }
+
+    #[test]
     fn upstream_candidates_empty_when_all_definite_miss() {
         use MemberCacheClass::*;
         let classes = [DefiniteMiss, DefiniteMiss];
@@ -19835,6 +19873,96 @@ mod tests {
             dialled.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "neither the open member nor the lower one is dialled"
+        );
+    }
+
+    /// One default (non-strict) walk over `[held, low]` for
+    /// [`held_cache_entry_is_terminal_behind_an_open_breaker_formal`]: `held`
+    /// is a Remote whose fresh cache entry is inside a hold, `low` holds the
+    /// same coordinate. `hang` makes `held`'s Pass-2 fetch never answer.
+    /// Returns the outcome and how many times `low` was probed.
+    async fn held_then_low_walk(
+        members: &[Repository],
+        breaker: &MemberBreaker,
+        hang: bool,
+    ) -> (Option<MemberResolveOutcome<String, String>>, usize) {
+        let low_probes = std::sync::atomic::AtomicUsize::new(0);
+        let low_probes = &low_probes;
+        let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+            members,
+            |m| async move {
+                if m.key == "held" {
+                    // `streaming_cached_artifact_by_path` on a fresh entry
+                    // inside its hold: `check_quarantine_until` answers 409.
+                    classify_cache_probe::<String, String>(Err(crate::error::AppError::Conflict(
+                        "held".into(),
+                    )))
+                } else {
+                    low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(m.key.clone())),
+                    )
+                }
+            },
+            // Pass 2 re-detects the hold, as `fetch_artifact_streaming` does.
+            |m| {
+                let key = m.key.clone();
+                async move {
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    MemberResolveOutcome::Quarantine(key)
+                }
+            },
+            MemberWalk {
+                breaker: Some(breaker),
+                ..fallback_5810(VirtualMemberFallback::Available)
+            },
+        )
+        .await;
+        (out, low_probes.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Formal model `formal/ArtifactKeeper/Proxy/MemberWalk.lean`,
+    /// `held_remote_entry_is_terminal_with_breaker_open`: a Remote member whose
+    /// cache holds the artifact under a quarantine hold probes as `Conflict`,
+    /// which is terminal for the walk. With the breaker closed the hold
+    /// surfaces; with the member's download breaker open, or the member past
+    /// its deadline, the walk answers unavailable. In no case is the lower
+    /// member's copy served, or the lower member even probed.
+    #[tokio::test(start_paused = true)]
+    async fn held_cache_entry_is_terminal_behind_an_open_breaker_formal() {
+        let members = members_5810(&["held", "low"]);
+
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let (out, open_probes) = held_then_low_walk(&members, &open, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Unavailable)),
+            "breaker open: the held member is unavailable, not passed over for the \
+             lower member's copy, got {out:?}"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, late_probes) = held_then_low_walk(&members, &closed, true).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Unavailable)),
+            "deadline missed: the held member is unavailable, not passed over for the \
+             lower member's copy, got {out:?}"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, closed_probes) = held_then_low_walk(&members, &closed, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "breaker closed: the hold surfaces, got {out:?}"
+        );
+
+        assert_eq!(
+            (open_probes, late_probes, closed_probes),
+            (0, 0, 0),
+            "a member below a hold is never probed"
         );
     }
 
@@ -20414,14 +20542,15 @@ mod tests {
         assert!(hit.is_none());
 
         // A quarantine block (#1770) from a *cached* held entry must NOT be
-        // dropped: it is re-resolved in Pass 2 (which surfaces the 409/403),
-        // so it classifies NeedsUpstream, not DefiniteMiss.
+        // dropped: it is terminal for the walk and re-resolved in Pass 2
+        // (which surfaces the 409/403), so it classifies Held, not
+        // DefiniteMiss or NeedsUpstream.
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Conflict("held".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Authorization("rejected".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -20462,13 +20591,13 @@ mod tests {
         assert_eq!(class, MemberCacheClass::DefiniteMiss);
         assert!(resp.is_none());
 
-        // A quarantine block (#1770) re-resolves in Pass 2 → NeedsUpstream.
+        // A quarantine block (#1770) is terminal and re-resolves in Pass 2.
         let (class, _) = classify_streaming_cache_probe(
             Err(AppError::Conflict("held".into())),
             "text/xml",
             None,
         );
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -27285,7 +27414,7 @@ mod tests {
     /// inside the #2069 two-phase resolver) must apply the same hold gate as
     /// `proxy_fetch_or_redirect`. A held member entry on a redirect-capable
     /// backend must surface as 409 — routed through the resolver's quarantine
-    /// channel (Pass-1 `NeedsUpstream` -> Pass-2 re-detect, no upstream
+    /// channel (Pass-1 `Held` -> Pass-2 re-detect, no upstream
     /// contact) — never a 302 to the cached object, and must not sign.
     ///
     /// DB-gated like the sibling #1555 redirect test: skips without a live
