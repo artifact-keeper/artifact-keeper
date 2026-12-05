@@ -156,11 +156,16 @@ pub enum HoldAnswer {
 /// hold into a permanent policy hold does not rewrite the source, so
 /// `upload` with no expiry is a stale label, not an upload hold.
 pub fn classify_hold_source(source: Option<&str>, until: Option<DateTime<Utc>>) -> HoldAnswer {
-    match source.and_then(HoldSource::parse) {
-        Some(HoldSource::ScanPolicy) => HoldAnswer::ScanPolicy,
-        Some(HoldSource::Admin) => HoldAnswer::Quarantine,
-        Some(HoldSource::Upload) if until.is_some() => HoldAnswer::Quarantine,
-        Some(HoldSource::Upload) | None => HoldAnswer::AskPolicy,
+    // The lint denied in this module does not look inside `Option`, so the
+    // match is over the bare enum.
+    let Some(source) = source.and_then(HoldSource::parse) else {
+        return HoldAnswer::AskPolicy;
+    };
+    match source {
+        HoldSource::ScanPolicy => HoldAnswer::ScanPolicy,
+        HoldSource::Admin => HoldAnswer::Quarantine,
+        HoldSource::Upload if until.is_some() => HoldAnswer::Quarantine,
+        HoldSource::Upload => HoldAnswer::AskPolicy,
     }
 }
 
@@ -308,9 +313,11 @@ pub fn check_download_allowed(
 /// recognise ([`QuarantineStatus::Unknown`]) blocks with 409, so a status a
 /// newer node writes during a rolling upgrade, or any value written with the
 /// column's CHECK constraint dropped, cannot turn into a download (the same
-/// rule as `classify_scan_state`, #5715). The match names every variant
-/// (`clippy::wildcard_enum_match_arm` is denied in this module), so a variant
-/// added later does not compile until it is given an answer here.
+/// rule as `classify_scan_state`, #5715). NULL is answered first; the match
+/// over the status names every variant (`clippy::wildcard_enum_match_arm` is
+/// denied in this module, and it applies to a match over the bare enum, not
+/// over an `Option` of it), so a variant added later does not pass clippy
+/// until it is given an answer here.
 ///
 /// Deliberately does **not** include `quarantine_reason` in the error message.
 /// Format download routes sit behind `repo_visibility_middleware`, which permits
@@ -324,8 +331,13 @@ pub fn download_gate(
     quarantine_until_ts: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    match quarantine_status {
-        Some(QuarantineStatus::Quarantined) => {
+    // NULL: never held. The match below is over the bare enum, not the
+    // `Option`, so the lint denied in this module applies to it.
+    let Some(status) = quarantine_status else {
+        return Ok(());
+    };
+    match status {
+        QuarantineStatus::Quarantined => {
             // If the quarantine period has expired, allow the download.
             // The background job or next scan will transition the status,
             // but we should not block reads past the hold window.
@@ -338,17 +350,14 @@ pub fn download_gate(
                 "Artifact is quarantined and pending security review".to_string(),
             ))
         }
-        Some(QuarantineStatus::Rejected) => Err(AppError::Authorization(
+        QuarantineStatus::Rejected => Err(AppError::Authorization(
             "Artifact was rejected during security review".to_string(),
         )),
-        None
-        | Some(
-            QuarantineStatus::Released
-            | QuarantineStatus::Clean
-            | QuarantineStatus::Unscanned
-            | QuarantineStatus::Flagged,
-        ) => Ok(()),
-        Some(QuarantineStatus::Unknown) => Err(AppError::Conflict(
+        QuarantineStatus::Released
+        | QuarantineStatus::Clean
+        | QuarantineStatus::Unscanned
+        | QuarantineStatus::Flagged => Ok(()),
+        QuarantineStatus::Unknown => Err(AppError::Conflict(
             "Artifact has a quarantine status this server does not recognise".to_string(),
         )),
     }
@@ -375,8 +384,9 @@ pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
 /// Unlike [`resolve_config`], this does NOT merge global env defaults: it
 /// returns exactly what is stored for the repository (`None` when a key is
 /// unset or unparseable) so the repository API can echo the configured policy
-/// back to clients (#1770 B).
-pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> (Option<bool>, Option<i64>) {
+/// back to clients (#1770 B). A failed read is an error, never "nothing
+/// stored": [`resolve_config`] holds on it (#6824).
+pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> Result<RepoQuarantineSettings> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 AND key IN ('quarantine_enabled', 'quarantine_duration_minutes')",
@@ -384,7 +394,7 @@ pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> (Option<bool>, O
     .bind(repository_id)
     .fetch_all(db)
     .await
-    .unwrap_or_default();
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     let mut enabled = None;
     let mut duration = None;
@@ -407,7 +417,7 @@ pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> (Option<bool>, O
         }
     }
 
-    (enabled, duration)
+    Ok((enabled, duration))
 }
 
 /// The `QUARANTINE_ENABLED` default for repositories without their own setting.
@@ -421,6 +431,11 @@ pub fn globally_enabled() -> bool {
 /// Resolve the effective quarantine config for a repository.
 ///
 /// Checks `repository_config` first, then falls back to env vars, then defaults.
+///
+/// Fails closed: when the repository's settings cannot be read, the config is
+/// enabled (with the global duration), so an upload is held and a listing
+/// leaves young versions out rather than serving them on a setting nobody
+/// read. A failed read is never cached; the next call reads again (#6824).
 pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfig {
     let global_enabled = globally_enabled();
     let global_duration: i64 = std::env::var("QUARANTINE_DURATION_MINUTES")
@@ -432,11 +447,20 @@ pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfi
     // short TTL (invalidated on write) so this stays off the DB on the hot path.
     let (enabled, duration) = match cached_repo_settings(repository_id) {
         Some(cached) => cached,
-        None => {
-            let settings = repo_settings(db, repository_id).await;
-            store_repo_settings(repository_id, settings);
-            settings
-        }
+        None => match repo_settings(db, repository_id).await {
+            Ok(settings) => {
+                store_repo_settings(repository_id, settings);
+                settings
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %repository_id,
+                    error = %e,
+                    "quarantine settings could not be read; holding as if quarantine were enabled"
+                );
+                (Some(true), None)
+            }
+        },
     };
 
     QuarantineConfig {
@@ -601,19 +625,27 @@ pub async fn apply_upload_hold_hosted(db: &PgPool, repository_id: Uuid, artifact
 
 /// Return true when the repository is hosted (`Local` or `Staging`).
 ///
-/// Defaults to `false` (skip the hold) when the type cannot be read, so a
-/// transient lookup error never double-holds a proxy cache insert. Uses a
-/// runtime query (not the compile-time-checked macro) so the guard needs no
-/// prepared-query metadata.
+/// Fails closed: when the type cannot be read it answers `true`, so the
+/// upload hold is applied (and decided by the repository's own config) rather
+/// than skipped on a read nobody completed (#6824). Uses a runtime query (not
+/// the compile-time-checked macro) so the guard needs no prepared-query
+/// metadata.
 async fn repo_is_hosted(db: &PgPool, repository_id: Uuid) -> bool {
-    let repo_type: Option<String> =
-        sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
-            .bind(repository_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
-    matches!(repo_type.as_deref(), Some("local") | Some("staging"))
+    match sqlx::query_scalar::<_, String>("SELECT repo_type::text FROM repositories WHERE id = $1")
+        .bind(repository_id)
+        .fetch_optional(db)
+        .await
+    {
+        Ok(repo_type) => matches!(repo_type.as_deref(), Some("local" | "staging")),
+        Err(e) => {
+            tracing::warn!(
+                %repository_id,
+                error = %e,
+                "repository type could not be read; applying the upload hold"
+            );
+            true
+        }
+    }
 }
 /// Report every repository that still has `quarantine_enabled = true` stored
 /// against a Virtual type (#3647, narrowed to virtual-only by #3912).
@@ -872,8 +904,21 @@ pub async fn release_cleared_scan_policy_hold_bound(
 }
 
 /// Pure legality check for the admin quarantine-now action (#2912).
-pub fn admin_quarantine_allowed(current: Option<&str>) -> bool {
-    !matches!(current, Some("rejected"))
+/// Only a rejection refuses: a hold landing on any other status, an
+/// unrecognised one included, blocks the download, which is always safe.
+pub fn admin_quarantine_allowed(current: Option<QuarantineStatus>) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match current {
+        QuarantineStatus::Rejected => false,
+        QuarantineStatus::Unscanned
+        | QuarantineStatus::Clean
+        | QuarantineStatus::Flagged
+        | QuarantineStatus::Quarantined
+        | QuarantineStatus::Released
+        | QuarantineStatus::Unknown => true,
+    }
 }
 
 /// Admin-initiated quarantine (#2912).
@@ -1052,7 +1097,7 @@ pub async fn quarantine_now_bound(
             "Artifact was rejected during security review; cannot re-quarantine".to_string(),
         )
     };
-    if !admin_quarantine_allowed(status.as_deref()) {
+    if !admin_quarantine_allowed(QuarantineStatus::from_column(status.as_deref())) {
         return Err(rejected());
     }
     let reason = reason.unwrap_or_else(|| "Quarantined by administrator".to_string());
@@ -1672,6 +1717,11 @@ pub fn validate_duration(minutes: i64) -> i64 {
 mod tests {
     use super::*;
 
+    /// [`admin_quarantine_allowed`] on a column value given as text.
+    fn admin_text(status: Option<&str>) -> bool {
+        admin_quarantine_allowed(QuarantineStatus::from_column(status))
+    }
+
     /// A literal row's label and whether each status-write guard admits it.
     type StatusGuardRow = (String, bool, bool, bool, bool, bool);
 
@@ -1789,35 +1839,50 @@ mod tests {
         );
     }
 
-    /// The typed gate is the text gate: the same answer for NULL, every
-    /// variant and every expiry relative to the clock. `Unknown` refuses with
-    /// the 409 whatever its expiry.
+    /// The typed gate's answer for NULL, every variant and every expiry
+    /// relative to the clock, against a table written out here: NULL and the
+    /// hold-free statuses download, `quarantined` downloads once its expiry
+    /// has passed (409 before it, or with none), `rejected` is a 403, and
+    /// `Unknown` is a 409 whatever its expiry.
     #[test]
-    fn the_typed_gate_answers_as_the_text_gate() {
+    fn the_typed_gate_answers_every_variant() {
+        use QuarantineStatus as S;
         let now = Utc::now();
-        let expiries = [
-            None,
-            Some(now - Duration::minutes(1)),
-            Some(now),
-            Some(now + Duration::minutes(1)),
-        ];
-        let statuses = std::iter::once(None)
-            .chain(QuarantineStatus::KNOWN.map(Some))
-            .chain(std::iter::once(Some(QuarantineStatus::Unknown)));
-        for status in statuses {
-            for until in expiries {
-                let typed = download_gate(status, until, now);
-                let text = check_download_allowed(status.map(QuarantineStatus::as_str), until, now);
-                assert_eq!(
-                    format!("{typed:?}"),
-                    format!("{text:?}"),
-                    "{status:?} {until:?}"
-                );
-                if status == Some(QuarantineStatus::Unknown) {
-                    assert!(matches!(typed, Err(AppError::Conflict(_))), "{until:?}");
-                }
-            }
+        let past = Some(now - Duration::minutes(1));
+        let future = Some(now + Duration::minutes(1));
+        #[derive(Debug, PartialEq)]
+        enum Want {
+            Ok,
+            Conflict,
+            Forbidden,
         }
+        let answer = |status, until| match download_gate(status, until, now) {
+            Ok(()) => Want::Ok,
+            Err(AppError::Conflict(_)) => Want::Conflict,
+            Err(AppError::Authorization(_)) => Want::Forbidden,
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+        for until in [None, past, Some(now), future] {
+            for status in [
+                None,
+                Some(S::Released),
+                Some(S::Clean),
+                Some(S::Unscanned),
+                Some(S::Flagged),
+            ] {
+                assert_eq!(answer(status, until), Want::Ok, "{status:?} {until:?}");
+            }
+            assert_eq!(
+                answer(Some(S::Rejected), until),
+                Want::Forbidden,
+                "{until:?}"
+            );
+            assert_eq!(answer(Some(S::Unknown), until), Want::Conflict, "{until:?}");
+        }
+        assert_eq!(answer(Some(S::Quarantined), None), Want::Conflict);
+        assert_eq!(answer(Some(S::Quarantined), future), Want::Conflict);
+        assert_eq!(answer(Some(S::Quarantined), past), Want::Ok);
+        assert_eq!(answer(Some(S::Quarantined), Some(now)), Want::Ok);
     }
 
     /// Decoding the column never errors: an unrecognised value, wrong case
@@ -1870,15 +1935,18 @@ mod tests {
     /// A policy read that fails denies (#6824). Each entry point is given an
     /// artifact the quarantine half alone would serve (NULL, `clean`,
     /// `released`), so only the failed read can refuse it: the scan-policy
-    /// evaluation, the "does a policy apply" lookup, and the row read of the
-    /// whole gate. A held artifact whose hold source cannot be read keeps its
-    /// refusal.
+    /// evaluation and the "does a policy apply" lookup. The whole gate is
+    /// checked too, where the first read to fail is the artifact row. A held
+    /// artifact whose hold source cannot be read keeps its refusal.
     #[tokio::test]
     async fn a_failed_policy_read_denies() {
         let db = unreachable_pool();
         let (artifact_id, repository_id) = (Uuid::new_v4(), Uuid::new_v4());
 
+        // The whole gate: its first read, of the artifact row, fails.
         assert!(enforce_download_gate(&db, artifact_id).await.is_err());
+        // The policy half alone, and the gates that hold the row already, so
+        // the only statement left is a policy read.
         assert!(enforce_scan_policy_gate(&db, artifact_id, repository_id)
             .await
             .is_err());
@@ -1923,10 +1991,31 @@ mod tests {
         assert!(matches!(held, AppError::Conflict(_)));
     }
 
+    /// A settings read that fails holds (#6824): the repository's quarantine
+    /// config resolves as enabled, the upload hold is asked for, the hosted
+    /// check applies it, and the failure is not cached, so the next read
+    /// tries again. The repository is a fresh id with nothing stored, and
+    /// `QUARANTINE_ENABLED` is not set in the test environment, so only the
+    /// failed read can turn the hold on.
+    #[tokio::test]
+    async fn a_failed_settings_read_holds() {
+        let db = unreachable_pool();
+        let repository_id = Uuid::new_v4();
+        assert!(!globally_enabled(), "QUARANTINE_ENABLED must be unset here");
+
+        assert!(repo_settings(&db, repository_id).await.is_err());
+        let config = resolve_config(&db, repository_id).await;
+        assert!(should_quarantine(&config), "{config:?}");
+        assert!(cached_repo_settings(repository_id).is_none());
+        assert!(upload_hold_until(&db, repository_id).await.is_some());
+        assert!(repo_is_hosted(&db, repository_id).await);
+    }
+
     // -- the laws proved in formal/ArtifactKeeper/Quarantine/DownloadGate.lean --
 
     mod download_gate_props {
-        use super::super::{admin_quarantine_allowed, check_download_allowed};
+        use super::super::check_download_allowed;
+        use super::admin_text;
         use chrono::{DateTime, TimeZone, Utc};
         use proptest::prelude::*;
 
@@ -2041,7 +2130,7 @@ mod tests {
                             }
                         }
                         ["admin", _] => {
-                            if admin_quarantine_allowed(status) {
+                            if admin_text(status) {
                                 "allow"
                             } else {
                                 "refuse"
@@ -2074,7 +2163,7 @@ mod tests {
         /// downloadable and may be quarantined by an administrator.
         #[test]
         fn statuses_without_a_hold_download_and_only_a_rejection_refuses_quarantine_now() {
-            assert!(!admin_quarantine_allowed(Some("rejected")));
+            assert!(!admin_text(Some("rejected")));
             for status in [
                 None,
                 Some("released"),
@@ -2086,9 +2175,9 @@ mod tests {
                     check_download_allowed(status, None, at(0)).is_ok(),
                     "{status:?}"
                 );
-                assert!(admin_quarantine_allowed(status), "{status:?}");
+                assert!(admin_text(status), "{status:?}");
             }
-            assert!(admin_quarantine_allowed(Some("quarantined")));
+            assert!(admin_text(Some("quarantined")));
         }
 
         proptest! {
@@ -2514,14 +2603,14 @@ mod tests {
 
     #[test]
     fn test_admin_quarantine_legality() {
-        assert!(admin_quarantine_allowed(None));
-        assert!(admin_quarantine_allowed(Some("clean")));
-        assert!(admin_quarantine_allowed(Some("flagged")));
-        assert!(admin_quarantine_allowed(Some("unscanned")));
-        assert!(admin_quarantine_allowed(Some("released")));
-        assert!(!admin_quarantine_allowed(Some("rejected")));
+        assert!(admin_text(None));
+        assert!(admin_text(Some("clean")));
+        assert!(admin_text(Some("flagged")));
+        assert!(admin_text(Some("unscanned")));
+        assert!(admin_text(Some("released")));
+        assert!(!admin_text(Some("rejected")));
         // already quarantined is a no-op handled by the caller, not an error
-        assert!(admin_quarantine_allowed(Some("quarantined")));
+        assert!(admin_text(Some("quarantined")));
     }
 
     // -----------------------------------------------------------------------
@@ -2624,7 +2713,7 @@ mod tests {
         );
 
         // The stored setting is NOT rewritten: the operator decides.
-        let (enabled, _) = repo_settings(&fx.pool, fx.repo_id).await;
+        let (enabled, _) = repo_settings(&fx.pool, fx.repo_id).await.unwrap();
         assert_eq!(
             enabled,
             Some(true),
@@ -3153,6 +3242,51 @@ mod hold_source_4510_tests {
             fx.user_id,
         )
         .await
+    }
+
+    /// End to end (#6824): a real `artifacts` row holding a status this build
+    /// does not recognise is refused by `enforce_download_gate` with the 409.
+    /// The CHECK constraint is dropped just long enough to write the value,
+    /// and the row is reset and the constraint restored (from its own
+    /// definition) before anything is asserted.
+    #[tokio::test]
+    async fn an_unrecognised_status_on_a_real_row_is_refused() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let id = seed(&fx, "unrecognised-6824.bin").await;
+        let def: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conname = 'artifacts_quarantine_status_check'",
+        )
+        .fetch_one(&fx.pool)
+        .await
+        .expect("the status CHECK constraint exists");
+        sqlx::query("ALTER TABLE artifacts DROP CONSTRAINT artifacts_quarantine_status_check")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let written =
+            sqlx::query("UPDATE artifacts SET quarantine_status = 'pending_review' WHERE id = $1")
+                .bind(id)
+                .execute(&fx.pool)
+                .await;
+        let gate = enforce_download_gate(&fx.pool, id).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE artifacts ADD CONSTRAINT artifacts_quarantine_status_check {def}"
+        )))
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(written.unwrap().rows_affected(), 1);
+        assert!(matches!(gate, Err(AppError::Conflict(_))), "{gate:?}");
+        fx.teardown().await;
     }
 
     async fn source_of(pool: &PgPool, id: Uuid) -> Option<String> {
