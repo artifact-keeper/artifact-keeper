@@ -1,5 +1,19 @@
 name: CodeQL
 
+# The single CodeQL configuration for this repository (#6825). It replaces
+# GitHub's CodeQL default setup, which must be switched off for these uploads
+# to be accepted: code scanning rejects results from an advanced workflow
+# while default setup is on.
+#
+#   actions, python  every trigger, pull requests included (a few minutes).
+#   rust             push to main, weekly and manual dispatch only. Extraction
+#                    of the backend is slow, and pull-request annotations are
+#                    public, so new Rust results are triaged privately first
+#                    (epic #6821, disclosure rules).
+#
+# build-mode none: nothing is compiled, so no database, sqlx cache or system
+# libraries are needed.
+
 on:
   push:
     branches: [main]
@@ -7,23 +21,53 @@ on:
     branches: [main]
   schedule:
     - cron: '0 6 * * 1' # Weekly on Monday
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload results to code scanning (off = analyse and time only)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.language == 'rust' && 90 || 30 }}
     permissions:
-      security-events: write
       contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions","python"]' || '["actions","python","rust"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the compiler; rustup installs it here. The
+      # standard library sources let the extractor resolve std types.
+      - name: Install the pinned Rust toolchain and std sources
+        if: matrix.language == 'rust'
+        run: rustup component add rust-src
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          languages: actions
+          languages: ${{ matrix.language }}
+          build-mode: none
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ (github.event_name != 'workflow_dispatch' || inputs.upload) && 'always' || 'never' }}
