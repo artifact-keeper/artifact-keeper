@@ -2,17 +2,21 @@
 # Web-UI CSRF contract
 
 A model of `violates_csrf_contract` and what it reads
-(`is_state_changing_method`, `credential_is_session_cookie`,
-`declares_same_origin`), next to `resolve_credential` (which `extract_token`
-returns from) and `extract_token_from_auth_header`, all in
+(`is_cors_simple_mutation`, `content_type_is_safelisted`,
+`credential_is_session_cookie`, `declares_same_origin`), next to
+`resolve_credential` (which `extract_token` returns from) and
+`extract_token_from_auth_header`, all in
 `backend/src/api/middleware/auth.rs`. Also `classify_token_validation_err`
 and what the middleware does with its two outcomes.
 
-The guarantee: a state-changing request that `extract_token` will
-authenticate with the session cookie, and that carries no same-origin proof
-(`X-Requested-With`, or `Sec-Fetch-Site: same-origin|none`), is refused.
+The guarantee: every request another origin can make the browser send
+without a CORS preflight (a `POST` with no `Content-Type` or a safelisted
+one), that `extract_token` will authenticate with the session cookie, and
+that carries no same-origin proof (`X-Requested-With`, or
+`Sec-Fetch-Site: same-origin|none`), is refused. Mutations that must be
+preflighted are left to the CORS layer and pass the contract.
 
-It holds (`cookie_mutation_refused`, `refused_iff`). Before
+It holds (`simple_cookie_mutation_refused`, `refused_iff`). Before
 GHSA-w5vm-m86f-xwmj it did not, for two reasons whose inputs are kept below
 and are now refused:
 
@@ -34,7 +38,11 @@ header is the safe direction; `cookie_but_header_credential_iff` records
 exactly where it and `extract_token` disagree.
 
 Header values are abstracted to what the code distinguishes: absent, present
-but not visible ASCII (`HeaderValue::to_str` fails), or a string.
+but not visible ASCII (`HeaderValue::to_str` fails), or a string. The
+`Content-Type` is abstracted to the classes `content_type_is_safelisted`
+tells apart; the string parsing itself (essence before `;`, trimmed,
+case-insensitive, token check) is covered by the Rust test
+`csrf_post_needs_the_proof_only_for_a_safelisted_content_type`.
 -/
 
 namespace ArtifactKeeper.Auth.CsrfContract
@@ -44,10 +52,24 @@ inductive Method where
   | other (name : String)
   deriving DecidableEq, Repr
 
-/-- `is_state_changing_method`. -/
-def isStateChanging : Method → Bool
-  | .post | .put | .patch | .delete => true
-  | _ => false
+/-- `Content-Type`, as `content_type_is_safelisted` classifies it. -/
+inductive ContentType where
+  | absent
+  | repeated          -- more than one `Content-Type` header
+  | opaque            -- `to_str()` fails
+  | unparseable       -- essence is not one `type/subtype` pair of tokens
+  | formUrlencoded | multipart | textPlain   -- the CORS-safelisted essences
+  | other             -- any other parseable essence (`application/json`, ...)
+  deriving DecidableEq, Repr
+
+/-- `content_type_is_safelisted`: fails closed on everything it cannot read. -/
+def contentTypeSafelisted : ContentType → Bool
+  | .other => false
+  | _ => true
+
+/-- `is_cors_simple_mutation`. -/
+def isSimpleMutation (m : Method) (ct : ContentType) : Bool :=
+  m == .post && contentTypeSafelisted ct
 
 /-- A header as `HeaderMap::get` + `to_str().ok()` sees it. -/
 inductive Hdr where
@@ -95,6 +117,7 @@ structure Headers where
   /-- `Accept` is visible ASCII and, lowercased, contains `text/html`. -/
   acceptHtml : Bool
   xRequestedWith : Bool
+  contentType : ContentType
   deriving DecidableEq, Repr
 
 /-- `has_header_credential` (presence test; used by
@@ -139,37 +162,72 @@ def credentialIsSessionCookie (h : Headers) : Bool :=
 
 /-- `violates_csrf_contract`. -/
 def violates (m : Method) (h : Headers) : Bool :=
-  isStateChanging m && credentialIsSessionCookie h
+  isSimpleMutation m h.contentType && credentialIsSessionCookie h
     && !h.xRequestedWith && !declaresSameOrigin h
+
+/-! ## What a cross-origin page can send without a preflight
+
+The Fetch standard's "simple" request, restricted to mutations: method
+`POST` and a `Content-Type` that is absent or whose essence is one of the
+three safelisted types. (`PUT`/`PATCH`/`DELETE` are not CORS-safelisted
+methods, and a `no-cors` request with one is a `TypeError`.) -/
+
+def unpreflightedMutation (m : Method) (ct : ContentType) : Prop :=
+  m = .post ∧ (ct = .absent ∨ ct = .formUrlencoded ∨ ct = .multipart ∨ ct = .textPlain)
+
+/-- The Rust classifier covers every unpreflighted mutation. -/
+theorem unpreflighted_is_simple (m : Method) (ct : ContentType)
+    (hu : unpreflightedMutation m ct) : isSimpleMutation m ct = true := by
+  rcases hu with ⟨rfl, hct | hct | hct | hct⟩ <;> subst hct <;> rfl
 
 /-! ## The guarantee -/
 
-/-- Every cookie-authenticated mutation without a same-origin proof is
-refused, whatever else the request carries: no hypothesis on browser signals
-or on other headers. -/
-theorem cookie_mutation_refused (m : Method) (h : Headers)
-    (hm : isStateChanging m = true) (hc : extractToken h = .cookie)
+/-- Every simple mutation authenticated by the cookie and without a
+same-origin proof is refused, whatever else the request carries: no
+hypothesis on browser signals or on other headers. -/
+theorem simple_cookie_mutation_refused (m : Method) (h : Headers)
+    (hm : isSimpleMutation m h.contentType = true) (hc : extractToken h = .cookie)
     (hx : h.xRequestedWith = false) (hs : declaresSameOrigin h = false) :
     violates m h = true := by
   simp [violates, credentialIsSessionCookie, hm, hc, hx, hs]
 
-/-- The exact shape of what is let through, for a cookie-authenticated
-mutation: only the custom header or a same-origin (or `none`) Fetch Metadata
-stamp. -/
-theorem refused_iff (m : Method) (h : Headers)
-    (hm : isStateChanging m = true) (hc : extractToken h = .cookie) :
-    violates m h = false ↔
-      (h.xRequestedWith = true ∨ declaresSameOrigin h = true) := by
-  cases hx : h.xRequestedWith <;> cases hs : declaresSameOrigin h <;>
+/-- In particular every request a cross-origin page can send without a
+preflight, riding the cookie and carrying no proof, is refused. -/
+theorem unpreflighted_cookie_mutation_refused (m : Method) (h : Headers)
+    (hu : unpreflightedMutation m h.contentType) (hc : extractToken h = .cookie)
+    (hx : h.xRequestedWith = false) (hs : declaresSameOrigin h = false) :
+    violates m h = true :=
+  simple_cookie_mutation_refused m h (unpreflighted_is_simple m _ hu) hc hx hs
+
+/-- The exact shape of what is refused, for a cookie-authenticated request:
+a simple mutation with neither the custom header nor a same-origin (or
+`none`) Fetch Metadata stamp. -/
+theorem refused_iff (m : Method) (h : Headers) (hc : extractToken h = .cookie) :
+    violates m h = true ↔
+      (isSimpleMutation m h.contentType = true ∧ h.xRequestedWith = false ∧
+        declaresSameOrigin h = false) := by
+  cases hm : isSimpleMutation m h.contentType <;> cases hx : h.xRequestedWith <;>
+    cases hs : declaresSameOrigin h <;>
     simp [violates, credentialIsSessionCookie, hm, hc, hx, hs]
 
-/-- Only a cookie-authenticated mutation is ever refused: reads, and every
-request whose credential is a header (or that has none), pass the contract. -/
-theorem refused_only_cookie_mutations (m : Method) (h : Headers)
+/-- Only a simple, cookie-authenticated mutation is ever refused. -/
+theorem refused_only_simple_cookie_mutations (m : Method) (h : Headers)
     (hv : violates m h = true) :
-    isStateChanging m = true ∧ extractToken h = .cookie := by
+    isSimpleMutation m h.contentType = true ∧ extractToken h = .cookie := by
   simp [violates, credentialIsSessionCookie] at hv
   exact ⟨hv.1.1.1, hv.1.1.2⟩
+
+/-- Preflighted methods are never refused by the contract (the CORS
+preflight is their protection). -/
+theorem preflighted_methods_pass (m : Method) (h : Headers)
+    (hm : m = .put ∨ m = .patch ∨ m = .delete) : violates m h = false := by
+  rcases hm with rfl | rfl | rfl <;> rfl
+
+/-- A `POST` with a non-safelisted `Content-Type` (JSON, binary) is never
+refused: the iOS app's JSON login with a stale cookie passes. -/
+theorem preflighted_content_type_passes (h : Headers) (m : Method)
+    (hct : h.contentType = .other) : violates m h = false := by
+  simp [violates, isSimpleMutation, contentTypeSafelisted, hct]
 
 /-- A request authenticated by `Authorization` or a readable `X-API-Key` is
 never refused (native package clients). -/
@@ -179,7 +237,7 @@ theorem header_credential_never_refused (m : Method) (h : Headers)
   cases hv : violates m h with
   | false => rfl
   | true =>
-    have := (refused_only_cookie_mutations m h hv).2
+    have := (refused_only_simple_cookie_mutations m h hv).2
     rcases hh with hh | hh <;> simp_all
 
 /-- Browser signals (`Sec-Fetch-Mode`, `Accept: text/html`) do not change the
@@ -197,23 +255,24 @@ theorem crossSite_not_same_origin (h : Headers)
 
 /-! ## The inputs that were not refused before GHSA-w5vm-m86f-xwmj -/
 
-/-- A cross-site `fetch` with `mode: "no-cors"` to a plain-HTTP origin: the
-cookie, `Accept: */*`, no Fetch Metadata, no custom header. -/
+/-- A cross-site `fetch` with `mode: "no-cors"` and a `FormData` body to a
+plain-HTTP origin: the cookie, `Accept: */*`, a multipart body, no Fetch
+Metadata, no custom header. -/
 def noCorsOverHttp : Headers :=
   { authorization := .absent, xApiKey := .absent, sessionCookie := true,
     secFetchMode := false, secFetchSite := .absent, acceptHtml := false,
-    xRequestedWith := false }
+    xRequestedWith := false, contentType := .multipart }
 
 theorem noCors_is_cookie_authenticated : extractToken noCorsOverHttp = .cookie := by decide
 theorem noCors_not_a_browser : isBrowserRequest noCorsOverHttp = false := by decide
 theorem noCors_post_refused : violates .post noCorsOverHttp = true := by decide
 
 /-- A browser request carrying the cookie and an `X-API-Key` whose value is
-not visible ASCII. -/
+not visible ASCII, with no body. -/
 def opaqueApiKey : Headers :=
   { authorization := .absent, xApiKey := .opaque, sessionCookie := true,
     secFetchMode := true, secFetchSite := .crossSite, acceptHtml := true,
-    xRequestedWith := false }
+    xRequestedWith := false, contentType := .absent }
 
 theorem opaqueApiKey_is_cookie_authenticated : extractToken opaqueApiKey = .cookie := by decide
 theorem opaqueApiKey_has_header_credential : hasHeaderCredential opaqueApiKey = true := by decide
@@ -236,7 +295,7 @@ contract no longer reads `has_header_credential`. -/
 theorem cookie_but_header_credential_iff (h : Headers) :
     (extractToken h = .cookie ∧ hasHeaderCredential h = true) ↔
       (h.xApiKey = .opaque ∧ h.sessionCookie = true ∧ h.authorization.str? = none) := by
-  rcases h with ⟨auth, key, cookie, sfm, sfs, acc, xrw⟩
+  rcases h with ⟨auth, key, cookie, sfm, sfs, acc, xrw, ct⟩
   cases auth <;> cases key <;> cases cookie <;>
     simp [extractToken, hasHeaderCredential, Hdr.str?, Hdr.present, fromAuthHeader_ne_none]
 

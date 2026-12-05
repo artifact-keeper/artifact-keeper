@@ -718,13 +718,62 @@ pub fn request_carries_credentials(headers: &HeaderMap) -> bool {
     has_header_credential(headers) || session_cookie_token(headers).is_some()
 }
 
-/// Whether `method` can change server state, and therefore falls under the
-/// CSRF contract. `GET`/`HEAD`/`OPTIONS` (and anything else safe) do not.
-fn is_state_changing_method(method: &Method) -> bool {
-    matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    )
+/// The CORS-safelisted `Content-Type` essences: the only ones a cross-origin
+/// page can send without a preflight (an HTML form's three `enctype`s).
+const SAFELISTED_CONTENT_TYPES: [&str; 3] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+
+/// Whether a cross-origin page can send this mutation without a CORS
+/// preflight: a `POST` whose `Content-Type` is absent or CORS-safelisted.
+///
+/// `PUT`, `PATCH` and `DELETE` are never "simple": a cross-origin `fetch()`
+/// must preflight them, and `mode: "no-cors"` refuses them outright. A `POST`
+/// with any other `Content-Type` (`application/json`, `application/octet-stream`,
+/// …) must preflight too, and in `no-cors` mode the browser drops a
+/// non-safelisted `Content-Type` rather than send it.
+///
+/// See [`content_type_is_safelisted`] for how the header is read; every case it
+/// cannot read counts as safelisted, so the proof is required.
+fn is_cors_simple_mutation(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::POST && content_type_is_safelisted(headers)
+}
+
+/// Whether the request's `Content-Type` is one a simple (unpreflighted)
+/// cross-origin request can carry.
+///
+/// Absent: yes (a bodyless or `Blob`-bodied `fetch`). Otherwise the essence
+/// (the part before any `;` parameters, trimmed) is compared
+/// case-insensitively with [`SAFELISTED_CONTENT_TYPES`], so
+/// `Multipart/Form-Data; boundary=x` and `text/plain;charset=utf-8` are
+/// safelisted. Fails closed: a value that is not visible ASCII, a repeated
+/// header, or an essence that is not a single `type/subtype` pair of tokens
+/// all count as safelisted, i.e. the request still has to prove its origin.
+fn content_type_is_safelisted(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return true;
+    }
+    let Ok(value) = value.to_str() else {
+        return true;
+    };
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    let is_token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    match essence.split_once('/') {
+        Some((ty, sub)) if is_token(ty) && is_token(sub) => SAFELISTED_CONTENT_TYPES
+            .iter()
+            .any(|safe| essence.eq_ignore_ascii_case(safe)),
+        _ => true,
+    }
 }
 
 /// Whether this request breaks the web-UI CSRF contract and must be refused
@@ -732,7 +781,17 @@ fn is_state_changing_method(method: &Method) -> bool {
 ///
 /// All three conditions must hold, and each one is load-bearing:
 ///
-/// 1. **State-changing method.** Reads are not the CSRF threat.
+/// 1. **A CORS "simple" mutation** ([`is_cors_simple_mutation`]): a `POST`
+///    with no `Content-Type` or a safelisted one. These are exactly the
+///    mutations another origin can make the browser send without a
+///    preflight. Every other mutation (`PUT`, `PATCH`, `DELETE`, a JSON or
+///    binary `POST`) is preflighted, and the preflight is the protection:
+///    in production the CORS layer honours only `CORS_ORIGINS` and never
+///    allows credentials, so no other origin gets a credentialed request
+///    through. With `ENVIRONMENT=development` it allows credentials for
+///    `CORS_ORIGINS` and for ANY private-network or loopback origin, so in
+///    dev mode a preflighted cross-origin cookie request from the LAN does
+///    pass. Reads are not the CSRF threat.
 /// 2. **Cookie-authenticated** ([`credential_is_session_cookie`]). This is the
 ///    exemption that keeps native package-manager clients and every
 ///    token-authenticated API call working: they present a Basic/Bearer/API-key
@@ -747,8 +806,9 @@ fn is_state_changing_method(method: &Method) -> bool {
 /// deliberately not a condition (GHSA-w5vm-m86f-xwmj). A browser sends no
 /// Fetch Metadata to a plain-HTTP origin, and a `fetch()` with
 /// `mode: "no-cors"` sends `Accept: */*`, so a forged cookie-riding request
-/// can look like any other client. Every cookie-authenticated mutation has to
-/// prove its origin; a client that cannot uses a header credential.
+/// can look like any other client. Every simple cookie-authenticated mutation
+/// has to prove its origin; a client that cannot sends JSON or uses a header
+/// credential.
 ///
 /// This is belt-and-suspenders behind the primary mitigation, `SameSite=Strict`
 /// on the session cookie (`handlers::auth::set_auth_cookies`), and exists so a
@@ -757,7 +817,7 @@ fn is_state_changing_method(method: &Method) -> bool {
 ///
 /// Pure and header-only, so the decision is unit-testable without a request.
 fn violates_csrf_contract(method: &Method, headers: &HeaderMap) -> bool {
-    is_state_changing_method(method)
+    is_cors_simple_mutation(method, headers)
         && credential_is_session_cookie(headers)
         && !headers.contains_key(&X_REQUESTED_WITH)
         && !declares_same_origin(headers)
@@ -6108,11 +6168,11 @@ mod tests {
     // -----------------------------------------------------------------------
     // Web-UI CSRF contract (#3065)
     //
-    // The contract: a state-changing request that is authenticated by the
-    // session cookie must prove same origin (`X-Requested-With`, or
-    // `Sec-Fetch-Site: same-origin|none`), whatever client sent it
-    // (GHSA-w5vm-m86f-xwmj). Reads and token/Basic-authenticated calls are
-    // untouched.
+    // The contract: a CORS "simple" mutation (a POST with no or a safelisted
+    // Content-Type) that is authenticated by the session cookie must prove
+    // same origin (`X-Requested-With`, or `Sec-Fetch-Site: same-origin|none`),
+    // whatever client sent it (GHSA-w5vm-m86f-xwmj). Preflighted mutations,
+    // reads and token/Basic-authenticated calls are untouched.
     // -----------------------------------------------------------------------
 
     /// Headers of a same-origin browser `fetch()` carrying the session cookie.
@@ -6143,12 +6203,91 @@ mod tests {
             &Method::POST,
             &foreign_browser_cookie_headers()
         ));
+    }
+
+    /// `PUT`, `PATCH` and `DELETE` are always preflighted cross-origin (and
+    /// refused by `no-cors`), so the preflight protects them and the proof is
+    /// not required: a cookie-only `DELETE` passes.
+    #[test]
+    fn csrf_preflighted_methods_do_not_need_the_proof() {
         for method in [Method::PUT, Method::PATCH, Method::DELETE] {
             assert!(
-                violates_csrf_contract(&method, &foreign_browser_cookie_headers()),
-                "{method} must be covered by the CSRF contract"
+                !violates_csrf_contract(&method, &foreign_browser_cookie_headers()),
+                "{method} is preflighted cross-origin"
             );
         }
+        let mut cookie_only = HeaderMap::new();
+        cookie_only.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::DELETE, &cookie_only));
+    }
+
+    /// A cookie-authenticated `POST` needs the proof exactly when its
+    /// `Content-Type` is one a cross-origin page can send without a preflight:
+    /// absent or CORS-safelisted, compared on the essence, case-insensitively,
+    /// ignoring parameters. Anything unreadable fails closed (proof needed).
+    #[test]
+    fn csrf_post_needs_the_proof_only_for_a_safelisted_content_type() {
+        let post_with = |content_types: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+            for ct in content_types {
+                headers.append(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_bytes(ct).unwrap(),
+                );
+            }
+            headers
+        };
+        // (Content-Type values, proof required?)
+        let cases: [(&[&[u8]], bool); 17] = [
+            (&[], true),
+            (&[b"text/plain"], true),
+            (&[b"text/plain;charset=utf-8"], true),
+            (&[b"TEXT/PLAIN ; charset=UTF-8"], true),
+            (&[b"application/x-www-form-urlencoded"], true),
+            (&[b"multipart/form-data"], true),
+            (&[b"Multipart/Form-Data; boundary=x"], true),
+            // Unparseable, unreadable or repeated: fail closed.
+            (&[b""], true),
+            (&[b"text"], true),
+            (&[b"application/json, text/plain"], true),
+            (&[b"text/plain\xff"], true),
+            (&[b"application/json", b"application/json"], true),
+            // Preflighted types: the CORS preflight protects these.
+            (&[b"application/json"], false),
+            (&[b"Application/JSON; charset=utf-8"], false),
+            (&[b"application/octet-stream"], false),
+            (&[b"application/vnd.ak+json"], false),
+            (&[b"text/html"], false),
+        ];
+        for (content_types, proof_required) in cases {
+            let mut headers = post_with(content_types);
+            assert_eq!(
+                violates_csrf_contract(&Method::POST, &headers),
+                proof_required,
+                "Content-Type {content_types:?}"
+            );
+            headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
+            assert!(
+                !violates_csrf_contract(&Method::POST, &headers),
+                "Content-Type {content_types:?} with X-Requested-With"
+            );
+        }
+    }
+
+    /// The iOS app's login and TOTP verify: a JSON `POST` that carries a
+    /// session cookie left over from an earlier login and no
+    /// `X-Requested-With`. Preflighted cross-origin, so it passes.
+    #[test]
+    fn csrf_json_post_with_a_stale_cookie_passes() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, "ak_access_token=stale-jwt".parse().unwrap());
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &headers));
     }
 
     /// #3592: the web UI's artifact upload posts `multipart/form-data` through
@@ -6374,11 +6513,18 @@ mod tests {
         };
 
         // 1. `fetch(url, {method: "POST", mode: "no-cors", credentials:
-        //    "include"})` to a plain-HTTP origin: the cookie, `Accept: */*`,
-        //    no Fetch Metadata (not sent to non-trustworthy origins).
+        //    "include", body: formData})` to a plain-HTTP origin: the cookie,
+        //    `Accept: */*`, a multipart body, no Fetch Metadata (not sent to
+        //    non-trustworthy origins).
         let mut no_cors = HeaderMap::new();
         no_cors.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         no_cors.insert(axum::http::header::ACCEPT, "*/*".parse().unwrap());
+        no_cors.insert(
+            axum::http::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----WebKitFormBoundaryx"
+                .parse()
+                .unwrap(),
+        );
         let request = request_of(&no_cors);
         assert!(matches!(
             extract_token(&request),
