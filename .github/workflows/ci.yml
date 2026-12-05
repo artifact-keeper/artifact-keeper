@@ -906,6 +906,60 @@ jobs:
             echo "the base branch has no layering baseline yet"
           fi
 
+      # Fail-open ratchet (#6824): catch-all arms that allow and swallowed
+      # errors in the download gate modules, and raw SQL copies of the
+      # quarantine status rule outside the blessed macros, may not grow past
+      # scripts/ci/fail-open-baseline.json. Pure text, ~4s.
+      - name: Check the fail-open ratchet
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: python3 scripts/ci/check-fail-open.py check
+
+      # The fail-open baseline only goes down, and a pull request cannot
+      # change what is counted to hide a site. Against the base branch:
+      # `raises` fails when this baseline raises any count, and the base
+      # branch's own copy of the checker (with its layering.py and
+      # test-shards.py, its GATE_FILES, BLESSED_MACROS and SQL_EXEMPT) counts
+      # this tree against the base baseline. A deliberate change to the
+      # checker's scope that the base copy cannot count needs the label
+      # fail-open-baseline-change (re-run the job after adding it); a raise
+      # never passes. Fails when the base cannot be fetched or read; passes
+      # only while the base branch has no checker yet (the pull request that
+      # adds it).
+      - name: Check the fail-open baseline only shrinks
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          SCOPE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'fail-open-baseline-change') }}
+        run: |
+          set -euo pipefail
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::error title=Fail-open baseline not checked::could not fetch $BASE_REF"
+            exit 1
+          fi
+          if ! git cat-file -e FETCH_HEAD:scripts/ci/check-fail-open.py 2>/dev/null; then
+            echo "::notice title=Fail-open ratchet::the base branch has no fail-open checker yet"
+            exit 0
+          fi
+          base="$RUNNER_TEMP/fail-open-base"
+          mkdir -p "$base/scripts/ci"
+          for f in check-fail-open.py fail-open-baseline.json layering.py test-shards.py; do
+            git show "FETCH_HEAD:scripts/ci/$f" > "$base/scripts/ci/$f"
+          done
+          python3 scripts/ci/check-fail-open.py raises "$base/scripts/ci/fail-open-baseline.json"
+          rc=0
+          AK_FAIL_OPEN_SRC="$PWD/backend/src" \
+            AK_FAIL_OPEN_BASELINE="$base/scripts/ci/fail-open-baseline.json" \
+            python3 "$base/scripts/ci/check-fail-open.py" check || rc=$?
+          if [ "$rc" != 0 ]; then
+            if [ "$SCOPE_LABEL" = true ]; then
+              echo "::warning title=Fail-open scope changed::the base branch's checker counts more than its baseline allows; accepted by the label fail-open-baseline-change"
+            else
+              echo "::error title=Fail-open ratchet (base rules)::the base branch's checker counts more in this tree than the base baseline allows. Remove the new site; a deliberate scope change needs the label fail-open-baseline-change."
+              exit 1
+            fi
+          fi
+
       # A pull request that quarantines a test, or extends a quarantine,
       # says so on the pull request, and warns when it also edits
       # backend/src.
@@ -2764,6 +2818,9 @@ jobs:
 
       - name: Check the layering ratchet counts what it must
         run: bash scripts/ci/test-layering.sh
+
+      - name: Check the fail-open ratchet fails on each rule
+        run: bash scripts/ci/test-check-fail-open.sh
 
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance

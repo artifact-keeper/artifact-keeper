@@ -2425,7 +2425,14 @@ async fn with_quarantine_settings(
     repo_id: Uuid,
     mut response: RepositoryResponse,
 ) -> RepositoryResponse {
-    let (enabled, duration) = quarantine_service::repo_settings(db, repo_id).await;
+    let (enabled, duration) = quarantine_service::repo_settings(db, repo_id)
+        .await
+        .unwrap_or_else(|e| {
+            // Display only: the hold decisions read the settings through
+            // `resolve_config`, which holds on a failed read.
+            tracing::warn!(%repo_id, error = %e, "quarantine settings could not be read");
+            (None, None)
+        });
     // #3647 / #3912: a row written before the enable-time gate existed is dead
     // state on a virtual repository (the only type still unsupported — the
     // policy belongs on its member remotes). The stored value is left exactly

@@ -1,0 +1,19 @@
+{
+ "_comment": "Fail-open sites per rule and file in backend/src production code; scripts/ci/check-fail-open.py check fails when one grows and `raises` when this file does (#6824). It only goes down.",
+ "rules": {
+  "status-sql": {
+   "api/handlers/cocoapods.rs": 1,
+   "api/handlers/terraform.rs": 3,
+   "services/index_time.rs": 1,
+   "services/package_service.rs": 2,
+   "services/scanner_service.rs": 1
+  },
+  "swallowed-read": {
+   "services/quarantine_service.rs": 4
+  },
+  "wildcard-allow": {
+   "services/policy_service.rs": 4,
+   "services/quarantine_service.rs": 1
+  }
+ }
+}

@@ -12,6 +12,16 @@
 //! failed open: a `max_cve_severity` rule with no completed scan skipped the CVE
 //! check and auto-promoted the artifact. Hoisting the classifier here lets both
 //! paths share one table-tested definition of "unscanned" and deny by default.
+//!
+//! The download gate's `block_unscanned` check reads it too. A match over an
+//! enum here names every variant (#6824); production code only.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )
+)]
 
 /// Terminal status persisted (#1470) when a scanner reports
 /// `is_applicable() == false` for an artifact (see
@@ -154,8 +164,7 @@ impl ScanStateRow {
             && self
                 .error_message
                 .as_deref()
-                .map(|m| m.contains(NOT_APPLICABLE_MARKER))
-                .unwrap_or(false)
+                .is_some_and(|m| m.contains(NOT_APPLICABLE_MARKER))
     }
 }
 
