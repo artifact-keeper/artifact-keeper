@@ -9,7 +9,7 @@
    "services/scanner_service.rs": 1
   },
   "swallowed-read": {
-   "services/quarantine_service.rs": 6
+   "services/quarantine_service.rs": 4
   },
   "wildcard-allow": {
    "services/policy_service.rs": 4,

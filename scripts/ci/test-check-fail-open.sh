@@ -133,6 +133,12 @@ with $P 'fn f(s: Option<&str>, v: &mut Vec<u8>) { match s { Some("x") => v.push(
   "_ => {} (no violation recorded) fails" wildcard-allow
 with $Q 'fn f(s: &str, c: bool) -> Decision { match s { "a" => Decision::Deny, _ if c => Decision::Allow, _ => Decision::Deny } }' \
   "a guarded catch-all that allows fails" wildcard-allow
+with $Q 'fn f(r: Result<bool, ()>) -> Result<(), ()> { match r { Ok(true) => Err(()), Err(_) | Ok(false) => Ok(()) } }' \
+  "Err(_) | Ok(false) => Ok(()) fails" wildcard-allow
+with $Q 'fn f(r: Result<bool, ()>) -> bool { match r { Ok(true) => false, Ok(false) | Err(_) => true } }' \
+  "Ok(false) | Err(_) => true fails" wildcard-allow
+with $Q 'fn f(s: &str, now: u8) -> Result<(), ()> { match s { "a" => Err(()), _ if now == now => Ok(()), _ => Err(()) } }' \
+  "a guard holding == is read up to its =>" wildcard-allow
 without $Q 'fn f(s: Option<&str>) -> Result<(), ()> { match s { Some("clean") => Ok(()), _ => Err(()) } }' \
   "a catch-all that refuses passes"
 without services/other.rs 'fn f(s: &str) -> bool { match s { "a" => false, _ => true } }' \
@@ -152,6 +158,20 @@ with $X 'pub const A: &str = "COALESCE(quarantine_status IN ('"'"'quarantined'"'
   "a hold-set copy fails" status-sql
 with $Q 'pub const A: &str = "WHERE quarantine_status NOT IN ('"'"'quarantined'"'"', '"'"'rejected'"'"')";' \
   "a copy outside the blessed macros of the same file fails" status-sql
+with $X 'pub const A: &str = "WHERE NOT (a.quarantine_status = '"'"'quarantined'"'"' OR a.quarantine_status = '"'"'rejected'"'"')";' \
+  "NOT ( in front of the column fails" status-sql
+with $X 'pub const A: &str = "WHERE quarantine_status <> ALL(ARRAY['"'"'quarantined'"'"', '"'"'rejected'"'"'])";' \
+  "<> ALL(ARRAY[...]) of statuses fails" status-sql
+with $X 'pub const A: &str = "WHERE s = ANY (ARRAY['"'"'quarantined'"'"'])";' \
+  "= ANY(ARRAY[...]) of statuses fails" status-sql
+with $X 'pub const A: &str = "WHERE CASE quarantine_status WHEN '"'"'rejected'"'"' THEN false ELSE true END";' \
+  "CASE quarantine_status ... ELSE true fails" status-sql
+with $X 'pub const A: &str = "WHERE CASE WHEN a.quarantine_status = '"'"'rejected'"'"' THEN false ELSE true END";' \
+  "CASE WHEN quarantine_status ... ELSE true fails" status-sql
+with $X 'macro_rules! carries_no_hold_sql { () => { "quarantine_status IS NULL OR quarantine_status IN ('"'"'clean'"'"', '"'"'flagged'"'"')" }; }' \
+  "a blessed macro name defined in another file is counted" status-sql
+without $X 'pub const A: &str = "ORDER BY CASE a.quarantine_status WHEN '"'"'rejected'"'"' THEN 0 ELSE 2 END";' \
+  "a sort order CASE passes"
 without $X 'pub const A: &str = concat!("WHERE id = $1 AND ", quarantine_may_land_sql!());' \
   "a blessed macro call passes"
 without $X 'pub const A: &str = "WHERE s.verdict IN ('"'"'clean'"'"', '"'"'flagged'"'"')";' \
@@ -166,6 +186,16 @@ with services/scan_state.rs 'fn f(r: Result<bool, ()>) -> Option<bool> { r.ok() 
   ".ok() in a gate module fails" swallowed-read
 with $Q 'async fn held(db: &Db) -> bool { read(db).await.unwrap_or(false) }' \
   ".unwrap_or(false) in a gate module fails" swallowed-read
+with $Q 'async fn held(db: &Db) -> bool { read(db).await.unwrap_or_else(|_| false) }' \
+  ".unwrap_or_else(|_| false) fails" swallowed-read
+with $P 'async fn load(db: &Db) -> Vec<Policy> { read(db).await.unwrap_or_else(|_e| Vec::new()) }' \
+  ".unwrap_or_else(|_e| Vec::new()) fails" swallowed-read
+with $Q 'async fn held(db: &Db) -> bool { read(db).await.map_or(false, |v| v) }' \
+  ".map_or(false, ..) fails" swallowed-read
+with $Q 'async fn held(db: &Db) -> bool { matches!(read(db).await, Ok(true)) }' \
+  "matches!(<read>.await, Ok(true)) fails" swallowed-read
+without $Q 'async fn gate(db: &Db) -> Result<(), ()> { if let Ok(true) = read(db).await { return Err(()); } Err(()) }' \
+  "if let Ok(true) = read().await is a documented gap (not counted)"
 without services/other.rs 'fn f(r: Result<bool, ()>) -> Option<bool> { r.ok() }' \
   ".ok() outside the gate modules passes"
 
@@ -185,6 +215,11 @@ cp "$tmp/old.json" "$tmp/baseline.json"
 run raises "$tmp/low.json"
 expect 1 "title=Fail-open baseline raised::swallowed-read backend/src/$P: 0 -> 1" \
   "a raised baseline fails raises"
+printf 'not json' >"$tmp/broken.json"
+run raises "$tmp/broken.json"
+expect 1 "title=Fail-open baseline not checked" "an unreadable base baseline fails raises"
+run raises "$tmp/missing.json"
+expect 1 "title=Fail-open baseline not checked" "a missing base baseline fails raises"
 cp "$tmp/low.json" "$tmp/baseline.json"
 mv "$src/services/scan_state.rs" "$src/services/scan_states.rs"
 run check

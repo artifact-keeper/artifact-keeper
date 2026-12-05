@@ -12,37 +12,50 @@ pull requests that each remove one do not conflict.
 Rules:
 
     wildcard-allow  In a gate module (GATE_FILES), a catch-all match arm
-                    (`_`, `Some(_)`, `Some(_) | None`) whose body allows:
-                    `Ok(())`, `Ok(true)`, `true`, `Some(true)`, an empty
-                    block, or an `Allow` value. Name the cases instead; on a
-                    typed status clippy's `wildcard_enum_match_arm` is denied
-                    in the gate modules as well.
+                    (`_`, `Some(_)`, `Err(_)`, alone or in an or-pattern such
+                    as `Err(_) | Ok(false)` or `Some(_) | None`, with or
+                    without a guard) whose body allows: `Ok(())`, `Ok(true)`,
+                    `true`, `Some(true)`, an empty block, or an `Allow` value.
+                    Name the cases instead; on an enum clippy's
+                    `wildcard_enum_match_arm` is denied in the gate modules as
+                    well (it does not look inside an `Option`).
     status-sql      Anywhere outside the schema layer (SQL_EXEMPT), a raw SQL
                     copy of the quarantine status rule: a negated comparison
                     with a status literal (`NOT IN ('quarantined', ...`,
-                    `IS DISTINCT FROM 'rejected'`, `<> 'rejected'`), or a list
+                    `IS DISTINCT FROM 'rejected'`, `<> 'rejected'`); a list
                     of two or more status literals (`IN ('released', 'clean',
-                    'unscanned', 'flagged')`). A literal other than
-                    `quarantined` / `rejected` counts only next to a
-                    `quarantine_status` column. The blessed shapes are the
-                    macros in BLESSED_MACROS, whose bodies are not counted:
-                    use one of them.
-    swallowed-read  In a gate module, `.unwrap_or_default()`, `.ok()` or
-                    `.unwrap_or(None | false | true)`: an error that turns
-                    into a default instead of a refusal. Propagate it (`?`)
-                    or map it to a refusal.
+                    'unscanned', 'flagged')`); `= ANY` / `<> ALL` over an
+                    `ARRAY[...]` of status literals; `NOT (` in front of the
+                    column; or a `CASE quarantine_status ...` or `CASE WHEN
+                    quarantine_status ...` whose `ELSE` is `true` (a sort
+                    order's `CASE` is not a predicate and is not counted).
+                    A literal other than `quarantined` / `rejected` counts
+                    only next to a `quarantine_status` column. The blessed
+                    shapes are the macros in BLESSED_MACROS, each exempt only
+                    in the file that defines it: use one of them.
+    swallowed-read  In a gate module, `.unwrap_or_default()`, `.ok()`,
+                    `.unwrap_or(None | false | true)`,
+                    `.unwrap_or_else(|_| false | true | None | Default::default()
+                    | Vec::new() | T::default())`, `.map_or(false | true |
+                    None, ..)`, or `matches!(<read>.await, Ok(true | false))`:
+                    an error that turns into a default instead of a refusal.
+                    Propagate it (`?`) or map it to a refusal.
 
 Production code only: test modules (as scripts/ci/test-shards.py finds them)
 and `#[cfg(test)]` items do not count, nor do comments (all three rules) and
 string literals (wildcard-allow and swallowed-read). Not counted (documented
-gaps): a catch-all written as a named binding (`other => Ok(())`), a status
-set bound as a parameter (`= ANY($1)`), and SQL built at run time from
+gaps): a catch-all written as a named binding (`other => Ok(())`); an error
+that falls through an `if let Ok(true) = read().await { deny }` to an allow
+after it; a closure body in braces (`unwrap_or_else(|_| { false })`); a
+status set bound as a parameter (`= ANY($1)`); a `CASE` on the column whose
+fail-open `ELSE` is not the literal `true`; and SQL built at run time from
 fragments.
 
     check-fail-open.py check            compare with the baseline (Check Rust)
     check-fail-open.py raises <file>    fail when the baseline raises any count
                                         relative to an older copy (the PR's
-                                        base): the baseline only shrinks
+                                        base), or when that copy cannot be
+                                        read: the baseline only shrinks
     check-fail-open.py write            rewrite the baseline from the tree
                                         (after a removal; it never makes an
                                         increase pass, `raises` refuses it)
@@ -66,15 +79,17 @@ GATE_FILES = [
     "services/scan_state.rs",
 ]
 
-# The SQL shapes of the status rule, each tested against the download gate.
-BLESSED_MACROS = [
-    "carries_no_hold_sql",            # quarantine_service
-    "quarantine_may_land_sql",        # quarantine_service
-    "scan_status_write_allowed_sql",  # quarantine_service
-    "pending_row_held_sql",           # index_time
-    "hold_rank_sql",                  # oci_manifests
-    "hosted_gallery_listed",          # api/handlers/vscode
-]
+# The SQL shapes of the status rule, each tested against the download gate,
+# and the one file that may define each. A macro of the same name elsewhere is
+# counted like any other copy.
+BLESSED_MACROS = {
+    "carries_no_hold_sql": "services/quarantine_service.rs",
+    "quarantine_may_land_sql": "services/quarantine_service.rs",
+    "scan_status_write_allowed_sql": "services/quarantine_service.rs",
+    "pending_row_held_sql": "services/index_time.rs",
+    "hold_rank_sql": "services/oci_manifests.rs",
+    "hosted_gallery_listed": "api/handlers/vscode.rs",
+}
 
 # The schema layer: CHECK constraints list the statuses, they are not a rule.
 SQL_EXEMPT = {"db", "migration_compat", "migration_repair", "migration_safety"}
@@ -84,11 +99,20 @@ RULES = ["wildcard-allow", "status-sql", "swallowed-read"]
 STATUSES = {"quarantined", "rejected", "released", "clean", "unscanned", "flagged"}
 HOLDS = {"quarantined", "rejected"}
 
-CATCH_ALL = r"(?:_|Some\(\s*_\s*\)(?:\s*\|\s*None)?|None\s*\|\s*Some\(\s*_\s*\))"
+CATCH_ALL = r"(?:_|Some\(\s*_\s*\)|Err\(\s*_\s*\))"
+# The rest of an or-pattern after the catch-all (`| None`, `| Ok(false)`).
+OR_REST = r"(?:\s*\|\s*[\w:]+(?:\([^()]*\))?)*"
 ALLOWS = (r"(?:return\s+)?(?:Ok\(\s*\(\s*\)\s*\)|Ok\(\s*true\s*\)|true\b|Some\(\s*true\s*\)"
           r"|(?:\w+::)*Allow(?:ed)?\b|\{\s*(?:return\s+)?(?:Ok\(\s*\(\s*\)\s*\)\s*;?\s*)?\})")
-WILDCARD_ALLOW = re.compile(r"(?<![\w.])" + CATCH_ALL + r"\s*(?:if\b[^=]*?)?=>\s*" + ALLOWS)
-SWALLOWED = re.compile(r"\.unwrap_or_default\(\s*\)|\.ok\(\s*\)|\.unwrap_or\(\s*(?:None|false|true)\s*\)")
+# A guard runs lazily to the arm's `=>`; it may contain `==`.
+WILDCARD_ALLOW = re.compile(r"(?<![\w.])" + CATCH_ALL + OR_REST
+                            + r"\s*(?:if\b[^;{}]*?)?=>\s*" + ALLOWS)
+DEFAULTS = r"(?:false|true|None|Default::default\(\s*\)|Vec::new\(\s*\)|[\w:]+::default\(\s*\))"
+SWALLOWED = re.compile(
+    r"\.unwrap_or_default\(\s*\)|\.ok\(\s*\)|\.unwrap_or\(\s*(?:None|false|true)\s*\)"
+    r"|\.unwrap_or_else\(\s*\|\s*\w*\s*\|\s*" + DEFAULTS + r"\s*\)"
+    r"|\.map_or\(\s*(?:false|true|None)\s*,"
+    r"|matches!\(\s*[^;]*?\.await\s*,\s*Ok\(\s*(?:true|false)\s*\)\s*\)")
 # An operator followed by a quoted literal (list). `[\s\\]*` crosses a Rust
 # string continuation (`\` at the end of a line).
 GAP = r"[\s\\]*"
@@ -96,6 +120,12 @@ SQL_OP = re.compile(r"(?i)(?<![\w])(NOT" + GAP + r"IN" + GAP + r"\(|IN" + GAP + 
                     + r"DISTINCT" + GAP + r"FROM)" + GAP + r"('[^']*'(?:" + GAP + r"," + GAP
                     + r"'[^']*')*)")
 COLUMN = re.compile(r"(?i)quarantine_status[\s\\\"]*$")
+# `= ANY (ARRAY['quarantined', ...])`, `<> ALL(ARRAY[...])`.
+SQL_ARRAY = re.compile(r"(?i)(?:=|<>|!=)" + GAP + r"(?:ANY|ALL)" + GAP + r"\(" + GAP + r"ARRAY" + GAP
+                       + r"\[" + GAP + r"('[^']*'(?:" + GAP + r"," + GAP + r"'[^']*')*)")
+SQL_NOT_COLUMN = re.compile(r"(?i)(?<![\w])NOT" + GAP + r"\(" + GAP + r"[\w.]*quarantine_status\b")
+SQL_CASE = re.compile(r"(?i)(?<![\w])CASE" + GAP + r"(WHEN" + GAP + r"(?:NOT" + GAP + r")?)?"
+                      r"[\w.]*quarantine_status\b")
 
 
 def load(name, file):
@@ -168,7 +198,18 @@ def status_sql_sites(text):
             hit = near_column or literals[0] in HOLDS
         if hit:
             lines.append(line_of(text, m.start()))
-    return lines
+    for m in SQL_ARRAY.finditer(text):
+        literals = [s.strip("'").strip() for s in re.findall(r"'[^']*'", m.group(1))]
+        if literals and all(s in STATUSES for s in literals):
+            lines.append(line_of(text, m.start()))
+    for m in SQL_NOT_COLUMN.finditer(text):
+        lines.append(line_of(text, m.start()))
+    for m in SQL_CASE.finditer(text):
+        end = re.search(r"(?i)\bEND\b", text[m.end():])
+        body = text[m.end():m.end() + (end.start() if end else 0)]
+        if re.search(r"(?i)\bELSE" + GAP + r"true\b", body):
+            lines.append(line_of(text, m.start()))
+    return sorted(set(lines))
 
 
 def scan(src):
@@ -196,7 +237,7 @@ def scan(src):
         kept = [line if mask[n] and not line.lstrip().startswith("//") else " " * len(line)
                 for n, line in enumerate(lines)]
         sql_text = "\n".join(kept)
-        spans = macro_spans(stripped, set(BLESSED_MACROS))
+        spans = macro_spans(stripped, {n for n, f in BLESSED_MACROS.items() if f == rel})
         hits = status_sql_sites(blank(sql_text, spans))
         if hits:
             found["status-sql"][rel] = hits
@@ -269,9 +310,10 @@ def cmd_raises(baseline_path, old_path):
     new = load_baseline(baseline_path)
     try:
         old = load_baseline(old_path)
-    except (OSError, ValueError):
-        print("fail-open: no base baseline to compare with")
-        return 0
+    except (OSError, ValueError) as e:
+        print(f"::error title=Fail-open baseline not checked::the base baseline {old_path} "
+              f"could not be read ({e}), so a raise cannot be ruled out.")
+        return 1
     rows = []
     for r in RULES:
         for f, c in new["rules"][r].items():
