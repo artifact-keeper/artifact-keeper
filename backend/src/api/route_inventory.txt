@@ -6,32 +6,40 @@
 #
 # Lines (fields separated by spaces; an arm key is written in backticks):
 #
-#   route <METHOD> <path> <class> [probe=<uri>]
+#   route <METHOD> <path> <class> [probe=<uri>] [tag=cross-repo-copy]
 #       One per (method, matched path) in the built router. METHOD is an
 #       HTTP method, ANY (every method), OTHER (a method router's own
 #       fallback: every method not listed for that path) or FALLBACK (a
 #       router fallback). Paths are as axum stores them; `*__fallback` and
-#       `*__nest_tail` are axum's internal wildcard names.
+#       `*__nest_tail` are axum's internal wildcard names. A FALLBACK whose
+#       path is also a routed path (FALLBACK /v2 next to GET /v2) cannot be
+#       reached by a probe and needs none.
 #
 #   dispatch <METHOD> <path> <file>::<fn> [<file>::<fn> ...]
 #       Required for every wildcard (`*name`) and FALLBACK route, allowed on
 #       any other route whose handler branches on a path parameter: the
 #       handler function(s) that branch on the rest of the path, as paths
-#       under backend/src. `-` means axum's own not-found (no handler code);
-#       `external:<crate>` a handler in a library.
+#       under backend/src. `-` means axum's own not-found (no handler code)
+#       and is refused on any route with a handler; `external:<crate>` a
+#       handler in a library.
 #
-#   arm <file>::<fn> <class> [probe=<uri>] `<key>`
+#   arm <file>::<fn> <class> [probe=<uri>] [tag=cross-repo-copy] `<key>`
 #       One per top-level branch of a dispatch function: `if <condition>`
-#       or `match <scrutinee> => <pattern>`, whitespace collapsed. Read from
-#       the function's source, so a new branch is a new key.
+#       or `match <scrutinee> => <pattern>`, whitespace collapsed and spaces
+#       next to ( ) [ ] . and trailing commas dropped. Read from the
+#       function's source, so a new branch is a new key. A key that repeats
+#       in one function gets ` #2`, ` #3`, ... in source order. An `if`
+#       inside parentheses (a closure, a macro guard) is not a branch.
 #
 #   grpc /<package>.<Service>/<Method> <class>
 #       One per RPC in the gRPC server's descriptor set.
 #
 #   egress <file>::<fn> <class>
-#       One per production function outside api/ and storage/ that awaits a
-#       byte-reading storage method (get, get_stream, get_range,
-#       get_presigned_url, get_presigned_download_url, copy, promote).
+#       One per production function outside api/ and storage/, plus
+#       api/handlers/promotion.rs, that awaits a byte-reading storage method
+#       (get, get_stream, get_range, get_presigned_url,
+#       get_presigned_download_url, copy, promote). The n-th function of
+#       the same name in one file is <file>::<fn>#n.
 #
 # Route, arm and gRPC classes:
 #
@@ -55,23 +63,46 @@
 #
 # A route takes the first class that applies, in the order serves-bytes,
 # metadata-leading-to-bytes, public-by-design, admin, write, metadata-only:
-# an admin-only route that serves artifact bytes is serves-bytes, and a
-# route whose arms differ carries the most sensitive class among them.
+# an admin-only route that serves artifact bytes is serves-bytes. The test
+# enforces one part of this: a route is at least serves-bytes if any arm it
+# dispatches to is, and at least metadata-leading-to-bytes if any arm is.
+#
+# tag=cross-repo-copy marks a write route or arm that copies stored bytes
+# into another repository (OCI cross-repo mount, promotion). It is
+# documentary; the test only checks the tag name.
 #
 # Egress classes:
 #
 #   egress-bytes        artifact bytes leave the system other than in the
 #                       response to the request that asked for them
 #                       (replication to a peer, a backup or export archive,
-#                       an external service).
+#                       an external service such as the scanner adapter,
+#                       which receives staged artifact files).
 #   cross-repo-copy     bytes are copied to another repository or location,
 #                       where routes above serve them (promotion).
 #   route-helper        read on behalf of an HTTP route; the bytes leave
 #                       only through a route classified above.
-#   internal-read       consumed inside the process (scanning, integrity
-#                       checks, indexing, upload assembly, metadata).
+#   internal-read       consumed inside the process (in-process scanning,
+#                       integrity checks, indexing, upload assembly,
+#                       metadata).
 #   not-a-storage-read  the matched call is not a storage read (a cache, an
 #                       API client, a service method of the same name).
+
+# Not covered (limits of this check):
+#   - main.rs surfaces outside create_router: the METRICS_PORT /metrics
+#     listener, and the wrapper Router main.rs builds around the app. The
+#     MCP_DEFAULT_REPO rewrite (mcp_edges::mount_default_repo) only maps
+#     host-root paths onto routes listed here.
+#   - Routes behind cargo features (profiling) are absent from the router
+#     shard build.
+#   - Arm bodies and unconditional code after the branches are not keyed;
+#     only top-level `if` and `match` heads are. Dispatch lines on routes
+#     without a wildcard are voluntary.
+#   - Test-only files are skipped by file name (tests, testing, testdata).
+#   - Cross-repo copies inside write routes are marked only where tagged.
+#   - Admin routes were classified admin where the handler starts with an
+#     unconditional admin check; a conditional check leaves the route in
+#     its other class.
 
 # ---- Routes ----------------------------------------------------------------
 
@@ -251,8 +282,8 @@ route GET /api/v1/admin/trash admin
 route DELETE /api/v1/admin/trash/:id admin
 route POST /api/v1/admin/trash/:id/restore admin
 route GET /api/v1/approval/:id metadata-only
-route POST /api/v1/approval/:id/approve write
-route POST /api/v1/approval/:id/reject write
+route POST /api/v1/approval/:id/approve admin
+route POST /api/v1/approval/:id/reject admin
 route GET /api/v1/approval/history metadata-only
 route GET /api/v1/approval/pending metadata-only
 route POST /api/v1/approval/request write
@@ -315,20 +346,20 @@ route DELETE /api/v1/conda/:key/warm/:id write
 route GET /api/v1/conda/:key/warm/:id metadata-only
 route GET /api/v1/curation/packages metadata-only
 route GET /api/v1/curation/packages/:id metadata-only
-route POST /api/v1/curation/packages/:id/approve write
-route POST /api/v1/curation/packages/:id/block write
-route POST /api/v1/curation/packages/bulk-approve write
-route POST /api/v1/curation/packages/bulk-block write
-route POST /api/v1/curation/packages/re-evaluate write
+route POST /api/v1/curation/packages/:id/approve admin
+route POST /api/v1/curation/packages/:id/block admin
+route POST /api/v1/curation/packages/bulk-approve admin
+route POST /api/v1/curation/packages/bulk-block admin
+route POST /api/v1/curation/packages/re-evaluate admin
 route GET /api/v1/curation/repos/:repo_key/packages/search metadata-only
 route POST /api/v1/curation/repos/:repo_key/sync write
 route POST /api/v1/curation/repos/:repo_key/versions write
 route POST /api/v1/curation/repos/:repo_key/versions/:n/publish write
 route GET /api/v1/curation/rules metadata-only
-route POST /api/v1/curation/rules write
-route DELETE /api/v1/curation/rules/:id write
+route POST /api/v1/curation/rules admin
+route DELETE /api/v1/curation/rules/:id admin
 route GET /api/v1/curation/rules/:id metadata-only
-route PUT /api/v1/curation/rules/:id write
+route PUT /api/v1/curation/rules/:id admin
 route GET /api/v1/curation/stats metadata-only
 route PUT /api/v1/dependency-track/analysis admin
 route GET /api/v1/dependency-track/metrics/portfolio admin
@@ -350,21 +381,21 @@ route POST /api/v1/formats/:format_key/disable admin
 route POST /api/v1/formats/:format_key/enable admin
 route POST /api/v1/formats/:format_key/test admin
 route GET /api/v1/groups metadata-only
-route POST /api/v1/groups write
-route DELETE /api/v1/groups/:id write
+route POST /api/v1/groups admin
+route DELETE /api/v1/groups/:id admin
 route GET /api/v1/groups/:id metadata-only
-route PUT /api/v1/groups/:id write
-route DELETE /api/v1/groups/:id/members write
+route PUT /api/v1/groups/:id admin
+route DELETE /api/v1/groups/:id/members admin
 route GET /api/v1/groups/:id/members metadata-only
-route POST /api/v1/groups/:id/members write
+route POST /api/v1/groups/:id/members admin
 route GET /api/v1/instances metadata-only
 route POST /api/v1/instances write
 route DELETE /api/v1/instances/:id write
-route DELETE /api/v1/instances/:id/proxy/*path write
+route DELETE /api/v1/instances/:id/proxy/*path serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories
 route GET /api/v1/instances/:id/proxy/*path serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories
-route PATCH /api/v1/instances/:id/proxy/*path write
-route POST /api/v1/instances/:id/proxy/*path write
-route PUT /api/v1/instances/:id/proxy/*path write
+route PATCH /api/v1/instances/:id/proxy/*path serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories
+route POST /api/v1/instances/:id/proxy/*path serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories
+route PUT /api/v1/instances/:id/proxy/*path serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories
 route POST /api/v1/mcp/introspection/jobs/:id/complete write
 route POST /api/v1/mcp/introspection/jobs/claim write
 route GET /api/v1/mcp/pending-summary metadata-only
@@ -391,46 +422,46 @@ route GET /api/v1/openapi.json public-by-design
 route GET /api/v1/packages metadata-leading-to-bytes
 route GET /api/v1/packages/:id metadata-leading-to-bytes
 route GET /api/v1/packages/:id/versions metadata-leading-to-bytes
-route GET /api/v1/peers metadata-only
-route POST /api/v1/peers write
-route DELETE /api/v1/peers/:id write
-route GET /api/v1/peers/:id metadata-only
-route GET /api/v1/peers/:id/chunks/:artifact_id metadata-only
-route PUT /api/v1/peers/:id/chunks/:artifact_id write
-route GET /api/v1/peers/:id/chunks/:artifact_id/peers metadata-only
-route GET /api/v1/peers/:id/chunks/:artifact_id/scored-peers metadata-only
-route GET /api/v1/peers/:id/connections metadata-only
-route POST /api/v1/peers/:id/connections/:target_id/unreachable write
-route GET /api/v1/peers/:id/connections/discover metadata-only
-route POST /api/v1/peers/:id/connections/probe write
-route POST /api/v1/peers/:id/heartbeat write
+route GET /api/v1/peers admin
+route POST /api/v1/peers admin
+route DELETE /api/v1/peers/:id admin
+route GET /api/v1/peers/:id admin
+route GET /api/v1/peers/:id/chunks/:artifact_id admin
+route PUT /api/v1/peers/:id/chunks/:artifact_id admin
+route GET /api/v1/peers/:id/chunks/:artifact_id/peers admin
+route GET /api/v1/peers/:id/chunks/:artifact_id/scored-peers admin
+route GET /api/v1/peers/:id/connections admin
+route POST /api/v1/peers/:id/connections/:target_id/unreachable admin
+route GET /api/v1/peers/:id/connections/discover admin
+route POST /api/v1/peers/:id/connections/probe admin
+route POST /api/v1/peers/:id/heartbeat admin
 route GET /api/v1/peers/:id/labels metadata-only
 route PUT /api/v1/peers/:id/labels write
 route DELETE /api/v1/peers/:id/labels/:label_key write
 route POST /api/v1/peers/:id/labels/:label_key write
-route PUT /api/v1/peers/:id/network-profile write
-route GET /api/v1/peers/:id/repositories metadata-only
-route POST /api/v1/peers/:id/repositories write
-route DELETE /api/v1/peers/:id/repositories/:repo_id write
-route GET /api/v1/peers/:id/repositories/:repo_id metadata-only
-route POST /api/v1/peers/:id/repositories/:repo_id/sync write
-route POST /api/v1/peers/:id/sync write
-route GET /api/v1/peers/:id/sync/tasks metadata-only
-route GET /api/v1/peers/:id/transfer/:session_id metadata-only
-route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/complete write
-route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/fail write
-route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/retry write
-route GET /api/v1/peers/:id/transfer/:session_id/chunks metadata-only
-route POST /api/v1/peers/:id/transfer/:session_id/complete write
-route POST /api/v1/peers/:id/transfer/:session_id/fail write
-route POST /api/v1/peers/:id/transfer/init write
-route POST /api/v1/peers/announce write
-route GET /api/v1/peers/identity metadata-only
-route GET /api/v1/permissions metadata-only
-route POST /api/v1/permissions write
-route DELETE /api/v1/permissions/:id write
-route GET /api/v1/permissions/:id metadata-only
-route PUT /api/v1/permissions/:id write
+route PUT /api/v1/peers/:id/network-profile admin
+route GET /api/v1/peers/:id/repositories admin
+route POST /api/v1/peers/:id/repositories admin
+route DELETE /api/v1/peers/:id/repositories/:repo_id admin
+route GET /api/v1/peers/:id/repositories/:repo_id admin
+route POST /api/v1/peers/:id/repositories/:repo_id/sync admin
+route POST /api/v1/peers/:id/sync admin
+route GET /api/v1/peers/:id/sync/tasks admin
+route GET /api/v1/peers/:id/transfer/:session_id admin
+route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/complete admin
+route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/fail admin
+route POST /api/v1/peers/:id/transfer/:session_id/chunk/:chunk_index/retry admin
+route GET /api/v1/peers/:id/transfer/:session_id/chunks admin
+route POST /api/v1/peers/:id/transfer/:session_id/complete admin
+route POST /api/v1/peers/:id/transfer/:session_id/fail admin
+route POST /api/v1/peers/:id/transfer/init admin
+route POST /api/v1/peers/announce admin
+route GET /api/v1/peers/identity admin
+route GET /api/v1/permissions admin
+route POST /api/v1/permissions admin
+route DELETE /api/v1/permissions/:id admin
+route GET /api/v1/permissions/:id admin
+route PUT /api/v1/permissions/:id admin
 route GET /api/v1/plugins metadata-only
 route POST /api/v1/plugins admin
 route DELETE /api/v1/plugins/:id admin
@@ -447,9 +478,9 @@ route POST /api/v1/plugins/install/zip admin
 route GET /api/v1/profile/access-tokens metadata-only
 route POST /api/v1/profile/access-tokens write
 route DELETE /api/v1/profile/access-tokens/:token_id write
-route GET /api/v1/projects metadata-only
-route POST /api/v1/projects write
-route DELETE /api/v1/projects/:id write
+route GET /api/v1/projects admin
+route POST /api/v1/projects admin
+route DELETE /api/v1/projects/:id admin
 route GET /api/v1/projects/:id metadata-only
 route PUT /api/v1/projects/:id write
 route DELETE /api/v1/projects/:id/members write
@@ -461,32 +492,32 @@ route DELETE /api/v1/promotion-rules/:id write
 route GET /api/v1/promotion-rules/:id metadata-only
 route PUT /api/v1/promotion-rules/:id write
 route POST /api/v1/promotion-rules/:id/evaluate write
-route POST /api/v1/promotion/repositories/:key/artifacts/:artifact_id/promote write
+route POST /api/v1/promotion/repositories/:key/artifacts/:artifact_id/promote write tag=cross-repo-copy
 route POST /api/v1/promotion/repositories/:key/artifacts/:artifact_id/reject write
-route POST /api/v1/promotion/repositories/:key/promote write
+route POST /api/v1/promotion/repositories/:key/promote write tag=cross-repo-copy
 route GET /api/v1/promotion/repositories/:key/promotion-history metadata-only
 route GET /api/v1/promotion/repositories/:key/release-target metadata-only
 route PUT /api/v1/promotion/repositories/:key/release-target write
 route GET /api/v1/quality/checks metadata-only
 route GET /api/v1/quality/checks/:id metadata-only
 route GET /api/v1/quality/checks/:id/issues metadata-only
-route POST /api/v1/quality/checks/trigger write
+route POST /api/v1/quality/checks/trigger admin
 route GET /api/v1/quality/gates metadata-only
-route POST /api/v1/quality/gates write
-route DELETE /api/v1/quality/gates/:id write
+route POST /api/v1/quality/gates admin
+route DELETE /api/v1/quality/gates/:id admin
 route GET /api/v1/quality/gates/:id metadata-only
-route PUT /api/v1/quality/gates/:id write
-route POST /api/v1/quality/gates/evaluate/:artifact_id write
+route PUT /api/v1/quality/gates/:id admin
+route POST /api/v1/quality/gates/evaluate/:artifact_id admin
 route GET /api/v1/quality/health/artifacts/:artifact_id metadata-only
-route GET /api/v1/quality/health/dashboard metadata-only
+route GET /api/v1/quality/health/dashboard admin
 route GET /api/v1/quality/health/repositories/:key metadata-only
-route DELETE /api/v1/quality/issues/:id/suppress write
-route POST /api/v1/quality/issues/:id/suppress write
+route DELETE /api/v1/quality/issues/:id/suppress admin
+route POST /api/v1/quality/issues/:id/suppress admin
 route GET /api/v1/quarantine/:artifact_id metadata-only
-route POST /api/v1/quarantine/:artifact_id/quarantine write
-route POST /api/v1/quarantine/:artifact_id/reject write
-route POST /api/v1/quarantine/:artifact_id/release write
-route POST /api/v1/quarantine/proxy-cache/:repo_key/release write
+route POST /api/v1/quarantine/:artifact_id/quarantine admin
+route POST /api/v1/quarantine/:artifact_id/reject admin
+route POST /api/v1/quarantine/:artifact_id/release admin
+route POST /api/v1/quarantine/proxy-cache/:repo_key/release admin
 route GET /api/v1/repositories metadata-only
 route POST /api/v1/repositories write
 route DELETE /api/v1/repositories/:key write
@@ -504,7 +535,7 @@ route GET /api/v1/repositories/:key/artifacts metadata-leading-to-bytes
 route POST /api/v1/repositories/:key/artifacts write
 route POST /api/v1/repositories/:key/artifacts-missing write
 route DELETE /api/v1/repositories/:key/artifacts/*path write
-route GET /api/v1/repositories/:key/artifacts/*path metadata-leading-to-bytes
+route GET /api/v1/repositories/:key/artifacts/*path serves-bytes probe=/api/v1/repositories/{repo}/artifacts/demo/demo-1.0.0.bin
 route POST /api/v1/repositories/:key/artifacts/*path write
 route PUT /api/v1/repositories/:key/artifacts/*path write
 route GET /api/v1/repositories/:key/cache-ttl metadata-only
@@ -581,7 +612,7 @@ route PUT /api/v1/repositories/:key/security/uncataloged-policy write
 route GET /api/v1/repositories/:key/stale-if-error-grace metadata-only
 route PUT /api/v1/repositories/:key/stale-if-error-grace write
 route GET /api/v1/repositories/:key/storage metadata-only
-route POST /api/v1/repositories/:key/storage-gc write
+route POST /api/v1/repositories/:key/storage-gc admin
 route GET /api/v1/repositories/:key/storage/tree metadata-leading-to-bytes
 route POST /api/v1/repositories/:key/test-upstream write
 route GET /api/v1/repositories/:key/tokens metadata-only
@@ -616,8 +647,8 @@ route POST /api/v1/sbom/cve/status/by-artifact/:artifact_id/by-cve/:cve_id write
 route GET /api/v1/sbom/cve/trends metadata-only
 route POST /api/v1/sbom/environment write
 route GET /api/v1/sbom/license-policies metadata-only
-route POST /api/v1/sbom/license-policies write
-route DELETE /api/v1/sbom/license-policies/:id write
+route POST /api/v1/sbom/license-policies admin
+route DELETE /api/v1/sbom/license-policies/:id admin
 route GET /api/v1/sbom/license-policies/:id metadata-only
 route GET /api/v1/search/advanced metadata-leading-to-bytes
 route GET /api/v1/search/checksum metadata-leading-to-bytes
@@ -626,34 +657,34 @@ route GET /api/v1/search/recent metadata-leading-to-bytes
 route GET /api/v1/search/suggest metadata-leading-to-bytes
 route GET /api/v1/search/trending metadata-leading-to-bytes
 route GET /api/v1/security/acknowledgements metadata-only
-route DELETE /api/v1/security/acknowledgements/:id write
+route DELETE /api/v1/security/acknowledgements/:id admin
 route GET /api/v1/security/artifacts/:artifact_id/scans metadata-only
 route GET /api/v1/security/configs metadata-only
-route GET /api/v1/security/dashboard metadata-only
-route DELETE /api/v1/security/findings/:id/acknowledge write
-route POST /api/v1/security/findings/:id/acknowledge write
-route POST /api/v1/security/findings/external write
+route GET /api/v1/security/dashboard admin
+route DELETE /api/v1/security/findings/:id/acknowledge admin
+route POST /api/v1/security/findings/:id/acknowledge admin
+route POST /api/v1/security/findings/external admin
 route GET /api/v1/security/policies metadata-only
-route POST /api/v1/security/policies write
-route DELETE /api/v1/security/policies/:id write
+route POST /api/v1/security/policies admin
+route DELETE /api/v1/security/policies/:id admin
 route GET /api/v1/security/policies/:id metadata-only
-route PUT /api/v1/security/policies/:id write
+route PUT /api/v1/security/policies/:id admin
 route GET /api/v1/security/proxy-blocked metadata-only
 route POST /api/v1/security/scan write
 route GET /api/v1/security/scans metadata-only
 route GET /api/v1/security/scans/:id metadata-only
 route GET /api/v1/security/scans/:id/findings metadata-only
-route GET /api/v1/security/scores metadata-only
-route GET /api/v1/service-accounts metadata-only
-route POST /api/v1/service-accounts write
-route DELETE /api/v1/service-accounts/:id write
-route GET /api/v1/service-accounts/:id metadata-only
-route PATCH /api/v1/service-accounts/:id write
-route GET /api/v1/service-accounts/:id/tokens metadata-only
-route POST /api/v1/service-accounts/:id/tokens write
-route DELETE /api/v1/service-accounts/:id/tokens/:token_id write
-route GET /api/v1/service-accounts/:id/tokens/:token_id/scope-analysis metadata-only
-route POST /api/v1/service-accounts/repo-selector/preview write
+route GET /api/v1/security/scores admin
+route GET /api/v1/service-accounts admin
+route POST /api/v1/service-accounts admin
+route DELETE /api/v1/service-accounts/:id admin
+route GET /api/v1/service-accounts/:id admin
+route PATCH /api/v1/service-accounts/:id admin
+route GET /api/v1/service-accounts/:id/tokens admin
+route POST /api/v1/service-accounts/:id/tokens admin
+route DELETE /api/v1/service-accounts/:id/tokens/:token_id admin
+route GET /api/v1/service-accounts/:id/tokens/:token_id/scope-analysis admin
+route POST /api/v1/service-accounts/repo-selector/preview admin
 route GET /api/v1/setup/status public-by-design
 route POST /api/v1/signing/artifacts/:artifact_id/sign write
 route GET /api/v1/signing/keys metadata-only
@@ -669,14 +700,14 @@ route POST /api/v1/signing/keys/:key_id/trust-attestation/verify write
 route GET /api/v1/signing/repositories/:repo_id/config metadata-only
 route POST /api/v1/signing/repositories/:repo_id/config write
 route GET /api/v1/signing/repositories/:repo_id/public-key metadata-only
-route GET /api/v1/sync-policies metadata-only
-route POST /api/v1/sync-policies write
-route DELETE /api/v1/sync-policies/:id write
-route GET /api/v1/sync-policies/:id metadata-only
-route PUT /api/v1/sync-policies/:id write
-route POST /api/v1/sync-policies/:id/toggle write
-route POST /api/v1/sync-policies/evaluate write
-route POST /api/v1/sync-policies/preview write
+route GET /api/v1/sync-policies admin
+route POST /api/v1/sync-policies admin
+route DELETE /api/v1/sync-policies/:id admin
+route GET /api/v1/sync-policies/:id admin
+route PUT /api/v1/sync-policies/:id admin
+route POST /api/v1/sync-policies/:id/toggle admin
+route POST /api/v1/sync-policies/evaluate admin
+route POST /api/v1/sync-policies/preview admin
 route GET /api/v1/system/config public-by-design
 route GET /api/v1/system/quota metadata-only
 route GET /api/v1/tree metadata-leading-to-bytes
@@ -707,14 +738,14 @@ route POST /api/v1/users/me/tokens write
 route DELETE /api/v1/users/me/tokens/:token_id write
 route GET /api/v1/webhooks metadata-only
 route POST /api/v1/webhooks write
-route DELETE /api/v1/webhooks/:id write
+route DELETE /api/v1/webhooks/:id admin
 route GET /api/v1/webhooks/:id metadata-only
 route GET /api/v1/webhooks/:id/deliveries metadata-only
-route POST /api/v1/webhooks/:id/deliveries/:delivery_id/redeliver write
-route POST /api/v1/webhooks/:id/disable write
-route POST /api/v1/webhooks/:id/enable write
-route POST /api/v1/webhooks/:id/rotate-secret write
-route POST /api/v1/webhooks/:id/test write
+route POST /api/v1/webhooks/:id/deliveries/:delivery_id/redeliver admin
+route POST /api/v1/webhooks/:id/disable admin
+route POST /api/v1/webhooks/:id/enable admin
+route POST /api/v1/webhooks/:id/rotate-secret admin
+route POST /api/v1/webhooks/:id/test admin
 route GET /api/v1/webhooks/jwks public-by-design
 route GET /bazel/:repo_key/*path serves-bytes probe=/bazel/{repo}/modules/demo/1.0.0/MODULE.bazel
 route PUT /bazel/:repo_key/*path write
@@ -1022,7 +1053,7 @@ route DELETE /pacman/:repo_key/:arch/:filename write
 route GET /pacman/:repo_key/:arch/:filename serves-bytes probe=/pacman/{repo}/x86_64/demo-1.0.0-1-x86_64.pkg.tar.zst
 route PUT /pacman/:repo_key/:filename write
 route GET /pacman/:repo_key/gpg-key.asc metadata-only
-route POST /proto/:repo_key/*bsr_path metadata-only
+route POST /proto/:repo_key/*bsr_path metadata-leading-to-bytes
 route POST /proto/:repo_key/buf.registry.module.v1.CommitService/GetCommits metadata-only
 route POST /proto/:repo_key/buf.registry.module.v1.CommitService/ListCommits metadata-only
 route POST /proto/:repo_key/buf.registry.module.v1.DownloadService/Download serves-bytes probe=/proto/{repo}/buf.registry.module.v1.DownloadService/Download
@@ -1108,7 +1139,7 @@ route GET /terraform/:repo_key/v1/providers/:namespace/:type_name/:version/SHA25
 route GET /terraform/:repo_key/v1/providers/:namespace/:type_name/:version/binary/:os/:arch serves-bytes probe=/terraform/{repo}/v1/providers/acme/demo/1.0.0/binary/linux/x86_64
 route GET /terraform/:repo_key/v1/providers/:namespace/:type_name/:version/download/:os/:arch metadata-leading-to-bytes
 route GET /terraform/:repo_key/v1/providers/:namespace/:type_name/versions metadata-leading-to-bytes
-route FALLBACK /v2 public-by-design
+route FALLBACK /v2 serves-bytes
 route GET /v2 public-by-design
 route GET /v2/ public-by-design
 route FALLBACK /v2/*__fallback serves-bytes probe=/v2/library/demo/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -1193,8 +1224,8 @@ dispatch FALLBACK /v2/*__fallback api/handlers/oci_v2.rs::catch_all
 
 # ---- Dispatch arms -----------------------------------------------------------
 
-arm api/handlers/ansible.rs::download_collection serves-bytes probe=/ansible/{repo}/download/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => Some(a)`
-arm api/handlers/ansible.rs::download_collection serves-bytes probe=/ansible/{repo}/download/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None`
+arm api/handlers/ansible.rs::download_collection serves-bytes probe=/ansible/{repo}/download/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
+arm api/handlers/ansible.rs::download_collection serves-bytes probe=/ansible/{repo}/download/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
 arm api/handlers/ansible.rs::serve_galaxy_api_path metadata-leading-to-bytes `match segments.as_slice() => ["api"] | ["api", ""]`
 arm api/handlers/ansible.rs::serve_galaxy_api_path metadata-leading-to-bytes `match segments.as_slice() => ["api", "v3", ""]`
 arm api/handlers/ansible.rs::serve_galaxy_api_path metadata-leading-to-bytes `match segments.as_slice() => ["api", "v3", "collections", ""]`
@@ -1206,7 +1237,7 @@ arm api/handlers/ansible.rs::serve_galaxy_api_path guard `match segments.as_slic
 arm api/handlers/bazel.rs::get_file serves-bytes probe=/bazel/{repo}/modules/demo/1.0.0/MODULE.bazel `if repo.repo_type == RepositoryType::Remote`
 arm api/handlers/bazel.rs::get_file metadata-only `match &request => BazelRequest::RegistryConfig`
 arm api/handlers/bazel.rs::get_file metadata-leading-to-bytes `match &request => BazelRequest::ModuleMetadata { name }`
-arm api/handlers/bazel.rs::get_file serves-bytes probe=/bazel/{repo}/modules/demo/1.0.0/source.json `match &request => BazelRequest::ModuleFile { name, .. }`
+arm api/handlers/bazel.rs::get_file serves-bytes probe=/bazel/{repo}/modules/demo/1.0.0/source.json `match &request => BazelRequest::ModuleFile { name,..}`
 arm api/handlers/bazel.rs::put_file write `match inserted => Ok(id)`
 arm api/handlers/bazel.rs::put_file write `match inserted => Err(resp)`
 arm api/handlers/bazel.rs::put_file write `if file == "MODULE.bazel"`
@@ -1223,10 +1254,12 @@ arm api/handlers/conan.rs::recipe_file_download serves-bytes probe=/conan/{repo}
 arm api/handlers/conan.rs::recipe_file_download serves-bytes probe=/conan/{repo}/v2/conans/demo/1.0.0/_/_/revisions/main/files/conan_sources.tgz `match artifact => Err(not_found)`
 arm api/handlers/conan.rs::recipe_file_upload write `if let Some(existing_id) = existing`
 arm api/handlers/conan.rs::recipe_file_upload write `if !pending`
+arm api/handlers/conan.rs::recipe_file_upload write `if !pending #2`
 arm api/handlers/conan.rs::recipe_file_upload write `if is_manifest`
 arm api/handlers/debian.rs::dists_dispatch metadata-leading-to-bytes `if let Some(req) = parse_packages_request(&dists_path)`
 arm api/handlers/debian.rs::dists_proxy_catchall guard `if let Some(base) = repo_remote_upstream(&repo)`
 arm api/handlers/debian.rs::dists_proxy_catchall serves-bytes probe=/debian/{repo}/dists/stable/main/binary-amd64/demo_1.0.0_amd64.deb `if dists_path_is_package_content(&dists_path)`
+arm api/handlers/debian.rs::dists_proxy_catchall serves-bytes probe=/debian/{repo}/dists/stable/main/binary-amd64/demo_1.0.0_amd64.deb `if dists_path_is_package_content(&dists_path) #2`
 arm api/handlers/debian.rs::dists_proxy_catchall guard `if repo.repo_type == RepositoryType::Virtual`
 arm api/handlers/debian.rs::dists_proxy_catchall guard `if repo.repo_type != RepositoryType::Remote`
 arm api/handlers/debian.rs::dists_proxy_catchall guard `match (&repo.upstream_url, &state.proxy_service) => (Some(u), Some(p))`
@@ -1251,9 +1284,9 @@ arm api/handlers/goproxy.rs::handle_get metadata-only `match request => GoProxyR
 arm api/handlers/goproxy.rs::handle_put write `match request => GoProxyRequest::Zip { module, version }`
 arm api/handlers/goproxy.rs::handle_put write `match request => GoProxyRequest::Mod { module, version }`
 arm api/handlers/goproxy.rs::handle_put guard `match request => _`
-arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => Some(a)`
-arm api/handlers/hex.rs::download_tarball guard `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None if is_hosted(&repo.repo_type)`
-arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None`
+arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
+arm api/handlers/hex.rs::download_tarball guard `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None if is_hosted(&repo.repo_type)`
+arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
 arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match local_hit => Some(a)`
 arm api/handlers/hex.rs::download_tarball serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar `match local_hit => None`
 arm api/handlers/huggingface.rs::download_file_impl serves-bytes probe=/huggingface/{repo}/demo-model/resolve/0123456789abcdef0123456789abcdef01234567/model.safetensors `if artifact.is_none() && is_commit_hash(&revision) && proxy_helpers::classify_remote_or_virtual(&repo.repo_type) != proxy_helpers::RemoteOrVirtualAction::Virtual`
@@ -1261,12 +1294,14 @@ arm api/handlers/huggingface.rs::download_file_impl guard `if resp.status() != S
 arm api/handlers/maven.rs::download guard `if repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual`
 arm api/handlers/maven.rs::download guard `if let Some((pkg, version)) = maven_curation_target(&path)`
 arm api/handlers/maven.rs::download metadata-only `if let Some((base_path, checksum_type)) = parse_checksum_path(&path)`
+arm api/handlers/maven.rs::download metadata-only `if let Some((base_path, checksum_type)) = parse_checksum_path(&path) #2`
 arm api/handlers/maven.rs::download metadata-leading-to-bytes `if MavenHandler::is_metadata(&path)`
 arm api/handlers/maven.rs::download metadata-only `if MavenHandler::is_prefixes_file(&path)`
 arm api/handlers/maven.rs::upload write `if let Some((base_path, checksum_type)) = parse_checksum_path(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_metadata(&path)`
 arm api/handlers/maven.rs::upload write `if existing.is_some()`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path)`
+arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path) #2`
 arm api/handlers/maven.rs::upload write `if let Some(classifier) = &coords.classifier`
 arm api/handlers/maven.rs::upload write `match published => Ok(published)`
 arm api/handlers/maven.rs::upload write `match published => Err(response)`
@@ -1291,7 +1326,7 @@ arm api/handlers/oci_v2.rs::catch_all guard `match parse_oci_path(&path) => Some
 arm api/handlers/oci_v2.rs::catch_all guard `match parse_oci_path(&path) => None`
 arm api/handlers/oci_v2.rs::catch_all metadata-only `match (method.as_str(), operation.as_str()) => ("HEAD", "blobs")`
 arm api/handlers/oci_v2.rs::catch_all serves-bytes probe=/v2/library/demo/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa `match (method.as_str(), operation.as_str()) => ("GET", "blobs")`
-arm api/handlers/oci_v2.rs::catch_all write `match (method.as_str(), operation.as_str()) => ("POST", "uploads")`
+arm api/handlers/oci_v2.rs::catch_all write tag=cross-repo-copy `match (method.as_str(), operation.as_str()) => ("POST", "uploads")`
 arm api/handlers/oci_v2.rs::catch_all write `match (method.as_str(), operation.as_str()) => ("PATCH", "uploads")`
 arm api/handlers/oci_v2.rs::catch_all write `match (method.as_str(), operation.as_str()) => ("PUT", "uploads")`
 arm api/handlers/oci_v2.rs::catch_all write `match (method.as_str(), operation.as_str()) => ("DELETE", "uploads")`
@@ -1305,24 +1340,25 @@ arm api/handlers/oci_v2.rs::catch_all metadata-leading-to-bytes `match (method.a
 arm api/handlers/oci_v2.rs::catch_all guard `match (method.as_str(), operation.as_str()) => _`
 arm api/handlers/protobuf_bsr.rs::dispatch_unknown_bsr guard `if !is_bsr_service(service)`
 arm api/handlers/protobuf_bsr.rs::dispatch_unknown_bsr guard `if !is_allowed_bsr_read_rpc(&bsr_path)`
-arm api/handlers/protobuf_bsr.rs::dispatch_unknown_bsr metadata-only `if let Some(resp) = maybe_proxy( &state, &repo, &bsr_path, &headers, body.clone(), auth.as_ref(), ) .await?`
+arm api/handlers/protobuf_bsr.rs::dispatch_unknown_bsr metadata-leading-to-bytes `if let Some(resp) = maybe_proxy(&state, &repo, &bsr_path, &headers, body.clone(), auth.as_ref()).await?`
 arm api/handlers/protobuf_bsr.rs::dispatch_unknown_bsr metadata-only `if repo.repo_type == RepositoryType::Virtual`
 arm api/handlers/pub_registry.rs::download_archive guard `if parts.len() < 3 || parts[1] != "versions"`
 arm api/handlers/pub_registry.rs::download_archive serves-bytes probe=/pub/{repo}/packages/demo/versions/1.0.0.tar.gz `match artifact => Ok(a)`
 arm api/handlers/pub_registry.rs::download_archive serves-bytes probe=/pub/{repo}/packages/demo/versions/1.0.0.tar.gz `match artifact => Err(not_found)`
-arm api/handlers/puppet.rs::download_module serves-bytes probe=/puppet/{repo}/v3/files/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => Some(a)`
-arm api/handlers/puppet.rs::download_module serves-bytes probe=/puppet/{repo}/v3/files/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None`
+arm api/handlers/puppet.rs::download_module serves-bytes probe=/puppet/{repo}/v3/files/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
+arm api/handlers/puppet.rs::download_module serves-bytes probe=/puppet/{repo}/v3/files/acme-demo-1.0.0.tar.gz `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match acquire_proxy_permit(auth.user_id) => Some(permit)`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match acquire_proxy_permit(auth.user_id) => None`
 arm api/handlers/remote_instances.rs::send_proxy_request serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Ok(resp))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Err(e))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Err(_elapsed)`
 arm api/handlers/repositories.rs::delete_artifact write `if query.permanent`
+arm api/handlers/repositories.rs::delete_artifact write `if query.permanent #2`
 arm api/handlers/repositories.rs::delete_artifact write `if query.permanent && crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
-arm api/handlers/repositories.rs::delete_artifact write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete( repo.promotion_only, auth.is_admin || auth.is_service_account, )`
+arm api/handlers/repositories.rs::delete_artifact write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(repo.promotion_only, auth.is_admin || auth.is_service_account)`
 arm api/handlers/repositories.rs::delete_artifact write `if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin)`
 arm api/handlers/repositories.rs::delete_artifact write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
-arm api/handlers/repositories.rs::delete_artifact write `if matches!( repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle )`
+arm api/handlers/repositories.rs::delete_artifact write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
 arm api/handlers/repositories.rs::delete_artifact write `if repo.format == RepositoryFormat::Cargo`
 arm api/handlers/repositories.rs::delete_artifact write `if is_npm_family_format(&repo.format)`
 arm api/handlers/repositories.rs::download_artifact metadata-leading-to-bytes `if repo.format == RepositoryFormat::Ansible && repo.repo_type != RepositoryType::Virtual`
@@ -1338,6 +1374,7 @@ arm api/handlers/repositories.rs::download_artifact serves-bytes probe=/general/
 arm api/handlers/repositories.rs::download_artifact guard `match download_result => Err(e)`
 arm api/handlers/repositories.rs::get_artifact_metadata guard `if !mcp_generic_path_visible(&state, auth.as_ref(), &repo, &path).await?`
 arm api/handlers/repositories.rs::get_artifact_metadata metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Virtual`
+arm api/handlers/repositories.rs::get_artifact_metadata serves-bytes probe=/api/v1/repositories/{repo}/artifacts/demo/demo-1.0.0.bin `if repo.repo_type == RepositoryType::Virtual #2`
 arm api/handlers/repositories.rs::get_artifact_metadata metadata-leading-to-bytes `if versioning_active`
 arm api/handlers/repositories.rs::get_artifact_metadata metadata-leading-to-bytes `if let Some(artifact) = direct`
 arm api/handlers/repositories.rs::list_artifact_versions metadata-only `if mcp_generic_path_visible(&state, auth.as_ref(), &repo, &path).await?`
@@ -1347,9 +1384,9 @@ arm api/handlers/repositories.rs::upload_artifact write `if staging.on_backend(S
 arm api/handlers/rpm.rs::depth_response metadata-leading-to-bytes `if let Some((root, file)) = path.split_once("/repodata/")`
 arm api/handlers/rpm.rs::depth_response guard `if let Ok(value) = axum::http::HeaderValue::from_str(&disposition)`
 arm api/handlers/rpm.rs::download_package guard `if depth > 0`
-arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => Some(a)`
-arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None`
-arm api/handlers/rpm.rs::root_repodata guard `if rpm_layout::depth(&state.db, repo.id) .await .map_err(IntoResponse::into_response)? > 0`
+arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
+arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
+arm api/handlers/rpm.rs::root_repodata guard `if rpm_layout::depth(&state.db, repo.id).await.map_err(IntoResponse::into_response)? > 0`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "repomd.xml"`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "primary.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "filelists.xml.gz"`
@@ -1359,9 +1396,9 @@ arm api/handlers/rpm.rs::root_repodata guard `match path.as_str() => _`
 arm api/handlers/rpm.rs::root_repodata_static metadata-only `match path.as_str() => "updateinfo.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata_static metadata-only `match path.as_str() => "repomd.xml.key"`
 arm api/handlers/rpm.rs::root_repodata_static metadata-only `match path.as_str() => _`
-arm api/handlers/rpm.rs::upload_package_put write `if rpm_layout::depth(&state.db, repo.id) .await .map_err(IntoResponse::into_response)? > 0`
+arm api/handlers/rpm.rs::upload_package_put write `if rpm_layout::depth(&state.db, repo.id).await.map_err(IntoResponse::into_response)? > 0`
 arm api/handlers/rpm.rs::upload_package_put write `if !filename.ends_with(".rpm")`
-arm api/handlers/rpm.rs::upload_relative write `if rpm_layout::depth(&state.db, repo.id) .await .map_err(IntoResponse::into_response)? == 0`
+arm api/handlers/rpm.rs::upload_relative write `if rpm_layout::depth(&state.db, repo.id).await.map_err(IntoResponse::into_response)? == 0`
 arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/el9/Packages/demo-1.0.0-1.x86_64.rpm `if depth > 0`
 arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/@1/packages/demo-1.0.0-1.x86_64.rpm `if let Some((version_number, sub)) = split_publication_prefix(&upstream_path)`
 arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/Packages/demo-1.0.0-1.x86_64.rpm `if repo.repo_type == RepositoryType::Virtual`
@@ -1370,16 +1407,17 @@ arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/Packages/
 arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/Packages/demo-1.0.0-1.x86_64.rpm `if let Some(served) = serve_scanned_rpm_download(&state, auth.as_ref(), &repo, &upstream_path, &ctx).await?`
 arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/Packages/demo-1.0.0-1.x86_64.rpm `match (&repo.upstream_url, &state.proxy_service) => (Some(u), Some(p))`
 arm api/handlers/rpm.rs::upstream_proxy guard `match (&repo.upstream_url, &state.proxy_service) => _`
-arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => Some(a)`
-arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename) .await? => None`
+arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
+arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
 arm api/handlers/sbt.rs::check_exists metadata-only `if artifact.content_type.is_empty()`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `if repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `match artifact => Some(a)`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `match artifact => None`
-arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `if let Some(redirect) = proxy_helpers::try_hosted_blob_redirect( &state, storage.as_ref(), artifact_path, &artifact.storage_key, artifact.id, artifact.size_bytes, &ctx, ) .await`
+arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `if let Some(redirect) = proxy_helpers::try_hosted_blob_redirect(&state, storage.as_ref(), artifact_path, &artifact.storage_key, artifact.id, artifact.size_bytes, &ctx).await`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `if artifact.content_type.is_empty()`
 arm api/handlers/sbt.rs::upload_artifact write `if body.is_empty()`
 arm api/handlers/sbt.rs::upload_artifact write `if path_info.is_ivy_descriptor`
+arm api/handlers/sbt.rs::upload_artifact write `if path_info.is_ivy_descriptor #2`
 arm api/handlers/sbt.rs::upload_artifact write `if existing.is_some()`
 arm api/handlers/sbt.rs::upload_artifact write `if !artifact_version.is_empty()`
 arm api/handlers/swift.rs::version_path_handler serves-bytes probe=/swift/{repo}/acme/demo/1.0.0.zip `if version_path.ends_with(".zip")`
@@ -1407,9 +1445,11 @@ grpc /artifact_keeper.sbom.v1.SecurityPolicyService/DeleteLicensePolicy write
 grpc /artifact_keeper.sbom.v1.SecurityPolicyService/GetLicensePolicy metadata-only
 grpc /artifact_keeper.sbom.v1.SecurityPolicyService/ListLicensePolicies metadata-only
 grpc /artifact_keeper.sbom.v1.SecurityPolicyService/UpsertLicensePolicy write
+grpc /grpc.reflection.v1.ServerReflection/ServerReflectionInfo metadata-only
 
 # ---- Storage reads outside the HTTP layer -------------------------------------
 
+egress api/handlers/promotion.rs::stream_copy_artifact cross-repo-copy
 egress formats/mlmodel.rs::read_safetensors_summary internal-read
 egress services/age_gate_maven.rs::memo_listing not-a-storage-read
 egress services/age_gate_maven.rs::memo_publish_time not-a-storage-read
@@ -1445,7 +1485,7 @@ egress services/mcp_packages.rs::resolve_oci_package internal-read
 egress services/nexus_client.rs::count_artifacts not-a-storage-read
 egress services/nexus_client.rs::list_artifacts_in_window not-a-storage-read
 egress services/nexus_client.rs::list_repositories not-a-storage-read
-egress services/npm_packument_cache.rs::get not-a-storage-read
+egress services/npm_packument_cache.rs::get#3 not-a-storage-read
 egress services/npm_packument_cache.rs::lookup not-a-storage-read
 egress services/oci_inspect.rs::read_capped internal-read
 egress services/oci_manifest_refs_backfill.rs::process_candidate internal-read
@@ -1484,15 +1524,17 @@ egress services/quality_check_service.rs::fetch_artifact_content internal-read
 egress services/quarantine_service.rs::listing_policy_applies not-a-storage-read
 egress services/quarantine_service.rs::listing_refusals_with not-a-storage-read
 egress services/scan_worker.rs::scan_proxy_file internal-read
-egress services/scanner_service.rs::stage_from_storage internal-read
+egress services/scanner_service.rs::stage_from_storage egress-bytes
 egress services/service_account_service.rs::update not-a-storage-read
 egress services/storage_reindex_service.rs::register internal-read
 egress services/storage_scrub_service.rs::check_object internal-read
 egress services/storage_scrub_service.rs::spool_verified internal-read
-egress services/storage_service.rs::copy route-helper
-egress services/storage_service.rs::get route-helper
+egress services/storage_service.rs::copy#3 route-helper
+egress services/storage_service.rs::copy#4 route-helper
+egress services/storage_service.rs::get#4 route-helper
 egress services/storage_service.rs::get_cas route-helper
 egress services/storage_service.rs::get_stream route-helper
+egress services/storage_service.rs::get_stream#4 route-helper
 egress services/sync_worker.rs::execute_oci_transfer egress-bytes
 egress services/sync_worker.rs::read_artifact_chunk_from_storage egress-bytes
 egress services/sync_worker.rs::read_artifact_from_storage egress-bytes

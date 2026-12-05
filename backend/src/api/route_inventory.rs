@@ -101,7 +101,12 @@ fn tidy_path(raw: &str) -> String {
 
 /// Parse one `PathRouter { routes: {..}, node: Node { paths: {..} } }`
 /// rendering into route keys.
-fn parse_path_router(section: &str, is_fallback: bool, out: &mut BTreeSet<RouteKey>) {
+fn parse_path_router(
+    section: &str,
+    is_fallback: bool,
+    out: &mut BTreeSet<RouteKey>,
+    not_found: &mut BTreeSet<RouteKey>,
+) {
     let (routes, node) = section
         .split_once("node: Node { paths: {")
         .expect("axum PathRouter Debug rendering changed: no `node: Node { paths:`");
@@ -129,6 +134,14 @@ fn parse_path_router(section: &str, is_fallback: bool, out: &mut BTreeSet<RouteK
         };
         if is_fallback {
             push("FALLBACK");
+            // A bare `Route` in the fallback router is axum's own not-found;
+            // a custom `.fallback(handler)` renders as a method router.
+            if c.get(12).is_some() {
+                not_found.insert(RouteKey {
+                    method: "FALLBACK".to_string(),
+                    path,
+                });
+            }
             continue;
         }
         if c.get(12).is_some() {
@@ -162,16 +175,18 @@ fn parse_path_router(section: &str, is_fallback: bool, out: &mut BTreeSet<RouteK
 }
 
 /// Every (method, matched path) the given router answers, read from axum's
-/// `Debug` rendering of the built router.
-pub(crate) fn enumerate(router: &axum::Router) -> BTreeSet<RouteKey> {
+/// `Debug` rendering of the built router, and the fallback entries that are
+/// axum's own not-found rather than a handler.
+pub(crate) fn enumerate(router: &axum::Router) -> (BTreeSet<RouteKey>, BTreeSet<RouteKey>) {
     let dbg = format!("{router:?}");
     let (main, fallback) = dbg
         .split_once(", fallback_router: PathRouter {")
         .expect("axum Router Debug rendering changed: no `fallback_router`");
     let mut out = BTreeSet::new();
-    parse_path_router(main, false, &mut out);
-    parse_path_router(fallback, true, &mut out);
-    out
+    let mut not_found = BTreeSet::new();
+    parse_path_router(main, false, &mut out, &mut not_found);
+    parse_path_router(fallback, true, &mut out, &mut not_found);
+    (out, not_found)
 }
 
 /// The production router with every conditionally mounted surface on.
@@ -370,8 +385,27 @@ fn fn_body(m: &[u8], name: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Collapse whitespace and drop what a rustfmt reflow adds or removes:
+/// spaces next to `(`, `)`, `[`, `]` and `.`, and a trailing comma before a
+/// closing bracket.
 fn norm(t: &str) -> String {
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ' ' {
+            let prev = out.chars().last();
+            let next = chars.get(i + 1).copied();
+            if matches!(prev, Some('(' | '[' | '.')) || matches!(next, Some(')' | ']' | '.')) {
+                continue;
+            }
+        }
+        if matches!(c, ')' | ']') && out.ends_with(',') {
+            out.pop();
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The patterns of the arms of the `match` block `m[open..=close]`.
@@ -387,7 +421,7 @@ fn match_arms(raw: &str, m: &[u8], open: usize, close: usize) -> Vec<String> {
         }
         let mut j = i;
         let mut depth = 0i32;
-        while !(depth == 0 && m[j..].starts_with(b"=>")) {
+        while j < close && !(depth == 0 && m[j..].starts_with(b"=>")) {
             match m[j] {
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth -= 1,
@@ -395,9 +429,12 @@ fn match_arms(raw: &str, m: &[u8], open: usize, close: usize) -> Vec<String> {
             }
             j += 1;
         }
+        if j >= close {
+            break;
+        }
         pats.push(norm(&raw[i..j]));
         let mut k = j + 2;
-        while m[k].is_ascii_whitespace() {
+        while k < close && m[k].is_ascii_whitespace() {
             k += 1;
         }
         if m[k] == b'{' {
@@ -419,13 +456,29 @@ fn match_arms(raw: &str, m: &[u8], open: usize, close: usize) -> Vec<String> {
 }
 
 /// The dispatch arms of a function: every `if` condition and every `match`
-/// arm (as `match <scrutinee> => <pattern>`) at the top level of its body.
-pub(crate) fn dispatch_arms(rel: &str, func: &str) -> BTreeSet<String> {
+/// arm (as `match <scrutinee> => <pattern>`) at the top level of its body,
+/// in source order. A key that repeats is numbered (`<key> #2`, ...) so each
+/// branch is classified on its own.
+pub(crate) fn dispatch_arms(rel: &str, func: &str) -> Vec<String> {
     let raw = std::fs::read_to_string(src_root().join(rel))
         .unwrap_or_else(|e| panic!("cannot read backend/src/{rel}: {e}"));
-    arms_of(&raw, func)
-        .unwrap_or_else(|| panic!("no fn `{func}` with a body in backend/src/{rel}"))
-        .into_iter()
+    arms_of(&raw, func).unwrap_or_else(|| panic!("no fn `{func}` with a body in backend/src/{rel}"))
+}
+
+/// Number repeated keys in order: the first keeps its text, the n-th gets
+/// ` #n` appended.
+fn number_repeats(keys: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    keys.into_iter()
+        .map(|k| {
+            let n = seen.entry(k.clone()).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                k
+            } else {
+                format!("{k} #{n}")
+            }
+        })
         .collect()
 }
 
@@ -436,13 +489,19 @@ fn arms_of(raw: &str, func: &str) -> Option<Vec<String>> {
     let (open, close) = fn_body(&m, func)?;
     let mut keys = Vec::new();
     let mut depth = 0i32;
+    // Parentheses and brackets at the top level: an `if` inside them (a
+    // closure argument, a `matches!(k, K::A if f)` guard) is not a branch of
+    // this function.
+    let mut paren = 0i32;
     let mut i = open;
     while i <= close {
         let c = m[i];
         match c {
             b'{' => depth += 1,
             b'}' => depth -= 1,
-            _ if depth == 1 && c.is_ascii_alphabetic() && !is_ident(m[i - 1]) => {
+            b'(' | b'[' if depth == 1 => paren += 1,
+            b')' | b']' if depth == 1 => paren -= 1,
+            _ if depth == 1 && paren == 0 && c.is_ascii_alphabetic() && !is_ident(m[i - 1]) => {
                 let kw = if m[i..].starts_with(b"if") && !is_ident(m[i + 2]) {
                     Some("if")
                 } else if m[i..].starts_with(b"match") && !is_ident(m[i + 5]) {
@@ -452,14 +511,20 @@ fn arms_of(raw: &str, func: &str) -> Option<Vec<String>> {
                 };
                 if let Some(kw) = kw {
                     let mut j = i + kw.len();
-                    let mut paren = 0i32;
-                    while !(paren == 0 && m[j] == b'{') {
+                    let mut inner = 0i32;
+                    while j < close && !(inner == 0 && m[j] == b'{') {
                         match m[j] {
-                            b'(' | b'[' => paren += 1,
-                            b')' | b']' => paren -= 1,
+                            b'(' | b'[' => inner += 1,
+                            b')' | b']' => inner -= 1,
+                            b';' if inner == 0 => break,
                             _ => {}
                         }
                         j += 1;
+                    }
+                    if j >= close || m[j] != b'{' {
+                        // No block follows: not a branch (or not one we can read).
+                        i += kw.len();
+                        continue;
                     }
                     let head = norm(&raw[i + kw.len()..j]);
                     if kw == "if" {
@@ -479,7 +544,7 @@ fn arms_of(raw: &str, func: &str) -> Option<Vec<String>> {
         }
         i += 1;
     }
-    Some(keys)
+    Some(number_repeats(keys))
 }
 
 /// Whether a file under `src/` is test-only by its name.
@@ -507,8 +572,14 @@ fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `<file>::<fn>` outside `api/` and `storage/` whose production code
-/// awaits a byte-reading storage method, with the methods it calls.
+/// Files under `api/` scanned for storage reads anyway, because they move
+/// bytes outside the response to the request (the generic promotion copy).
+const EGRESS_SCANNED_API_FILES: [&str; 1] = ["api/handlers/promotion.rs"];
+
+/// Every `<file>::<fn>` outside `api/` and `storage/` (plus
+/// [`EGRESS_SCANNED_API_FILES`]) whose production code awaits a byte-reading
+/// storage method, with the methods it calls. The n-th function of the same
+/// name in one file is `<file>::<fn>#n`.
 pub(crate) fn storage_read_sites() -> BTreeMap<String, BTreeSet<String>> {
     let root = src_root();
     let mut files = Vec::new();
@@ -526,7 +597,7 @@ pub(crate) fn storage_read_sites() -> BTreeMap<String, BTreeSet<String>> {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.starts_with("api/")
+        if (rel.starts_with("api/") && !EGRESS_SCANNED_API_FILES.contains(&rel.as_str()))
             || rel.starts_with("storage/")
             || rel.starts_with("grpc/generated")
         {
@@ -550,10 +621,21 @@ pub(crate) fn storage_read_sites() -> BTreeMap<String, BTreeSet<String>> {
             if !await_re.is_match(&text[i..]) {
                 continue;
             }
-            let func = fn_re
+            let defs: Vec<String> = fn_re
                 .captures_iter(&text[..whole.start()])
-                .last()
-                .map_or_else(|| "<top>".to_string(), |f| f[1].to_string());
+                .map(|f| f[1].to_string())
+                .collect();
+            let func = match defs.last() {
+                None => "<top>".to_string(),
+                Some(name) => {
+                    let nth = defs.iter().filter(|d| *d == name).count();
+                    if nth == 1 {
+                        name.clone()
+                    } else {
+                        format!("{name}#{nth}")
+                    }
+                }
+            };
             sites
                 .entry(format!("{rel}::{func}"))
                 .or_default()
@@ -571,6 +653,9 @@ pub(crate) fn grpc_methods() -> BTreeSet<String> {
     )
     .expect("gRPC descriptor set decodes");
     let mut out = BTreeSet::new();
+    // main.rs also mounts the reflection service when GRPC_REFLECTION_ENABLED
+    // is set; it is not in this descriptor set.
+    out.insert("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo".to_string());
     for file in &set.file {
         let pkg = file.package();
         for svc in &file.service {
@@ -600,10 +685,17 @@ pub(crate) struct Inventory {
     pub grpc: BTreeMap<String, (String, usize)>,
 }
 
-fn take_probe(fields: &mut Vec<&str>) -> Option<String> {
-    let pos = fields.iter().position(|f| f.starts_with("probe="))?;
-    Some(fields.remove(pos)["probe=".len()..].to_string())
+fn take_field(fields: &mut Vec<&str>, name: &str) -> Option<String> {
+    let pos = fields.iter().position(|f| f.starts_with(name))?;
+    Some(fields.remove(pos)[name.len()..].to_string())
 }
+
+fn take_probe(fields: &mut Vec<&str>) -> Option<String> {
+    take_field(fields, "probe=")
+}
+
+/// Tags a route or arm may carry on top of its class.
+const TAGS: [&str; 1] = ["cross-repo-copy"];
 
 pub(crate) fn parse_inventory(text: &str) -> Result<Inventory, Vec<String>> {
     let mut inv = Inventory::default();
@@ -621,6 +713,13 @@ pub(crate) fn parse_inventory(text: &str) -> Result<Inventory, Vec<String>> {
         };
         let mut f: Vec<&str> = head.split_whitespace().collect();
         let probe = take_probe(&mut f);
+        if let Some(tag) = take_field(&mut f, "tag=") {
+            if !TAGS.contains(&tag.as_str()) || !matches!(f.first(), Some(&"route" | &"arm")) {
+                errors.push(format!(
+                    "route_inventory.txt:{n}: unknown or misplaced tag `{tag}`"
+                ));
+            }
+        }
         let dup = |what: &str| format!("route_inventory.txt:{n}: duplicate {what}");
         match (f.as_slice(), key) {
             (["route", method, path, class], None) => {
@@ -691,7 +790,8 @@ pub(crate) fn parse_inventory(text: &str) -> Result<Inventory, Vec<String>> {
 }
 
 /// How well a route pattern matches a concrete path, segment by segment
-/// (2 static, 1 parameter, 0 wildcard), or `None`. Comparing the vectors
+/// (3 static, 2 parameter after a static prefix, 1 parameter, 0 wildcard),
+/// or `None`. Comparing the vectors
 /// orders candidates the way axum's router prefers them.
 fn match_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
     let path = path.split('?').next().unwrap_or(path);
@@ -712,9 +812,9 @@ fn match_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
             if g.len() <= prefix.len() || !g.starts_with(prefix) {
                 return None;
             }
-            score.push(1);
+            score.push(if prefix.is_empty() { 1 } else { 2 });
         } else if p == g {
-            score.push(2);
+            score.push(3);
         } else {
             return None;
         }
@@ -736,6 +836,8 @@ fn best_match<'a>(paths: impl Iterator<Item = &'a str>, probe: &str) -> Option<&
 
 pub(crate) struct Surfaces {
     pub routes: BTreeSet<RouteKey>,
+    /// Fallback entries that are axum's own not-found, not a handler.
+    pub not_found: BTreeSet<RouteKey>,
     pub grpc: BTreeSet<String>,
     pub egress: BTreeMap<String, BTreeSet<String>>,
 }
@@ -743,6 +845,23 @@ pub(crate) struct Surfaces {
 fn needs_dispatch(r: &RouteKey) -> bool {
     r.method == "FALLBACK" || r.path.contains('*')
 }
+
+/// How much a class exposes, for the rule that a route is at least as
+/// sensitive as the arms it dispatches to.
+fn rank(class: &str) -> u8 {
+    match class {
+        "serves-bytes" => 2,
+        "metadata-leading-to-bytes" => 1,
+        _ => 0,
+    }
+}
+
+/// The valid classes of each kind of line, for the failure message.
+const CLASS_HELP: &str = "valid classes: route and grpc: serves-bytes, \
+    metadata-leading-to-bytes, metadata-only, write, admin, public-by-design; \
+    arm: the route classes and guard; egress: egress-bytes, cross-repo-copy, \
+    route-helper, internal-read, not-a-storage-read (see the header of \
+    route_inventory.txt)";
 
 /// Every problem with `inv` as a classification of `s`, as lines naming the
 /// unclassified or stale item. Empty when the inventory is complete.
@@ -777,7 +896,10 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
                 if !ROUTE_CLASSES.contains(&class.as_str()) {
                     problems.push(format!("route_inventory.txt:{n}: unknown class `{class}`"));
                 }
-                if class == "serves-bytes" {
+                // A fallback whose own path is also a routed path can only be
+                // reached through that path's handler, so it cannot be probed.
+                let shadowed = r.method == "FALLBACK" && paths.contains(r.path.as_str());
+                if class == "serves-bytes" && !shadowed {
                     match probe {
                         None => problems.push(format!(
                             "route_inventory.txt:{n}: serves-bytes route {r} has no probe=<uri>"
@@ -808,16 +930,11 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
     // Dispatch arms.
     let mut dispatched: BTreeMap<&str, Vec<&RouteKey>> = BTreeMap::new();
     for r in s.routes.iter().filter(|r| needs_dispatch(r)) {
-        match inv.dispatch.get(r) {
-            None => problems.push(format!(
-                "wildcard or fallback route without a dispatch entry: {r}\n    add: dispatch {} {} <file>::<fn> (the handler(s) it calls; `-` for axum's own not-found)",
+        if !inv.dispatch.contains_key(r) {
+            problems.push(format!(
+                "wildcard or fallback route without a dispatch entry: {r}\n    add: dispatch {} {} <file>::<fn> (the handler(s) it calls; `-` only for axum's own not-found)",
                 r.method, r.path
-            )),
-            Some((funcs, _)) => {
-                for f in funcs {
-                    dispatched.entry(f.as_str()).or_default().push(r);
-                }
-            }
+            ));
         }
     }
     // A dispatch entry is required on wildcard and fallback routes and
@@ -827,10 +944,15 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
             problems.push(format!(
                 "route_inventory.txt:{n}: stale dispatch entry: {r} is not in the router"
             ));
-        } else if !needs_dispatch(r) {
-            for f in funcs {
-                dispatched.entry(f.as_str()).or_default().push(r);
-            }
+            continue;
+        }
+        if funcs.is_empty() && !s.not_found.contains(r) {
+            problems.push(format!(
+                "route_inventory.txt:{n}: `dispatch {r} -` but {r} has a handler; `-` is only for axum's own not-found"
+            ));
+        }
+        for f in funcs {
+            dispatched.entry(f.as_str()).or_default().push(r);
         }
     }
     let mut live_arms = BTreeSet::new();
@@ -843,23 +965,26 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
             problems.push(format!("dispatch handler `{func}` is not <file>::<fn>"));
             continue;
         };
+        let serving = routes
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         let route_paths: BTreeSet<&str> = routes.iter().map(|r| r.path.as_str()).collect();
+        let mut unclassified = Vec::new();
+        let mut top = 0u8;
         for key in dispatch_arms(file, name) {
             let id = (func.to_string(), key.clone());
             match inv.arms.get(&id) {
-                None => problems.push(format!(
-                    "unclassified dispatch arm in {func} (serving {}):\n    add: arm {func} <class> `{key}`",
-                    routes
-                        .iter()
-                        .map(|r| r.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
+                None => unclassified.push(key.clone()),
                 Some((class, probe, n)) => {
+                    top = top.max(rank(class));
                     if !ROUTE_CLASSES.contains(&class.as_str())
                         && !ARM_EXTRA_CLASSES.contains(&class.as_str())
                     {
-                        problems.push(format!("route_inventory.txt:{n}: unknown arm class `{class}`"));
+                        problems.push(format!(
+                            "route_inventory.txt:{n}: unknown arm class `{class}`"
+                        ));
                     }
                     if class == "serves-bytes" {
                         match probe {
@@ -881,11 +1006,46 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
             }
             live_arms.insert(id);
         }
+        // An edited condition shows up as one stale and one new key in the
+        // same function: pair them, in order, so the fix is one line.
+        let mut stale: Vec<(&String, &String, usize)> = inv
+            .arms
+            .iter()
+            .filter(|((f, k), _)| f == func && !live_arms.contains(&(f.clone(), k.clone())))
+            .map(|((_, k), (class, _, n))| (k, class, *n))
+            .collect();
+        stale.sort_by_key(|(_, _, n)| *n);
+        let paired = unclassified.len().min(stale.len());
+        for (key, (old_key, class, n)) in unclassified.iter().zip(&stale) {
+            problems.push(format!(
+                "edited arm in {func} (serving {serving}): `{old_key}` is now `{key}`\n    re-add with class {class} from route_inventory.txt:{n}: arm {func} {class} `{key}`"
+            ));
+        }
+        for key in &unclassified[paired..] {
+            problems.push(format!(
+                "unclassified dispatch arm in {func} (serving {serving}):\n    add: arm {func} <class> `{key}`"
+            ));
+        }
+        for (old_key, _, n) in &stale[paired..] {
+            problems.push(format!(
+                "route_inventory.txt:{n}: stale arm entry: {func} has no top-level branch `{old_key}`"
+            ));
+        }
+        // The route is at least as sensitive as its most sensitive arm.
+        for r in routes {
+            if let Some((class, _, n)) = inv.routes.get(*r) {
+                if rank(class) < top {
+                    problems.push(format!(
+                        "route_inventory.txt:{n}: {r} is {class}, but {func} has a more sensitive arm; classify the route at least as the arm"
+                    ));
+                }
+            }
+        }
     }
     for ((func, key), (_, _, n)) in &inv.arms {
-        if !live_arms.contains(&(func.clone(), key.clone())) {
+        if !dispatched.contains_key(func.as_str()) {
             problems.push(format!(
-                "route_inventory.txt:{n}: stale arm entry: {func} has no top-level branch `{key}`"
+                "route_inventory.txt:{n}: stale arm entry: {func} `{key}` belongs to no dispatch line"
             ));
         }
     }
@@ -932,8 +1092,10 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
 }
 
 fn live_surfaces() -> Surfaces {
+    let (routes, not_found) = enumerate(&full_router());
     Surfaces {
-        routes: enumerate(&full_router()),
+        routes,
+        not_found,
         grpc: grpc_methods(),
         egress: storage_read_sites(),
     }
@@ -951,24 +1113,32 @@ async fn every_route_arm_and_egress_path_is_classified() {
         "route enumeration found only {} routes; has axum's Debug rendering changed?",
         surfaces.routes.len()
     );
-    if let Ok(dir) = std::env::var("ROUTE_INVENTORY_DUMP") {
-        dump(&surfaces, Path::new(&dir));
-    }
     let inv = parse_inventory(INVENTORY).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+    if let Ok(dir) = std::env::var("ROUTE_INVENTORY_DUMP") {
+        dump(&surfaces, &inv, Path::new(&dir));
+    }
     let problems = check(&inv, &surfaces);
     assert!(
         problems.is_empty(),
         "{} problem(s) with backend/src/api/route_inventory.txt (#6823). Every route, \
          dispatch arm, gRPC method and storage read outside the HTTP layer needs a \
-         classification there, and every entry must still exist:\n\n{}\n",
+         classification there, and every entry must still exist.\n{CLASS_HELP}\n\n{}\n",
         problems.len(),
         problems.join("\n")
     );
 }
 
 /// Write the raw surfaces for bootstrapping or reviewing the inventory.
-fn dump(s: &Surfaces, dir: &Path) {
+fn dump(s: &Surfaces, inv: &Inventory, dir: &Path) {
     let mut out = String::new();
+    let funcs: BTreeSet<&String> = inv.dispatch.values().flat_map(|(f, _)| f).collect();
+    for func in funcs {
+        if let Some((file, name)) = func.rsplit_once("::") {
+            for key in dispatch_arms(file, name) {
+                out.push_str(&format!("arm {func}\t{key}\n"));
+            }
+        }
+    }
     for r in &s.routes {
         out.push_str(&format!("route {} {}\n", r.method, r.path));
     }
@@ -1024,12 +1194,54 @@ mod tests { fn dispatch() { if fake {} } }
 }
 
 #[test]
+fn scanner_numbers_repeats_and_ignores_ifs_inside_parens() {
+    let src = r#"
+fn dispatch(k: K, f: bool, v: &[u8]) -> u8 {
+    let s = matches!(k, K::A if f);
+    let n = v.iter().filter(|b| if **b > 0 { true } else { false }).count();
+    if v.is_empty() {
+        return 1;
+    }
+    if s && f {
+        return 2;
+    }
+    if v.is_empty() {
+        return 3;
+    }
+    if n > 1 { 4 } else { 5 }
+}
+"#;
+    assert_eq!(
+        arms_of(src, "dispatch").unwrap(),
+        vec![
+            "if v.is_empty()".to_string(),
+            "if s && f".to_string(),
+            "if v.is_empty() #2".to_string(),
+            "if n > 1".to_string(),
+        ]
+    );
+    // A guard in a macro with no block after it must not run past the body.
+    let tail = "fn t(k: K, f: bool) -> bool { let s = matches!(k, K::A if f); s }";
+    assert_eq!(arms_of(tail, "t").unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn arm_keys_survive_a_rustfmt_reflow() {
+    assert_eq!(
+        norm("matches!( x ,\n  [ a, b, ] )\n    .is_some( )"),
+        "matches!(x , [a, b]).is_some()"
+    );
+    assert_eq!(norm("f(a,\n b,\n)"), norm("f(a, b)"));
+}
+
+#[test]
 fn probes_pick_the_route_axum_prefers() {
     let paths = [
         "/r/:k/*p",
         "/r/:k/meta/:x",
         "/r/:k/meta/fixed",
         "/r/:k/@:scope/:n",
+        "/r/:k/:a/:b",
     ];
     assert_eq!(
         best_match(paths.into_iter(), "/r/a/@acme/demo"),
