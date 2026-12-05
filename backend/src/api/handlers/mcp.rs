@@ -7449,14 +7449,16 @@ mod tests {
         let d1 = rig.push("scan").await;
         let tag_row = rig.row_id("1.0").await;
         // The scanner's policy-violation write (scanner_service).
-        sqlx::query(
+        sqlx::query(concat!(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = 'max_severity exceeded', \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
                                            AND quarantine_until IS NULL \
                                       THEN quarantine_source ELSE 'scan_policy' END \
-             WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'rejected'",
-        )
+             WHERE id = $1 AND (quarantine_status = 'quarantined' OR ",
+            crate::services::quarantine_service::carries_no_hold_sql!(),
+            ")",
+        ))
         .bind(tag_row)
         .execute(&rig.env.fx.pool)
         .await

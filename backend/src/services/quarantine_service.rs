@@ -426,6 +426,21 @@ pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfi
     }
 }
 
+/// Whether the row's `quarantine_status` carries no hold: NULL or one of the
+/// statuses the download gate serves without a hold (`released`, `clean`,
+/// `unscanned`, `flagged`). The write guard for a status write that must not
+/// overwrite a hold, a rejection, or a status this build does not recognise
+/// (which the gate refuses, #6819). Unqualified, so it reads the column of the
+/// statement's single `artifacts` row. A macro so callers keep `&'static str`
+/// queries.
+macro_rules! carries_no_hold_sql {
+    () => {
+        "(quarantine_status IS NULL \
+          OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged'))"
+    };
+}
+pub(crate) use carries_no_hold_sql;
+
 /// Set quarantine status and expiry on an artifact.
 ///
 /// Guarded so an upload-time hold can never *downgrade* a stronger state. The
@@ -447,13 +462,12 @@ pub async fn set_quarantine(
     until: Option<DateTime<Utc>>,
     source: HoldSource,
 ) -> Result<bool> {
-    let result = sqlx::query(
+    let result = sqlx::query(concat!(
         "UPDATE artifacts SET quarantine_status = $2, quarantine_until = $3, \
                               quarantine_source = $4 \
-         WHERE id = $1 AND is_deleted = false \
-           AND (quarantine_status IS NULL \
-                OR quarantine_status IN ('clean', 'flagged', 'unscanned', 'released'))",
-    )
+         WHERE id = $1 AND is_deleted = false AND ",
+        carries_no_hold_sql!(),
+    ))
     .bind(artifact_id)
     .bind(status)
     .bind(until)
@@ -1596,6 +1610,50 @@ pub fn validate_duration(minutes: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6819: the status-write guards (`set_quarantine`, the scanner's
+    /// post-scan write, and with `quarantined` added the scanner's
+    /// policy-violation hold) never overwrite a rejection or a status this
+    /// build does not recognise. Evaluated over literal rows, so the column's
+    /// CHECK constraint does not get in the way.
+    #[tokio::test]
+    async fn status_write_guards_leave_an_unrecognised_status_alone() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(concat!(
+            "SELECT label, ",
+            carries_no_hold_sql!(),
+            ", (quarantine_status = 'quarantined' OR ",
+            carries_no_hold_sql!(),
+            ") IS TRUE FROM (VALUES \
+               ('null', NULL::text), \
+               ('released', 'released'), \
+               ('clean', 'clean'), \
+               ('unscanned', 'unscanned'), \
+               ('flagged', 'flagged'), \
+               ('quarantined', 'quarantined'), \
+               ('rejected', 'rejected'), \
+               ('unrecognised', 'pending_review'), \
+               ('wrong case', 'CLEAN'), \
+               ('empty', '') \
+             ) AS t(label, quarantine_status)"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let get = |label: &str| {
+            let (_, no_hold, policy) = rows.iter().find(|(l, _, _)| l == label).unwrap();
+            (*no_hold, *policy)
+        };
+        for label in ["null", "released", "clean", "unscanned", "flagged"] {
+            assert_eq!(get(label), (true, true), "{label}");
+        }
+        assert_eq!(get("quarantined"), (false, true));
+        for label in ["rejected", "unrecognised", "wrong case", "empty"] {
+            assert_eq!(get(label), (false, false), "{label}");
+        }
+    }
 
     // -- the laws proved in formal/ArtifactKeeper/Quarantine/DownloadGate.lean --
 

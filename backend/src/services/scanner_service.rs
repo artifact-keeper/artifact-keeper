@@ -12404,15 +12404,18 @@ impl ScannerService {
                 return;
             }
         };
-        if let Err(e) = sqlx::query(
+        // Not over a rejection, nor over a status this build does not
+        // recognise (#6819): the gate already refuses both.
+        if let Err(e) = sqlx::query(concat!(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = $2, \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
                                            AND quarantine_until IS NULL \
                                       THEN quarantine_source ELSE $4 END \
-             WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'rejected' \
-               AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
-        )
+             WHERE id = $1 AND (quarantine_status = 'quarantined' OR ",
+            crate::services::quarantine_service::carries_no_hold_sql!(),
+            ") AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
+        ))
         .bind(row_id)
         .bind(&reason)
         .bind(bind.as_deref())
@@ -12646,17 +12649,19 @@ impl ScannerService {
         } else {
             // Deliberate change from the unguarded pre-enforcement UPDATE: a
             // completing scan must never downgrade a concurrently set admin
-            // quarantine, nor a terminal admin rejection.
-            sqlx::query(
+            // quarantine, nor a terminal admin rejection, nor a status this
+            // build does not recognise (the same allow-list as the download
+            // gate, #6819).
+            sqlx::query(concat!(
                 "UPDATE artifacts SET quarantine_status = $2, \
                        quarantine_until = CASE WHEN $2 = 'quarantined' THEN NULL ELSE quarantine_until END, \
                        quarantine_reason = $3, \
                        quarantine_source = CASE WHEN $2 = 'quarantined' THEN $5 \
                                                 ELSE quarantine_source END \
-                 WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'quarantined' \
-                       AND quarantine_status IS DISTINCT FROM 'rejected' \
-                       AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
-            )
+                 WHERE id = $1 AND ",
+                crate::services::quarantine_service::carries_no_hold_sql!(),
+                " AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
+            ))
             .bind(artifact_id)
             .bind(&decision.status)
             .bind(&decision.reason)
