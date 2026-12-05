@@ -88,6 +88,18 @@ def grantsB : Scope → Repo → Bool
 theorem grantsB_iff (s : Scope) (r : Repo) : grantsB s r = true ↔ s.grants r := by
   cases s <;> simp [grantsB, Scope.grants]
 
+/-- `with_scope_gated_admin`: an effective admin is owned by an admin user,
+carries the `admin` scope, and is not restricted to repositories. -/
+def scopeGatedAdmin (ownerIsAdmin hasAdminScope : Bool) (s : Scope) : Bool :=
+  ownerIsAdmin && hasAdminScope && decide (s = .unrestricted)
+
+/-- A repository-restricted credential is never an effective admin
+(GHSA-8jr5-m466-gr96). The gates below are proved for any principal, so they
+hold even without this. -/
+theorem scopeGatedAdmin_unrestricted (o h : Bool) (s : Scope)
+    (hadm : scopeGatedAdmin o h s = true) : s = .unrestricted := by
+  cases o <;> cases h <;> simp_all [scopeGatedAdmin]
+
 /-- The fields of `AuthExtension` these gates read. -/
 structure Principal where
   userId : Nat

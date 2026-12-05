@@ -27,8 +27,9 @@ Project administration and curation used to fail it, both the #3901 shape
 repository-scoped admin token administered any project, and the curation
 gates never consulted the token's repository scope, so a `trigger:sync`
 token restricted to one repository synced or published into any public
-repository. `project_admin_scope_confined` and `curation_scope_confined` now
-prove both confined.
+repository. `project_admin_scope_confined`, `can_assign_scope_confined` and
+`curation_scope_confined` now prove them confined, and
+`unscoped_admin_confined` the instance-wide admin gates.
 
 Paired Rust tests: `scoped_admin_token_is_not_project_admin` and
 `test_project_admin_allowed_matrix` (`backend/src/api/handlers/projects.rs`),
@@ -66,6 +67,24 @@ theorem project_admin_unrestricted (a : Principal) (dbGrant : Bool)
     (hs : a.scope = .unrestricted) :
     requireProjectAdmin a dbGrant = (a.isAdmin || dbGrant) := by
   cases hadm : a.isAdmin <;> simp [requireProjectAdmin, projectAdminAllowed, hs, hadm]
+
+/-- `has_system_repo_admin`: instance-wide repository provisioning, an admin or
+an `admin` grant on the system sentinel, never through a restricted
+credential. -/
+def hasSystemRepoAdmin (a : Principal) (sentinelGrant : Bool) : Bool :=
+  decide (a.scope = .unrestricted) && (a.isAdmin || sentinelGrant)
+
+/-- `can_assign_to_project`. -/
+def canAssignToProject (a : Principal) (sentinelGrant dbGrant : Bool) : Bool :=
+  hasSystemRepoAdmin a sentinelGrant || requireProjectAdmin a dbGrant
+
+/-- Assigning a repository to a project is confined the same way. -/
+theorem can_assign_scope_confined (a : Principal) (sg dg : Bool)
+    (h : canAssignToProject a sg dg = true) : a.scope = .unrestricted := by
+  simp [canAssignToProject, hasSystemRepoAdmin] at h
+  rcases h with h | h
+  · exact h.1
+  · exact project_admin_scope_confined a dg h
 
 /-- GHSA-8jr5-m466-gr96, fixed: the repository-scoped admin token is refused. -/
 theorem project_admin_refuses_scoped_admin :
@@ -118,6 +137,18 @@ theorem curation_refuses_scoped_tokens :
 theorem curation_public_crosses_tenant :
     curationMutationAllowed ⟨7, false, .unrestricted⟩ true 2 .pub false = true := by
   decide
+
+/-! ## Instance-wide admin gates -/
+
+/-- `require_unscoped_admin`, the gate of the project list, create and delete,
+curation rules and packages, quarantine actions, signing administration,
+webhook administration, quality gates, storage GC and the admin reports. -/
+def requireUnscopedAdmin (a : Principal) : Bool :=
+  a.isAdmin && decide (a.scope = .unrestricted)
+
+theorem unscoped_admin_confined (a : Principal) (h : requireUnscopedAdmin a = true) :
+    a.isAdmin = true ∧ a.scope = .unrestricted := by
+  simpa [requireUnscopedAdmin] using h
 
 /-! ## Repository settings and virtual members -/
 
