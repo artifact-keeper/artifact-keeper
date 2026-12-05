@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use globset::Glob;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -230,26 +231,191 @@ pub fn claim_value<'a>(claims: &'a serde_json::Value, key: &str) -> Option<&'a s
     }
 }
 
-/// Refuse a `claim_filters` key that starts with `/` but is not a valid JSON
-/// Pointer. `serde_json::Value::pointer` does not reject a stray `~` (it
-/// would look up a member literally named `~2bad`), so without this check a
-/// typo would save fine and then silently never match.
-fn validate_claim_filter_keys(claim_filters: &serde_json::Value) -> Result<()> {
+/// True when a string filter is a glob rather than a literal value.
+fn is_claim_glob(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?')
+}
+
+/// Build a claim-filter glob matcher.
+///
+/// Globs are case-sensitive. `*` and `?` do not cross `/` or `@`.
+/// Treating `/` as a separator keeps path-shaped claims scoped to one
+/// segment; treating `@` as a separator prevents a `*` in a GitHub
+/// `job_workflow_ref` filter from swallowing the `workflow@ref` boundary
+/// (a branch name may itself contain `@`). The pattern is compiled into a
+/// DFA, so matching is linear in the input length.
+fn push_literal_glob_char(out: &mut String, ch: char) {
+    match ch {
+        '[' => out.push_str("[[]"),
+        ']' => out.push_str("[]]"),
+        '{' => out.push_str("[{]"),
+        '}' => out.push_str("[}]"),
+        '\\' => out.push_str(r"[\\]"),
+        _ => out.push(ch),
+    }
+}
+
+/// Build a claim-filter glob matcher.
+///
+/// Globs are case-sensitive. `*` and `?` do not cross `/` or `@`.
+/// Treating `/` as a separator keeps path-shaped claims scoped to one
+/// segment; treating `@` as a separator prevents a `*` in a GitHub
+/// `job_workflow_ref` filter from swallowing the `workflow@ref` boundary
+/// (a branch name may itself contain `@`). Only `*` and `?` are
+/// metacharacters; `[ ] { } \` are matched literally so existing filters
+/// remain stable and backslash handling is not platform-dependent. The
+/// pattern is compiled into a DFA, so matching is linear in the input
+/// length.
+fn build_claim_glob(pattern: &str) -> std::result::Result<globset::GlobMatcher, globset::Error> {
+    // globset supports a single literal_separator. Treat both `/` and `@` as
+    // separators by mapping `@` to `/` for the match; the same mapping is
+    // applied to candidate values in `CompiledClaimString::is_match`.
+    let mut normalized = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        match ch {
+            '@' => normalized.push('/'),
+            '*' | '?' => normalized.push(ch),
+            _ => push_literal_glob_char(&mut normalized, ch),
+        }
+    }
+    globset::GlobBuilder::new(&normalized)
+        .literal_separator(true)
+        .case_insensitive(false)
+        .backslash_escape(false)
+        .build()
+        .map(|g| g.compile_matcher())
+}
+
+/// Compile a claim-filter glob, if the pattern is one.
+///
+/// Patterns without `*` or `?` keep the original exact-equality path, so an
+/// existing filter containing a literal `[` or `{` is not reinterpreted.
+fn compile_claim_glob(
+    pattern: &str,
+) -> std::result::Result<Option<globset::GlobMatcher>, globset::Error> {
+    if !is_claim_glob(pattern) {
+        return Ok(None);
+    }
+    build_claim_glob(pattern).map(Some)
+}
+
+/// A compiled string claim filter: exact comparison, or a precompiled glob.
+#[derive(Clone)]
+enum CompiledClaimString {
+    Exact(String),
+    Glob(globset::GlobMatcher),
+}
+
+impl CompiledClaimString {
+    fn compile(pattern: &str) -> std::result::Result<Self, globset::Error> {
+        match compile_claim_glob(pattern)? {
+            Some(glob) => Ok(Self::Glob(glob)),
+            None => Ok(Self::Exact(pattern.to_owned())),
+        }
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Exact(expected) => expected == value,
+            // `@` is treated as a separator (see build_claim_glob) so map it
+            // the same way on the candidate value.
+            Self::Glob(glob) => glob.is_match(value.replace('@', "/")),
+        }
+    }
+}
+
+/// One compiled claim-filter value. Compiled once when a mapping is evaluated
+/// so exchange checks do not rebuild glob DFAs on every request.
+#[derive(Clone)]
+enum CompiledClaimFilter {
+    String(CompiledClaimString),
+    Array(Vec<CompiledClaimFilter>),
+    Exact(serde_json::Value),
+}
+
+impl CompiledClaimFilter {
+    fn compile(expected: &serde_json::Value) -> std::result::Result<Self, globset::Error> {
+        match expected {
+            serde_json::Value::String(pattern) => {
+                CompiledClaimString::compile(pattern).map(Self::String)
+            }
+            serde_json::Value::Array(allowed) => allowed
+                .iter()
+                .map(Self::compile)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map(Self::Array),
+            other => Ok(Self::Exact(other.clone())),
+        }
+    }
+
+    fn is_match(&self, actual: &serde_json::Value) -> bool {
+        match (self, actual) {
+            (Self::String(expected), serde_json::Value::String(value)) => expected.is_match(value),
+            (Self::Array(allowed), _) => allowed.iter().any(|candidate| candidate.is_match(actual)),
+            (Self::Exact(expected), _) => actual == expected,
+            _ => false,
+        }
+    }
+}
+
+/// Compare one configured filter value with the claim presented in a JWT.
+///
+/// Strings containing `*` or `?` are case-sensitive globs; everything else,
+/// including strings with other glob metacharacters, compares exactly. Arrays
+/// keep their any-of semantics and apply the same rule to each element.
+fn claim_matches(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    CompiledClaimFilter::compile(expected)
+        .map(|filter| filter.is_match(actual))
+        .unwrap_or(false)
+}
+
+/// Validate a `claim_filters` document when it is saved.
+///
+/// A key starting with `/` must be a valid JSON Pointer:
+/// `serde_json::Value::pointer` does not reject a stray `~` (it would look up
+/// a member literally named `~2bad`), so without this check a typo would save
+/// fine and then silently never match. Glob patterns are compiled here too,
+/// so a malformed pattern is refused with 400 instead of silently never
+/// matching at the next exchange.
+fn validate_claim_filters(claim_filters: &serde_json::Value) -> Result<()> {
     let Some(map) = claim_filters.as_object() else {
         return Ok(());
     };
-    for key in map.keys().filter(|k| k.starts_with('/')) {
-        let mut chars = key.chars();
-        while let Some(c) = chars.next() {
-            if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
-                return Err(AppError::Validation(format!(
-                    "claim_filters key '{key}' is not a valid JSON Pointer: \
-                     '~' must be followed by '0' or '1'"
-                )));
+    for (key, expected) in map {
+        if key.starts_with('/') {
+            let mut chars = key.chars();
+            while let Some(c) = chars.next() {
+                if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+                    return Err(AppError::Validation(format!(
+                        "claim_filters key '{key}' is not a valid JSON Pointer: \
+                         '~' must be followed by '0' or '1'"
+                    )));
+                }
             }
         }
+        validate_claim_filter_pattern(key, expected)?;
     }
     Ok(())
+}
+
+fn validate_claim_filter_pattern(key: &str, expected: &serde_json::Value) -> Result<()> {
+    match expected {
+        serde_json::Value::String(pattern) => {
+            compile_claim_glob(pattern).map_err(|e| {
+                AppError::Validation(format!(
+                    "claim_filters value for '{key}' is not a valid glob: {e}"
+                ))
+            })?;
+            Ok(())
+        }
+        serde_json::Value::Array(allowed) => {
+            for candidate in allowed {
+                validate_claim_filter_pattern(key, candidate)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A row from `ci_oidc_identity_mappings`.
@@ -259,9 +425,10 @@ pub struct CiOidcIdentityMapping {
     pub provider_id: Uuid,
     pub name: String,
     pub priority: i32,
-    /// JSONB claim-filter map.  Each key is a top-level claim name, or a JSON
-    /// Pointer into nested claims when it starts with `/`; the value is either
-    /// a single value (exact match) or an array (any-of match).
+    /// JSONB claim-filter map. Each key is a top-level claim name, or a JSON
+    /// Pointer into nested claims when it starts with `/`; the value is a
+    /// single value or an array (any-of match). String values containing
+    /// `*` or `?` are case-sensitive globs, all others compare exactly.
     pub claim_filters: serde_json::Value,
     /// Optional repository restriction for this mapping.
     /// `None` = unrestricted, `Some(vec![])` = deny all repos.
@@ -465,6 +632,65 @@ pub async fn warn_kubernetes_api_server_audiences(db: &PgPool) {
     }
 }
 
+fn collect_claim_filter_globs(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) if is_claim_glob(s) => out.push(format!("{path}={s}")),
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                collect_claim_filter_globs(item, &format!("{path}[{idx}]"), out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                collect_claim_filter_globs(v, &child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Log, once per boot, identity mappings whose claim filters contain `*` or
+/// `?`. Before #6387 these characters compared literally; they are now glob
+/// metacharacters. Warning operators makes the widening visible on upgrade.
+pub async fn warn_glob_claim_filters(db: &PgPool) {
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, String, serde_json::Value)>(
+        "SELECT id, provider_id, name, claim_filters FROM ci_oidc_identity_mappings",
+    )
+    .fetch_all(db)
+    .await;
+
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("CI OIDC glob-claim startup check failed: {e}");
+            return;
+        }
+    };
+
+    for (id, provider_id, name, claim_filters) in rows {
+        let mut globs = Vec::new();
+        collect_claim_filter_globs(&claim_filters, "", &mut globs);
+        if globs.is_empty() {
+            continue;
+        }
+        tracing::warn!(
+            target: "security",
+            mapping_id = %id,
+            provider_id = %provider_id,
+            mapping_name = %name,
+            glob_filters = %globs.join(", "),
+            "CI OIDC identity mapping contains claim filters with '*' or '?': these are now \
+             interpreted as case-sensitive globs (#6387). Review the mapping and update it if \
+             literal matching was intended."
+        );
+    }
+}
+
 /// Provider types a create or update accepts. Only `kubernetes` changes the
 /// credentials minted (read-only, no refresh token), so an unrecognised value
 /// is refused instead of silently behaving as `generic`.
@@ -661,6 +887,9 @@ pub struct CiOidcToggleRequest {
 pub struct CreateCiOidcMappingRequest {
     pub name: String,
     pub priority: Option<i32>,
+    /// Claim name to required value. Strings containing `*` or `?` are
+    /// case-sensitive globs; other strings and non-string values compare
+    /// exactly. Arrays match any of their values.
     pub claim_filters: serde_json::Value,
     pub allowed_repo_ids: Option<Vec<Uuid>>,
     pub is_enabled: Option<bool>,
@@ -679,6 +908,9 @@ pub struct CreateCiOidcMappingRequest {
 pub struct UpdateCiOidcMappingRequest {
     pub name: Option<String>,
     pub priority: Option<i32>,
+    /// Claim name to required value. Strings containing `*` or `?` are
+    /// case-sensitive globs; other strings and non-string values compare
+    /// exactly. Arrays match any of their values.
     pub claim_filters: Option<serde_json::Value>,
     /// Repository restriction update. Three-way semantics (#4198): omit the
     /// field to leave the restriction unchanged; send `null` to clear it
@@ -1427,7 +1659,7 @@ impl CiOidcService {
         let username = service_account_username(mapping_id);
         let email = service_account_email(&username);
 
-        validate_claim_filter_keys(&req.claim_filters)?;
+        validate_claim_filters(&req.claim_filters)?;
         if let Some(ids) = &req.group_binding_ids {
             self.validate_group_binding_ids(ids).await?;
         }
@@ -1528,7 +1760,7 @@ impl CiOidcService {
     ) -> Result<(CiOidcMappingResponse, Option<GroupBindingReconcileReport>)> {
         let existing = self.fetch_mapping_row(provider_id, mapping_id).await?;
         if let Some(filters) = &req.claim_filters {
-            validate_claim_filter_keys(filters)?;
+            validate_claim_filters(filters)?;
         }
 
         let group_binding_ids = match req.group_binding_ids {
@@ -1932,10 +2164,7 @@ impl CiOidcService {
         }
 
         for mapping in mappings {
-            if self
-                .check_claim_policy(&mapping.claim_filters, claims)
-                .is_ok()
-            {
+            if self.check_claim_policy(&mapping, claims).is_ok() {
                 return Ok(mapping);
             }
         }
@@ -2301,13 +2530,66 @@ impl CiOidcService {
         }
     }
 
+    fn compiled_claim_filters(
+        mapping: &CiOidcIdentityMapping,
+    ) -> Result<Vec<(String, CompiledClaimFilter)>> {
+        static CACHE: OnceLock<
+            std::sync::RwLock<
+                HashMap<
+                    Uuid,
+                    (
+                        chrono::DateTime<chrono::Utc>,
+                        serde_json::Value,
+                        Vec<(String, CompiledClaimFilter)>,
+                    ),
+                >,
+            >,
+        > = OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+
+        if let Ok(read) = cache.read() {
+            if let Some((updated_at, filters, compiled)) = read.get(&mapping.id) {
+                if *updated_at == mapping.updated_at && *filters == mapping.claim_filters {
+                    return Ok(compiled.clone());
+                }
+            }
+        }
+
+        let map = mapping
+            .claim_filters
+            .as_object()
+            .ok_or_else(|| AppError::Internal("claim_filters must be a JSON object".into()))?;
+        let mut compiled = Vec::with_capacity(map.len());
+        for (key, expected) in map {
+            let filter = CompiledClaimFilter::compile(expected).map_err(|e| {
+                AppError::Internal(format!(
+                    "Stored claim_filters value for '{key}' is not a valid glob: {e}"
+                ))
+            })?;
+            compiled.push((key.clone(), filter));
+        }
+
+        if let Ok(mut write) = cache.write() {
+            write.insert(
+                mapping.id,
+                (
+                    mapping.updated_at,
+                    mapping.claim_filters.clone(),
+                    compiled.clone(),
+                ),
+            );
+        }
+        Ok(compiled)
+    }
+
     /// Enforce that every key/value pair in `policy` appears in `claims`.
     ///
     /// Array values use any-of semantics:
     /// `"namespace_path": ["group-a", "group-b"]` passes if the claim equals
     /// either "group-a" or "group-b". A key with a leading `/` is a JSON
-    /// Pointer into nested claims (see [`claim_value`]); matching is exact
-    /// either way.
+    /// Pointer into nested claims (see [`claim_value`]). String values
+    /// containing `*` or `?` are case-sensitive globs; all other values
+    /// compare exactly, including on JSON Pointer keys.
     ///
     /// The error returned to the caller is deliberately generic — it does not
     /// name which claim failed so that mapping configuration is not leaked to
@@ -2315,22 +2597,14 @@ impl CiOidcService {
     /// operator visibility without exposing it in API responses.
     fn check_claim_policy(
         &self,
-        policy: &serde_json::Value,
+        mapping: &CiOidcIdentityMapping,
         claims: &serde_json::Value,
     ) -> Result<()> {
-        let map = policy
-            .as_object()
-            .ok_or_else(|| AppError::Internal("claim_filters must be a JSON object".into()))?;
+        let compiled = Self::compiled_claim_filters(mapping)?;
 
-        for (key, expected) in map {
+        for (key, expected) in &compiled {
             let actual = claim_value(claims, key).unwrap_or(&serde_json::Value::Null);
-            let matches = match expected {
-                serde_json::Value::Array(allowed_values) => {
-                    allowed_values.iter().any(|v| v == actual)
-                }
-                _ => actual == expected,
-            };
-            if !matches {
+            if !expected.is_match(actual) {
                 tracing::debug!(
                     claim = %key,
                     "CI JWT claim did not match required value(s) for this mapping"
@@ -2446,6 +2720,13 @@ mod tests {
     }
 
     fn sample_mapping(name: &str) -> CiOidcIdentityMapping {
+        sample_mapping_with_filters(name, json!({"sub": "ci:example"}))
+    }
+
+    fn sample_mapping_with_filters(
+        name: &str,
+        claim_filters: serde_json::Value,
+    ) -> CiOidcIdentityMapping {
         let now = Utc::now();
         CiOidcIdentityMapping {
             id: Uuid::parse_str("11111111-2222-3333-4444-555555555555")
@@ -2453,7 +2734,7 @@ mod tests {
             provider_id: Uuid::new_v4(),
             name: name.to_string(),
             priority: 10,
-            claim_filters: json!({"sub": "ci:example"}),
+            claim_filters,
             allowed_repo_ids: None,
             is_enabled: true,
             created_at: now,
@@ -2494,17 +2775,127 @@ mod tests {
             "ref_type": "branch"
         });
 
-        assert!(svc.check_claim_policy(&policy, &claims).is_ok());
+        let mapping = sample_mapping_with_filters("exact-array", policy);
+        assert!(svc.check_claim_policy(&mapping, &claims).is_ok());
+    }
+
+    #[tokio::test]
+    async fn claim_filters_match_string_globs() {
+        let ref_claims = json!({"ref": "refs/heads/main"});
+        assert!(matches(json!({"ref": "refs/heads/ma?n"}), &ref_claims));
+        assert!(!matches(json!({"ref": "refs/heads/ma??n"}), &ref_claims));
+        assert!(matches(json!({"ref": "refs/heads/*"}), &ref_claims));
+        assert!(!matches(json!({"ref": "refs/tags/*"}), &ref_claims));
+
+        let workflow = json!({
+            "job_workflow_ref":
+                "octo-org/shared-workflows/.github/workflows/deploy.yml@refs/tags/v1.2.3"
+        });
+        assert!(matches(
+            json!({"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}),
+            &workflow
+        ));
+        assert!(matches(
+            json!({"job_workflow_ref": [
+                "octo-org/other/.github/workflows/*@refs/tags/*",
+                "octo-org/shared-workflows/.github/workflows/*@refs/tags/v?.2.3"
+            ]}),
+            &workflow
+        ));
+        assert!(!matches(
+            json!({"job_workflow_ref": "octo-org/shared-workflows/*@refs/heads/*"}),
+            &workflow
+        ));
+
+        assert!(matches(
+            json!({"/kubernetes.io/namespace": "payments-*"}),
+            &k8s_claims("payments-prod", "api")
+        ));
+        assert!(!matches(
+            json!({"/kubernetes.io/namespace": "payments-*"}),
+            &k8s_claims("billing", "api")
+        ));
+    }
+
+    #[tokio::test]
+    async fn claim_filter_globs_do_not_cross_separator_boundaries() {
+        // `*` and `?` must not cross `@` or `/`. Git refs can contain `@`, so a
+        // branch named `x@refs/tags/v9` would otherwise let a tag-pinned filter
+        // match a branch ref.
+        let crafted = json!({
+            "job_workflow_ref":
+                "octo-org/shared-workflows/.github/workflows/deploy.yml@refs/heads/x@refs/tags/v9"
+        });
+        assert!(
+            !matches(
+                json!({"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}),
+                &crafted
+            ),
+            "a wildcard must not swallow the workflow@ref boundary"
+        );
+
+        let nested_path = json!({
+            "job_workflow_ref":
+                "octo-org/shared-workflows/.github/workflows/nested/deploy.yml@refs/tags/v1"
+        });
+        assert!(
+            !matches(
+                json!({"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}),
+                &nested_path
+            ),
+            "a wildcard must not cross '/' inside the workflow path"
+        );
+
+        let ref_with_at = json!({"ref": "refs/heads/feature@v9"});
+        assert!(
+            !matches(json!({"ref": "refs/heads/*"}), &ref_with_at),
+            "a wildcard must not cross '@' inside a ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_filters_without_wildcards_stay_exact() {
+        let claims = json!({"ref": "[main]", "sub": "ci:example"});
+        assert!(matches(json!({"ref": "[main]"}), &claims));
+        assert!(!matches(json!({"ref": "[a-z]"}), &claims));
+        assert!(
+            !matches(json!({"ref": "{main,dev}"}), &json!({"ref": "main"})),
+            "brace expansion must not be active"
+        );
+        assert!(matches(
+            json!({"sub": "ci:exampl?"}),
+            &json!({"sub": "ci:example"})
+        ));
+        assert!(!matches(
+            json!({"sub": "ci:exampl?"}),
+            &json!({"sub": "ci:examples"})
+        ));
+    }
+
+    #[test]
+    fn validate_claim_filters_accepts_supported_globs_and_literal_metacharacters() {
+        // `[` `{` `\` are not glob metacharacters in claim filters; they compare
+        // literally. Patterns without `*` or `?` keep exact matching.
+        for ok in [
+            json!({"job_workflow_ref": "octo-org/*[bad"}),
+            json!({"job_workflow_ref": ["octo-org/*", "octo-org/*[bad"]}),
+            json!({"job_workflow_ref": "octo-org/shared-workflows/*"}),
+            json!({"/kubernetes.io/namespace": "payments-?"}),
+            json!({"ref": ["refs/heads/*", "[main]"]}),
+            json!({"sub": "repo:org/app*"}),
+        ] {
+            super::validate_claim_filters(&ok).expect("valid filters pass");
+        }
     }
 
     #[tokio::test]
     async fn check_claim_policy_rejects_non_object_policy() {
         let svc = test_service();
-        let policy = json!("not-an-object");
+        let mapping = sample_mapping_with_filters("bad", json!("not-an-object"));
         let claims = json!({"sub": "ci:job"});
 
         let err = svc
-            .check_claim_policy(&policy, &claims)
+            .check_claim_policy(&mapping, &claims)
             .expect_err("non-object policy must fail");
         assert!(err
             .to_string()
@@ -2514,11 +2905,11 @@ mod tests {
     #[tokio::test]
     async fn check_claim_policy_rejects_mismatched_claim_value() {
         let svc = test_service();
-        let policy = json!({"ref": "refs/heads/main"});
+        let mapping = sample_mapping_with_filters("mismatch", json!({"ref": "refs/heads/main"}));
         let claims = json!({"ref": "refs/heads/feature"});
 
         let err = svc
-            .check_claim_policy(&policy, &claims)
+            .check_claim_policy(&mapping, &claims)
             .expect_err("mismatched claims must fail");
         assert!(err
             .to_string()
@@ -2544,7 +2935,8 @@ mod tests {
     }
 
     fn matches(policy: serde_json::Value, claims: &serde_json::Value) -> bool {
-        test_service().check_claim_policy(&policy, claims).is_ok()
+        let mapping = sample_mapping_with_filters("policy", policy);
+        test_service().check_claim_policy(&mapping, claims).is_ok()
     }
 
     #[tokio::test]
@@ -2615,8 +3007,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_claim_filter_keys_refuses_a_bad_escape_by_name() {
-        let err = super::validate_claim_filter_keys(&json!({"/kubernetes.io/~2bad": "x"}))
+    fn validate_claim_filters_refuses_a_bad_escape_by_name() {
+        let err = super::validate_claim_filters(&json!({"/kubernetes.io/~2bad": "x"}))
             .expect_err("~2 is not an RFC 6901 escape");
         assert!(
             err.to_string().contains("/kubernetes.io/~2bad"),
@@ -2626,14 +3018,14 @@ mod tests {
             axum::response::IntoResponse::into_response(err).status(),
             axum::http::StatusCode::BAD_REQUEST
         );
-        assert!(super::validate_claim_filter_keys(&json!({"/trailing~": "x"})).is_err());
+        assert!(super::validate_claim_filters(&json!({"/trailing~": "x"})).is_err());
 
         for ok in [
             json!({"/kubernetes.io/namespace": "x", "/a~0b~1c": "y"}),
             json!({"not/a/pointer~2": "x"}),
             json!({"/": "x"}),
         ] {
-            super::validate_claim_filter_keys(&ok).expect("valid keys pass");
+            super::validate_claim_filters(&ok).expect("valid keys pass");
         }
     }
 
