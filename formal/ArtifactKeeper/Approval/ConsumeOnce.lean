@@ -21,12 +21,16 @@ can interleave with, and keeps the counterexamples:
   (`original_promoted_but_recorded_rejected`);
 * two approvals racing both execute the copy (`original_double_approve`).
 
-The handlers now claim the request first (`stepFixed`). `approve_promotion`
-opens a transaction and runs
+The handlers now claim the request with one guarded statement
+(`stepFixed`). `approve_promotion` runs its policy checks and copies the
+bytes, then opens one short transaction that runs
 `UPDATE ... SET status = 'approved', consumed_at = NOW() WHERE id = $1 AND
-status = 'pending'` before any policy check or copy, inserts the promoted row
-and its history in the same transaction, and commits; a refusal or failure
-drops the transaction, which rolls the claim back. `reject_promotion` is one
+status = 'pending'`, re-reads the source's holds `FOR SHARE`, inserts the
+promoted row and its history, and commits; a refusal or failure drops the
+transaction, which rolls the claim back, and the copied objects are
+journalled for storage GC. The checks and the copy change no row, so they
+are not steps of the model: an approve that loses the claim after copying
+answers 409 like one that lost it before. `reject_promotion` is one
 `UPDATE ... SET status = 'rejected' WHERE id = $1 AND status = 'pending'`.
 While an approve's claim is uncommitted it holds the row lock: a concurrent
 guarded UPDATE waits for it and then runs against the committed row (no
@@ -44,8 +48,9 @@ Also proved: the /promote claim is single use, bound to the exact
 there is no expiry: an approved, unconsumed row (only rows approved before
 migration 137 are in that state) stays consumable forever.
 
-Paired Rust test: `test_reject_racing_an_approve_in_flight_is_refused_formal`
-in `backend/src/api/handlers/approval.rs`.
+Paired Rust tests: `test_reject_racing_an_approve_in_flight_is_refused_formal`
+and `test_two_approves_racing_promote_once_formal` in
+`backend/src/api/handlers/approval.rs`.
 -/
 
 namespace ArtifactKeeper.Approval.ConsumeOnce

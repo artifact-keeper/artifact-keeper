@@ -15,7 +15,8 @@ A model of the per-member classifiers in
 and of the walk that combines them, `resolve_members_two_phase` (Pass 1 in
 priority order up to the first `DefiniteHit`; Pass 2 over the
 `NeedsUpstream` members above it, each `bounded` by the member's download
-breaker and deadline, settled in priority order; then the Pass-1 fallback),
+breaker and deadline unless it is the `Held` member, settled in priority
+order; then the Pass-1 fallback),
 as `resolve_virtual_download` (buffered) and
 `resolve_virtual_download_streaming` call it.
 
@@ -37,8 +38,12 @@ the classifiers as first written (`classifyCacheProbeOriginal`,
 `classifyStreamingCacheProbeOriginal`); they never answer `Held`, so the walk
 below is the walk as first written for them. The probe now answers `Held`:
 Pass 1 stops there and the member is the last Pass-2 candidate, so its own
-answer surfaces, or `Unavailable` when Pass 2 cannot ask it, never a lower
-member's copy (`held_remote_entry_is_terminal_with_breaker_open`).
+answer surfaces, never a lower member's copy. A held member's Pass-2 answer
+is its own cache's refusal, so it is asked without its breaker or the
+deadline (`boundedFor`): an outage of the member answers the hold, not
+`Unavailable` (`original_held_remote_entry_answers_unavailable_with_breaker_open`
+is the counterexample with every candidate `bounded`;
+`held_remote_entry_is_terminal_with_breaker_open` the fixed rule).
 
 Paired Rust test: `held_cache_entry_is_terminal_behind_an_open_breaker_formal`
 in `backend/src/api/handlers/proxy_helpers.rs`.
@@ -392,6 +397,17 @@ without the member's own answer. -/
 def bounded (m : Member) (o : Out) : Out :=
   if m.admitted && m.inTime then o else .unavailable
 
+/-- Whether a Remote's Pass-1 probe found a held entry (its class is
+`Held`). -/
+def heldProbe : Probe → Bool
+  | .err e => isQuarantineBlock e
+  | _ => false
+
+/-- `bounded` as fixed: a `Held` member's answer is its own cache's refusal,
+asked without its breaker or the deadline. -/
+def boundedFor (p : Probe) (m : Member) (o : Out) : Out :=
+  if heldProbe p then o else bounded m o
+
 /-- Pass 1 of `resolve_virtual_download` (buffered; a Local hit is always a
 hit). -/
 def clsBuffered (i : Nat) (m : Member) : Class × Option Out :=
@@ -404,6 +420,13 @@ def clsBuffered (i : Nat) (m : Member) : Class × Option Out :=
 /-- Pass 2 of `resolve_virtual_download` (the #6214 credential refusal only
 turns a miss into `Unavailable`, and is left out). -/
 def upBuffered (i : Nat) (m : Member) : Out :=
+  match m.kind with
+  | .remote p f => boundedFor p m (classifyStreamUpstream i f)
+  | _ => .miss
+
+/-- Pass 2 of `resolve_virtual_download`, as first written: every candidate
+`bounded`. -/
+def upBufferedOriginal (i : Nat) (m : Member) : Out :=
   match m.kind with
   | .remote _ f => bounded m (classifyStreamUpstream i f)
   | _ => .miss
@@ -430,6 +453,15 @@ def clsStreamingOriginal (i : Nat) (m : Member) : Class × Option Out :=
 /-- Pass 2 of `resolve_virtual_download_streaming`: the fetch as
 `map_proxy_error` renders it. -/
 def upStreaming (i : Nat) (m : Member) : Out :=
+  match m.kind with
+  | .remote p f =>
+    boundedFor p m (classifyStreamingUpstream i (match f with
+      | .ok => .ok
+      | .error e => .error (mapProxyError e)))
+  | _ => .miss
+
+/-- Pass 2 of `resolve_virtual_download_streaming`, as first written. -/
+def upStreamingOriginal (i : Nat) (m : Member) : Out :=
   match m.kind with
   | .remote _ f =>
     bounded m (classifyStreamingUpstream i (match f with
@@ -527,32 +559,42 @@ def lowerCopy : Member := { kind := .hosted .ok }
 rank 1's bytes, in both resolvers; with the breaker closed the same walk
 answers rank 0's 409. -/
 theorem original_held_remote_entry_is_not_terminal_with_breaker_open :
-    resolve false clsBufferedOriginal upBuffered [heldBehindOpenBreaker, lowerCopy] =
+    resolve false clsBufferedOriginal upBufferedOriginal [heldBehindOpenBreaker, lowerCopy] =
       some (.hit 1) ∧
-    resolve false clsStreamingOriginal upStreaming [heldBehindOpenBreaker, lowerCopy] =
+    resolve false clsStreamingOriginal upStreamingOriginal [heldBehindOpenBreaker, lowerCopy] =
       some (.hit 1) ∧
-    resolve false clsBufferedOriginal upBuffered
+    resolve false clsBufferedOriginal upBufferedOriginal
         [{ heldBehindOpenBreaker with admitted := true }, lowerCopy] = some (.quarantine 0) ∧
-    resolve false clsStreamingOriginal upStreaming
+    resolve false clsStreamingOriginal upStreamingOriginal
         [{ heldBehindOpenBreaker with admitted := true }, lowerCopy] = some (.quarantine 0) := by
   decide
 
 /-- Counterexample, as first written: the same with the breaker closed but
 the member over its download deadline. -/
 theorem original_held_remote_entry_is_not_terminal_past_deadline :
-    resolve false clsBufferedOriginal upBuffered
+    resolve false clsBufferedOriginal upBufferedOriginal
       [{ heldBehindOpenBreaker with admitted := true, inTime := false }, lowerCopy] =
         some (.hit 1) := by
   decide
 
-/-- With the hold terminal, the default walk answers `Unavailable` (503)
-while the breaker is open, and rank 0's 409 once it admits the member; rank
-1's copy is never served, in either resolver. -/
+/-- Counterexample, with the hold terminal in Pass 1 but the held member
+still `bounded` in Pass 2 (the first fix): an outage of the member answers
+`Unavailable` (503), not its hold. -/
+theorem original_held_remote_entry_answers_unavailable_with_breaker_open :
+    resolve false clsBuffered upBufferedOriginal [heldBehindOpenBreaker, lowerCopy] =
+      some .unavailable ∧
+    resolve false clsStreaming upStreamingOriginal [heldBehindOpenBreaker, lowerCopy] =
+      some .unavailable := by
+  decide
+
+/-- With the hold terminal, and the held member asked without its breaker
+or the deadline, the default walk answers rank 0's 409 whether the breaker
+is open or closed; rank 1's copy is never served, in either resolver. -/
 theorem held_remote_entry_is_terminal_with_breaker_open :
     resolve false clsBuffered upBuffered [heldBehindOpenBreaker, lowerCopy] =
-      some .unavailable ∧
+      some (.quarantine 0) ∧
     resolve false clsStreaming upStreaming [heldBehindOpenBreaker, lowerCopy] =
-      some .unavailable ∧
+      some (.quarantine 0) ∧
     resolve false clsBuffered upBuffered
         [{ heldBehindOpenBreaker with admitted := true }, lowerCopy] = some (.quarantine 0) ∧
     resolve false clsStreaming upStreaming
@@ -563,19 +605,26 @@ theorem held_remote_entry_is_terminal_with_breaker_open :
 theorem held_remote_entry_is_terminal_past_deadline :
     resolve false clsBuffered upBuffered
         [{ heldBehindOpenBreaker with admitted := true, inTime := false }, lowerCopy] =
-      some .unavailable ∧
+      some (.quarantine 0) ∧
     resolve false clsStreaming upStreaming
         [{ heldBehindOpenBreaker with admitted := true, inTime := false }, lowerCopy] =
-      some .unavailable := by
+      some (.quarantine 0) := by
   decide
 
-/-- Strict mode (`member_fallback = strict`) never had the hole: the
-unavailable member ends the walk, before and after. -/
+/-- The held member's answer, whatever its breaker and deadline, is its own
+Pass-2 answer. -/
+theorem held_member_is_not_bounded (i : Nat) (m : Member) (e : AppErr) (f : Fetch AppErr)
+    (he : isQuarantineBlock e = true) (hk : m.kind = .remote (.err e) f) :
+    upBuffered i m = classifyStreamUpstream i f := by
+  simp [upBuffered, hk, boundedFor, heldProbe, he]
+
+/-- Strict mode (`member_fallback = strict`) never served rank 1's copy: as
+first written the unavailable member ended the walk; now the hold answers. -/
 theorem strict_walk_keeps_held_entry_blocked :
-    resolve true clsBufferedOriginal upBuffered [heldBehindOpenBreaker, lowerCopy] =
+    resolve true clsBufferedOriginal upBufferedOriginal [heldBehindOpenBreaker, lowerCopy] =
       some .unavailable ∧
     resolve true clsBuffered upBuffered [heldBehindOpenBreaker, lowerCopy] =
-      some .unavailable := by
+      some (.quarantine 0) := by
   decide
 
 end ArtifactKeeper.Proxy.MemberWalk
