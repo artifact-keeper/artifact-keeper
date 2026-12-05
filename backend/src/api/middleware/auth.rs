@@ -604,33 +604,50 @@ fn extract_token_from_auth_header(auth_header: &str) -> ExtractedToken<'_> {
 /// Extract token from request headers
 /// Checks: Authorization (Bearer/Token/ApiKey/Basic), X-API-Key
 pub(crate) fn extract_token(request: &Request) -> ExtractedToken<'_> {
-    // First, check Authorization header
-    if let Some(auth_header) = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
+    resolve_credential(request.headers()).1
+}
+
+/// Where the credential [`extract_token`] uses came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    Authorization,
+    ApiKeyHeader,
+    SessionCookie,
+    None,
+}
+
+/// The credential a request is authenticated with, and where it came from.
+///
+/// The single implementation of the precedence: `Authorization` wins, then
+/// `X-API-Key`, and only then the session cookie. A header that is present but
+/// not visible ASCII (`to_str()` fails) is skipped, so the next carrier
+/// decides. [`extract_token`] returns the token; the CSRF contract reads the
+/// source, so the two cannot disagree about whether the cookie authenticated
+/// the request (GHSA-w5vm-m86f-xwmj).
+fn resolve_credential(headers: &HeaderMap) -> (CredentialSource, ExtractedToken<'_>) {
+    if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
         let result = extract_token_from_auth_header(auth_header);
         if !matches!(result, ExtractedToken::None) {
-            return result;
+            return (CredentialSource::Authorization, result);
         }
     }
 
-    // Check X-API-Key header
-    if let Some(api_key) = request
-        .headers()
-        .get(&X_API_KEY)
-        .and_then(|h| h.to_str().ok())
-    {
-        return ExtractedToken::ApiKey(api_key);
+    if let Some(api_key) = headers.get(&X_API_KEY).and_then(|h| h.to_str().ok()) {
+        return (
+            CredentialSource::ApiKeyHeader,
+            ExtractedToken::ApiKey(api_key),
+        );
     }
 
-    // Check cookie as fallback (for browser sessions with httpOnly cookies)
-    if let Some(token) = session_cookie_token(request.headers()) {
-        return ExtractedToken::Bearer(token);
+    // Fallback for browser sessions with httpOnly cookies.
+    if let Some(token) = session_cookie_token(headers) {
+        return (
+            CredentialSource::SessionCookie,
+            ExtractedToken::Bearer(token),
+        );
     }
 
-    ExtractedToken::None
+    (CredentialSource::None, ExtractedToken::None)
 }
 
 /// The web-UI session access token carried in the `ak_access_token` cookie,
@@ -650,22 +667,33 @@ fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
 /// Whether this request would be authenticated by the browser session cookie
 /// rather than by an explicitly-presented header credential.
 ///
-/// Mirrors [`extract_token`]'s precedence exactly, and that is the whole
-/// point: `Authorization` wins, then `X-API-Key`, and only then the cookie.
-/// Native package-manager clients (pip, npm, cargo, docker, maven, …)
-/// authenticate with HTTP Basic or a Bearer/API-key token, so they take one of
-/// the earlier branches and are never treated as cookie-authenticated — which
-/// is what keeps the CSRF header requirement off them.
+/// Decided by [`resolve_credential`], the same function [`extract_token`]
+/// uses, so it is exactly "the cookie is the credential": `Authorization`
+/// wins, then `X-API-Key`, and only then the cookie. Native package-manager
+/// clients (pip, npm, cargo, docker, maven, …) authenticate with HTTP Basic or
+/// a Bearer/API-key token, so they take one of the earlier branches and are
+/// never treated as cookie-authenticated, which is what keeps the CSRF header
+/// requirement off them.
+///
+/// A header that is merely present does not count: an `X-API-Key` whose value
+/// is not visible ASCII is skipped by `extract_token`, which then
+/// authenticates with the cookie, so the request is cookie-authenticated here
+/// too (GHSA-w5vm-m86f-xwmj).
 ///
 /// Deliberately does not care whether the cookie is *valid*: an attacker
 /// cannot make the browser omit it, so the contract has to be decided on the
 /// request's shape, before any credential is resolved.
 fn credential_is_session_cookie(headers: &HeaderMap) -> bool {
-    !has_header_credential(headers) && session_cookie_token(headers).is_some()
+    resolve_credential(headers).0 == CredentialSource::SessionCookie
 }
 
 /// Whether the request presents a credential in a HEADER (`Authorization` or
 /// `X-API-Key`), as opposed to the session cookie.
+///
+/// A presence test: an `X-API-Key` counts even when its value cannot be read.
+/// That is the safe direction for [`request_carries_credentials`] (the
+/// response falls to `private`), and the wrong one for the CSRF contract,
+/// which therefore uses [`credential_is_session_cookie`] instead.
 fn has_header_credential(headers: &HeaderMap) -> bool {
     headers
         .get(AUTHORIZATION)
@@ -702,7 +730,7 @@ fn is_state_changing_method(method: &Method) -> bool {
 /// Whether this request breaks the web-UI CSRF contract and must be refused
 /// (#3065).
 ///
-/// All four conditions must hold, and each one is load-bearing:
+/// All three conditions must hold, and each one is load-bearing:
 ///
 /// 1. **State-changing method.** Reads are not the CSRF threat.
 /// 2. **Cookie-authenticated** ([`credential_is_session_cookie`]). This is the
@@ -711,15 +739,16 @@ fn is_state_changing_method(method: &Method) -> bool {
 ///    header, so the contract never applies to them. Only the credential a
 ///    browser attaches *automatically* — and which the attacker therefore does
 ///    not need to know — is in scope.
-/// 3. **Browser-originated** ([`is_browser_request`], the detector added in
-///    #3389; reused rather than duplicated). This costs nothing in security:
-///    a forged cookie-riding request is by construction issued by the victim's
-///    browser, which stamps `Sec-Fetch-*` on every request in a secure context
-///    and sends `Accept: text/html` on a form navigation. A non-browser client
-///    can set any header it likes, so requiring one of it would prove nothing.
-/// 4. **No same-origin proof** — neither the custom header
+/// 3. **No same-origin proof** — neither the custom header
 ///    ([`X_REQUESTED_WITH`], see that constant) nor a Fetch Metadata
 ///    same-origin declaration ([`declares_same_origin`], #3592).
+///
+/// Whether the request *looks* like a browser ([`is_browser_request`]) is
+/// deliberately not a condition (GHSA-w5vm-m86f-xwmj). A browser sends no
+/// Fetch Metadata to a plain-HTTP origin, and a `fetch()` with
+/// `mode: "no-cors"` sends `Accept: */*`, so a forged cookie-riding request
+/// can look like any other client. Every cookie-authenticated mutation has to
+/// prove its origin; a client that cannot uses a header credential.
 ///
 /// This is belt-and-suspenders behind the primary mitigation, `SameSite=Strict`
 /// on the session cookie (`handlers::auth::set_auth_cookies`), and exists so a
@@ -730,7 +759,6 @@ fn is_state_changing_method(method: &Method) -> bool {
 fn violates_csrf_contract(method: &Method, headers: &HeaderMap) -> bool {
     is_state_changing_method(method)
         && credential_is_session_cookie(headers)
-        && is_browser_request(headers)
         && !headers.contains_key(&X_REQUESTED_WITH)
         && !declares_same_origin(headers)
 }
@@ -6081,9 +6109,10 @@ mod tests {
     // Web-UI CSRF contract (#3065)
     //
     // The contract: a state-changing request that is authenticated by the
-    // session cookie and comes from a browser must carry `X-Requested-With`.
-    // Everything else — reads, token/Basic-authenticated calls, non-browser
-    // clients — is untouched.
+    // session cookie must prove same origin (`X-Requested-With`, or
+    // `Sec-Fetch-Site: same-origin|none`), whatever client sent it
+    // (GHSA-w5vm-m86f-xwmj). Reads and token/Basic-authenticated calls are
+    // untouched.
     // -----------------------------------------------------------------------
 
     /// Headers of a same-origin browser `fetch()` carrying the session cookie.
@@ -6312,14 +6341,76 @@ mod tests {
         assert!(violates_csrf_contract(&Method::POST, &non_utf8));
     }
 
+    /// GHSA-w5vm-m86f-xwmj: a cookie-authenticated mutation needs a
+    /// same-origin proof whether or not it looks like a browser. A request
+    /// with no Fetch Metadata and no `text/html` Accept may still be the
+    /// victim's browser (plain HTTP, or an older browser).
     #[test]
-    fn csrf_contract_does_not_apply_to_non_browser_cookie_clients() {
-        // No Fetch Metadata and no text/html Accept: not a browser, so it can
-        // set any header it wants and requiring one would prove nothing.
+    fn csrf_cookie_mutation_needs_a_same_origin_proof_from_any_client() {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!is_browser_request(&headers));
+        assert!(violates_csrf_contract(&Method::POST, &headers));
+
+        headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
         assert!(!violates_csrf_contract(&Method::POST, &headers));
+    }
+
+    /// GHSA-w5vm-m86f-xwmj, the two inputs found by
+    /// `formal/ArtifactKeeper/Auth/CsrfContract.lean`: cookie-authenticated
+    /// POSTs without a same-origin proof that the contract used to let
+    /// through. Both must be refused.
+    #[test]
+    fn csrf_formal_counterexamples_are_refused() {
+        let request_of = |headers: &HeaderMap| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/repositories/r/artifacts");
+            for (k, v) in headers.iter() {
+                builder = builder.header(k, v);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        // 1. `fetch(url, {method: "POST", mode: "no-cors", credentials:
+        //    "include"})` to a plain-HTTP origin: the cookie, `Accept: */*`,
+        //    no Fetch Metadata (not sent to non-trustworthy origins).
+        let mut no_cors = HeaderMap::new();
+        no_cors.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        no_cors.insert(axum::http::header::ACCEPT, "*/*".parse().unwrap());
+        let request = request_of(&no_cors);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(violates_csrf_contract(&Method::POST, &no_cors));
+        let refusal = csrf_guard(&request).expect("the no-cors POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // 2. A cross-site browser POST carrying the cookie plus an `X-API-Key`
+        //    whose value is not visible ASCII: `extract_token` skips the
+        //    header (`to_str()` fails) and authenticates with the cookie, so
+        //    the header must not exempt the request.
+        let mut opaque = foreign_browser_cookie_headers();
+        opaque.insert(
+            &X_API_KEY,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let request = request_of(&opaque);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(credential_is_session_cookie(&opaque));
+        assert!(violates_csrf_contract(&Method::POST, &opaque));
+        let refusal = csrf_guard(&request).expect("the opaque X-API-Key POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // A readable `X-API-Key` is the credential and still exempts.
+        let mut readable = foreign_browser_cookie_headers();
+        readable.insert(&X_API_KEY, "ak_key_abc".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &readable));
     }
 
     #[test]
