@@ -1,7 +1,9 @@
 -- Root of the formal models. Import every model here so `lake build` checks it.
 import ArtifactKeeper.AgeGate.CheckDecision
 import ArtifactKeeper.AgeGate.PolicyRelaxation
+import ArtifactKeeper.Auth.CsrfContract
 import ArtifactKeeper.Auth.MintRepoCeiling
+import ArtifactKeeper.Auth.TicketScope
 import ArtifactKeeper.Curation.RuleEvaluation
 import ArtifactKeeper.Proxy.OriginGateMemo
 import ArtifactKeeper.Quarantine.DownloadGate
