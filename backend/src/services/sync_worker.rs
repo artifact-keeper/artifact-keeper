@@ -2651,6 +2651,13 @@ async fn execute_chunked_transfer(
             }
             Ok(resp) => {
                 let status = resp.status();
+                if let Some(msg) = peer_redirect_failure(&chunk_upload_url, status, resp.headers())
+                {
+                    cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id)
+                        .await;
+                    handle_transfer_failure(db, task, &msg, retry_policy).await;
+                    return Err(msg);
+                }
                 let body = resp
                     .text()
                     .await
@@ -2698,6 +2705,13 @@ async fn execute_chunked_transfer(
         }
         Ok(resp) => {
             let status = resp.status();
+            if let Some(msg) = peer_redirect_failure(&session_complete_url, status, resp.headers())
+            {
+                cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id)
+                    .await;
+                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                return Err(msg);
+            }
             let body = resp
                 .text()
                 .await
@@ -2806,11 +2820,11 @@ async fn execute_delete(
 /// re-drive's checks and the send.
 ///
 /// Only re-drives are checked. Every re-queue of a delete (a new trash, a
-/// policy-scope removal, a purge) resets `redrive_count` to 0, so such a
-/// delete is always sent even though `created_at` keeps the first queueing:
-/// a policy that drops a peer from a live artifact's scope must still remove
-/// it there. A delete queued ahead of a push of the same path (#5699) is sent
-/// too, since that push waits for it.
+/// policy-scope removal, a purge) resets `redrive_count` to 0 and refreshes
+/// `created_at`, so such a delete is always sent: a policy that drops a peer
+/// from a live artifact's scope must still remove it there. A delete queued
+/// ahead of a push of the same path (#5699) is sent too, since that push waits
+/// for it.
 async fn delete_superseded_by_push(db: &PgPool, task: &TaskRow) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         r#"
@@ -10230,13 +10244,14 @@ mod tests {
     /// delivered with nothing uploaded. The replication client follows no
     /// redirect, so both a single-request push and an OCI push fail, name
     /// the redirect, are charged one attempt, and never reach the target.
+    /// #6789: also covers 307.
     #[tokio::test]
     async fn push_redirected_with_302_or_303_fails_and_is_not_delivered_6724() {
         use wiremock::matchers::{method, path as url_path};
         use wiremock::{Mock, ResponseTemplate};
         let client = replication_client_builder().build().expect("client");
         for oci in [false, true] {
-            for status in [302u16, 303] {
+            for status in [302u16, 303, 307] {
                 let Some(f) = setup_claim_fixture(1).await else {
                     return;
                 };
@@ -10339,6 +10354,46 @@ mod tests {
             "{err}"
         );
         assert_eq!(methods, ["DELETE"], "the redirect is not followed");
+    }
+
+    /// #6789: a redirect on the chunked-upload init is named, not reported as
+    /// a generic init failure, and the landing GET is never followed.
+    #[tokio::test]
+    async fn chunked_init_redirected_by_the_peer_names_the_redirect_6789() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, true).await;
+        let server = wiremock::MockServer::start().await;
+        let landing = format!("{}/landing?token=t", server.uri());
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", landing.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = replication_client_builder().build().expect("client");
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &client, &task, &server.uri()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("a redirected chunked init fails");
+        assert_eq!(
+            err,
+            format!(
+                "Peer endpoint redirects (HTTP 302, Location: {}/landing); \
+                 configure the peer's final URL",
+                server.uri()
+            )
+        );
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        server.verify().await;
     }
 
     /// #6637 follow-up: the storage read error wins over whatever the peer
