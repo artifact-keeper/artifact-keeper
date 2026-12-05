@@ -1286,6 +1286,42 @@ fn should_replace_package_version(
 mod tests {
     use super::*;
 
+    /// #6819: the listing predicates of the six `query!` sites (cocoapods x1,
+    /// terraform x3, this file x2) list the downloadable statuses rather than
+    /// exclude the held ones, as `check_download_allowed` does. The needles
+    /// are built at run time so this test does not count itself.
+    #[test]
+    fn listing_predicates_use_the_download_gate_allow_list() {
+        let allow = format!(
+            "quarantine_status IN ({})",
+            "'released', 'clean', 'unscanned', 'flagged'"
+        );
+        let excluded = [
+            format!("NOT IN ('quarantined',{}'rejected')", ""),
+            format!("NOT IN ('quarantined', {})", "'rejected')"),
+            format!("NOT IN ('rejected', {})", "'quarantined')"),
+            format!("NOT IN ('rejected',{}'quarantined')", ""),
+        ];
+        for (file, src, expected) in [
+            (
+                "cocoapods.rs",
+                include_str!("../api/handlers/cocoapods.rs"),
+                1,
+            ),
+            (
+                "terraform.rs",
+                include_str!("../api/handlers/terraform.rs"),
+                3,
+            ),
+            ("package_service.rs", include_str!("package_service.rs"), 2),
+        ] {
+            assert_eq!(src.matches(allow.as_str()).count(), expected, "{file}");
+            for needle in &excluded {
+                assert!(!src.contains(needle.as_str()), "{file} still has {needle}");
+            }
+        }
+    }
+
     /// #3411: a proxy cache fill is not an upload.
     ///
     /// `ProxyService::index_cached_package` and

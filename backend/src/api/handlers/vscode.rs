@@ -9831,6 +9831,60 @@ mod hosted_gallery_db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::http::StatusCode;
 
+    /// #6819: the gallery's quarantine clause lists a row exactly when
+    /// `check_download_allowed` would serve it, for NULL, every known status,
+    /// timed holds either side of their expiry, and unrecognised values.
+    /// Evaluated over literal rows, so the column's CHECK constraint does not
+    /// get in the way.
+    #[tokio::test]
+    async fn hosted_gallery_listed_matches_the_download_gate() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = uuid::Uuid::new_v4();
+        let rows: Vec<(
+            String,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            bool,
+        )> = sqlx::query_as(concat!(
+            "SELECT a.label, a.quarantine_status, a.quarantine_until, (",
+            hosted_gallery_listed!(),
+            ") IS TRUE FROM (SELECT v.*, $1::uuid AS repository_id, false AS is_deleted, \
+                                    '1.0.0'::text AS version FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('released', 'released', NULL), \
+               ('clean', 'clean', NULL), \
+               ('unscanned', 'unscanned', NULL), \
+               ('flagged', 'flagged', NULL), \
+               ('rejected', 'rejected', NULL), \
+               ('rejected expired', 'rejected', NOW() - INTERVAL '1 hour'), \
+               ('permanent', 'quarantined', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('unrecognised expired', 'pending_review', NOW() - INTERVAL '1 hour'), \
+               ('wrong case', 'CLEAN', NULL), \
+               ('empty', '', NULL) \
+             ) AS v(label, quarantine_status, quarantine_until)) a"
+        ))
+        .bind(repo)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 14);
+        let now = chrono::Utc::now();
+        for (label, status, until, listed) in &rows {
+            let served = crate::services::quarantine_service::check_download_allowed(
+                status.as_deref(),
+                *until,
+                now,
+            )
+            .is_ok();
+            assert_eq!(*listed, served, "{label}");
+        }
+    }
+
     /// One artifact plus the `artifact_metadata` row a publish writes.
     async fn seed_extension(
         fx: &tdh::Fixture,

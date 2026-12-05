@@ -242,7 +242,9 @@ macro_rules! stronger_hold_column_sql {
 /// never locked or re-read, and the upsert (which does see the committed hold
 /// once it gets the lock) cleared it: the hold was lost on every alias.
 /// Locking by key first makes the carry decide from the row the upsert then
-/// rewrites.
+/// rewrites. The hold `moved` keeps is a `hold_rank_sql` of 1, 3 or 4: every
+/// hold the download gate refuses (a live timed or permanent quarantine, a
+/// rejection, a status this build does not recognise), not a release (2).
 /// Binds, shared with the upsert: `$1` repository, `$2` the upserted path,
 /// `$6` the new sha256 hex, `$11` the image name.
 macro_rules! carry_moved_hold_cte {
@@ -265,10 +267,9 @@ macro_rules! carry_moved_hold_cte {
                  FROM locked a \
                  WHERE a.is_deleted = false \
                    AND a.checksum_sha256 <> $6::bpchar \
-                   AND (a.quarantine_status NOT IN ('quarantined', 'released', 'clean', \
-                                                    'unscanned', 'flagged') \
-                        OR (a.quarantine_status = 'quarantined' \
-                            AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW()))) \
+                   AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " IN (1, 3, 4) \
              ), carried AS ( \
                  INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key, uploaded_by, \
@@ -1991,6 +1992,8 @@ mod tests {
     /// so a tag move carries it to the old digest like any refusing hold, and
     /// NULL or an expired timed hold still ranks as no hold. Evaluated over
     /// literal rows, so the column's CHECK constraint does not get in the way.
+    /// `carry_moved_hold_cte!`'s `moved` filter is a rank of 1, 3 or 4, so this
+    /// also pins which holds a tag move carries.
     #[tokio::test]
     async fn hold_rank_treats_an_unrecognised_status_as_refusing() {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
