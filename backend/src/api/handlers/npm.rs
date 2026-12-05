@@ -3308,6 +3308,7 @@ struct NpmMetadataArtifact {
     path: String,
     version: Option<String>,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     metadata: Option<serde_json::Value>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -3393,6 +3394,7 @@ fn build_npm_metadata_value(
         let version_obj = build_npm_version_entry(&NpmArtifactInfo {
             version: version.clone(),
             checksum_sha256: artifact.checksum_sha256.clone(),
+            checksum_sha1: artifact.checksum_sha1.clone(),
             tarball_url,
             version_metadata,
             package_name: package_name.to_string(),
@@ -3546,11 +3548,13 @@ async fn fetch_npm_artifacts(
     repository_id: uuid::Uuid,
     package_name: &str,
 ) -> Result<Vec<NpmMetadataArtifact>, Response> {
-    let rows = sqlx::query!(
+    use sqlx::Row;
+
+    let rows = sqlx::query(
         r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.storage_key, a.created_at,
-               am.metadata as "metadata?"
+        SELECT a.path, a.version, a.checksum_sha256, a.checksum_sha1,
+               am.metadata,
+               a.created_at
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -3558,21 +3562,22 @@ async fn fetch_npm_artifacts(
           AND a.name = $2
         ORDER BY a.created_at ASC
         "#,
-        repository_id,
-        package_name
     )
+    .bind(repository_id)
+    .bind(package_name)
     .fetch_all(db)
     .await
     .map_err(map_db_err)?;
 
     Ok(rows
         .into_iter()
-        .map(|a| NpmMetadataArtifact {
-            path: a.path,
-            version: a.version,
-            checksum_sha256: a.checksum_sha256,
-            metadata: a.metadata,
-            created_at: a.created_at,
+        .map(|row| NpmMetadataArtifact {
+            path: row.get("path"),
+            version: row.get("version"),
+            checksum_sha256: row.get("checksum_sha256"),
+            checksum_sha1: row.get("checksum_sha1"),
+            metadata: row.get("metadata"),
+            created_at: row.get("created_at"),
         })
         .collect())
 }
@@ -6544,6 +6549,7 @@ struct NpmVersionToPublish {
     tarball_filename: String,
     tarball_bytes: Vec<u8>,
     sha256: String,
+    sha1: String,
 }
 
 /// Parse and validate the raw npm publish JSON body into structured data.
@@ -6660,6 +6666,7 @@ fn extract_version_tarball(
     let mut hasher = Sha256::new();
     hasher.update(&tarball_bytes);
     let sha256 = format!("{:x}", hasher.finalize());
+    let sha1 = compute_npm_sha1(&tarball_bytes);
 
     Ok(NpmVersionToPublish {
         version: version.to_string(),
@@ -6667,6 +6674,7 @@ fn extract_version_tarball(
         tarball_filename,
         tarball_bytes,
         sha256,
+        sha1,
     })
 }
 
@@ -6822,9 +6830,9 @@ async fn store_npm_version(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
-                checksum_sha256, content_type, storage_key, uploaded_by
+                checksum_sha256, checksum_sha1, content_type, storage_key, uploaded_by
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (repository_id, path) DO NOTHING
             RETURNING id
             "#,
@@ -6835,6 +6843,7 @@ async fn store_npm_version(
         .bind(&ver.version)
         .bind(size_bytes)
         .bind(&ver.sha256)
+        .bind(&ver.sha1)
         .bind("application/gzip")
         .bind(&storage_key)
         .bind(user_id)
@@ -7937,6 +7946,12 @@ fn compute_npm_integrity(sha256_hex: &str) -> String {
     )
 }
 
+/// Compute the SHA-1 hex digest used by npm's legacy `dist.shasum` field.
+fn compute_npm_sha1(bytes: &[u8]) -> String {
+    use sha1::Digest;
+    format!("{:x}", sha1::Sha1::digest(bytes))
+}
+
 /// Build the artifact path for an npm tarball.
 fn build_npm_artifact_path(package_name: &str, version: &str, tarball_filename: &str) -> String {
     format!("{}/{}/{}", package_name, version, tarball_filename)
@@ -8011,6 +8026,7 @@ fn build_npm_tarball_url(
 struct NpmArtifactInfo {
     version: String,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     tarball_url: String,
     version_metadata: Option<serde_json::Value>,
     package_name: String,
@@ -8032,13 +8048,14 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
         .or_insert_with(|| serde_json::Value::String(info.package_name.clone()));
     obj.entry("version".to_string())
         .or_insert_with(|| serde_json::Value::String(info.version.clone()));
-    obj.insert(
-        "dist".to_string(),
-        serde_json::json!({
-            "tarball": info.tarball_url,
-            "integrity": integrity,
-        }),
-    );
+    let mut dist = serde_json::json!({
+        "tarball": info.tarball_url,
+        "integrity": integrity,
+    });
+    if let Some(shasum) = info.checksum_sha1.as_deref() {
+        dist["shasum"] = serde_json::Value::String(shasum.to_string());
+    }
+    obj.insert("dist".to_string(), dist);
 
     version_obj
 }
@@ -12033,6 +12050,7 @@ mod tests {
         NpmArtifactInfo {
             version: version.to_string(),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             tarball_url,
             version_metadata: metadata,
             package_name: pkg.to_string(),
@@ -12076,6 +12094,35 @@ mod tests {
         ));
         assert_eq!(preserved["name"], "custom-name");
         assert_eq!(preserved["version"], "0.9.0");
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_includes_shasum_when_known() {
+        let mut info = make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None);
+        info.checksum_sha1 = Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string());
+
+        let entry = build_npm_version_entry(&info);
+        assert_eq!(
+            entry["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+        assert!(entry["dist"]["integrity"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-"));
+
+        let abbreviated = abbreviate_version(&entry);
+        assert_eq!(
+            abbreviated["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_omits_shasum_when_unknown() {
+        let entry =
+            build_npm_version_entry(&make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None));
+        assert!(entry["dist"].get("shasum").is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -12303,6 +12350,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(content);
         assert_eq!(ver.sha256, format!("{:x}", hasher.finalize()));
+        assert_eq!(ver.sha1, compute_npm_sha1(content));
     }
 
     // -----------------------------------------------------------------------
@@ -12317,10 +12365,12 @@ mod tests {
             tarball_filename: "pkg-3.0.0.tgz".to_string(),
             tarball_bytes: vec![1, 2, 3],
             sha256: "abc".to_string(),
+            sha1: "def".to_string(),
         };
         assert_eq!(ver.version, "3.0.0");
         assert_eq!(ver.tarball_bytes.len(), 3);
         assert_eq!(ver.version_data["description"], "test");
+        assert_eq!(ver.sha1, "def");
     }
 
     #[test]
@@ -12497,6 +12547,7 @@ mod tests {
             path: path.to_string(),
             version: Some(version.to_string()),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }
@@ -12621,6 +12672,7 @@ mod tests {
             path: "fastlib/2.0.0/fastlib-2.0.0.tgz".to_string(),
             version: Some("2.0.0".to_string()),
             checksum_sha256: SHA256_ZEROS.to_string(),
+            checksum_sha1: None,
             metadata: Some(serde_json::json!({
                 "version_data": {
                     "description": "A fast library",
@@ -12651,6 +12703,7 @@ mod tests {
                 path: "pkg/unknown/pkg-unknown.tgz".to_string(),
                 version: None,
                 checksum_sha256: SHA256_ABCD.to_string(),
+                checksum_sha1: None,
                 metadata: None,
                 created_at: chrono::DateTime::UNIX_EPOCH,
             },
@@ -12917,6 +12970,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
@@ -12925,6 +12979,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
