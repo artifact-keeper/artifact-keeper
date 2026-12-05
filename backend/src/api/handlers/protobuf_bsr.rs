@@ -185,6 +185,39 @@ pub(crate) async fn proxy_connect_rpc(
     incoming: &HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
+    let reply = call_connect_rpc(state, repo_id, upstream_base, bsr_path, incoming, body).await?;
+    let mut builder = Response::builder().status(reply.status);
+    for (name, value) in reply.headers.iter() {
+        builder = builder.header(name, value);
+    }
+    builder.body(Body::from(reply.body)).map_err(|_| {
+        connect_error(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "Upstream BSR response could not be relayed",
+        )
+    })
+}
+
+/// A successful upstream Connect reply: its status, the response headers
+/// that may be relayed, and the body, read under [`MAX_BSR_PROXY_BODY`].
+pub(crate) struct ConnectReply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+/// Send one allowlisted Connect RPC to `upstream_base` and read its reply.
+/// [`proxy_connect_rpc`] relays it; a caller that needs the message itself
+/// (the cross-registry dependency lookup, #6010) decodes `body`.
+pub(crate) async fn call_connect_rpc(
+    state: &SharedState,
+    repo_id: Uuid,
+    upstream_base: &str,
+    bsr_path: &str,
+    incoming: &HeaderMap,
+    body: Bytes,
+) -> Result<ConnectReply, Response> {
     if !is_allowed_bsr_read_rpc(bsr_path) {
         return Err(connect_error(
             StatusCode::NOT_FOUND,
@@ -246,10 +279,10 @@ pub(crate) async fn proxy_connect_rpc(
         );
         return Err(upstream_status_error(status));
     }
-    let mut builder = Response::builder().status(status.as_u16());
+    let mut headers = HeaderMap::new();
     for (name, value) in resp.headers() {
         if allowed_response_header(name) {
-            builder = builder.header(name, value);
+            headers.append(name.clone(), value.clone());
         }
     }
     // STREAMING: capped chunked read — never `Response::bytes()` (#1608).
@@ -277,13 +310,10 @@ pub(crate) async fn proxy_connect_rpc(
         }
         buf.extend_from_slice(&chunk);
     }
-    let payload = buf.freeze();
-    builder.body(Body::from(payload)).map_err(|_| {
-        connect_error(
-            StatusCode::BAD_GATEWAY,
-            "unavailable",
-            "Upstream BSR response could not be relayed",
-        )
+    Ok(ConnectReply {
+        status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+        headers,
+        body: buf.freeze(),
     })
 }
 
@@ -438,6 +468,7 @@ pub(crate) async fn dispatch_unknown_bsr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::handlers::test_db_helpers::pin_no_proxy;
     use axum::http::header::CONTENT_TYPE;
     use axum::http::header::{AUTHORIZATION, HOST};
     use axum::http::HeaderValue;
@@ -674,58 +705,6 @@ mod tests {
             download.is_none(),
             "Download must not be reverse-proxied; it has to go through proxy_service"
         );
-    }
-
-    struct NoProxyGuard {
-        previous_upper: Option<String>,
-        previous_lower: Option<String>,
-    }
-
-    impl Drop for NoProxyGuard {
-        fn drop(&mut self) {
-            match &self.previous_upper {
-                Some(v) => std::env::set_var("NO_PROXY", v),
-                None => std::env::remove_var("NO_PROXY"),
-            }
-            match &self.previous_lower {
-                Some(v) => std::env::set_var("no_proxy", v),
-                None => std::env::remove_var("no_proxy"),
-            }
-        }
-    }
-
-    /// Keep HTTP(S)_PROXY from swallowing the wiremock listener. Restored on
-    /// drop (including panic) so it shares the same restore discipline as
-    /// [`tdh::non_loopback_mock_server`].
-    fn pin_no_proxy(server: &wiremock::MockServer) -> NoProxyGuard {
-        let host = server
-            .uri()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split(['/', ':'])
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let previous_upper = std::env::var("NO_PROXY").ok();
-        let previous_lower = std::env::var("no_proxy").ok();
-        if !host.is_empty() {
-            let mut no_proxy = previous_upper.clone().unwrap_or_default();
-            if !no_proxy
-                .split(',')
-                .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
-            {
-                if !no_proxy.is_empty() && !no_proxy.ends_with(',') {
-                    no_proxy.push(',');
-                }
-                no_proxy.push_str(&host);
-                std::env::set_var("NO_PROXY", &no_proxy);
-                std::env::set_var("no_proxy", &no_proxy);
-            }
-        }
-        NoProxyGuard {
-            previous_upper,
-            previous_lower,
-        }
     }
 
     #[tokio::test]
