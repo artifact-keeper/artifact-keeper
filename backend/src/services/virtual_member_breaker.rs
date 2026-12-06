@@ -189,6 +189,25 @@ impl MemberBreaker {
         })
     }
 
+    /// Record how a fetch from `member` (key `member_key`) went: a failure
+    /// when [`fetch_error_trips_breaker`], otherwise a success. A hold's
+    /// refusal (`409` / `403`) is neither: a held entry is refused from the
+    /// member's own cache, which says nothing about its upstream, and a held
+    /// member is asked even while its breaker is open.
+    pub fn record_fetch<T>(&self, member: Uuid, member_key: &str, fetched: &Result<T, AppError>) {
+        if fetched
+            .as_ref()
+            .is_err_and(|e| matches!(e, AppError::Conflict(_) | AppError::Authorization(_)))
+        {
+            return;
+        }
+        self.record(
+            member,
+            member_key,
+            fetched.as_ref().is_err_and(fetch_error_trips_breaker),
+        );
+    }
+
     /// Record how `member` (key `member_key`, for the metric and the log)
     /// answered: `tripped` is a deadline miss, a connect error or a `5xx`;
     /// anything else (including a `404`) is a success and closes the
@@ -335,6 +354,27 @@ mod tests {
             b.open_for,
             Some(Duration::from_secs(DEFAULT_BREAKER_OPEN_SECS))
         );
+    }
+
+    /// A hold's refusal comes from the member's own cache, and a held member
+    /// is asked while its breaker is open: the refusal neither closes an open
+    /// breaker nor resets the failure count.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_refusal_is_not_recorded() {
+        let failed: Result<(), AppError> = Err(AppError::BadGateway("connection refused".into()));
+        for held in [
+            Err::<(), AppError>(AppError::Conflict("held".into())),
+            Err(AppError::Authorization("rejected".into())),
+        ] {
+            let b = MemberBreaker::new(2, OPEN);
+            let id = Uuid::new_v4();
+            b.record_fetch(id, "m", &failed);
+            b.record_fetch(id, "m", &held);
+            b.record_fetch(id, "m", &failed);
+            assert!(b.admit(id).is_none(), "two failures around a hold open it");
+            b.record_fetch(id, "m", &held);
+            assert!(b.admit(id).is_none(), "and a hold does not close it");
+        }
     }
 
     #[test]
