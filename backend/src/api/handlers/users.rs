@@ -4613,7 +4613,7 @@ mod password_audit_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod scoped_admin_token_escalation_tests {
     use crate::api::handlers::test_db_helpers as tdh;
