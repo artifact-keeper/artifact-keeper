@@ -99,15 +99,16 @@ Notes:
   it takes replication exemptions (quota, the source's metadata, mirrored
   deletes of released artifacts, MCP registries) only on pinned replication
   receive paths when the transfer sends the replication header. An empty or
-  out-of-scope repository list is refused, and deleting the peer revokes its
-  tokens immediately.
+  out-of-scope repository list is refused. Deleting the peer revokes its
+  minted API tokens immediately; an exchanged `/v2/token` JWT that already
+  carries the peer binding remains valid until its `exp`. Unassigning a
+  repository from the peer does not shrink an already-minted token, so re-mint
+  after changing the peer's repository assignments.
 - An instance administrator's token with the `admin` (or `*`) scope remains a
   deprecated fallback for the exemptions. A service-account token, or a generic
   token without a bound `replicate` peer credential, replicates as an ordinary
-  writer: its mirrored deletes
-  of released artifacts and its writes over a quota are refused and fail those
-  tasks, and the high side logs `replication header from non-admin principal
-  ignored` (at most once a minute).
+  writer: its mirrored deletes of released artifacts and its writes over a
+  quota are refused and fail those tasks.
 - Protect the low side's database: `peer_instances.api_key` stores the
   replication bearer there. With a peer-bound token, a reader of that database
   gains write access to the pinned repositories on the high side, not instance
