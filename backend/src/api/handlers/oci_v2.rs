@@ -8675,8 +8675,11 @@ async fn handle_start_upload(
     // upload path, as the spec requires.
     if let (Some(mount), Some(from)) = (query_mount, query_mount_from) {
         // GHSA-cq62-w9h8-9q63: mounting reads the source repository, so a
-        // token without `read:artifacts` mounts only from a public one.
-        let may_read = oci_scopes_grant(&token_scopes, OCI_SCOPE_READ);
+        // token with neither `read:artifacts` nor `write:artifacts` (a push
+        // includes reading, as `reads_artifacts` decides) mounts only from a
+        // public one.
+        let may_read = oci_scopes_grant(&token_scopes, OCI_SCOPE_READ)
+            || oci_scopes_grant(&token_scopes, OCI_SCOPE_WRITE);
         if let Some(resp) = try_mount_blob(
             state, &claims, may_read, repo_id, &location, image_name, &image, mount, from,
         )

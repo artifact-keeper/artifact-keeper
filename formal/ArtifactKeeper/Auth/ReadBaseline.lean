@@ -11,7 +11,9 @@ The guarantee (GHSA-cq62-w9h8-9q63): an API token's action scopes are its
 ceiling. A credential that may not read artifacts gets exactly the answer an
 anonymous caller gets, on every visibility, whatever its owner's grants,
 admin flag or repository restriction. A credential that may read gets the
-answer it got before the fix.
+answer it got before the fix. Publishing includes reading: `write:artifacts`
+implies `read:artifacts` (`AuthExtension::reads_artifacts`), so a publish-only
+token is answered exactly as before.
 
 The pre-fix rule is kept as `readBaselineBefore`, with the counterexample the
 authorization matrix (#6862) found: a service account's `trigger:sync` token
@@ -33,16 +35,20 @@ inductive Visibility where
 
 /-- `ReadCaller`: the facts about an authenticated caller the decision reads. -/
 structure Caller where
-  /-- The credential's scopes allow the read: `read:artifacts`; on the
-  repository configuration routes also a repositories scope
-  (`require_config_visible`); on a rejection also `promote:artifacts`
-  (`require_visible_for_action`). -/
-  reads : Bool
+  /-- The credential carries `read:artifacts` (on the repository configuration
+  routes also a repositories scope, `require_config_visible`; on a rejection
+  also `promote:artifacts`, `require_visible_for_action`). -/
+  readScope : Bool
+  /-- The credential carries `write:artifacts`. -/
+  writeScope : Bool
   /-- The repository is inside the token's repository restriction. -/
   inScope : Bool
   /-- Global administrator. -/
   isAdmin : Bool
   deriving DecidableEq, Repr
+
+/-- `AuthExtension::reads_artifacts`: publishing includes reading. -/
+def Caller.reads (c : Caller) : Bool := c.readScope || c.writeScope
 
 /-- `ReadBaseline`. -/
 inductive Baseline where
@@ -88,11 +94,15 @@ def readPrincipal (caller : Option Caller) : Option Caller :=
 /-- The matrix's counterexample: a token without the read scope (`trigger:sync`
 only), no grant, no restriction, read an `internal` repository. -/
 theorem before_no_read_scope_reads_internal :
-    readBaselineBefore (some ⟨false, true, false⟩) .internal = .allow := by decide
+    readBaselineBefore (some ⟨false, false, true, false⟩) .internal = .allow := by decide
 
 /-- And through its owner's admin flag, a `private` one. -/
 theorem before_no_read_scope_admin_reads_private :
-    readBaselineBefore (some ⟨false, true, true⟩) .closed = .allow := by decide
+    readBaselineBefore (some ⟨false, false, true, true⟩) .closed = .allow := by decide
+
+/-- After the fix the same token gets the anonymous answer. -/
+theorem after_no_read_scope_internal_is_anonymous :
+    readBaseline (some ⟨false, false, true, false⟩) .internal = .ifAnonymousRule := by decide
 
 /-- The guarantee: a credential that may not read gets the anonymous answer,
 on every visibility, whatever else it carries. -/
@@ -118,6 +128,18 @@ theorem no_read_scope_never_beyond_anonymous (c : Caller) (vis : Visibility)
     (h : c.reads = false) (hv : vis ≠ .open) :
     readBaseline (some c) vis = .ifAnonymousRule := by
   cases vis <;> simp_all [readBaseline]
+
+/-- A token without either artifact scope is answered as anonymous. -/
+theorem neither_artifact_scope_is_anonymous (c : Caller) (vis : Visibility)
+    (hr : c.readScope = false) (hw : c.writeScope = false) :
+    readBaseline (some c) vis = readBaseline none vis :=
+  no_read_scope_is_anonymous c vis (by simp [Caller.reads, hr, hw])
+
+/-- Publishing includes reading: a `write:artifacts` token, with or without
+`read:artifacts`, is answered exactly as before the fix. -/
+theorem write_scope_unchanged (c : Caller) (vis : Visibility) (h : c.writeScope = true) :
+    readBaseline (some c) vis = readBaselineBefore (some c) vis := by
+  cases vis <;> simp [readBaseline, readBaselineBefore, Caller.reads, h]
 
 /-- A credential that may read is answered exactly as before the fix. -/
 theorem read_scope_unchanged (c : Caller) (vis : Visibility) (h : c.reads = true) :

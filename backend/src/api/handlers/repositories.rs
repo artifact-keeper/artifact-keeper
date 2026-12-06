@@ -583,8 +583,9 @@ pub(crate) const REPOSITORY_NOT_FOUND: &str = "Repository not found";
 ///
 /// # The token's read scope (GHSA-cq62-w9h8-9q63)
 ///
-/// A credential that may not read artifacts (no `read:artifacts` among its
-/// scopes) is decided here as an anonymous caller: see
+/// A credential that may not read artifacts (neither `read:artifacts` nor
+/// `write:artifacts` among its scopes) is decided here as an anonymous
+/// caller: see
 /// [`read_principal`](crate::api::middleware::auth::read_principal). The
 /// decision itself is the pure [`read_baseline`].
 pub(crate) async fn require_visible(

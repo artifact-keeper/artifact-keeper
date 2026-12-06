@@ -587,8 +587,9 @@ mod virtual_members_notice_tests;
 #[cfg(test)]
 mod repo_read_existence_tests;
 
-/// GHSA-cq62-w9h8-9q63: router-level tests that a token without
-/// `read:artifacts` reads only what an anonymous caller reads.
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod read_scope_ceiling_tests;

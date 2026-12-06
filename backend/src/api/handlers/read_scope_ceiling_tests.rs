@@ -1,5 +1,6 @@
-//! GHSA-cq62-w9h8-9q63: an API token whose scopes do not grant
-//! `read:artifacts` reads exactly what an anonymous caller reads.
+//! GHSA-cq62-w9h8-9q63: an API token whose scopes grant neither
+//! `read:artifacts` nor `write:artifacts` (publishing includes reading) reads
+//! exactly what an anonymous caller reads.
 //!
 //! Router-level: every request goes through `create_router`, so the auth
 //! middleware, `repo_visibility_middleware`, `require_visible`, the artifact
@@ -11,12 +12,14 @@
 //! * REST reads of an artifact by id and the tree browser;
 //! * listings and search;
 //! * the curation sync flow, which a `trigger:sync` token keeps;
-//! * download tickets, which now carry `read:artifacts`.
+//! * download tickets, which now carry `read:artifacts`;
+//! * publish-only (`write:artifacts`) tokens, which keep reading.
 //!
 //! The principals: a service account with no grant whose token carries
 //! `trigger:sync` only (the authorization matrix's `sa`, #6862), the same
 //! account with `trigger:sync` and `read:artifacts`, and a user holding
-//! `reader` on a private repository with a `write:artifacts`-only token and a
+//! `reader` on a private repository (and a private Maven repository) with a
+//! `promote:artifacts`-only token, a `write:artifacts`-only token and a
 //! `read:artifacts` token.
 
 #[cfg(ak_test_shard = "router")]
@@ -33,6 +36,8 @@ mod tests {
     use crate::api::SharedState;
 
     const ARTIFACT_PATH: &str = "cq62/1.0.0/cq62.bin";
+    const MAVEN_JAR_PATH: &str = "com/example/cq62/1.0.0/cq62-1.0.0.jar";
+    const MAVEN_METADATA_PATH: &str = "com/example/cq62/maven-metadata.xml";
 
     struct Repo {
         id: Uuid,
@@ -61,8 +66,14 @@ mod tests {
         sync: String,
         /// `trigger:sync` + `read:artifacts`.
         sync_read: String,
-        /// The private repository's reader, `write:artifacts` only.
+        /// The private repository's reader, `write:artifacts` only: publishing
+        /// includes reading.
         owner_write: String,
+        /// The private repository's reader, `promote:artifacts` only: no read.
+        owner_promote: String,
+        /// `private` Maven repository, `owner` reads it; one `1.0.0` of
+        /// `com.example.cq62:cq62`, so `maven-metadata.xml` is generated.
+        maven: (Uuid, String),
         /// The private repository's reader, `read:artifacts`.
         owner_read: String,
     }
@@ -84,11 +95,13 @@ mod tests {
                 tdh::create_repo(&pool, "local", "generic").await;
             let (pypi_id, pypi_key, _) = tdh::create_repo(&pool, "local", "pypi").await;
             let (staging_id, staging_key, _) = tdh::create_repo(&pool, "staging", "rpm").await;
+            let (maven_id, maven_key, maven_dir) = tdh::create_repo(&pool, "local", "maven").await;
             for (id, vis) in [
                 (internal_id, "internal"),
                 (private_id, "private"),
                 (pypi_id, "internal"),
                 (staging_id, "internal"),
+                (maven_id, "private"),
             ] {
                 set_visibility(&pool, id, vis).await;
             }
@@ -97,10 +110,15 @@ mod tests {
             let (sa, _) = tdh::create_service_account(&pool).await;
             let (owner, _) = tdh::create_user(&pool).await;
             tdh::grant_repo_role(&pool, private_id, owner, "reader").await;
+            tdh::grant_repo_role(&pool, maven_id, owner, "reader").await;
             tdh::grant_repo_role(&pool, staging_id, sa, "developer").await;
 
             let name = format!("cq62-{}", Uuid::new_v4().simple());
-            let seed = |id: Uuid, key: String, dir: std::path::PathBuf, marker: &'static str| {
+            let seed = |id: Uuid,
+                        key: String,
+                        dir: std::path::PathBuf,
+                        path: &'static str,
+                        marker: &'static str| {
                 let state = state.clone();
                 let pool = pool.clone();
                 let name = name.clone();
@@ -112,7 +130,7 @@ mod tests {
                         &pool,
                         &info,
                         &format!("cq62/{id}"),
-                        ARTIFACT_PATH,
+                        path,
                         &name,
                         "1.0.0",
                         "application/octet-stream",
@@ -128,8 +146,40 @@ mod tests {
                     }
                 }
             };
-            let internal = seed(internal_id, internal_key, dir, "cq62 internal bytes").await;
-            let private = seed(private_id, private_key, private_dir, "cq62 private bytes").await;
+            let internal = seed(
+                internal_id,
+                internal_key,
+                dir,
+                ARTIFACT_PATH,
+                "cq62 internal bytes",
+            )
+            .await;
+            let private = seed(
+                private_id,
+                private_key,
+                private_dir,
+                ARTIFACT_PATH,
+                "cq62 private bytes",
+            )
+            .await;
+            let jar = seed(
+                maven_id,
+                maven_key.clone(),
+                maven_dir,
+                MAVEN_JAR_PATH,
+                "cq62 maven jar",
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                 VALUES ($1, 'maven', $2) \
+                 ON CONFLICT (artifact_id) DO UPDATE SET format = 'maven', metadata = $2",
+            )
+            .bind(jar.artifact)
+            .bind(serde_json::json!({"groupId": "com.example", "artifactId": "cq62"}))
+            .execute(&pool)
+            .await
+            .expect("maven metadata row");
 
             let auth = crate::services::auth_service::AuthService::new(
                 pool.clone(),
@@ -149,6 +199,7 @@ mod tests {
             let sync = mint(sa, &["trigger:sync"]).await;
             let sync_read = mint(sa, &["trigger:sync", "read:artifacts"]).await;
             let owner_write = mint(owner, &["write:artifacts"]).await;
+            let owner_promote = mint(owner, &["promote:artifacts"]).await;
             let owner_read = mint(owner, &["read:artifacts"]).await;
 
             Self {
@@ -164,6 +215,8 @@ mod tests {
                 sync,
                 sync_read,
                 owner_write,
+                owner_promote,
+                maven: (maven_id, maven_key),
                 owner_read,
             }
         }
@@ -257,6 +310,7 @@ mod tests {
                 self.private.id,
                 self.internal_pypi.0,
                 self.staging.0,
+                self.maven.0,
             ] {
                 tdh::cleanup(&self.pool, id, Uuid::nil()).await;
             }
@@ -291,10 +345,24 @@ mod tests {
                 "anon" => None,
                 bits => {
                     let bit = |i: usize| bits.as_bytes()[i] == b'1';
+                    // The token's scopes, through the production scope check:
+                    // `trigger:sync` stands for every scope that grants no read.
+                    let mut scopes = vec!["trigger:sync".to_string()];
+                    if bit(0) {
+                        scopes.push("read:artifacts".to_string());
+                    }
+                    if bit(1) {
+                        scopes.push("write:artifacts".to_string());
+                    }
+                    let token = crate::api::middleware::auth::AuthExtension {
+                        is_api_token: true,
+                        scopes: Some(scopes),
+                        ..Default::default()
+                    };
                     Some(ReadCaller {
-                        reads: bit(0),
-                        in_scope: bit(1),
-                        is_admin: bit(2),
+                        reads: token.reads_artifacts(),
+                        in_scope: bit(2),
+                        is_admin: bit(3),
                     })
                 }
             };
@@ -329,14 +397,19 @@ mod tests {
             ..Default::default()
         };
         let sync = tok(&["trigger:sync"]);
+        let promote = tok(&["promote:artifacts"]);
         let write = tok(&["write:artifacts"]);
+        let bare_write = tok(&["write"]);
         let read = tok(&["read:artifacts"]);
         let bare_read = tok(&["read"]);
         let session = AuthExtension::default();
         let get = Method::GET;
         let p = "/pypi/k/simple/";
         assert!(reads_as_anonymous(Some(&sync), &get, p));
-        assert!(reads_as_anonymous(Some(&write), &Method::HEAD, p));
+        assert!(reads_as_anonymous(Some(&promote), &Method::HEAD, p));
+        // Publishing includes reading.
+        assert!(!reads_as_anonymous(Some(&write), &get, p));
+        assert!(!reads_as_anonymous(Some(&bare_write), &get, p));
         assert!(reads_as_anonymous(
             Some(&sync),
             &Method::POST,
@@ -360,7 +433,10 @@ mod tests {
             "/pub/k/api/packages/versions/new",
             "/pub/k/api/packages/versions/newUploadFinish",
         ] {
-            assert!(!reads_as_anonymous(Some(&write), &get, upload), "{upload}");
+            assert!(
+                !reads_as_anonymous(Some(&promote), &get, upload),
+                "{upload}"
+            );
         }
         for read_path in [
             "/pub/k/api/packages/versions/new/x",
@@ -368,7 +444,7 @@ mod tests {
             "/pub/k/api/packages/demo",
         ] {
             assert!(
-                reads_as_anonymous(Some(&write), &get, read_path),
+                reads_as_anonymous(Some(&promote), &get, read_path),
                 "{read_path}"
             );
         }
@@ -406,10 +482,10 @@ mod tests {
                 "trigger:sync: GET {uri} must answer as anonymous"
             );
         }
-        // The owner's grant does not reach through a write-only token.
+        // The owner's grant does not reach through a promote-only token.
         rig.assert_hidden(
-            "write:artifacts",
-            &rig.owner_write,
+            "promote:artifacts",
+            &rig.owner_promote,
             &general(&rig.private.key),
             &general(&missing),
             &rig.private.bytes,
@@ -468,17 +544,77 @@ mod tests {
                 format!("/api/v1/artifacts/{unknown}"),
             ),
         ] {
-            rig.assert_hidden("write:artifacts", &rig.owner_write, &uri, &miss, &p.bytes)
-                .await;
+            rig.assert_hidden(
+                "promote:artifacts",
+                &rig.owner_promote,
+                &uri,
+                &miss,
+                &p.bytes,
+            )
+            .await;
             rig.assert_reads("read:artifacts", &rig.owner_read, &uri)
                 .await;
         }
         let list = format!("/api/v1/repositories?q={}&per_page=100", p.key);
-        let (_, body) = rig.get(Some(&rig.owner_write), &list).await;
+        let (_, body) = rig.get(Some(&rig.owner_promote), &list).await;
         assert!(
             !String::from_utf8_lossy(&body).contains(&p.key),
-            "write:artifacts: GET {list} names the private repository"
+            "promote:artifacts: GET {list} names the private repository"
         );
+        rig.teardown().await;
+    }
+
+    /// Publishing includes reading: a `write:artifacts`-only token keeps
+    /// reading what its owner may read. `mvn deploy` GETs
+    /// `maven-metadata.xml` before it uploads; on a private repository the
+    /// owner holds `reader` on, that read must succeed, as must the bytes on
+    /// the native and REST routes. The same owner's `promote:artifacts` token
+    /// gets the anonymous answer.
+    #[tokio::test]
+    async fn write_only_tokens_keep_reading_for_publish() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let metadata = format!("/maven/{}/{MAVEN_METADATA_PATH}", rig.maven.1);
+        let body = rig
+            .assert_reads("write:artifacts", &rig.owner_write, &metadata)
+            .await;
+        let xml = String::from_utf8_lossy(&body);
+        assert!(
+            xml.contains("<artifactId>cq62</artifactId>")
+                && xml.contains("<version>1.0.0</version>"),
+            "write:artifacts: GET {metadata}: {xml}"
+        );
+        rig.assert_hidden(
+            "promote:artifacts",
+            &rig.owner_promote,
+            &metadata,
+            &format!("/maven/{missing}/{MAVEN_METADATA_PATH}"),
+            b"<artifactId>cq62</artifactId>",
+        )
+        .await;
+        let p = &rig.private;
+        for uri in [
+            format!("/general/{}/{ARTIFACT_PATH}", p.key),
+            format!("/api/v1/repositories/{}/download/{ARTIFACT_PATH}", p.key),
+            format!("/api/v1/artifacts/{}", p.artifact),
+        ] {
+            rig.assert_reads("write:artifacts", &rig.owner_write, &uri)
+                .await;
+        }
+        // An `internal` repository too, for the service account's publish
+        // token, while its `trigger:sync` token stays anonymous.
+        let sa_write = rig.mint(rig.sa, &["write:artifacts"]).await;
+        let body = rig
+            .assert_reads(
+                "sa write:artifacts",
+                &sa_write,
+                &format!("/general/{}/{ARTIFACT_PATH}", rig.internal.key),
+            )
+            .await;
+        assert_eq!(body, rig.internal.bytes);
         rig.teardown().await;
     }
 
@@ -545,8 +681,8 @@ mod tests {
             )
             .await;
             rig.assert_hidden(
-                "write:artifacts",
-                &rig.owner_write,
+                "promote:artifacts",
+                &rig.owner_promote,
                 &t.replace("{}", &rig.private.key),
                 &miss,
                 &rig.private.bytes,
@@ -579,8 +715,8 @@ mod tests {
         for (who, bearer, read_bearer, repo) in [
             ("trigger:sync", &rig.sync, &rig.sync_read, &rig.internal),
             (
-                "write:artifacts",
-                &rig.owner_write,
+                "promote:artifacts",
+                &rig.owner_promote,
                 &rig.owner_read,
                 &rig.private,
             ),
@@ -629,8 +765,8 @@ mod tests {
         for (who, bearer, read_bearer, repo) in [
             ("trigger:sync", &rig.sync, &rig.sync_read, &rig.internal),
             (
-                "write:artifacts",
-                &rig.owner_write,
+                "promote:artifacts",
+                &rig.owner_promote,
                 &rig.owner_read,
                 &rig.private,
             ),

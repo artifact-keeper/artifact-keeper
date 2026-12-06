@@ -147,7 +147,7 @@ async fn resolve_package_filter(
         Err(AppError::NotFound(_)) => return Ok(ResolvedRepoFilter::empty()),
         Err(error) => return Err(error),
     }
-    if auth.is_some_and(|a| !a.reads_artifacts()) {
+    if auth.is_some_and(|a| !a.has_scope("read:artifacts")) {
         return Ok(ResolvedRepoFilter::empty());
     }
 

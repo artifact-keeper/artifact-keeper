@@ -41,13 +41,15 @@ easy to assume the other way round:
   do for a private repository.
 
 **A token's scopes are its ceiling.** An API token (or a JWT exchanged from
-one) whose scopes do not include `read:artifacts` (or a broader `read`, `*` or
-`admin`) reads exactly what an anonymous caller reads: public repositories,
-never an `internal` one, and never a `private` one through its owner's grants.
-That covers native format routes, REST reads, listings and search. A service
-account token minted for `trigger:sync`, `promote:artifacts` or publishing
-only therefore sees no `internal` repository; give it `read:artifacts` as well
-if it needs to read. Repository configuration (the repository record and the
+one) whose scopes include neither `read:artifacts` nor `write:artifacts` (nor a
+broader `read`, `write`, `*` or `admin`) reads exactly what an anonymous caller
+reads: public repositories, never an `internal` one, and never a `private` one
+through its owner's grants. That covers native format routes, REST reads,
+listings and search. Publishing includes reading, so a `write:artifacts` token
+reads what its owner may read (`mvn deploy` reads `maven-metadata.xml`, other
+clients read existing versions before they publish). A service account token
+minted only for `trigger:sync` or `promote:artifacts` therefore sees no
+`internal` repository; give it `read:artifacts` as well if it needs to read. Repository configuration (the repository record and the
 repository list, settings, virtual membership, routing rules, labels, the
 release link, the proxy-cache cap, the Remote MCP catalog, cache seed jobs)
 also accepts `read:repositories` or `write:repositories` in its place; artifact

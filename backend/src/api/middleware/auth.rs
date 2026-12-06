@@ -66,11 +66,18 @@ static X_REQUESTED_WITH: HeaderName = HeaderName::from_static("x-requested-with"
 /// enforced it since #3408.
 pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
 
+/// The publish scope. Publishing includes reading (GHSA-cq62-w9h8-9q63):
+/// `mvn deploy` reads `maven-metadata.xml`, npm, Gradle, Helm and Cargo read
+/// existing versions before they write, and CI tokens are commonly minted
+/// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
+pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
+
 /// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
 /// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
 /// otherwise `None`, i.e. anonymous.
 ///
-/// A token's action scopes are its ceiling. Without `read:artifacts` it reads
+/// A token's action scopes are its ceiling. Without `read:artifacts` (or
+/// `write:artifacts`, which implies it) it reads
 /// exactly what a caller with no credential reads: public repositories (and an
 /// anonymous IP read rule), never an `internal` repository and never a private
 /// one through its owner's grants. Every read visibility helper
@@ -176,14 +183,16 @@ impl AuthExtension {
 
     /// Whether this credential may read repository contents beyond what an
     /// anonymous caller reads (GHSA-cq62-w9h8-9q63): a session (`scopes:
-    /// None`) or a credential whose scopes grant [`READ_ARTIFACTS_SCOPE`].
+    /// None`) or a credential whose scopes grant [`READ_ARTIFACTS_SCOPE`] or
+    /// [`WRITE_ARTIFACTS_SCOPE`] (publishing includes reading).
     ///
-    /// A token minted without it (a service account's `trigger:sync` token, a
-    /// publish-only `write:artifacts` token) is an anonymous caller for every
-    /// read decision: `internal` visibility, the owner's grants and the
-    /// virtual-member walk are all out of its reach. See [`read_principal`].
+    /// A token minted with neither (a service account's `trigger:sync` token,
+    /// a `promote:artifacts` token, a repositories-only token) is an anonymous
+    /// caller for every artifact read decision: `internal` visibility, the
+    /// owner's grants and the virtual-member walk are all out of its reach.
+    /// See [`read_principal`].
     pub fn reads_artifacts(&self) -> bool {
-        self.has_scope(READ_ARTIFACTS_SCOPE)
+        self.has_scope(READ_ARTIFACTS_SCOPE) || self.has_scope(WRITE_ARTIFACTS_SCOPE)
     }
 
     /// Repo-scope authorization decision for this principal, as an explicit
