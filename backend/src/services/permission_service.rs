@@ -289,6 +289,15 @@ pub(crate) fn request_ip_sql_ref() -> String {
     }
 }
 
+/// The in-flight request's VERIFIED client IP (#1849), read the same way by
+/// [`PermissionService::check_repository_action`] and its set form
+/// [`PermissionService::repository_access_set`] so the two cannot drift.
+/// `None` outside a request scope or behind an unasserted trusted proxy,
+/// which fails conditioned rules closed.
+fn verified_client_ip() -> Option<std::net::IpAddr> {
+    crate::api::middleware::client_ip::current_verified_client_ip()
+}
+
 /// The repositories [`PermissionService::repository_access_set`] decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessCandidates<'a> {
@@ -501,7 +510,7 @@ impl PermissionService {
         // without the operator's `XFF_TRUSTED_FOR_AUTHZ` assertion — it is
         // None, which matches nothing: conditioned grants fail closed
         // rather than trust an unverifiable XFF chain.
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = verified_client_ip();
         // `candidate_rules` are the rules naming this principal and target;
         // `applicable_rules` the ones whose IP condition holds. Splitting them
         // lets the same query report how the conditions evaluated (#4677).
@@ -631,7 +640,7 @@ impl PermissionService {
                 ("r.visibility = 'private' AND $2::uuid[] IS NULL", None)
             }
         };
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = verified_client_ip();
         let query = format!(
             r#"
             WITH cand AS (
