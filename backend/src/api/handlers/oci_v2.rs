@@ -8477,6 +8477,7 @@ async fn handle_get_blob(
 async fn try_mount_blob(
     state: &SharedState,
     claims: &crate::services::auth_service::Claims,
+    may_read: bool,
     target_repo_id: Uuid,
     target_location: &crate::storage::StorageLocation,
     image_name: &str,
@@ -8497,6 +8498,11 @@ async fn try_mount_blob(
     // target. A public repo confers the read baseline; otherwise the caller
     // needs an actual `read` grant. Token repo-scope applies even to admins.
     enforce_token_repo_scope(claims, source.id).ok()?;
+    // A credential that may not read artifacts reads as anonymous
+    // (GHSA-cq62-w9h8-9q63): a public source only.
+    if !may_read && !source.visibility.allows_anonymous_read() {
+        return None;
+    }
     if !source.visibility.allows_authenticated_read() {
         match state
             .permission_service
@@ -8668,8 +8674,14 @@ async fn handle_start_upload(
     // that cannot be satisfied returns None and falls through to the normal
     // upload path, as the spec requires.
     if let (Some(mount), Some(from)) = (query_mount, query_mount_from) {
+        // GHSA-cq62-w9h8-9q63: mounting reads the source repository, so it
+        // follows the OCI pull rule (#3408), which deliberately keeps
+        // `read:artifacts` alone: a push token without it mounts only from a
+        // public source. Any other mount falls through to a normal upload
+        // session below, as the spec requires, so `docker push` still works.
+        let may_read = oci_scopes_grant(&token_scopes, OCI_SCOPE_READ);
         if let Some(resp) = try_mount_blob(
-            state, &claims, repo_id, &location, image_name, &image, mount, from,
+            state, &claims, may_read, repo_id, &location, image_name, &image, mount, from,
         )
         .await
         {
@@ -38776,6 +38788,87 @@ mod cross_repo_session_regression_tests {
         assert_eq!(rows, 1, "mount must record an oci_blobs row for the target");
 
         cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+    }
+
+    /// GHSA-cq62-w9h8-9q63: a mount reads the source repository, so from a
+    /// non-public source it needs the OCI pull scope, `read:artifacts`
+    /// (#3408). A `write:artifacts`-only token's mount degrades to a normal
+    /// upload session (202) and records nothing in the target; the same
+    /// owner's token that also carries `read:artifacts` mounts (201).
+    #[tokio::test]
+    async fn cross_repo_mount_from_a_non_public_source_needs_the_pull_scope_cq62() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "cq62src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "cq62dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let digest = push_blob(
+            &state,
+            &src_key,
+            &basic_auth(&username, &password),
+            b"cq62-internal-blob",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE repositories SET visibility = 'internal'::repository_visibility, \
+             is_public = false WHERE id = $1",
+        )
+        .bind(src_id)
+        .execute(&pool)
+        .await
+        .expect("source internal");
+        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        let mut answers = Vec::new();
+        for scopes in [
+            vec!["write:artifacts".to_string()],
+            vec!["write:artifacts".to_string(), "read:artifacts".to_string()],
+        ] {
+            let (token, _) = auth_service
+                .generate_api_token(user_id, "cq62-mount", scopes, None)
+                .await
+                .expect("mint");
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/{}/myimage/blobs/uploads/?mount={}&from={}",
+                    dst_key, digest, src_key
+                ))
+                .header("Authorization", basic_auth(&username, &token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(None)
+                .with_state(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(dst_id)
+            .bind(&digest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            answers.push((resp.status(), rows));
+        }
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            answers[0],
+            (StatusCode::ACCEPTED, 0),
+            "write-only: the mount must fall back to an upload session"
+        );
+        assert_eq!(
+            answers[1],
+            (StatusCode::CREATED, 1),
+            "with read:artifacts the mount is satisfied"
+        );
     }
 
     /// #3109: a mount that cannot be satisfied must DEGRADE to a normal upload

@@ -40,6 +40,31 @@ easy to assume the other way round:
   all route through the repository action check, deny-by-default, exactly as they
   do for a private repository.
 
+**A token's scopes are its ceiling.** An API token (or a JWT exchanged from
+one) whose scopes include neither `read:artifacts` nor `write:artifacts` (nor a
+broader `read`, `write`, `*` or `admin`) reads exactly what an anonymous caller
+reads: public repositories, never an `internal` one, and never a `private` one
+through its owner's grants. That covers native format routes, REST reads,
+listings and search. Publishing includes reading, so a `write:artifacts` token
+reads what its owner may read (`mvn deploy` reads `maven-metadata.xml`, other
+clients read existing versions before they publish). A service account token
+minted only for `trigger:sync` or `promote:artifacts`, a `delete:artifacts`
+token and a token with no scopes at all (which can no longer be minted)
+therefore see no `internal` repository; give such a token `read:artifacts` as
+well if it needs to read. One exception is deliberate: the OCI `/v2` pull path
+keeps its own, stricter rule (#3408) and requires `read:artifacts` itself, so
+a `write:artifacts`-only token can push an image but not pull one. A push's
+cross-repository blob mount from a non-public source follows the pull rule;
+without `read:artifacts` it falls back to a normal upload, so the push still
+works. Repository configuration (the repository record and the
+repository list, settings, virtual membership, routing rules, labels, the
+release link, the proxy-cache cap, the Remote MCP catalog, cache seed jobs)
+also accepts `read:repositories` or `write:repositories` in its place; artifact
+bytes, paths and artifact listings do not. Rejecting a staged artifact accepts
+`promote:artifacts`, as promoting does, and the curation sync and version
+actions keep working with `trigger:sync`. A download ticket carries
+`read:artifacts`. (GHSA-cq62-w9h8-9q63)
+
 **"Any resolved principal" is wider than "every employee with a login".** It is
 every identity the instance authenticates, including:
 

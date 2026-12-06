@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::api::dto::Pagination;
 use crate::api::handlers::repositories::{
-    require_repo_admin, require_repo_write_access, require_visible,
+    require_config_visible, require_repo_admin, require_repo_write_access, require_visible,
+    require_visible_for_action,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -2569,7 +2570,14 @@ pub async fn reject_artifact(
     // and the tenant gate the promote routes apply. Visibility comes first so
     // a caller who cannot read the repository gets its 404 for every
     // artifact id, and the endpoint is not an existence oracle.
-    require_visible(&source_repo, &Some(auth.clone()), &repo_service).await?;
+    // GHSA-cq62-w9h8-9q63: `promote:artifacts` stands in for the read scope.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
     let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
     ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
@@ -2874,7 +2882,7 @@ pub async fn get_release_target(
     // #4473: a READ of the staging repository's configuration, gated like
     // promotion history (#4418) and before the type check, so a caller who
     // cannot read the repository learns neither its link nor its type.
-    require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &repo_service).await?;
 
     if repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -2982,7 +2990,7 @@ pub async fn set_release_target(
     // its existence nor its type; then the token scope, the tenant gate and
     // the repository `admin` action, as on the other configuration routes.
     let caller = Some(auth.clone());
-    require_visible(&staging_repo, &caller, &repo_service).await?;
+    require_config_visible(&staging_repo, &caller, &repo_service).await?;
 
     if staging_repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -3004,7 +3012,7 @@ pub async fn set_release_target(
                 .map_err(|_| not_found())?;
             // A release repository the caller cannot read answers exactly
             // like a missing one, so the link cannot probe for private keys.
-            require_visible(&release_repo, &caller, &repo_service)
+            require_config_visible(&release_repo, &caller, &repo_service)
                 .await
                 .map_err(|e| match e {
                     AppError::NotFound(_) => not_found(),

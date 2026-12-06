@@ -61,6 +61,36 @@ static X_NUGET_API_KEY: HeaderName = HeaderName::from_static("x-nuget-apikey");
 /// presence alone proves the request was issued by same-origin script.
 static X_REQUESTED_WITH: HeaderName = HeaderName::from_static("x-requested-with");
 
+/// The action scope that lets a credential read repository contents beyond
+/// the anonymous baseline (GHSA-cq62-w9h8-9q63). The OCI pull path has
+/// enforced it since #3408.
+pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
+
+/// The publish scope. Publishing includes reading (GHSA-cq62-w9h8-9q63):
+/// `mvn deploy` reads `maven-metadata.xml`, npm, Gradle, Helm and Cargo read
+/// existing versions before they write, and CI tokens are commonly minted
+/// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
+pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
+
+/// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
+/// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
+/// otherwise `None`, i.e. anonymous.
+///
+/// A token's action scopes are its ceiling. Without `read:artifacts` (or
+/// `write:artifacts`, which implies it) it reads
+/// exactly what a caller with no credential reads: public repositories (and an
+/// anonymous IP read rule), never an `internal` repository and never a private
+/// one through its owner's grants. Every read visibility helper
+/// (`require_visible`, `visibility_for_auth`, `member_read_visibility`,
+/// `member_grant_visibility`, search's `classify_repo_access`, the artifact
+/// and tree gates, the virtual-member walk, `repo_visibility_middleware`'s
+/// read arm) maps its caller through this first. Writes, deletes and
+/// capabilities such as `trigger:sync` and `promote:artifacts` keep their own
+/// scope checks and never come through here.
+pub(crate) fn read_principal(auth: Option<&AuthExtension>) -> Option<&AuthExtension> {
+    auth.filter(|a| a.reads_artifacts())
+}
+
 /// Name of the httpOnly cookie that carries a web-UI session's access token.
 const SESSION_COOKIE_NAME: &str = "ak_access_token=";
 
@@ -138,7 +168,8 @@ impl AuthExtension {
     /// `is_api_token` is what stops a JWT exchanged from a read-only API token
     /// from being laundered up to write/delete — the exchanged JWT carries
     /// `is_api_token = false` but inherits the token's `Some(scopes)` ceiling.
-    /// The download-ticket path (`Some(vec![])`) therefore still denies.
+    /// A download ticket carries `Some(["read:artifacts"])`, so it denies
+    /// every other scope.
     pub fn has_scope(&self, scope: &str) -> bool {
         match &self.scopes {
             None => true,
@@ -148,6 +179,20 @@ impl AuthExtension {
             // policy in one place is what the #1316 grep gate enforces.
             Some(scopes) => crate::services::token_service::scopes_grant_access(scopes, scope),
         }
+    }
+
+    /// Whether this credential may read repository contents beyond what an
+    /// anonymous caller reads (GHSA-cq62-w9h8-9q63): a session (`scopes:
+    /// None`) or a credential whose scopes grant [`READ_ARTIFACTS_SCOPE`] or
+    /// [`WRITE_ARTIFACTS_SCOPE`] (publishing includes reading).
+    ///
+    /// A token minted with neither (a service account's `trigger:sync` token,
+    /// a `promote:artifacts` token, a repositories-only token) is an anonymous
+    /// caller for every artifact read decision: `internal` visibility, the
+    /// owner's grants and the virtual-member walk are all out of its reach.
+    /// See [`read_principal`].
+    pub fn reads_artifacts(&self) -> bool {
+        self.has_scope(READ_ARTIFACTS_SCOPE) || self.has_scope(WRITE_ARTIFACTS_SCOPE)
     }
 
     /// Repo-scope authorization decision for this principal, as an explicit
@@ -2244,8 +2289,11 @@ async fn try_resolve_ticket_auth(
     // Scope hardening: `AuthExtension::has_scope` returns `true` only when
     // `scopes` is `None` (action-unrestricted). No handler today calls
     // `has_scope("admin")` for elevation, but a future one could, and a
-    // ticket-authenticated request must not silently pass that check. Stamp an
-    // empty scope allowlist so any explicit scope check defaults to deny.
+    // ticket-authenticated request must not silently pass that check. Stamp
+    // `read:artifacts` alone, so every other explicit scope check denies. A
+    // ticket is a read credential that only a `read:artifacts` caller can
+    // mint (`create_download_ticket`), and the read gates treat a credential
+    // without that scope as anonymous (GHSA-cq62-w9h8-9q63).
     //
     // This intentionally does not modify `is_service_account` or
     // `must_change_password`: a ticket inherits the minter's identity for
@@ -2254,7 +2302,7 @@ async fn try_resolve_ticket_auth(
     // design — the ticket is proof that a session with those flags
     // intentionally minted a download URL.
     ext.is_api_token = true;
-    ext.scopes = Some(vec![]);
+    ext.scopes = Some(vec![READ_ARTIFACTS_SCOPE.to_string()]);
     // The minting credential's repository restriction, not the owner's full
     // reach: `From<User>` grants every repository the user can access, which
     // would let a repository-restricted token mint its way out of its
@@ -3389,7 +3437,9 @@ async fn read_rules_exist(
 /// a `private` one needs a grant carrying `read` (`RepoAccess::READ`). A
 /// caller who CAN read keeps the 403 (#3524): it already knows the repository
 /// exists, and the refusal says why. A lookup error fails closed with a
-/// retryable 503, never a 403 that would re-open the oracle.
+/// retryable 503, never a 403 that would re-open the oracle. A credential
+/// whose scopes allow no artifact read is decided as anonymous
+/// (GHSA-cq62-w9h8-9q63): outside a public repository it gets the 404.
 async fn write_denial(
     db: &sqlx::PgPool,
     ext: &AuthExtension,
@@ -3397,6 +3447,19 @@ async fn write_denial(
     visibility: RepositoryVisibility,
     action: &str,
 ) -> Response {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts reads
+    // only what an anonymous caller reads, so outside a public repository it
+    // gets the unknown-key answer, whatever its owner may read.
+    if visibility != RepositoryVisibility::Public && !ext.reads_artifacts() {
+        tracing::warn!(
+            repository_id = %repo_id,
+            user_id = %ext.user_id,
+            action,
+            "repository write denied to a credential that may not read artifacts; \
+             answering the existence-hiding 404"
+        );
+        return not_found_response();
+    }
     if visibility.allows_authenticated_read() {
         return forbidden_permission_response();
     }
@@ -3428,6 +3491,48 @@ async fn write_denial(
             permission_unavailable_response()
         }
     }
+}
+
+/// Whether `auth` is to be treated as anonymous for this format request
+/// (GHSA-cq62-w9h8-9q63): the request is a read and the credential may not
+/// read artifacts ([`read_principal`]).
+///
+/// A read is a method that is not a write, plus every non-mutating format
+/// POST ([`is_non_mutating_format_post`]: LFS batch, Conan authenticate and
+/// the rest), so the credential is dropped on all of them, not only on the
+/// subset an anonymous caller may send. The dart pub
+/// upload negotiation is a write carried by `GET`
+/// ([`is_write_via_get_format_route`]), so a publish-only token keeps its
+/// credential there.
+pub(crate) fn reads_as_anonymous(
+    auth: Option<&AuthExtension>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    // Every non-mutating format POST is a read here (LFS batch, Conan
+    // authenticate, the VS Code gallery query, ...), not only the subset an
+    // anonymous caller may send: a credential that may not read must not
+    // reach past the anonymous answer through any of them.
+    let is_read =
+        !is_write_method(method) || (*method == Method::POST && is_non_mutating_format_post(path));
+    is_read
+        && !is_write_via_get_format_route(path)
+        && auth.is_some()
+        && read_principal(auth).is_none()
+}
+
+/// The format routes that perform a write with `GET`: dart pub's upload URL
+/// negotiation and its upload finish (`route_inventory.txt` classes both
+/// `write`).
+fn is_write_via_get_format_route(path: &str) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    segments.next() == Some("pub")
+        && matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("api")
+        && segments.next() == Some("packages")
+        && segments.next() == Some("versions")
+        && matches!(segments.next(), Some("new" | "newUploadFinish"))
+        && segments.next().is_none()
 }
 
 /// Map an HTTP method to a permission action string.
@@ -3772,7 +3877,11 @@ pub async fn repo_visibility_middleware(
         if credential_invalid && auth_ext.is_none() {
             return unauthorized_response();
         }
-        if no_credential {
+        // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts
+        // reads as anonymous, so its read of an unknown key gets the
+        // anonymous answer, the same one it gets for an existing `internal`
+        // or `private` repository below.
+        if no_credential || reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
             return unauthorized_response();
         }
         // GHSA-fv45-mwhh-q23r: a VALID credential whose (decoded) repo key
@@ -3835,6 +3944,18 @@ pub async fn repo_visibility_middleware(
         AuthOutcome::RateLimited(_) => None,
     };
     // `credential_invalid` was captured before the match consumed `outcome`.
+
+    // GHSA-cq62-w9h8-9q63: a token's action scopes are its ceiling. A READ
+    // presented with a credential that may not read artifacts (a service
+    // account's `trigger:sync` token, a publish-only token) continues as an
+    // anonymous request: the visibility check below then refuses it every
+    // `internal` and `private` repository exactly as it refuses a caller with
+    // no credential, and the handler sees no principal, so no grant and no
+    // virtual-member walk widens it either. Writes keep the credential.
+    if reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
+        record_request_user(auth_ext.as_ref());
+        auth_ext = None;
+    }
 
     // Fall back to a `?ticket=` query param when no header credentials were
     // supplied or accepted. Tickets are read-only and bound to a path; the
@@ -5298,8 +5419,8 @@ mod tests {
 
     #[test]
     fn test_has_scope_empty_ceiling_denies_everything() {
-        // Download-ticket path stamps Some(vec![]) — deny-all, must stay denied
-        // now that the is_api_token shortcut is gone.
+        // An empty ceiling (a job with no recorded scope) is deny-all, and
+        // must stay so now that the is_api_token shortcut is gone.
         let ext = make_exchanged_jwt_ext(Some(vec![]));
         assert!(!ext.has_scope("read:artifacts"));
         assert!(!ext.has_scope("write:artifacts"));
