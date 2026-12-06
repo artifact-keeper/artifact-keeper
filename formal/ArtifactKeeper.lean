@@ -8,6 +8,7 @@ import ArtifactKeeper.Auth.RepoReadGates
 import ArtifactKeeper.Auth.RepoMutationGates
 import ArtifactKeeper.Auth.ExposureClassification
 import ArtifactKeeper.Auth.TicketScope
+import ArtifactKeeper.Auth.ReadBaseline
 import ArtifactKeeper.Curation.RuleEvaluation
 import ArtifactKeeper.Proxy.MemberWalk
 import ArtifactKeeper.Proxy.OriginGateMemo

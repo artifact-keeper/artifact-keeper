@@ -275,6 +275,11 @@ pub(crate) async fn caller_passes_reason_gate(
     auth_ext: &AuthExtension,
     repo_id: Uuid,
 ) -> Result<bool> {
+    // GHSA-cq62-w9h8-9q63: a credential whose scopes allow no artifact read
+    // holds no repository here, whatever its owner holds.
+    let Some(auth_ext) = crate::api::middleware::auth::read_principal(Some(auth_ext)) else {
+        return Ok(false);
+    };
     if !auth_ext.can_access_repo(repo_id) {
         return Ok(false);
     }

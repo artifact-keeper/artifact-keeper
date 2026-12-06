@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::{
     generic_remote_fetch_target, generic_route_remote_decision, hide_write_denial_from_non_readers,
-    require_auth, require_repo_admin, require_repo_write_access, require_visible,
+    require_auth, require_config_visible, require_repo_admin, require_repo_write_access,
     GenericRouteProxyServe,
 };
 use crate::api::handlers::proxy_helpers;
@@ -475,7 +475,10 @@ pub async fn get_cache_seed(
 ) -> Result<Json<CacheSeedJobResponse>> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &service).await?;
+    // The job's documented read scope is `read:repositories`
+    // (docs/cache-seed.md), so that scope sees the repository
+    // (GHSA-cq62-w9h8-9q63).
+    require_config_visible(&repo, &auth, &service).await?;
     let auth = require_auth(auth)?;
     auth.require_scope("read:repositories")?;
     require_repo_admin(&auth, repo.id, &state.permission_service).await?;
