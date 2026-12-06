@@ -1,8 +1,8 @@
 ---
 section: Security
-issues: [#0000]
+issues: [#6897]
 ---
-- **An API token with no artifact read or write scope reads only what an anonymous caller reads** (#0000, GHSA-cq62-w9h8-9q63). Read decisions looked only at the token's owner (role grants, the admin flag, the repository restriction) and never at the token's action scopes, so a token minted for curation sync (`trigger:sync`), promotion (`promote:artifacts`) or repository administration read every `internal` repository, and every `private` repository its owner can read, on the native format routes, the REST API, listings and search. A token's scopes are now its read ceiling: `read:artifacts` reads, and so does `write:artifacts`, because publishing includes reading. Repository configuration (the repository record and list, settings, virtual membership, routing rules, labels, curation and promotion rules, signing configuration) still accepts `read:repositories` or `write:repositories`, and promoting, rejecting and requesting approval still accept `promote:artifacts`.
+- **An API token with no artifact read or write scope reads only what an anonymous caller reads** (#6897, GHSA-cq62-w9h8-9q63). Read decisions looked only at the token's owner (role grants, the admin flag, the repository restriction) and never at the token's action scopes, so a token minted for curation sync (`trigger:sync`), promotion (`promote:artifacts`) or repository administration read every `internal` repository, and every `private` repository its owner can read, on the native format routes, the REST API, listings and search. A token's scopes are now its read ceiling: `read:artifacts` reads, and so does `write:artifacts`, because publishing includes reading. Repository configuration (the repository record and list, settings, virtual membership, routing rules, labels, curation and promotion rules, signing configuration) still accepts `read:repositories` or `write:repositories`, and promoting, rejecting and requesting approval still accept `promote:artifacts`.
 
   Behaviour changes for operators:
 
