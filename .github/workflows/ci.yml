@@ -3754,7 +3754,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
 
   smoke-e2e:
-    name: 🔥 Smoke E2E Tests
+    name: 🔥 Smoke E2E Tests (${{ matrix.target }})
     # GitHub-hosted, like build-backend-image (see there). The stack is small
     # (Postgres, the backend, three client containers and a proxy check),
     # and the image arrives as the backend-image artifact, so nothing here
@@ -3776,6 +3776,16 @@ jobs:
       contents: read
       packages: read
     timeout-minutes: 20
+    # `scanner` is the Dockerfile's last stage, `runtime` the default
+    # published image, which has no grype (#5971).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: scanner
+            tag: pr-test
+          - target: runtime
+            tag: pr-test-runtime
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -3835,7 +3845,7 @@ jobs:
       - name: Load backend image
         run: |
           gunzip -c /tmp/backend-image.tar.gz | docker load
-          docker tag artifact-keeper-backend:pr-test artifact-keeper-backend:test
+          docker tag artifact-keeper-backend:${{ matrix.tag }} artifact-keeper-backend:test
 
       - name: Start smoke E2E stack
         run: docker compose -f docker-compose.test.yml --profile smoke up -d
@@ -4054,13 +4064,15 @@ jobs:
           #     type=gha for (~7.7 GB of the 10 GB Actions quota, evicting the
           #     Rust caches daily), and that quota is already full.
           # The registry cache still covers the non-Rust stages (base images,
-          # rootfs-builder, the grype build, grype-db-seed). The Rust cook
+          # rootfs-builder, and from `buildcache-scanner-amd64` the grype
+          # build and grype-db-seed). The Rust cook
           # misses `buildcache-amd64`, which is warmed with `release` (see
           # below); `buildcache-ci-amd64`, warmed on `main` by the Warm CI
           # Image Cache job below, holds the `ci` cook (#6133).
           cache-from: |
             type=registry,ref=ghcr.io/${{ github.repository }}-backend:buildcache-ci-amd64
             type=registry,ref=ghcr.io/${{ github.repository }}-backend:buildcache-amd64
+            type=registry,ref=ghcr.io/${{ github.repository }}-backend:buildcache-scanner-amd64
           # CARGO_BUILD_JOBS=4: the hosted runner's core count, which is what
           # cargo would use anyway; passed explicitly because the Dockerfile
           # defaults to 8 for the self-hosted pools (see
@@ -4077,6 +4089,24 @@ jobs:
           # with `release`, so this profile's cook only hits
           # `buildcache-ci-amd64` (#6133); before that tag existed it was
           # always cold here (cook ~13.5 min on 2026-11-16, run 43852119667).
+          build-args: |
+            CARGO_BUILD_JOBS=4
+            CARGO_PROFILE=ci
+            GIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
+
+      # The step above builds the last stage, `scanner`. Most installs pull
+      # `runtime`, the same image without grype (#5971), so smoke-e2e runs
+      # both. Same builder and build args, so every layer comes from above.
+      - name: Build backend image without grype
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./docker/Dockerfile.backend
+          target: runtime
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: artifact-keeper-backend:pr-test-runtime
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
@@ -4104,14 +4134,14 @@ jobs:
         run: |
           echo "## Backend Image" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          docker images artifact-keeper-backend:pr-test --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
+          docker images artifact-keeper-backend --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           # Disk headroom after the build, for the no-cleanup decision above.
           df -h /
 
       - name: Save image for smoke tests
         run: |
-          docker save artifact-keeper-backend:pr-test | gzip > /tmp/backend-image.tar.gz
+          docker save artifact-keeper-backend:pr-test artifact-keeper-backend:pr-test-runtime | gzip > /tmp/backend-image.tar.gz
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact

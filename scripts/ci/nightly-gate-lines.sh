@@ -14,7 +14,11 @@
 # are not considered), so it is what a candidate cut from that line today
 # would test. As in release-candidate.yml's `images` job, the backend tag
 # must resolve to a digest and the image's recorded revision must BE the
-# commit, or the line is reported as unresolved rather than tested.
+# commit, or the line is reported as unresolved rather than tested. When the
+# commit's docker/Dockerfile.backend has the scanner stage (#5971), the same
+# holds for `sha-<short>-scanner`, the image with grype the gate's scan tiers
+# run against; a line from before the split has no such stage and an empty
+# scanner_digest, and its plain image still carries grype.
 #
 # The TESTS REF is not chosen here. The gate picks it at every job with
 # artifact-keeper-test's scripts/switch-tests-ref.sh, from Cargo.toml at the
@@ -27,7 +31,8 @@
 #
 # OUTPUT: a JSON array on stdout, one object per line:
 #   {"line":"main","branch":"main","sha":"<40>","short":"<7>",
-#    "digest":"sha256:...","publish_run":<id>,"version":"X.Y.Z",
+#    "digest":"sha256:...","scanner_digest":"sha256:... or empty","publish_run":<id>,
+#    "version":"X.Y.Z",
 #    "tests_ref":"main|release/X.Y.x","tests_sha":"<40>"}
 # or, for a line that cannot be tested tonight,
 #   {"line":"1.11.x","branch":"release/1.11.x","error":"<why>"}
@@ -88,6 +93,7 @@ fi
 # ── one line ──────────────────────────────────────────────────────────────────
 resolve_line() { # <line> -> one JSON object on stdout; exit 1 when unresolved
   local line="$1" branch sha short digest rev run version tests_ref tests_sha
+  local dockerfile scanner_digest=""
   branch="main"; [[ "$line" == main ]] || branch="release/${line}"
   bad() { jq -cn --arg line "$line" --arg branch "$branch" --arg error "$1" \
             '{line: $line, branch: $branch, error: $error}'; return 1; }
@@ -115,6 +121,20 @@ resolve_line() { # <line> -> one JSON object on stdout; exit 1 when unresolved
     bad "ghcr.io/${OWNER}/${IMAGE}:sha-${short} records revision '${rev:-none}', not ${sha}"; return
   fi
 
+  if ! dockerfile="$(git -C "$GIT_DIR_" show "${sha}:docker/Dockerfile.backend" 2>/dev/null)"; then
+    bad "cannot read docker/Dockerfile.backend at ${sha}, so cannot tell whether it publishes a -scanner image"; return
+  fi
+  if grep -qx 'FROM runtime AS scanner' <<<"$dockerfile"; then
+    scanner_digest="$("$DIGEST_CMD" ghcr.io "${OWNER}/${IMAGE}" "sha-${short}-scanner" 2>/dev/null || true)"
+    if [[ ! "$scanner_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      bad "ghcr.io/${OWNER}/${IMAGE}:sha-${short}-scanner is '${scanner_digest:-unreadable}'"; return
+    fi
+    rev="$("$REVISION_CMD" ghcr.io "${OWNER}/${IMAGE}" "sha-${short}-scanner" 2>/dev/null || true)"
+    if [[ "$rev" != "$sha" ]]; then
+      bad "ghcr.io/${OWNER}/${IMAGE}:sha-${short}-scanner records revision '${rev:-none}', not ${sha}"; return
+    fi
+  fi
+
   version="$(git -C "$GIT_DIR_" show "${sha}:Cargo.toml" 2>/dev/null \
                | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -1)"
 
@@ -131,10 +151,11 @@ resolve_line() { # <line> -> one JSON object on stdout; exit 1 when unresolved
   fi
 
   jq -cn --arg line "$line" --arg branch "$branch" --arg sha "$sha" --arg short "$short" \
-         --arg digest "$digest" --argjson run "$run" --arg version "$version" \
+         --arg digest "$digest" --arg scanner_digest "$scanner_digest" \
+         --argjson run "$run" --arg version "$version" \
          --arg tests_ref "$tests_ref" --arg tests_sha "$tests_sha" \
     '{line: $line, branch: $branch, sha: $sha, short: $short, digest: $digest,
-      publish_run: $run, version: $version, tests_ref: $tests_ref, tests_sha: $tests_sha}'
+      scanner_digest: $scanner_digest, publish_run: $run, version: $version, tests_ref: $tests_ref, tests_sha: $tests_sha}'
 }
 
 ok=0
