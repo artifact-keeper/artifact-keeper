@@ -490,7 +490,10 @@ fn gate_debian_dists(
 /// Gate a `pool/{component}/{path}` proxy request on the reqwest-normalised
 /// path. Gates the component, then the architecture (fail CLOSED: when an arch
 /// allowlist is set but the `.deb` filename does not yield a parseable arch,
-/// deny rather than skip).
+/// deny rather than skip). The Debian security archive's pool is
+/// `pool/updates/{component}/...` (its indexes stay `dists/{suite}/{component}`),
+/// so under `updates/` the next segment is the component that is gated, as
+/// [`pool_file_index_component`] reads it for the index lookup.
 #[allow(clippy::result_large_err)]
 fn gate_debian_pool(
     filter: &DebianRepositoryConfig,
@@ -510,6 +513,13 @@ fn gate_debian_pool(
     if comp.is_empty() || rest.is_empty() {
         return Err(debian_filter_denied("path", &norm));
     }
+    let (comp, rest) = match comp {
+        "updates" => match rest.split_once('/') {
+            Some((c, r)) if !c.is_empty() && !r.is_empty() => (c, r),
+            _ => return Err(debian_filter_denied("path", &norm)),
+        },
+        c => (c, rest),
+    };
     debian_filter_decision(filter, None, Some(comp), None)?;
     if !filter.architectures.is_empty() {
         let filename = rest.rsplit('/').next().unwrap_or(rest);
@@ -1979,6 +1989,9 @@ async fn resolve_pool_index_entry(
     let Some(arch) = pool_file_arch(artifact_path) else {
         return Ok(None);
     };
+    // `pool/updates/main/...` (Debian security) is listed by the `main` index,
+    // not by an `updates` one; the route's component is `updates` there.
+    let component = pool_file_index_component(artifact_path).unwrap_or(component);
     let indexes = cached_dists_paths(db, proxy, repo_id, repo_key)
         .await
         .into_iter()
@@ -6073,6 +6086,50 @@ mod tests {
     }
 
     #[test]
+    fn test_gate_pool_security_archive_gates_the_component_under_updates() {
+        // The Debian security archive's pool is `pool/updates/{component}/...`
+        // while its indexes stay `dists/{suite}/{component}`: the route hands
+        // the gate `updates` as the component, and the gate must judge the
+        // segment after it. Before the fix every security .deb was a 404 (#6797).
+        let filter = DebianRepositoryConfig {
+            components: vec!["main".to_string()],
+            architectures: vec!["amd64".to_string()],
+            ..Default::default()
+        };
+        let deb = "main/a/apache2/libapache2-mod-md_2.4.71-1~deb12u1_amd64.deb";
+        assert!(gate_debian_pool(&filter, TEST_BASE, "updates", deb).is_ok());
+        // A component outside the allowlist is still denied under updates/.
+        let resp = gate_debian_pool(
+            &filter,
+            TEST_BASE,
+            "updates",
+            "contrib/1/1oom/1oom_1_amd64.deb",
+        )
+        .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // The architecture gate still applies.
+        let resp = gate_debian_pool(
+            &filter,
+            TEST_BASE,
+            "updates",
+            "main/a/apache2/libapache2-mod-md_2.4.71-1~deb12u1_arm64.deb",
+        )
+        .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // `updates` with no file below the component is not a pool file.
+        let resp = gate_debian_pool(&filter, TEST_BASE, "updates", "main").unwrap_err();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // An allowlist that also names `updates` (the only way around this
+        // before #6797) keeps working.
+        let with_updates = DebianRepositoryConfig {
+            components: vec!["main".to_string(), "updates".to_string()],
+            architectures: vec!["amd64".to_string()],
+            ..Default::default()
+        };
+        assert!(gate_debian_pool(&with_updates, TEST_BASE, "updates", deb).is_ok());
+    }
+
+    #[test]
     fn test_by_hash_arch_allowed_cross_reference() {
         use std::collections::HashMap;
         let filter = DebianRepositoryConfig {
@@ -8873,6 +8930,71 @@ mod virtual_dists_cap_tests {
         assert_eq!(unlisted, None);
         assert_eq!(not_in_catalog, None);
         assert_eq!(pre_catalog, Some(sha));
+    }
+
+    #[tokio::test]
+    async fn tier_b_finds_security_archive_files_under_pool_updates() {
+        // `pool/updates/main/...` (the Debian security archive) is listed by
+        // `dists/{suite}/main/binary-*/Packages`. pool_download passes the
+        // route's component, `updates`; Tier B must still find the main index,
+        // or these files are cached without the checksum gate.
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index_path = "dists/bookworm-security/main/binary-amd64/Packages";
+        let deb = "pool/updates/main/h/hello/hello_1.0_amd64.deb";
+        let sha = "b".repeat(64);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{index_path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "Package: hello\nFilename: {deb}\nSize: 4\nSHA256: {sha}\n"
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wm_path("/dists/bookworm-security/InRelease"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("release"))
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("dbg-tierb-sec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let repo_id = insert_remote_debian_member(&pool, root, &server.uri()).await;
+        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("repo key");
+        let repo = proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            &server.uri(),
+            RepositoryFormat::Debian,
+        );
+        proxy
+            .fetch_artifact(&repo, index_path)
+            .await
+            .expect("cache index");
+        proxy
+            .fetch_artifact(&repo, "dists/bookworm-security/InRelease")
+            .await
+            .expect("cache release");
+
+        let found =
+            resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "updates", deb)
+                .await
+                .expect("resolve");
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(found, Some(sha));
     }
 }
 
