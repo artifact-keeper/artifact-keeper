@@ -231,7 +231,7 @@ pub async fn quarantine_artifact(
 ) -> Result<Json<QuarantineActionResponse>> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("quarantine actions")?;
 
     // The body is optional, but a body that was *sent* and is malformed must be a
     // 400 rather than silently defaulting the reason. `Option<Json<T>>` cannot
@@ -291,7 +291,7 @@ pub async fn release_artifact(
 ) -> Result<Json<QuarantineActionResponse>> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("quarantine actions")?;
 
     // Verify artifact exists
     let (previous_status, _) = quarantine_service::get_status(&state.db, artifact_id).await?;
@@ -372,7 +372,7 @@ pub async fn release_proxy_cache_entry(
 ) -> Result<Json<ProxyCacheReleaseResponse>> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("quarantine actions")?;
 
     if req.path.trim().is_empty() {
         return Err(AppError::Validation("path must not be empty".to_string()));
@@ -449,7 +449,7 @@ pub async fn reject_artifact(
 ) -> Result<Json<QuarantineActionResponse>> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("quarantine actions")?;
 
     // Verify artifact exists
     let (previous_status, _) = quarantine_service::get_status(&state.db, artifact_id).await?;
@@ -1288,3 +1288,53 @@ mod tests {
     )
 )]
 pub struct QuarantineApiDoc;
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_quarantine_release_or_reject() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool, "/tmp");
+        let id = Uuid::new_v4();
+        let q = quarantine_artifact(
+            State(state.clone()),
+            Extension(Some(scoped_admin())),
+            Path(id),
+            Bytes::new(),
+        )
+        .await
+        .map(|_| ());
+        let r = release_artifact(
+            State(state.clone()),
+            Extension(Some(scoped_admin())),
+            Path(id),
+        )
+        .await
+        .map(|_| ());
+        assert!(forbidden(&q), "quarantine: {q:?}");
+        assert!(forbidden(&r), "release: {r:?}");
+    }
+}
