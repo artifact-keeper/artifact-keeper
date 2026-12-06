@@ -9,11 +9,10 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::services::artifactory_client::{
-    migration_timeout_secs_from_env, AqlRange, AqlResponse, AqlResult, ArtifactoryError,
-    PropertiesResponse, RepositoryListItem, RetryConfig, SystemVersionResponse,
-    DEFAULT_BUFFERED_TIMEOUT_SECS, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_READ_TIMEOUT_SECS,
-    MIGRATION_SOURCE_BUFFERED_TIMEOUT_ENV, MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV,
-    MIGRATION_SOURCE_READ_TIMEOUT_ENV,
+    migration_connect_timeout_secs, migration_timeout_secs_from_env, AqlRange, AqlResponse,
+    AqlResult, ArtifactoryError, PropertiesResponse, RepositoryListItem, RetryConfig,
+    SystemVersionResponse, DEFAULT_BUFFERED_TIMEOUT_SECS, DEFAULT_READ_TIMEOUT_SECS,
+    MIGRATION_SOURCE_BUFFERED_TIMEOUT_ENV, MIGRATION_SOURCE_READ_TIMEOUT_ENV,
 };
 use crate::services::proxy_service::redact_url_for_diagnostics;
 
@@ -126,10 +125,7 @@ impl Default for NexusClientConfig {
                 MIGRATION_SOURCE_READ_TIMEOUT_ENV,
                 DEFAULT_READ_TIMEOUT_SECS,
             ),
-            connect_timeout_secs: migration_timeout_secs_from_env(
-                MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV,
-                DEFAULT_CONNECT_TIMEOUT_SECS,
-            ),
+            connect_timeout_secs: migration_connect_timeout_secs(),
             // Generous: it exists to stop a stalled buffered read, not to cap
             // how long a legitimately slow metadata call or download may take.
             buffered_timeout_secs: migration_timeout_secs_from_env(
