@@ -902,6 +902,65 @@ mod tests {
         rig.teardown().await;
     }
 
+    /// The quarantine hold reason goes only to a caller who holds the
+    /// repository (`caller_passes_reason_gate`), and a credential that may not
+    /// read artifacts holds nothing, whatever its owner holds. On the private
+    /// repository the owner's `promote:artifacts` token gets exactly the
+    /// unknown-artifact answer; once the repository is public it sees the hold
+    /// as any non-holder does, without the reason. The owner's
+    /// `read:artifacts` token sees the reason in both cases.
+    #[tokio::test]
+    async fn quarantine_reason_needs_the_read_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let reason = "cq62 hold reason";
+        let p = &rig.private;
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', \
+             quarantine_until = NOW() + INTERVAL '1 day', quarantine_reason = $2 \
+             WHERE id = $1",
+        )
+        .bind(p.artifact)
+        .bind(reason)
+        .execute(&rig.pool)
+        .await
+        .expect("quarantine the artifact");
+        let uri = format!("/api/v1/quarantine/{}", p.artifact);
+        let unknown = format!("/api/v1/quarantine/{}", Uuid::new_v4());
+        let names_reason = |body: &Bytes| String::from_utf8_lossy(body).contains(reason);
+
+        rig.assert_hidden(
+            "promote:artifacts",
+            &rig.owner_promote,
+            &uri,
+            &unknown,
+            reason.as_bytes(),
+        )
+        .await;
+        let body = rig
+            .assert_reads("read:artifacts", &rig.owner_read, &uri)
+            .await;
+        assert!(names_reason(&body), "read:artifacts must see the reason");
+
+        set_visibility(&rig.pool, p.id, "public").await;
+        let (status, promote) = rig.get(Some(&rig.owner_promote), &uri).await;
+        let (_, outsider) = rig.get(Some(&rig.sync), &uri).await;
+        let (_, reader) = rig.get(Some(&rig.owner_read), &uri).await;
+        rig.teardown().await;
+        assert!(
+            status.is_success() && !names_reason(&promote),
+            "promote:artifacts on the public repository: GET {uri} ({status}) shows the reason: {}",
+            String::from_utf8_lossy(&promote)
+        );
+        assert_eq!(
+            promote, outsider,
+            "promote:artifacts must get what a non-holder gets"
+        );
+        assert!(names_reason(&reader), "read:artifacts sees the reason");
+    }
+
     /// Publishing includes reading: a `write:artifacts`-only token keeps
     /// reading what its owner may read. `mvn deploy` GETs
     /// `maven-metadata.xml` before it uploads; on a private repository the
