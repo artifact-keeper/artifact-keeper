@@ -476,6 +476,12 @@ impl PermissionService {
             .await
     }
 
+    /// The single-repository decision. [`Self::repository_access_set`] is
+    /// its set form (GHSA-m5cg-2v6v-hf7w) and restates the same rules in one
+    /// query for many repositories: a change to the rules here must be made
+    /// there too. `user_can_access_repo_agrees_with_the_set_form_db` and the
+    /// randomised `set_form_matches_single_path_randomised_db`
+    /// (`repository_service` tests) fail when the two disagree.
     async fn check_repository_action_on(
         &self,
         user_id: Uuid,
