@@ -42,6 +42,8 @@ mod tests {
         ("web/evil.js", "application/javascript", JS),
         ("web/guess.html", "application/octet-stream", HTML),
         ("web/guess.js", "application/octet-stream", JS),
+        // A browser uses the last valid type of a comma list.
+        ("web/list.txt", "text/plain, text/html", HTML),
     ];
 
     /// Maven uploads: the handler picks the type from the extension.
@@ -109,8 +111,20 @@ mod tests {
         if !sandboxed {
             out.push(format!("CSP is not sandboxed: {csps:?}"));
         }
-        let ct = essence(h);
-        if loads_as_script(&ct) {
+        // Every item of every Content-Type line: a browser reads them as one
+        // list and uses the last valid type.
+        let types: Vec<String> = h
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .flat_map(|v| {
+                v.to_str()
+                    .unwrap()
+                    .split(',')
+                    .map(|i| i.split(';').next().unwrap().trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if let Some(ct) = types.iter().find(|t| loads_as_script(t)) {
             out.push(format!("Content-Type {ct} loads with <script src>"));
         }
         let attachment = h
@@ -121,11 +135,13 @@ mod tests {
                     .to_ascii_lowercase()
                     .starts_with("attachment")
             });
-        if renders_script(&ct) && !attachment {
-            out.push(format!(
-                "Content-Type {ct} renders inline (Content-Disposition {:?})",
-                h.get(header::CONTENT_DISPOSITION)
-            ));
+        if let Some(ct) = types.iter().find(|t| renders_script(t)) {
+            if !attachment {
+                out.push(format!(
+                    "Content-Type {ct} renders inline (Content-Disposition {:?})",
+                    h.get(header::CONTENT_DISPOSITION)
+                ));
+            }
         }
         out
     }

@@ -54,11 +54,49 @@ pub fn is_trusted_page(path: &str) -> bool {
         || path.starts_with("/swagger-ui/")
 }
 
-/// The lowercased MIME essence of a `Content-Type` value (no parameters).
-fn mime_essence(value: &HeaderValue) -> Option<String> {
-    let s = value.to_str().ok()?;
-    let essence = s.split(';').next().unwrap_or("").trim();
-    (!essence.is_empty()).then(|| essence.to_ascii_lowercase())
+/// What a browser could make of a response's `Content-Type` header lines.
+///
+/// A browser reads every `Content-Type` line as one comma-separated list and
+/// uses the last valid type in it, so `text/plain, text/html` renders as
+/// HTML. Every item of every line therefore counts here. A line that is not
+/// visible ASCII is treated as both kinds, since its meaning is unknown.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ContentTypes {
+    /// Some item is a JavaScript type.
+    javascript: bool,
+    /// Some item is an active document type.
+    active: bool,
+    /// Every item is `text/html` (and there is at least one).
+    only_html: bool,
+}
+
+fn content_types(headers: &HeaderMap) -> ContentTypes {
+    let mut out = ContentTypes::default();
+    let mut items = 0usize;
+    let mut html = 0usize;
+    for value in headers.get_all(header::CONTENT_TYPE) {
+        let Ok(line) = value.to_str() else {
+            out.javascript = true;
+            out.active = true;
+            items += 1;
+            continue;
+        };
+        for item in line.split(',') {
+            let essence = item.split(';').next().unwrap_or("").trim();
+            if essence.is_empty() {
+                continue;
+            }
+            let essence = essence.to_ascii_lowercase();
+            items += 1;
+            out.javascript |= is_javascript_type(&essence);
+            out.active |= is_active_document_type(&essence);
+            if essence == "text/html" {
+                html += 1;
+            }
+        }
+    }
+    out.only_html = items > 0 && html == items;
+    out
 }
 
 /// Types a browser renders as a document that can run script: HTML, XHTML,
@@ -101,13 +139,17 @@ pub fn is_javascript_type(essence: &str) -> bool {
     )
 }
 
-/// Whether one CSP header value has a `sandbox` directive.
-fn has_sandbox_directive(value: &HeaderValue) -> bool {
+/// Whether one CSP header value has a strict `sandbox` directive: one that
+/// grants nothing back (no `allow-*` token). A value can hold several
+/// policies separated by commas.
+fn has_strict_sandbox(value: &HeaderValue) -> bool {
     value.to_str().is_ok_and(|s| {
-        s.split(';').any(|d| {
-            d.split_ascii_whitespace()
+        s.split(',').flat_map(|policy| policy.split(';')).any(|d| {
+            let mut words = d.split_ascii_whitespace();
+            words
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+                && !words.any(|w| w.to_ascii_lowercase().starts_with("allow-"))
         })
     })
 }
@@ -117,27 +159,30 @@ fn confine(headers: &mut HeaderMap, inline_page: bool) {
     let csp = header::CONTENT_SECURITY_POLICY;
     if headers.get(&csp).is_none() {
         headers.insert(csp, HeaderValue::from_static(SANDBOX_CSP));
-    } else if !headers.get_all(&csp).iter().any(has_sandbox_directive) {
-        // A handler's own policy stays, and a second policy adds the sandbox:
-        // a browser enforces every CSP header, so the result is the stricter.
+    } else if !headers.get_all(&csp).iter().any(has_strict_sandbox) {
+        // A handler's own policy stays, and a second policy adds a strict
+        // sandbox: a browser enforces every CSP, so the result is the
+        // stricter, even if the handler's sandbox allowed scripts.
         headers.append(csp, HeaderValue::from_static("sandbox"));
     }
 
-    let Some(essence) = headers.get(header::CONTENT_TYPE).and_then(mime_essence) else {
-        return;
-    };
-    if is_javascript_type(&essence) {
+    let types = content_types(headers);
+    if types.javascript {
+        // `insert` replaces every Content-Type line with this one.
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    } else if is_active_document_type(&essence) && !inline_page {
-        let already_attachment = headers
-            .get(header::CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
+    }
+    // The inline marker covers an HTML page the handler built, nothing else.
+    let inline_ok = inline_page && types.only_html;
+    if types.active && !inline_ok {
+        let mut dispositions = headers.get_all(header::CONTENT_DISPOSITION).iter();
+        let first_is_attachment = dispositions.next().is_some_and(|v| {
+            v.to_str().is_ok_and(|v| {
                 v.trim_start()
                     .get(..10)
                     .is_some_and(|t| t.eq_ignore_ascii_case("attachment"))
-            });
-        if !already_attachment {
+            })
+        });
+        if !first_is_attachment || dispositions.next().is_some() {
             headers.insert(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment"),
@@ -563,5 +608,127 @@ mod tests {
         assert!(!is_trusted_page("/devicex"));
         assert!(!is_trusted_page("/swagger-uix/a.js"));
         assert!(!is_trusted_page("/general/r/device"));
+    }
+
+    fn all<'a>(h: &'a axum::http::HeaderMap, name: &str) -> Vec<&'a [u8]> {
+        h.get_all(name).iter().map(|v| v.as_bytes()).collect()
+    }
+
+    #[tokio::test]
+    async fn every_content_type_item_counts() {
+        // A comma list: the browser uses the last valid type.
+        let h = headers_for(
+            "/api/v1/tree/content",
+            &[("content-type", "text/plain, text/html")],
+            false,
+        )
+        .await;
+        assert_eq!(hv(&h, "content-disposition"), Some("attachment"));
+        // Two lines, read by the browser as one list.
+        let h = headers_for(
+            "/ext/p/x",
+            &[
+                ("content-type", "text/plain"),
+                ("content-type", "image/svg+xml"),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(hv(&h, "content-disposition"), Some("attachment"));
+        // A JavaScript item anywhere: one text/plain line replaces them all.
+        for set in [
+            &[("content-type", "text/plain, application/javascript")][..],
+            &[
+                ("content-type", "text/plain"),
+                ("content-type", "text/javascript"),
+            ][..],
+        ] {
+            let set: &'static [(&str, &str)] = Box::leak(set.to_vec().into_boxed_slice());
+            let h = headers_for("/ext/p/x.js", set, false).await;
+            assert_eq!(all(&h, "content-type"), vec![&b"text/plain"[..]], "{set:?}");
+        }
+        // Both kinds at once.
+        let h = headers_for(
+            "/ext/p/x",
+            &[("content-type", "text/html, text/javascript")],
+            false,
+        )
+        .await;
+        assert_eq!(all(&h, "content-type"), vec![&b"text/plain"[..]]);
+        assert_eq!(hv(&h, "content-disposition"), Some("attachment"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_content_type_is_treated_as_active_script() {
+        let h = headers_for(
+            "/general/r/x",
+            &[("content-type", "text/html; charset=\u{e9}")],
+            false,
+        )
+        .await;
+        assert_eq!(all(&h, "content-type"), vec![&b"text/plain"[..]]);
+        assert_eq!(hv(&h, "content-disposition"), Some("attachment"));
+    }
+
+    #[tokio::test]
+    async fn a_second_disposition_line_cannot_undo_the_attachment() {
+        let h = headers_for(
+            "/general/r/x.html",
+            &[
+                ("content-type", "text/html"),
+                ("content-disposition", "attachment"),
+                ("content-disposition", "inline"),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(all(&h, "content-disposition"), vec![&b"attachment"[..]]);
+    }
+
+    #[tokio::test]
+    async fn a_permissive_handler_sandbox_gets_a_strict_one_beside_it() {
+        for own in [
+            "sandbox allow-scripts allow-same-origin; default-src 'none'",
+            "default-src 'none', sandbox allow-scripts",
+            "SANDBOX Allow-Scripts",
+        ] {
+            let set: &'static [(&str, &str)] =
+                Box::leak(Box::new([("content-security-policy", own)]));
+            let h = headers_for("/x", set, false).await;
+            assert_eq!(
+                all(&h, "content-security-policy"),
+                vec![own.as_bytes(), &b"sandbox"[..]],
+                "{own}"
+            );
+        }
+        // A strict sandbox among several policies in one value is enough.
+        let h = headers_for(
+            "/x",
+            &[("content-security-policy", "default-src 'none', sandbox")],
+            false,
+        )
+        .await;
+        assert_eq!(h.get_all("content-security-policy").iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_inline_marker_covers_only_html() {
+        for ct in [
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "text/xml",
+            "text/html, text/xml",
+        ] {
+            let set: &'static [(&str, &str)] = Box::leak(Box::new([("content-type", ct)]));
+            let h = headers_for("/pypi/r/simple/p/", set, true).await;
+            assert_eq!(hv(&h, "content-disposition"), Some("attachment"), "{ct}");
+        }
+        let h = headers_for(
+            "/pypi/r/simple/p/",
+            &[("content-type", "TEXT/HTML; charset=utf-8")],
+            true,
+        )
+        .await;
+        assert_eq!(hv(&h, "content-disposition"), None);
     }
 }
