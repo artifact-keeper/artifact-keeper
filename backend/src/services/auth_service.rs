@@ -4076,13 +4076,53 @@ impl AuthService {
     /// credential (#5516). Replicated writes are attributed to this principal
     /// instead of the minting admin, deactivating the admin does not break the
     /// peer link, and the principal carries no admin/group grants of its own.
-    async fn ensure_peer_replication_principal(
+    ///
+    /// Refuses to take over an existing non-peer account or to reactivate a
+    /// disabled peer principal, so a leaked peer name cannot hijack another
+    /// identity and an operator disable stays effective.
+    pub(crate) async fn ensure_peer_replication_principal(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         peer_instance_id: Uuid,
     ) -> Result<Uuid> {
         let username = format!("_ak_peer_{}", peer_instance_id.simple());
         let email = format!("{username}@peer.artifact-keeper.internal");
+
+        let existing = sqlx::query_as::<_, (Uuid, bool, bool, bool, Option<String>, String)>(
+            r#"
+            SELECT id, is_active, is_admin, is_service_account, password_hash, auth_provider
+            FROM users
+            WHERE username = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(&username)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if let Some((id, is_active, is_admin, is_service_account, password_hash, auth_provider)) =
+            existing
+        {
+            let managed = is_service_account
+                && !is_admin
+                && password_hash.is_none()
+                && auth_provider == "local";
+            if !managed {
+                return Err(AppError::Conflict(
+                    "Peer replication principal username is already in use by a non-peer account"
+                        .to_string(),
+                ));
+            }
+            if !is_active {
+                return Err(AppError::Authorization(
+                    "Peer replication principal is disabled; re-enable the peer or its principal before minting"
+                        .to_string(),
+                ));
+            }
+            return Ok(id);
+        }
+
         let id = sqlx::query_scalar::<_, Uuid>(
             r#"
             INSERT INTO users (
@@ -4090,14 +4130,6 @@ impl AuthService {
                 is_active, is_admin, is_service_account, must_change_password
             )
             VALUES ($1, $2, NULL, 'local', true, false, true, false)
-            ON CONFLICT (username) DO UPDATE
-                SET is_active = true,
-                    is_admin = false,
-                    is_service_account = true,
-                    must_change_password = false,
-                    password_hash = NULL,
-                    auth_provider = 'local',
-                    updated_at = NOW()
             RETURNING id
             "#,
         )
