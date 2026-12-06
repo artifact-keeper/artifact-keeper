@@ -298,8 +298,19 @@ impl AuthExtension {
     /// and cannot be minted by a non-admin. This closes GHSA-vvc3: an
     /// admin-owned but narrow-scoped token (e.g. `read:artifacts`) no longer
     /// inherits unconditional admin.
+    ///
+    /// A credential restricted to some repositories (`allowed_repo_ids` is
+    /// `Restricted`, from a `repo_selector`, `repository_ids` or a JWT exchanged
+    /// from such a token) is never an effective admin either, whatever its
+    /// scopes: token scope binds ahead of admin (#3901). Admin is instance-wide
+    /// (users, SSO, system config, every repository), so an admin flag on a
+    /// repository-restricted token let it reach all of that, including making
+    /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
+    /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin && self.has_scope("admin");
+        self.is_admin = self.is_admin
+            && self.has_scope("admin")
+            && matches!(self.allowed_repo_ids, AccessScope::Admin);
         self
     }
 
@@ -312,8 +323,9 @@ impl AuthExtension {
         }
     }
 
-    /// Admin gate for instance-wide listings that span every repository
-    /// (hold queues, download attribution, system stats). On top of
+    /// Admin gate for instance-wide listings and settings that span every
+    /// repository (hold queues, download attribution, system stats, curation,
+    /// quarantine, signing, webhooks, quality gates). On top of
     /// [`require_admin`](Self::require_admin), refuses a repository-scoped
     /// token (API token or JWT) with 403: token scope binds ahead of admin
     /// (#3901, #3174), and such a token must not read rows of repositories
@@ -323,7 +335,7 @@ impl AuthExtension {
         self.require_admin()?;
         if matches!(self.allowed_repo_ids, AccessScope::Restricted(_)) {
             return Err(AppError::Authorization(format!(
-                "Repository-scoped tokens cannot read {what}"
+                "Repository-scoped tokens cannot access {what}"
             )));
         }
         Ok(())
@@ -4964,6 +4976,31 @@ mod tests {
         let ext = admin_owned_token_ext(vec!["*".to_string()]);
         assert!(ext.is_admin);
         assert!(ext.require_admin().is_ok());
+    }
+
+    /// GHSA-8jr5-m466-gr96: an admin-owned token restricted to repositories is
+    /// not an effective admin, even with the `admin` or `*` scope, and neither
+    /// is a JWT exchanged from one or a repository-scoped admin JWT.
+    #[test]
+    fn test_repo_restricted_admin_token_is_not_effective_admin() {
+        for scope in ["admin", "*"] {
+            let ext = AuthExtension {
+                allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+                ..admin_owned_token_ext(vec![scope.to_string()])
+            }
+            .with_scope_gated_admin();
+            assert!(!ext.is_admin, "restricted {scope} token");
+            assert!(ext.require_admin().is_err());
+        }
+        let mut claims = claims_with(true, Some(vec!["admin".to_string()]));
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(!AuthExtension::from(claims).is_admin, "exchanged JWT");
+        let mut claims = claims_with(true, None);
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(
+            !AuthExtension::from(claims).is_admin,
+            "repo-scoped admin JWT"
+        );
     }
 
     #[test]
