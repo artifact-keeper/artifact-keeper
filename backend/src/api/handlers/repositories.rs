@@ -15058,13 +15058,24 @@ pub async fn delete_artifact(
     headers: HeaderMap,
 ) -> Result<()> {
     let auth = require_auth(auth)?;
-    auth.require_scope("delete:artifacts")?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    // A peer replication credential carries the narrow `replicate` scope and is
+    // authorized by the pinned receive gates instead of `delete:artifacts`
+    // (#5516). Skipping the scope check here mirrors the upload/multipart
+    // handlers so a mirrored delete is not refused before the exemptions below.
+    if !replication {
+        auth.require_scope("delete:artifacts")?;
+    }
     if query.permanent {
         auth.require_admin()?;
     }
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
-    require_repo_write_access(&auth, &repo, &repo_service).await?;
+    if replication {
+        tenant_write_gate_with_replication(&auth, &repo, &repo_service, true).await?;
+    } else {
+        require_repo_write_access(&auth, &repo, &repo_service).await?;
+    }
     // Action gate (#2603 G1): the tenant gate above admits any grantee (incl. a
     // write-only or read-only one), collapsing write/delete. Route the `delete`
     // decision through the canonical `check_repository_action` choke-point
@@ -15077,7 +15088,7 @@ pub async fn delete_artifact(
         repo.id,
         "delete",
         &state.permission_service,
-        super::trusted_peer_replication_marked(&auth, auth.replication_marked),
+        replication,
     )
     .await;
     hide_write_denial_from_non_readers(delete, &auth, &repo, &repo_service).await?;
