@@ -3482,9 +3482,10 @@ async fn write_denial(
 /// (GHSA-cq62-w9h8-9q63): the request is a read and the credential may not
 /// read artifacts ([`read_principal`]).
 ///
-/// A read is what [`repo_visibility_middleware`] lets an anonymous caller
-/// make: a method that is not a write, plus the POSTs a public repository
-/// serves anonymously ([`is_anonymous_readable_format_post`]). The dart pub
+/// A read is a method that is not a write, plus every non-mutating format
+/// POST ([`is_non_mutating_format_post`]: LFS batch, Conan authenticate and
+/// the rest), so the credential is dropped on all of them, not only on the
+/// subset an anonymous caller may send. The dart pub
 /// upload negotiation is a write carried by `GET`
 /// ([`is_write_via_get_format_route`]), so a publish-only token keeps its
 /// credential there.
@@ -3493,8 +3494,12 @@ pub(crate) fn reads_as_anonymous(
     method: &Method,
     path: &str,
 ) -> bool {
-    let is_read = !is_write_method(method)
-        || (*method == Method::POST && is_anonymous_readable_format_post(path));
+    // Every non-mutating format POST is a read here (LFS batch, Conan
+    // authenticate, the VS Code gallery query, ...), not only the subset an
+    // anonymous caller may send: a credential that may not read must not
+    // reach past the anonymous answer through any of them.
+    let is_read =
+        !is_write_method(method) || (*method == Method::POST && is_non_mutating_format_post(path));
     is_read
         && !is_write_via_get_format_route(path)
         && auth.is_some()

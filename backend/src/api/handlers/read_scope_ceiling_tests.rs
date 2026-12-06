@@ -13,7 +13,11 @@
 //! * listings and search;
 //! * the curation sync flow, which a `trigger:sync` token keeps;
 //! * download tickets, which now carry `read:artifacts`;
-//! * publish-only (`write:artifacts`) tokens, which keep reading.
+//! * publish-only (`write:artifacts`) tokens, which keep reading;
+//! * LFS batch (a POST that reads), quick search, tree content, the
+//!   per-artifact SBOM and a virtual repository's member walk;
+//! * `delete:artifacts`-only tokens and tokens stored with no scopes, and the
+//!   refusal to mint an empty scope list.
 //!
 //! The principals: a service account with no grant whose token carries
 //! `trigger:sync` only (the authorization matrix's `sa`, #6862), the same
@@ -482,6 +486,51 @@ mod tests {
                 "trigger:sync: GET {uri} must answer as anonymous"
             );
         }
+        // LFS batch is a POST that reads: the download negotiation hands out
+        // object URLs. Red on main: 200 for the `trigger:sync` token.
+        let (lfs_id, lfs_key, lfs_dir) = tdh::create_repo(&rig.pool, "local", "gitlfs").await;
+        set_visibility(&rig.pool, lfs_id, "internal").await;
+        let oid = format!("{:064x}", 0xc62u32);
+        let info = tdh::make_repo_info(lfs_id, &lfs_key, &lfs_dir, "local", None);
+        tdh::seed_artifact_with_checksum(
+            &rig.state,
+            &rig.pool,
+            &info,
+            &format!("cq62/{lfs_id}"),
+            "lfs/obj",
+            "lfsobj",
+            "1",
+            "application/octet-stream",
+            Bytes::from_static(b"cq62 lfs bytes"),
+            rig.owner,
+            &oid,
+        )
+        .await;
+        let batch = format!("/lfs/{lfs_key}/objects/batch");
+        let batch_body =
+            serde_json::json!({"operation": "download", "objects": [{"oid": oid, "size": 14}]});
+        let (anon, _) = rig
+            .send("POST", None, &batch, Some(batch_body.clone()))
+            .await;
+        let (tok, tok_body) = rig
+            .send("POST", Some(&rig.sync), &batch, Some(batch_body.clone()))
+            .await;
+        let (read, read_body) = rig
+            .send("POST", Some(&rig.sync_read), &batch, Some(batch_body))
+            .await;
+        tdh::cleanup(&rig.pool, lfs_id, Uuid::nil()).await;
+        assert!(
+            !tok.is_success() && tok == anon,
+            "trigger:sync: POST {batch} must answer as anonymous ({anon}), got {tok}: {}",
+            String::from_utf8_lossy(&tok_body)
+        );
+        assert_eq!(
+            read,
+            StatusCode::OK,
+            "trigger:sync+read: POST {batch}: {}",
+            String::from_utf8_lossy(&read_body)
+        );
+
         // The owner's grant does not reach through a promote-only token.
         rig.assert_hidden(
             "promote:artifacts",
@@ -560,6 +609,169 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&body).contains(&p.key),
             "promote:artifacts: GET {list} names the private repository"
+        );
+        rig.teardown().await;
+    }
+
+    /// Quick search, the tree browser's content read and the per-artifact
+    /// SBOM. Red on main: the `trigger:sync` token is answered from the
+    /// internal repository.
+    #[tokio::test]
+    async fn quick_search_tree_content_and_sbom_without_read_scope_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let unknown = Uuid::new_v4();
+        let a = &rig.internal;
+        sqlx::query(
+            "INSERT INTO sbom_documents (artifact_id, repository_id, format, format_version, \
+             content, content_hash, licenses) \
+             VALUES ($1, $2, 'cyclonedx', '1.5', '{}'::jsonb, $3, ARRAY['CQ62-LICENSE'])",
+        )
+        .bind(a.artifact)
+        .bind(a.id)
+        .bind(format!("{:064x}", 0xc62u32))
+        .execute(&rig.pool)
+        .await
+        .expect("seed sbom");
+
+        let quick = format!("/api/v1/search/quick?q={}&limit=50", rig.name);
+        let (_, body) = rig.get(Some(&rig.sync), &quick).await;
+        assert!(
+            !String::from_utf8_lossy(&body).contains(&a.key),
+            "trigger:sync: GET {quick} names the internal repository"
+        );
+        let (status, body) = rig.get(Some(&rig.sync_read), &quick).await;
+        assert!(
+            status.is_success() && String::from_utf8_lossy(&body).contains(&a.key),
+            "trigger:sync+read: GET {quick} ({status}) must find the artifact"
+        );
+
+        // The tree's 404 names the requested key, so the answer is compared
+        // with the missing key's by status and the bytes are checked absent.
+        let content =
+            |key: &str| format!("/api/v1/tree/content?repository_key={key}&path={ARTIFACT_PATH}");
+        let (status, body) = rig.get(Some(&rig.sync), &content(&a.key)).await;
+        let (m_status, _) = rig.get(Some(&rig.sync), &content(&missing)).await;
+        assert!(
+            status == m_status
+                && !status.is_success()
+                && !body.windows(a.bytes.len()).any(|w| w == &a.bytes[..]),
+            "trigger:sync: GET {} must answer like a missing repository ({m_status}), got {status}: {}",
+            content(&a.key),
+            String::from_utf8_lossy(&body)
+        );
+        let body = rig
+            .assert_reads("trigger:sync+read", &rig.sync_read, &content(&a.key))
+            .await;
+        assert_eq!(body, a.bytes);
+
+        let sbom = |id: Uuid| format!("/api/v1/sbom/by-artifact/{id}");
+        rig.assert_hidden(
+            "trigger:sync",
+            &rig.sync,
+            &sbom(a.artifact),
+            &sbom(unknown),
+            b"CQ62-LICENSE",
+        )
+        .await;
+        rig.assert_reads("trigger:sync+read", &rig.sync_read, &sbom(a.artifact))
+            .await;
+
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE repository_id = $1")
+            .bind(a.id)
+            .execute(&rig.pool)
+            .await;
+        rig.teardown().await;
+    }
+
+    /// A public virtual repository whose member is `internal`: the member walk
+    /// decides for the anonymous caller when the token may not read, so the
+    /// member's artifacts are not listed through the virtual.
+    #[tokio::test]
+    async fn virtual_member_walk_without_read_scope_is_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let (virt_id, virt_key, _) = tdh::create_repo(&rig.pool, "virtual", "generic").await;
+        set_visibility(&rig.pool, virt_id, "public").await;
+        tdh::link_virtual_member(&rig.pool, virt_id, rig.internal.id, 1).await;
+        let list = format!("/api/v1/repositories/{virt_key}/artifacts?per_page=100");
+        let (anon_status, anon_body) = rig.get(None, &list).await;
+        let (status, body) = rig.get(Some(&rig.sync), &list).await;
+        let (read_status, read_body) = rig.get(Some(&rig.sync_read), &list).await;
+        tdh::cleanup(&rig.pool, virt_id, Uuid::nil()).await;
+        assert!(
+            !String::from_utf8_lossy(&anon_body).contains(ARTIFACT_PATH),
+            "anonymous: GET {list} ({anon_status}) lists the internal member's artifact"
+        );
+        assert!(
+            !String::from_utf8_lossy(&body).contains(ARTIFACT_PATH),
+            "trigger:sync: GET {list} ({status}) lists the internal member's artifact: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            read_status.is_success() && String::from_utf8_lossy(&read_body).contains(ARTIFACT_PATH),
+            "trigger:sync+read: GET {list} ({read_status}) must list the member's artifact"
+        );
+        rig.teardown().await;
+    }
+
+    /// A `delete:artifacts`-only token and a token stored with no scopes at
+    /// all (one minted before an empty list was refused) read as anonymous;
+    /// minting an empty list is refused.
+    #[tokio::test]
+    async fn empty_and_delete_only_tokens_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let auth = crate::services::auth_service::AuthService::new(
+            rig.pool.clone(),
+            Arc::new(rig.state.config.clone()),
+        );
+        let delete_only = rig.mint(rig.sa, &["delete:artifacts"]).await;
+        let empty = rig.mint(rig.sa, &["read:artifacts"]).await;
+        let prefix = crate::services::auth_service::AuthService::api_token_prefix(
+            empty.trim_start_matches("Bearer "),
+        )
+        .expect("token prefix")
+        .to_string();
+        let updated = sqlx::query(
+            "UPDATE api_tokens SET scopes = '{}' WHERE user_id = $1 AND token_prefix = $2",
+        )
+        .bind(rig.sa)
+        .bind(&prefix)
+        .execute(&rig.pool)
+        .await
+        .expect("empty the scopes")
+        .rows_affected();
+        assert_eq!(updated, 1, "one stored token emptied");
+        for (who, bearer) in [("delete:artifacts", &delete_only), ("no scopes", &empty)] {
+            for (uri, miss) in [
+                (
+                    format!("/general/{}/{ARTIFACT_PATH}", rig.internal.key),
+                    format!("/general/{missing}/{ARTIFACT_PATH}"),
+                ),
+                (
+                    format!("/api/v1/repositories/{}/artifacts", rig.internal.key),
+                    format!("/api/v1/repositories/{missing}/artifacts"),
+                ),
+            ] {
+                rig.assert_hidden(who, bearer, &uri, &miss, &rig.internal.bytes)
+                    .await;
+            }
+        }
+        let refused = auth
+            .generate_api_token(rig.sa, "cq62-empty", vec![], Some(1))
+            .await;
+        assert!(
+            matches!(refused, Err(crate::error::AppError::Validation(_))),
+            "an empty scope list must be refused at mint"
         );
         rig.teardown().await;
     }

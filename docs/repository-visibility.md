@@ -48,8 +48,15 @@ through its owner's grants. That covers native format routes, REST reads,
 listings and search. Publishing includes reading, so a `write:artifacts` token
 reads what its owner may read (`mvn deploy` reads `maven-metadata.xml`, other
 clients read existing versions before they publish). A service account token
-minted only for `trigger:sync` or `promote:artifacts` therefore sees no
-`internal` repository; give it `read:artifacts` as well if it needs to read. Repository configuration (the repository record and the
+minted only for `trigger:sync` or `promote:artifacts`, a `delete:artifacts`
+token and a token with no scopes at all (which can no longer be minted)
+therefore see no `internal` repository; give such a token `read:artifacts` as
+well if it needs to read. One exception is deliberate: the OCI `/v2` pull path
+keeps its own, stricter rule (#3408) and requires `read:artifacts` itself, so
+a `write:artifacts`-only token can push an image but not pull one. A push's
+cross-repository blob mount from a non-public source follows the pull rule;
+without `read:artifacts` it falls back to a normal upload, so the push still
+works. Repository configuration (the repository record and the
 repository list, settings, virtual membership, routing rules, labels, the
 release link, the proxy-cache cap, the Remote MCP catalog, cache seed jobs)
 also accepts `read:repositories` or `write:repositories` in its place; artifact

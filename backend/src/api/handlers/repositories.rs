@@ -145,7 +145,9 @@ pub(crate) async fn require_repo_write_access(
 /// trying to write. A caller who CAN read already knows the repository
 /// exists and keeps the `403` with its reason (#3524's reasoning), as does
 /// every caller on an anonymously readable repository, where
-/// `require_visible` passes. Only ever turns one refusal into another;
+/// `require_visible` passes. "Can read" is [`require_config_visible`]: the
+/// repository record, which a repositories scope reaches too. Only ever
+/// turns one refusal into another;
 /// anything other than an authorization refusal passes through unchanged.
 pub(crate) async fn hide_write_denial_from_non_readers(
     decision: Result<()>,
@@ -155,7 +157,14 @@ pub(crate) async fn hide_write_denial_from_non_readers(
 ) -> Result<()> {
     match decision {
         Err(AppError::Authorization(reason)) => {
-            if let Err(hidden) = require_visible(repo, &Some(auth.clone()), repo_service).await {
+            // Whether the caller may know the repository exists: the
+            // repository record's visibility, which a repositories scope
+            // reaches as well as `read:artifacts` (GHSA-cq62-w9h8-9q63), so a
+            // `write:repositories` token refused a configuration change keeps
+            // its 403.
+            if let Err(hidden) =
+                require_config_visible(repo, &Some(auth.clone()), repo_service).await
+            {
                 // A lookup error (database) is returned as is, without
                 // claiming to hide anything.
                 if !matches!(hidden, AppError::NotFound(_)) {
@@ -790,6 +799,28 @@ pub(crate) async fn require_repo_id_visible(
         Err(e) => return Err(e),
     };
     match require_visible(&repo, &Some(auth.clone()), &repo_service).await {
+        Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
+        other => other,
+    }
+}
+
+/// [`require_repo_id_visible`] for a read of repository CONFIGURATION by id
+/// (curation rules, promotion rules, signing configuration): decided by
+/// [`require_config_visible`], so a repositories scope reaches it as well as
+/// `read:artifacts` (GHSA-cq62-w9h8-9q63).
+pub(crate) async fn require_repo_id_config_visible(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    not_found_msg: &str,
+) -> Result<()> {
+    let repo_service = RepositoryService::new(db.clone());
+    let repo = match repo_service.get_by_id(repo_id).await {
+        Ok(r) => r,
+        Err(AppError::NotFound(_)) => return Err(AppError::NotFound(not_found_msg.to_string())),
+        Err(e) => return Err(e),
+    };
+    match require_config_visible(&repo, &Some(auth.clone()), &repo_service).await {
         Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
         other => other,
     }
