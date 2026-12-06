@@ -2273,10 +2273,13 @@ async fn ensure_repo_visibility(
 ///
 /// The set form of [`require_repo_visibility`]: a repository is in it when it
 /// is in the token's scope AND (it is not private OR the caller is an admin
-/// OR holds a grant on it). The grant half is the predicate
-/// `GET /repositories` lists with. [`AuthExtension::access_scope`] alone is
-/// the token half only, which is `Admin` (everything) for any unscoped
-/// caller, admin or not.
+/// OR holds a grant carrying `read` on it). The listing's grant predicate
+/// (`GET /repositories`) only narrows the candidates: it ignores the grant's
+/// actions, so a `write`-only or other no-read grant would pass it. Each
+/// private candidate is therefore decided by the read gate's own check,
+/// `user_can_access_repo(.., READ)`, as [`require_repo_visibility`] does for
+/// one repository. [`AuthExtension::access_scope`] alone is the token half
+/// only, which is `Admin` (everything) for any unscoped caller, admin or not.
 async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<AccessScope> {
     use crate::api::handlers::repositories::member_grant_visibility;
     use crate::services::repository_service::{
@@ -2293,17 +2296,34 @@ async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<
         VisibilityBind::User(uid) => uid,
         VisibilityBind::Ids(_) => unreachable!("member_grant_visibility never yields Ids"),
     };
-    let sql = format!("SELECT r.id FROM repositories r WHERE {clause}");
-    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+    let sql = format!("SELECT r.id, r.visibility FROM repositories r WHERE {clause}");
+    let rows: Vec<(Uuid, RepositoryVisibility)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
         .bind(user_id)
         .fetch_all(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(AccessScope::Restricted(
-        ids.into_iter()
-            .filter(|id| auth.can_access_repo(*id))
-            .collect(),
-    ))
+    let repo_service = crate::services::repository_service::RepositoryService::new(db.clone());
+    let mut ids = Vec::with_capacity(rows.len());
+    for (id, visibility) in rows {
+        if !auth.can_access_repo(id) {
+            continue;
+        }
+        // A private repository reached through a grant: the grant must carry
+        // `read` (#3331), which the listing predicate does not check.
+        if !visibility.allows_authenticated_read()
+            && !repo_service
+                .user_can_access_repo(
+                    id,
+                    auth.user_id,
+                    crate::services::repository_service::RepoAccess::READ,
+                )
+                .await?
+        {
+            continue;
+        }
+        ids.push(id);
+    }
+    Ok(AccessScope::Restricted(ids))
 }
 
 /// CVE history by CVE id, narrowed to the repositories the caller may read
@@ -5902,6 +5922,107 @@ package:
             empty.timeline.is_empty(),
             "an empty allowlist lists nothing"
         );
+    }
+
+    /// Review follow-up: the cross-repository scope counts only grants that
+    /// carry `read`. A caller whose one grant on a private repository is a
+    /// `write`-only rule sees none of its SBOMs or CVEs in the unfiltered
+    /// listing or the instance-wide trends; a `read` rule for another caller
+    /// on the same repository does.
+    #[tokio::test]
+    async fn ghsa_m5cg_write_only_grant_does_not_read_aggregates_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let cve = format!(
+            "CVE-2097-{}",
+            10000 + (Uuid::new_v4().as_u128() % 89999) as u32
+        );
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        seed_finding_for_handler(&fx.pool, artifact_id, fx.repo_id, &cve, "high").await;
+        let (writer, writer_name) = tdh::create_user(&fx.pool).await;
+        let (reader, reader_name) = tdh::create_user(&fx.pool).await;
+        tdh::grant_permission(
+            &fx.pool,
+            "user",
+            writer,
+            "repository",
+            fx.repo_id,
+            &["write"],
+        )
+        .await;
+        tdh::grant_permission(
+            &fx.pool,
+            "user",
+            reader,
+            "repository",
+            fx.repo_id,
+            &["read"],
+        )
+        .await;
+        let trends = |auth: AuthExtension| {
+            super::get_cve_trends(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(auth),
+                axum::extract::Query(GetCveTrendsQuery {
+                    repository_id: None,
+                    days: None,
+                }),
+            )
+        };
+        let writer_auth = tdh::make_auth(writer, &writer_name);
+        let reader_auth = tdh::make_auth(reader, &reader_name);
+        let writer_scope = readable_repo_scope(&fx.pool, &writer_auth).await;
+        let reader_scope = readable_repo_scope(&fx.pool, &reader_auth).await;
+        let writer_list = list_all_sboms(&fx, writer_auth.clone()).await;
+        let reader_list = list_all_sboms(&fx, reader_auth.clone()).await;
+        let writer_trends = trends(writer_auth).await;
+        let reader_trends = trends(reader_auth).await;
+
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, writer).await;
+        tdh::cleanup_user(&fx.pool, reader).await;
+        fx.teardown().await;
+
+        let in_scope = |s: Result<AccessScope>| {
+            s.expect("scope")
+                .as_allowed_repo_ids()
+                .is_some_and(|ids| ids.contains(&fx.repo_id))
+        };
+        assert!(
+            !in_scope(writer_scope),
+            "a write-only grant must not put the repository in the read scope"
+        );
+        assert!(in_scope(reader_scope), "a read grant does");
+        let lists = |r: Result<Json<Vec<SbomResponse>>>| {
+            r.expect("unfiltered listing stays 200")
+                .0
+                .iter()
+                .any(|s| s.id == sbom_id)
+        };
+        assert!(
+            !lists(writer_list),
+            "a write-only grant listed the private SBOM"
+        );
+        assert!(lists(reader_list), "a read grant lists the private SBOM");
+        let shows = |r: Result<Json<CveTrends>>| {
+            r.expect("instance-wide trends stay 200")
+                .0
+                .timeline
+                .iter()
+                .any(|t| t.cve_id.eq_ignore_ascii_case(&cve))
+        };
+        assert!(
+            !shows(writer_trends),
+            "a write-only grant's trends leaked a private CVE"
+        );
+        assert!(shows(reader_trends), "a read grant's trends include it");
     }
 
     /// #5253 on the aggregates: an MCP version readers are not served is
