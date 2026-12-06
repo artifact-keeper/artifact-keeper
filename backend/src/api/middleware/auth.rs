@@ -4383,14 +4383,13 @@ pub async fn repo_visibility_middleware(
                 action_for_method(request.method())
             };
 
-            // #5516: a marked peer credential takes the replication exemption
-            // in place of a repo role. The repo-scope gate above has already
-            // confined it to its allow-list, and the shared decision refuses
-            // an ordinary service account that merely carries the header.
-            let replication_trusted = ext.replication_marked
-                && crate::api::handlers::trusted_peer_replication_marked(ext, true);
-
-            if is_write && !non_mutating_post && !replication_trusted {
+            // #5516: peer replication credentials do not bypass repo-role checks
+            // on format routes guarded here. The pinned replication receive
+            // paths (generic artifact upload/delete, chunked upload, and the
+            // OCI replicate_* endpoints) enforce their own exemptions at the
+            // handler level; a marked peer token on a native format publish
+            // route must be refused like any other caller without a repo role.
+            if is_write && !non_mutating_post {
                 // #2603 G1: writes and deletes route through the single
                 // canonical action choke-point, DENY-BY-DEFAULT. `is_public`
                 // confers a read baseline only and never satisfies a write, and
