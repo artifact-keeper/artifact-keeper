@@ -2566,6 +2566,76 @@ mod tests {
             "out-of-list repo refused"
         );
 
+        let delete_with_auth =
+            |state: crate::api::SharedState,
+             key: String,
+             path: String,
+             marked: bool,
+             auth: crate::api::middleware::auth::AuthExtension| async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if marked {
+                    headers.insert("x-artifact-keeper-replication", "true".parse().unwrap());
+                }
+                let auth = auth.with_replication_marker(&headers);
+                let app = tdh::router_with_auth_ext(
+                    crate::api::handlers::repositories::router(),
+                    state,
+                    auth,
+                );
+                let mut req = Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/{key}/artifacts/{path}"));
+                if marked {
+                    req = req.header("x-artifact-keeper-replication", "true");
+                }
+                app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+            };
+
+        let unmarked_delete = delete_with_auth(
+            state.clone(),
+            repo_key.clone(),
+            "ok.bin".to_string(),
+            false,
+            base_auth.clone(),
+        )
+        .await
+        .status();
+        assert_eq!(
+            unmarked_delete,
+            StatusCode::FORBIDDEN,
+            "unmarked delete refused"
+        );
+
+        let out_of_list_delete = delete_with_auth(
+            state.clone(),
+            other_repo_key.clone(),
+            "ok.bin".to_string(),
+            true,
+            base_auth.clone(),
+        )
+        .await
+        .status();
+        assert_eq!(
+            out_of_list_delete,
+            StatusCode::FORBIDDEN,
+            "out-of-list delete refused"
+        );
+
+        let marked_delete = delete_with_auth(
+            state.clone(),
+            repo_key.clone(),
+            "ok.bin".to_string(),
+            true,
+            base_auth.clone(),
+        )
+        .await
+        .status();
+        assert_eq!(
+            marked_delete,
+            StatusCode::OK,
+            "marked delete on listed repo"
+        );
+
         let mint_app = tdh::router_with_auth_ext(
             crate::api::handlers::auth::protected_router(),
             state.clone(),
