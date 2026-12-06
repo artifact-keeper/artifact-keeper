@@ -56644,7 +56644,7 @@ mod token_exchange_bearer_api_token_4903 {
             .expect("read body");
         let json: serde_json::Value = serde_json::from_slice(&body).expect("token response JSON");
         let bearer = json["token"].as_str().expect("token field");
-        let (claims, scopes) =
+        let (claims, scopes, _is_service_account) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(bearer))
                 .await
                 .expect("exchanged bearer validates");
@@ -56740,7 +56740,7 @@ mod token_exchange_bearer_api_token_4903 {
                 .expect("json");
         let bearer = json["token"].as_str().expect("token");
 
-        let (claims, _scopes) =
+        let (claims, _scopes, _is_service_account) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(bearer))
                 .await
                 .expect("exchanged bearer validates");
