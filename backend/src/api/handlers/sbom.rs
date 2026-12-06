@@ -2274,55 +2274,58 @@ async fn ensure_repo_visibility(
 /// The set form of [`require_repo_visibility`]: a repository is in it when it
 /// is in the token's scope AND (it is not private OR the caller is an admin
 /// OR holds a grant carrying `read` on it). The listing's grant predicate
-/// (`GET /repositories`) only narrows the candidates: it ignores the grant's
-/// actions, so a `write`-only or other no-read grant would pass it. Each
-/// private candidate is therefore decided by the read gate's own check,
-/// `user_can_access_repo(.., READ)`, as [`require_repo_visibility`] does for
-/// one repository. [`AuthExtension::access_scope`] alone is the token half
+/// (`GET /repositories`) is not used: it ignores the grant's actions, so a
+/// `write`-only or other no-read grant would pass it. The private
+/// repositories are decided by the read gate's own check,
+/// `user_can_access_repo(.., READ)`, in its set form
+/// (`private_repo_ids_user_can_access`), as [`require_repo_visibility`]
+/// does for one repository. [`AuthExtension::access_scope`] alone is the token half
 /// only, which is `Admin` (everything) for any unscoped caller, admin or not.
 async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<AccessScope> {
     use crate::api::handlers::repositories::member_grant_visibility;
-    use crate::services::repository_service::{
-        build_visibility_clause_for, RepoVisibility, VisibilityBind,
-    };
+    use crate::services::repository_service::RepoVisibility;
     let visibility = member_grant_visibility(Some(auth));
     if matches!(visibility, RepoVisibility::All) {
         // An admin passes the visibility half everywhere; only the token
         // scope narrows it.
         return Ok(auth.access_scope());
     }
-    let (clause, bind) = build_visibility_clause_for(&visibility, "r", 1);
-    let user_id = match bind {
-        VisibilityBind::User(uid) => uid,
-        VisibilityBind::Ids(_) => unreachable!("member_grant_visibility never yields Ids"),
+    // The listing's grant predicate ignores a grant's actions, so it is not
+    // used here. Two queries whatever the number of repositories: every
+    // repository the caller reads without a grant, and the private ones where
+    // it holds READ, decided by the set form of
+    // `user_can_access_repo(.., READ)` (#3331) rather than one round trip per
+    // repository. A principal decided as anonymous reads public ones only.
+    let (open_sql, user_id) = match visibility {
+        RepoVisibility::User(user_id) => (
+            "SELECT r.id FROM repositories r WHERE r.visibility <> 'private'",
+            Some(user_id),
+        ),
+        _ => (
+            "SELECT r.id FROM repositories r WHERE r.visibility = 'public'",
+            None,
+        ),
     };
-    let sql = format!("SELECT r.id, r.visibility FROM repositories r WHERE {clause}");
-    let rows: Vec<(Uuid, RepositoryVisibility)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(user_id)
+    let open: Vec<Uuid> = sqlx::query_scalar(open_sql)
         .fetch_all(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    let repo_service = crate::services::repository_service::RepositoryService::new(db.clone());
-    let mut ids = Vec::with_capacity(rows.len());
-    for (id, visibility) in rows {
-        if !auth.can_access_repo(id) {
-            continue;
-        }
-        // A private repository reached through a grant: the grant must carry
-        // `read` (#3331), which the listing predicate does not check.
-        if !visibility.allows_authenticated_read()
-            && !repo_service
-                .user_can_access_repo(
-                    id,
-                    auth.user_id,
+    let private = match user_id {
+        Some(user_id) => {
+            crate::services::repository_service::RepositoryService::new(db.clone())
+                .private_repo_ids_user_can_access(
+                    user_id,
                     crate::services::repository_service::RepoAccess::READ,
                 )
                 .await?
-        {
-            continue;
         }
-        ids.push(id);
-    }
+        None => Vec::new(),
+    };
+    let ids: Vec<Uuid> = open
+        .into_iter()
+        .chain(private)
+        .filter(|id| auth.can_access_repo(*id))
+        .collect();
     Ok(AccessScope::Restricted(ids))
 }
 

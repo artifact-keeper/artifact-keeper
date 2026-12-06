@@ -1638,6 +1638,61 @@ impl RepositoryService {
         }
     }
 
+    /// The set form of [`Self::user_can_access_repo`]: which of
+    /// `candidate_ids` `user_id` may access with `access`, in one query
+    /// whatever the number of candidates (GHSA-m5cg-2v6v-hf7w), through
+    /// [`PermissionService::repository_access_set`]: the same tenant gate,
+    /// and for an `Action` the same decision as the action check
+    /// `user_can_access_repo` makes. Like it, this does not look at
+    /// visibility or admin status: callers decide those first. Order is not
+    /// preserved.
+    ///
+    /// [`PermissionService::repository_access_set`]: crate::services::permission_service::PermissionService::repository_access_set
+    pub async fn repo_ids_user_can_access(
+        &self,
+        candidate_ids: &[Uuid],
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        self.access_set(
+            crate::services::permission_service::AccessCandidates::Ids(candidate_ids),
+            user_id,
+            access,
+        )
+        .await
+    }
+
+    /// [`Self::repo_ids_user_can_access`] over every `private` repository,
+    /// without sending their ids: the private half of a cross-repository
+    /// read scope (GHSA-m5cg-2v6v-hf7w).
+    pub async fn private_repo_ids_user_can_access(
+        &self,
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        self.access_set(
+            crate::services::permission_service::AccessCandidates::AllPrivate,
+            user_id,
+            access,
+        )
+        .await
+    }
+
+    async fn access_set(
+        &self,
+        candidates: crate::services::permission_service::AccessCandidates<'_>,
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        let (action, tenant_only) = match access {
+            RepoAccess::TenantOnly => ("read", true),
+            RepoAccess::Action(action) => (action, false),
+        };
+        crate::services::permission_service::PermissionService::new(self.db.clone())
+            .repository_access_set(user_id, candidates, action, tenant_only)
+            .await
+    }
+
     /// Narrow `candidate_ids` to the repositories this caller is allowed to
     /// SEE, preserving the caller's input order (issue #3163).
     ///
@@ -3938,6 +3993,145 @@ mod action_gate_structural_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GHSA-m5cg-2v6v-hf7w: `repo_ids_user_can_access` is the set form of
+    /// `user_can_access_repo` and must answer exactly as it does, for READ and
+    /// for the tenant gate alone, on a batch of N repositories: a global role
+    /// carrying read, a direct grant, a group grant, a write-only grant, no
+    /// grant, and a global reader whose write-only rule overrides the role
+    /// (applicable rules decide alone). Each grant covers N repositories of
+    /// the batch; one more repository carries none. The every-private-repository
+    /// form (`private_repo_ids_user_can_access`) is compared as well.
+    #[tokio::test]
+    async fn user_can_access_repo_agrees_with_the_set_form_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        const N: usize = 8;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut granted = Vec::new();
+        for _ in 0..N {
+            granted.push(tdh::create_repo(&pool, "local", "generic").await.0);
+        }
+        let (ungranted, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let mut batch = granted.clone();
+        batch.push(ungranted);
+        sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = ANY($1)")
+            .bind(&batch)
+            .execute(&pool)
+            .await
+            .expect("private");
+        let (group, _) = tdh::create_group(&pool).await;
+        let mut users = Vec::new();
+        for _ in 0..6 {
+            users.push(tdh::create_user(&pool).await.0);
+        }
+        let [global_reader, direct, grouped, writer, none, overridden] = users[..] else {
+            unreachable!()
+        };
+        for user in [global_reader, overridden] {
+            sqlx::query(
+                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                 SELECT $1, r.id, NULL FROM roles r WHERE r.name = 'reader'",
+            )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("global reader role");
+        }
+        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+            .bind(grouped)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("group member");
+        for repo in &granted {
+            for (kind, principal, action) in [
+                ("user", direct, "read"),
+                ("group", group, "read"),
+                ("user", writer, "write"),
+                ("user", overridden, "write"),
+            ] {
+                tdh::grant_permission(&pool, kind, principal, "repository", *repo, &[action]).await;
+            }
+        }
+
+        let service = RepositoryService::new(pool.clone());
+        let mut answers = Vec::new();
+        for (name, user) in [
+            ("global reader role", global_reader),
+            ("direct read grant", direct),
+            ("group read grant", grouped),
+            ("write-only grant", writer),
+            ("no grant", none),
+            ("global reader, write-only rule", overridden),
+        ] {
+            let read_set = service
+                .repo_ids_user_can_access(&batch, user, RepoAccess::READ)
+                .await
+                .expect("read set");
+            let all_private = service
+                .private_repo_ids_user_can_access(user, RepoAccess::READ)
+                .await
+                .expect("all private");
+            // TENANT-GATE-ONLY: the tenant half is compared on its own here;
+            // nothing is served on it.
+            let tenant_set = service
+                .repo_ids_user_can_access(&batch, user, RepoAccess::TenantOnly)
+                .await
+                .expect("tenant set");
+            for repo in &batch {
+                let read = service
+                    .user_can_access_repo(*repo, user, RepoAccess::READ)
+                    .await
+                    .expect("read");
+                answers.push((name, "read", *repo, read, read_set.contains(repo)));
+                answers.push((name, "read", *repo, read, all_private.contains(repo)));
+                // TENANT-GATE-ONLY: compared against the set form, not served.
+                let tenant = service
+                    .user_can_access_repo(*repo, user, RepoAccess::TenantOnly)
+                    .await
+                    .expect("tenant");
+                answers.push((name, "tenant", *repo, tenant, tenant_set.contains(repo)));
+            }
+        }
+
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = ANY($1)")
+            .bind(&users)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = ANY($1)")
+            .bind(&granted)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group)
+            .execute(&pool)
+            .await;
+        for user in &users {
+            tdh::cleanup_user(&pool, *user).await;
+        }
+        for repo in &batch {
+            tdh::cleanup(&pool, *repo, Uuid::nil()).await;
+        }
+
+        let reads = |name: &str, repo: Uuid| match name {
+            "global reader role" => true,
+            "direct read grant" | "group read grant" => repo != ungranted,
+            "global reader, write-only rule" => repo == ungranted,
+            _ => false,
+        };
+        for (name, access, repo, single, set) in answers {
+            assert_eq!(
+                single, set,
+                "{name} {access} on {repo}: the set form disagrees with user_can_access_repo"
+            );
+            if access == "read" {
+                assert_eq!(single, reads(name, repo), "{name}: READ on {repo}");
+            }
+        }
+    }
+
     use crate::models::repository::{
         ReplicationPriority, Repository, RepositoryFormat, RepositoryType,
     };
