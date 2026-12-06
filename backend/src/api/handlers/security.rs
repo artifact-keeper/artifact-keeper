@@ -322,6 +322,15 @@ pub(crate) const KNOWN_SEVERITIES: &[&str] = &["critical", "high", "medium", "lo
 /// [`crate::models::security::FindingClass::as_str`].
 pub(crate) const KNOWN_FINDING_CLASSES: &[&str] = &["vulnerability", "malicious", "policy"];
 
+/// Canonical match-basis vocabulary for the findings filter (#5179).
+pub(crate) const KNOWN_MATCH_BASES: &[&str] = &[
+    "unknown",
+    "version_evaluated",
+    "no_version_bounds",
+    "ambiguous_identity",
+    "engine_reported",
+];
+
 /// Longest accepted `cve_id` findings filter. This bounds the query, not the
 /// column: `scan_findings.cve_id` is `VARCHAR(30)`, so a value between 31 and
 /// 100 characters runs as a guaranteed-empty query, and anything longer is
@@ -635,6 +644,7 @@ impl From<crate::models::security::ScanFinding> for FindingResponse {
             acknowledgements_left_effective: f.acknowledgements_left_effective,
             created_at: f.created_at,
             finding_class: f.finding_class,
+            match_basis: f.match_basis,
         }
     }
 }
@@ -797,6 +807,9 @@ pub struct ListFindingsQuery {
     /// an unrecognized token is a `400`.
     #[param(example = "malicious")]
     pub finding_class: Option<String>,
+    /// Restrict the listing to one match basis (#5179).
+    #[param(example = "version_evaluated")]
+    pub match_basis: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
 }
@@ -818,6 +831,11 @@ impl ListFindingsQuery {
                 self.finding_class.as_ref(),
                 KNOWN_FINDING_CLASSES,
                 "finding_class",
+            )?,
+            match_basis: validate_enum_filter(
+                self.match_basis.as_ref(),
+                KNOWN_MATCH_BASES,
+                "match_basis",
             )?,
         })
     }
@@ -862,6 +880,9 @@ pub struct FindingResponse {
     /// e.g. an OSV `MAL-*` advisory) or `policy` (a compliance rule failure).
     #[schema(example = "vulnerability")]
     pub finding_class: String,
+    /// How firmly the finding was matched to the installed version (#5179).
+    #[schema(example = "version_evaluated")]
+    pub match_basis: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -2181,6 +2202,7 @@ fn build_external_findings(
                 source: Some(f.source.unwrap_or_else(|| scanner.to_string())),
                 source_url: f.source_url,
                 finding_class,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             })
         })
         .collect()
@@ -4693,6 +4715,7 @@ mod tests {
             package_version: Some("0.15.0".to_string()),
             fixed_version: Some("0.15.3".to_string()),
             title: Some("Pallets Werkzeug insecure default".to_string()),
+            match_basis: "unknown".to_string(),
         }
     }
 
@@ -7893,6 +7916,7 @@ mod tests {
                         package_version: Some("0.15.0".to_string()),
                         fixed_version: Some("0.15.3".to_string()),
                         title: Some("insecure default".to_string()),
+                        match_basis: "unknown".to_string(),
                     },
                     crate::models::security::ProxyFinding {
                         cve_id: "CVE-2020-28724".to_string(),
@@ -7901,6 +7925,7 @@ mod tests {
                         package_version: Some("0.15.0".to_string()),
                         fixed_version: None,
                         title: None,
+                        match_basis: "unknown".to_string(),
                     },
                 ],
             )
@@ -9767,9 +9792,11 @@ mod tests {
             acknowledgements_left_effective: None,
             created_at: chrono::Utc::now(),
             finding_class: "malicious".to_string(),
+            match_basis: "engine_reported".to_string(),
         };
         let json = serde_json::to_value(FindingResponse::from(finding)).unwrap();
         assert_eq!(json["finding_class"], "malicious");
+        assert_eq!(json["match_basis"], "engine_reported");
     }
 
     #[test]
@@ -11143,6 +11170,7 @@ mod tests {
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         svc.create_findings(source.id, prod_artifact, &[raw])
             .await
@@ -11835,6 +11863,7 @@ mod tests {
             acknowledgements_left_effective: None,
             created_at: now,
             finding_class: "vulnerability".to_string(),
+            match_basis: "version_evaluated".to_string(),
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["severity"], "critical");
@@ -11842,6 +11871,7 @@ mod tests {
         assert_eq!(json["cve_id"], "CVE-2024-12345");
         assert_eq!(json["affected_component"], "log4j");
         assert_eq!(json["is_acknowledged"], false);
+        assert_eq!(json["match_basis"], "version_evaluated");
     }
 
     #[test]
@@ -11870,6 +11900,7 @@ mod tests {
             acknowledgements_left_effective: None,
             created_at: now,
             finding_class: "vulnerability".to_string(),
+            match_basis: "unknown".to_string(),
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["is_acknowledged"], true);
@@ -12947,6 +12978,7 @@ mod tests {
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let counts = tally_severities(&[
             f(Severity::Critical),
@@ -13350,6 +13382,7 @@ mod tests {
             source: Some("acme".to_string()),
             source_url: None,
             finding_class: FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let svc = ScanResultService::new(fx.pool.clone());
         let failed = svc
