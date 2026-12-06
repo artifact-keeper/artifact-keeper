@@ -992,6 +992,7 @@ pub(crate) mod tests {
                     source: Some("grype".to_string()),
                     source_url: None,
                     finding_class: FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::Unknown,
                 }],
             )
             .await

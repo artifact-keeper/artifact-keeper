@@ -17023,6 +17023,7 @@ mod tests {
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             })
             .into_iter()
             .collect();
@@ -17738,6 +17739,7 @@ mod tests {
                     source: None,
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::Unknown,
                 }],
                 ..Default::default()
             })

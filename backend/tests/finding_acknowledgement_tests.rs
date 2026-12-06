@@ -322,6 +322,7 @@ fn finding_from(
         source: Some(source.to_string()),
         source_url: None,
         finding_class: FindingClass::Vulnerability,
+        match_basis: artifact_keeper_backend::models::security::MatchBasis::Unknown,
     }
 }
 
@@ -1746,6 +1747,7 @@ fn external(cve: &str, vendor: &str, severity: Severity, class: FindingClass) ->
         source: Some(vendor.to_string()),
         source_url: None,
         finding_class: class,
+        match_basis: artifact_keeper_backend::models::security::MatchBasis::Unknown,
     }
 }
 

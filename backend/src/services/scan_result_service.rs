@@ -1012,7 +1012,8 @@ pub(crate) fn build_scan_reaped_audit_details(
 
 /// Optional exact-match filters for [`ScanResultService::list_findings`]
 /// (#3410, #3013). `None` leaves a column unfiltered; callers validate the
-/// closed vocabularies (`severity`, `finding_class`) before building this.
+/// closed vocabularies (`severity`, `finding_class`, `match_basis`) before
+/// building this.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FindingListFilter<'a> {
     pub severity: Option<&'a str>,
@@ -1020,6 +1021,8 @@ pub struct FindingListFilter<'a> {
     pub cve_id: Option<&'a str>,
     /// `vulnerability`, `malicious` or `policy` (#3013).
     pub finding_class: Option<&'a str>,
+    /// How firmly the finding was matched (#5179).
+    pub match_basis: Option<&'a str>,
 }
 
 pub struct ScanResultService {
@@ -1093,7 +1096,8 @@ const SCAN_FINDING_COLUMNS: &str =
     "id, scan_result_id, artifact_id, severity, title, description, \
      cve_id, affected_component, affected_version, fixed_version, source, source_url, \
      is_acknowledged, acknowledged_by, acknowledged_reason, acknowledged_at, \
-     acknowledgement_id, acknowledgement_expires_at, created_at, finding_class";
+     acknowledgement_id, acknowledgement_expires_at, created_at, finding_class, \
+     match_basis";
 
 impl ScanResultService {
     pub fn new(db: PgPool) -> Self {
@@ -2020,23 +2024,23 @@ impl ScanResultService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Copy all findings from source scan to new scan
-        sqlx::query!(
+        sqlx::query(
             r#"
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
                 cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class
+                source, source_url, finding_class, match_basis
             )
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, finding_class, match_basis
             FROM scan_findings
             WHERE scan_result_id = $3
             "#,
-            new_scan.id,
-            artifact_id,
-            source_scan_id,
         )
+        .bind(new_scan.id)
+        .bind(artifact_id)
+        .bind(source_scan_id)
         .execute(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2219,23 +2223,23 @@ impl ScanResultService {
         // Copy findings from the source scan into the target scan id. This
         // runs inside the same transaction so a failure here rolls back the
         // status/counts UPDATE above.
-        sqlx::query!(
+        sqlx::query(
             r#"
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
                 cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class
+                source, source_url, finding_class, match_basis
             )
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, finding_class, match_basis
             FROM scan_findings
             WHERE scan_result_id = $3
             "#,
-            target_scan_id,
-            artifact_id,
-            source_scan_id,
         )
+        .bind(target_scan_id)
+        .bind(artifact_id)
+        .bind(source_scan_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3062,6 +3066,7 @@ impl ScanResultService {
             source,
             cve_id,
             finding_class,
+            match_basis,
         } = *filter;
         // #5153: acknowledged state comes from the decisions, through the view.
         let sql = format!(
@@ -3073,6 +3078,7 @@ impl ScanResultService {
               AND ($3::text IS NULL OR source = $3)
               AND ($4::text IS NULL OR cve_id = $4)
               AND ($7::text IS NULL OR finding_class = $7)
+              AND ($8::text IS NULL OR match_basis = $8)
             ORDER BY
                 CASE severity
                     WHEN 'critical' THEN 0
@@ -3093,26 +3099,29 @@ impl ScanResultService {
             .bind(limit)
             .bind(offset)
             .bind(finding_class)
+            .bind(match_basis)
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total: i64 = sqlx::query_scalar(
             r#"
-            SELECT COUNT(*) as "count!"
+            SELECT COUNT(*)
             FROM scan_findings
             WHERE scan_result_id = $1
               AND ($2::text IS NULL OR severity = $2)
               AND ($3::text IS NULL OR source = $3)
               AND ($4::text IS NULL OR cve_id = $4)
               AND ($5::text IS NULL OR finding_class = $5)
+              AND ($6::text IS NULL OR match_basis = $6)
             "#,
-            scan_result_id,
-            severity,
-            source,
-            cve_id,
-            finding_class,
         )
+        .bind(scan_result_id)
+        .bind(severity)
+        .bind(source)
+        .bind(cve_id)
+        .bind(finding_class)
+        .bind(match_basis)
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -4224,15 +4233,16 @@ where
     let sources: Vec<Option<&str>> = findings.iter().map(|f| f.source.as_deref()).collect();
     let source_urls: Vec<Option<&str>> = findings.iter().map(|f| f.source_url.as_deref()).collect();
     let finding_classes: Vec<&str> = findings.iter().map(|f| f.finding_class.as_str()).collect();
+    let match_bases: Vec<&str> = findings.iter().map(|f| f.match_basis.as_str()).collect();
 
-    sqlx::query!(
+    sqlx::query(
         r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title,
                 description, cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class)
+                source, source_url, finding_class, match_basis)
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, finding_class, match_basis
             FROM UNNEST(
                 $3::text[],
                 $4::text[],
@@ -4243,23 +4253,26 @@ where
                 $9::text[],
                 $10::text[],
                 $11::text[],
-                $12::text[]
+                $12::text[],
+                $13::text[]
             ) AS t(severity, title, description, cve_id, affected_component,
-                   affected_version, fixed_version, source, source_url, finding_class)
+                   affected_version, fixed_version, source, source_url, finding_class,
+                   match_basis)
             "#,
-        scan_result_id,
-        artifact_id,
-        &severities as &[String],
-        &titles as &[&str],
-        &descriptions as &[Option<&str>],
-        &cve_ids as &[Option<&str>],
-        &affected_components as &[Option<&str>],
-        &affected_versions as &[Option<&str>],
-        &fixed_versions as &[Option<&str>],
-        &sources as &[Option<&str>],
-        &source_urls as &[Option<&str>],
-        &finding_classes as &[&str],
     )
+    .bind(scan_result_id)
+    .bind(artifact_id)
+    .bind(&severities as &[String])
+    .bind(&titles as &[&str])
+    .bind(&descriptions as &[Option<&str>])
+    .bind(&cve_ids as &[Option<&str>])
+    .bind(&affected_components as &[Option<&str>])
+    .bind(&affected_versions as &[Option<&str>])
+    .bind(&fixed_versions as &[Option<&str>])
+    .bind(&sources as &[Option<&str>])
+    .bind(&source_urls as &[Option<&str>])
+    .bind(&finding_classes as &[&str])
+    .bind(&match_bases as &[&str])
     .execute(executor)
     .await
     .map_err(|e| {
@@ -4865,6 +4878,7 @@ mod tests {
             acknowledgements_left_effective: None,
             created_at: chrono::Utc::now(),
             finding_class: "vulnerability".to_string(),
+            match_basis: "unknown".to_string(),
         };
         assert!(!finding.is_acknowledged);
         assert_eq!(finding.severity, "critical");
@@ -4895,6 +4909,7 @@ mod tests {
             acknowledgements_left_effective: None,
             created_at: chrono::Utc::now(),
             finding_class: "vulnerability".to_string(),
+            match_basis: "unknown".to_string(),
         };
         assert!(finding.is_acknowledged);
         assert_eq!(finding.acknowledged_by, Some(user_id));
@@ -4917,6 +4932,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2024-1234".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(finding.severity, Severity::Critical);
         assert_eq!(finding.title, "CVE-2024-1234");
@@ -4935,6 +4951,7 @@ mod tests {
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(finding.severity, Severity::Info);
         assert!(finding.description.is_none());
@@ -4956,6 +4973,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
@@ -5739,6 +5757,7 @@ mod tests {
                     source: Some(scan_type.to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::Unknown,
                 })
                 .collect();
             svc.create_findings(scan.id, artifact_id, &raw)
@@ -5976,6 +5995,7 @@ mod tests {
                     source: Some("test".to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::Unknown,
                 }],
             )
             .await
@@ -6099,6 +6119,7 @@ mod tests {
                 source: Some("osv".to_string()),
                 source_url: None,
                 finding_class: class,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }
         }
 
@@ -8684,6 +8705,7 @@ mod tests {
                     source: Some("trivy".into()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::Unknown,
                 })
                 .collect();
 
