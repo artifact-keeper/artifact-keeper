@@ -23,6 +23,13 @@ or `Sec-Fetch-Site: same-origin|none`):
   no attacker origin make a credentialed request: true in production, not
   for private-network origins in development mode.
 
+The other ambient credential, an HTTP `Basic` credential the browser cached
+from its native prompt, has its own rule (`violatesBasic`,
+GHSA-755g-4f83-vxj7): a mutation it authenticates is refused when
+`Sec-Fetch-Site` is present and not `same-origin`/`none`, or absent or `none`
+with a foreign `Origin` (`basic_refused_iff`), and a request with neither header,
+which is every native client, passes (`native_client_never_refused_by_basic`).
+
 It holds (`refused_iff`). Before
 GHSA-w5vm-m86f-xwmj it did not, for two reasons whose inputs are kept below
 and are now refused:
@@ -402,6 +409,205 @@ theorem cookie_but_header_credential_iff (h : Headers) :
   rcases h with ⟨auth, key, cookie, sfm, sfs, acc, xrw, ct⟩
   cases auth <;> cases key <;> cases cookie <;>
     simp [extractToken, hasHeaderCredential, Hdr.str?, Hdr.present, fromAuthHeader_ne_none]
+
+/-! ## The `Basic` credential a browser cached (GHSA-755g-4f83-vxj7)
+
+A browser that once answered the native prompt a `WWW-Authenticate: Basic`
+challenge raises keeps the credential and re-sends it, unasked, on later
+requests to the origin, a cross-site form `POST` included. It is the one
+header credential a browser attaches by itself, so `violates_basic_csrf_contract`
+refuses a mutation it authenticates when the browser marks the request as sent
+by another origin. `csrf_guard` applies both rules (`guard`). -/
+
+/-- `Origin`, as `origin_is_request_origin` classifies it against `Host` (or
+the URI authority): absent, the request's own origin, or anything else
+(`null`, unreadable, another host or port, not a bare `scheme://authority`).
+The string comparison itself is covered by the Rust tests
+`basic_csrf_origin_decides_without_fetch_metadata` and
+`basic_csrf_origin_falls_back_to_the_uri_authority`. -/
+inductive OriginClass where
+  | absent | same | foreign
+  deriving DecidableEq, Repr
+
+/-- `credential_is_basic_authorization`: `resolve_credential` reports the
+`Authorization` header and it parses as `Basic`. -/
+def credentialIsBasic (h : Headers) : Bool :=
+  match h.authorization.str? with
+  | some a => fromAuthHeader a == .basic
+  | none => false
+
+/-- `violates_basic_csrf_contract`: with no stamp, or the stamp `none` (no
+page initiated the request), `Origin` decides; any other stamp decides by
+itself. -/
+def violatesBasic (m : Method) (h : Headers) (o : OriginClass) : Bool :=
+  isStateChanging m && credentialIsBasic h &&
+    (if h.secFetchSite = .absent ∨ h.secFetchSite = .none_ then o == .foreign
+      else !declaresSameOrigin h)
+
+/-- `csrf_guard` (outside the SAML ACS exemption): either rule refuses. -/
+def guard (m : Method) (h : Headers) (o : OriginClass) : Bool :=
+  violates m h || violatesBasic m h o
+
+/-- A `Basic` header is the credential `extract_token` uses. -/
+theorem basic_is_the_credential (h : Headers) (hb : credentialIsBasic h = true) :
+    extractToken h = .authorization := by
+  unfold credentialIsBasic at hb
+  unfold extractToken
+  split at hb
+  · next a ha =>
+    simp only [beq_iff_eq] at hb
+    simp [hb]
+  · cases hb
+
+/-- So the two rules never both apply: a `Basic` request is never
+cookie-authenticated. -/
+theorem basic_never_cookie_refused (m : Method) (h : Headers)
+    (hb : credentialIsBasic h = true) : violates m h = false := by
+  cases hv : violates m h with
+  | false => rfl
+  | true =>
+    have := (refused_only_cookie_mutations m h hv).2
+    simp [basic_is_the_credential h hb] at this
+
+/-- With a `Sec-Fetch-Site` stamp other than `same-origin`/`none`, every
+`Basic`-authenticated mutation is refused, whatever `Origin` says. -/
+theorem basic_foreign_stamp_refused (m : Method) (h : Headers) (o : OriginClass)
+    (hm : isStateChanging m = true) (hb : credentialIsBasic h = true)
+    (hp : h.secFetchSite ≠ .absent) (hs : declaresSameOrigin h = false) :
+    violatesBasic m h o = true := by
+  have hn : h.secFetchSite ≠ .none_ := by
+    intro e; simp [declaresSameOrigin, e] at hs
+  simp [violatesBasic, hm, hb, hp, hn, hs]
+
+/-- Without Fetch Metadata, a foreign `Origin` refuses every
+`Basic`-authenticated mutation (a plain-HTTP origin; browsers send `Origin` on
+every `POST`). -/
+theorem basic_foreign_origin_refused (m : Method) (h : Headers)
+    (hm : isStateChanging m = true) (hb : credentialIsBasic h = true)
+    (ha : h.secFetchSite = .absent) : violatesBasic m h .foreign = true := by
+  simp [violatesBasic, hm, hb, ha]
+
+/-- With the stamp `none`, a foreign `Origin` refuses every
+`Basic`-authenticated mutation: `none` says no page initiated the request, and
+the `Origin` says one did. -/
+theorem basic_none_stamp_foreign_origin_refused (m : Method) (h : Headers)
+    (hm : isStateChanging m = true) (hb : credentialIsBasic h = true)
+    (hn : h.secFetchSite = .none_) : violatesBasic m h .foreign = true := by
+  simp [violatesBasic, hm, hb, hn]
+
+/-- The exact shape of what the `Basic` rule refuses. -/
+theorem basic_refused_iff (m : Method) (h : Headers) (o : OriginClass) :
+    violatesBasic m h o = true ↔
+      (isStateChanging m = true ∧ credentialIsBasic h = true ∧
+        (if h.secFetchSite = .absent ∨ h.secFetchSite = .none_ then o = .foreign
+          else declaresSameOrigin h = false)) := by
+  by_cases ha : h.secFetchSite = .absent ∨ h.secFetchSite = .none_ <;>
+    simp [violatesBasic, ha, and_assoc]
+
+/-- A request with neither `Sec-Fetch-Site` nor `Origin`, which is what every
+native client sends, is never refused by the `Basic` rule, whatever its
+method, credential, `Content-Type`, `Sec-Fetch-Mode` or `Accept`. -/
+theorem native_client_never_refused_by_basic (m : Method) (h : Headers)
+    (ha : h.secFetchSite = .absent) : violatesBasic m h .absent = false := by
+  simp [violatesBasic, ha]
+
+/-- And a native client authenticated by any header credential passes the
+whole guard. -/
+theorem native_header_client_passes_guard (m : Method) (h : Headers)
+    (ha : h.secFetchSite = .absent)
+    (hh : extractToken h = .authorization ∨ extractToken h = .apiKey) :
+    guard m h .absent = false := by
+  simp [guard, header_credential_never_refused m h hh,
+    native_client_never_refused_by_basic m h ha]
+
+/-- A same-origin browser request is never refused by the `Basic` rule:
+stamped `same-origin` (whatever its `Origin`, which is `null` from a page with
+`Referrer-Policy: no-referrer`), or stamped `none` or unstamped with an
+`Origin` that is absent or its own. -/
+theorem same_origin_browser_passes_basic (m : Method) (h : Headers) (o : OriginClass)
+    (hs : h.secFetchSite = .sameOrigin ∨
+      ((h.secFetchSite = .absent ∨ h.secFetchSite = .none_) ∧ o ≠ .foreign)) :
+    violatesBasic m h o = false := by
+  rcases hs with hs | ⟨ha, ho⟩
+  · simp [violatesBasic, declaresSameOrigin, hs]
+  · rcases ha with ha | ha <;> simp [violatesBasic, ha, ho]
+
+/-- Reads are never refused by the `Basic` rule. -/
+theorem basic_safe_methods_pass (m : Method) (h : Headers) (o : OriginClass)
+    (hm : isStateChanging m = false) : violatesBasic m h o = false := by
+  simp [violatesBasic, hm]
+
+/-- Only a `Basic` credential is in scope: Bearer, Token, ApiKey, scheme-less
+and `X-API-Key` credentials are only ever sent by code that holds them. -/
+theorem basic_rule_only_basic (m : Method) (h : Headers) (o : OriginClass)
+    (hb : credentialIsBasic h = false) : violatesBasic m h o = false := by
+  simp [violatesBasic, hb]
+
+/-- `Sec-Fetch-Mode` and `Accept` are not read (Node's `fetch` sends
+`Sec-Fetch-Mode: cors`; Java's `HttpURLConnection` sends `Accept: text/html`
+by default). -/
+theorem basic_browser_signals_irrelevant (m : Method) (h : Headers) (o : OriginClass)
+    (mode html : Bool) :
+    violatesBasic m { h with secFetchMode := mode, acceptHtml := html } o = violatesBasic m h o := by
+  rfl
+
+/-- Every cross-site or same-site stamped mutation riding either ambient
+credential, the cookie or a cached `Basic` credential, without a proof, is
+refused by `csrf_guard`. -/
+theorem guard_refuses_foreign_ambient_mutation (m : Method) (h : Headers) (o : OriginClass)
+    (hm : isStateChanging m = true)
+    (hs : h.secFetchSite = .crossSite ∨ h.secFetchSite = .sameSite)
+    (hamb : (extractToken h = .cookie ∧ h.xRequestedWith = false) ∨ credentialIsBasic h = true) :
+    guard m h o = true := by
+  have hp : h.secFetchSite ≠ .absent := by rcases hs with hs | hs <;> simp [hs]
+  have hn := crossSite_not_same_origin h hs
+  rcases hamb with ⟨hc, hx⟩ | hb
+  · simp [guard, foreign_stamp_refuses_every_mutation m h hm hp hc hx hn]
+  · simp [guard, basic_foreign_stamp_refused m h o hm hb hp hn]
+
+/-- The advisory's request: a cross-site multipart form `POST` the browser
+authenticated with the `Basic` credential `a` it cached (no cookie: the
+`SameSite=Strict` cookie is not sent cross-site). -/
+def crossSiteBasicForm (a : String) : Headers :=
+  { authorization := .text a, xApiKey := .absent, sessionCookie := false,
+    secFetchMode := true, secFetchSite := .crossSite, acceptHtml := true,
+    xRequestedWith := false, contentType := .multipart }
+
+/-- Its plain-HTTP variant: no Fetch Metadata (the attacker's `Origin` is the
+`OriginClass` argument). -/
+def plainHttpBasicForm (a : String) : Headers :=
+  { crossSiteBasicForm a with secFetchSite := .absent, secFetchMode := false }
+
+/-- `twine upload`: the same request, sent by a native client. -/
+def twineUpload (a : String) : Headers :=
+  { plainHttpBasicForm a with acceptHtml := false }
+
+theorem basic_of_fromAuthHeader (h : Headers) (a : String) (hh : h.authorization = .text a)
+    (ha : fromAuthHeader a = .basic) : credentialIsBasic h = true := by
+  simp [credentialIsBasic, hh, Hdr.str?, ha]
+
+/-- The cookie rule lets the advisory's request through: a header credential
+authenticates it. -/
+theorem crossSiteBasicForm_passes_cookie_rule (a : String) (ha : fromAuthHeader a = .basic) :
+    violates .post (crossSiteBasicForm a) = false :=
+  basic_never_cookie_refused _ _ (basic_of_fromAuthHeader _ a rfl ha)
+
+theorem crossSiteBasicForm_refused (a : String) (ha : fromAuthHeader a = .basic) (o : OriginClass) :
+    guard .post (crossSiteBasicForm a) o = true := by
+  simp [guard, basic_foreign_stamp_refused .post (crossSiteBasicForm a) o rfl
+    (basic_of_fromAuthHeader _ a rfl ha) (by simp [crossSiteBasicForm])
+    (by simp [crossSiteBasicForm, declaresSameOrigin])]
+
+theorem plainHttpBasicForm_refused (a : String) (ha : fromAuthHeader a = .basic) :
+    guard .post (plainHttpBasicForm a) .foreign = true := by
+  simp [guard, basic_foreign_origin_refused .post (plainHttpBasicForm a) rfl
+    (basic_of_fromAuthHeader _ a rfl ha) rfl]
+
+theorem twineUpload_passes (a : String) (ha : fromAuthHeader a = .basic) :
+    guard .post (twineUpload a) .absent = false := by
+  simp [guard, basic_never_cookie_refused .post (twineUpload a)
+    (basic_of_fromAuthHeader _ a rfl ha), native_client_never_refused_by_basic .post
+    (twineUpload a) rfl]
 
 /-! ## `classify_token_validation_err` -/
 

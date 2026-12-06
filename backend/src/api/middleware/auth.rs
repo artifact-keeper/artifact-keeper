@@ -6797,6 +6797,29 @@ mod tests {
                 other => panic!("unknown content-type token {other:?} in the vectors"),
             }
         }
+        // Against `Host: ak.test` (`host` below).
+        fn origin(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "same" => vec![
+                    v(&[b"https://ak.test"]),
+                    v(&[b"http://ak.test"]),
+                    v(&[b"HTTP://AK.TEST:80"]),
+                ],
+                "foreign" => vec![
+                    v(&[b"https://attacker.example"]),
+                    v(&[b"null"]),
+                    v(&[b"http://ak.test:8080"]),
+                    v(&[b"http://ak.test.attacker.example"]),
+                    v(&[b"http://\xff"]),
+                    v(&[b"ak.test"]),
+                ],
+                other => panic!("unknown origin token {other:?} in the vectors"),
+            }
+        }
+        fn host() -> Vec<Option<Values>> {
+            vec![v(&[b"ak.test"])]
+        }
         fn method(t: &str) -> Method {
             match t {
                 "get" => Method::GET,
@@ -6883,6 +6906,25 @@ mod tests {
                         ],
                         Box::new(move |h| {
                             if violates_csrf_contract(&m, h) {
+                                "refuse"
+                            } else {
+                                "pass"
+                            }
+                        }),
+                    )
+                }
+                ["basic", m, a, s, o] => {
+                    let m = method(m);
+                    (
+                        vec![
+                            ("authorization", auth(a)),
+                            ("sec-fetch-site", site(s)),
+                            ("origin", origin(o)),
+                            ("host", host()),
+                        ],
+                        Box::new(move |h| {
+                            let uri = Uri::from_static("/pypi/r/");
+                            if violates_basic_csrf_contract(&m, h, &uri) {
                                 "refuse"
                             } else {
                                 "pass"
