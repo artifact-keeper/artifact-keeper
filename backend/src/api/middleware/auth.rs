@@ -88,8 +88,9 @@ pub struct AuthExtension {
     /// Repository-scope authorization decision for this principal.
     pub allowed_repo_ids: AccessScope,
     /// The registered peer a receiver-side `replicate` credential was minted
-    /// for (#5516). `None` for every other principal, including JWTs exchanged
-    /// from a peer token: peer identity never crosses into a JWT.
+    /// for (#5516). `None` for every other principal. A `/v2/token` JWT
+    /// exchanged from a peer credential carries this binding so the OCI
+    /// replication path can enforce the same peer gates.
     pub replication_peer_id: Option<Uuid>,
     /// Whether the current request carried the replication marker (#5516).
     /// Stamped by authentication middleware, never read from a handler's local
