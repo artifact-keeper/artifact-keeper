@@ -16,8 +16,9 @@ use crate::error::AppError;
 
 use super::handlers;
 use super::middleware::auth::{
-    admin_middleware, auth_middleware, csrf_middleware, optional_auth_middleware,
-    repo_visibility_middleware, repository_download_auth_middleware, RepoVisibilityState,
+    admin_middleware, auth_middleware, basic_csrf_middleware, csrf_middleware,
+    optional_auth_middleware, repo_visibility_middleware, repository_download_auth_middleware,
+    RepoVisibilityState,
 };
 use super::middleware::client_ip::{self, client_ip_context_middleware};
 use super::middleware::demo::demo_guard;
@@ -256,7 +257,12 @@ pub fn create_router(state: SharedState) -> Router {
             .layer(middleware::from_fn_with_state(
                 state.transfer_meter.clone(),
                 crate::services::quota::http::transfer_meter,
-            )),
+            ))
+            // Outermost: a cross-site mutation riding the `Basic`
+            // credential a browser cached is refused before any quota or
+            // rate-limit work (GHSA-755g-4f83-vxj7). `/v2` sits outside
+            // both CSRF layers and reads `Basic` itself.
+            .layer(middleware::from_fn(basic_csrf_middleware)),
         )
         // All native-protocol format handler routes (repo visibility enforced)
         .merge(format_routes);

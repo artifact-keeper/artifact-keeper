@@ -2901,3 +2901,7 @@ mod raw_error_body_class_tests {
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod csrf_router_tests;
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod basic_csrf_router_tests;
