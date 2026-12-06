@@ -78,6 +78,8 @@ fn admin_auth(user_id: Uuid) -> AuthExtension {
         is_service_account: false,
         scopes: None,
         allowed_repo_ids: AccessScope::Admin,
+        replication_peer_id: None,
+        replication_marked: false,
         iat_ms: None,
     }
 }

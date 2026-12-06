@@ -487,6 +487,8 @@ mod tests {
     #[test]
     fn test_require_auth_some_returns_ok() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -510,6 +512,8 @@ mod tests {
 
     fn jwt_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "alice".to_string(),
             email: "alice@example.com".to_string(),

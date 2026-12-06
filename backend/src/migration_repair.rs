@@ -605,6 +605,7 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (341, "idx_sync_tasks_artifact_id"),
     (417, "idx_webhook_deliveries_pending_by_webhook"),
     (428, "idx_artifacts_index_pending"),
+    (444, "idx_api_tokens_peer_instance"),
     (447, "idx_builds_name_owner_created"),
     (457, "idx_sso_sessions_expires_at"),
 ];

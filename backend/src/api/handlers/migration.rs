@@ -2823,6 +2823,8 @@ mod tests {
 
     fn auth_for(user_id: Uuid, is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: "u".to_string(),
             email: "u@test.local".to_string(),
