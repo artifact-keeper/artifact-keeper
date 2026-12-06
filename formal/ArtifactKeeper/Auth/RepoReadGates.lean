@@ -263,8 +263,12 @@ theorem requireVisible_private_confined (a : Principal) (r : Repo) (g : Grants)
 /-! ## Where the gates agree, and where they do not -/
 
 /-- An admin user's API token carrying the `admin` scope and restricted to
-repository 1 (so `is_admin` survives `with_scope_gated_admin` and
-`allowed_repo_ids = Restricted([1])`). -/
+repository 1 (`allowed_repo_ids = Restricted([1])`) with `is_admin` still set.
+After the fix `with_scope_gated_admin` clears `is_admin` for every restricted
+credential (`scopeGatedAdmin` below), so the backend can no longer build this
+principal. It is kept as the worst case: the gates below refuse it outside its
+scope even if the fold were bypassed, so the tree fix does not rest on the fold
+alone. -/
 def scopedAdmin : Principal := ⟨7, true, .restricted [1]⟩
 
 /-- No grants at all on the target. -/

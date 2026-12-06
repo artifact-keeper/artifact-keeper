@@ -1771,13 +1771,14 @@ pub async fn rotate_webhook_secret(
     use axum::response::IntoResponse;
 
     // GHSA-qcmj: rotating the signing secret is a management action -> admin
-    // only (scope-aware via GHSA-vvc3), matching `create_webhook`. The
-    // token's repository scope is checked right below (#5235), so a
-    // repository-restricted admin rotates only an in-scope webhook.
+    // only (scope-aware via GHSA-vvc3), matching `create_webhook`. Under the
+    // effective-admin fold (GHSA-8jr5-m466-gr96) `is_admin` is false for every
+    // repository-restricted credential, so this refuses a restricted admin
+    // token even for an in-scope webhook; only an unrestricted admin rotates.
     auth.require_admin()?;
     // #5235: the response holds the new secret, so the token's repository scope
-    // binds too. An out-of-scope webhook takes the read gate's 404 and is not
-    // rotated.
+    // binds too. Defence in depth behind the gate above: an out-of-scope
+    // webhook takes the read gate's 404 and is not rotated.
     authorize_webhook_access(&state, &auth, id).await?;
 
     let new_secret = webhook_secret_crypto::generate_secret();
@@ -6251,8 +6252,12 @@ mod tests {
         }
 
         /// #5235: rotation takes the read gate's token-scope check. A webhook
-        /// outside the token's repository scope answers 404 and is not rotated;
-        /// inside it, the token behaves as an admin.
+        /// outside the token's repository scope answers 404 and is not rotated.
+        ///
+        /// `restricted()` keeps `is_admin` set on a restricted credential, which
+        /// the effective-admin fold (GHSA-8jr5-m466-gr96) no longer produces;
+        /// it pins the scope check as defence in depth. The folded credential a
+        /// real restricted admin token yields is refused even in scope.
         #[tokio::test]
         async fn rotate_secret_is_confined_to_the_token_repository_scope() {
             let Some(pool) = tdh::try_pool().await else {
@@ -6284,6 +6289,20 @@ mod tests {
                     "an out-of-scope rotation must not change the secret"
                 );
             }
+
+            let folded = AuthExtension {
+                is_admin: false,
+                ..restricted()
+            };
+            let before = stored_digest(&pool, in_scope_wh).await;
+            let (status, _, body) = rotate_via_router(state.clone(), folded, in_scope_wh).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "body: {body}");
+            assert!(!body.contains("whsec_"), "body: {body}");
+            assert_eq!(
+                stored_digest(&pool, in_scope_wh).await,
+                before,
+                "a restricted admin token must not rotate even an in-scope webhook"
+            );
 
             let (status, _, body) =
                 rotate_via_router(state.clone(), restricted(), in_scope_wh).await;
