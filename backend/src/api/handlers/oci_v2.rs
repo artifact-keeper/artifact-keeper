@@ -4397,13 +4397,39 @@ async fn try_resolve_virtual_blob(
                 // rejects them — but never poisons the proxy cache. This is
                 // the same serve posture the plain-Remote path already ships.
                 let expected_checksum = digest.strip_prefix("sha256:").map(str::to_string);
+                // A member whose cached copy is inside a hold answers the
+                // hold, read from its own cache, even when its upstream is
+                // not asked: the hold is terminal, never passed over for a
+                // lower member's copy.
+                let held_in_cache = || async {
+                    for image in candidate_upstream_images(image_name, upstream_url) {
+                        let path = upstream_blob_path(&image, digest);
+                        if let Some(refusal) = proxy_helpers::proxy_cache_hold_refusal(
+                            proxy,
+                            member.id,
+                            &member.key,
+                            upstream_url,
+                            &path,
+                            member.format.clone(),
+                        )
+                        .await
+                        {
+                            return Some(refusal);
+                        }
+                    }
+                    None
+                };
                 // #5810: an open download breaker passes the member over
                 // without dialling it.
                 let breaker = proxy.member_breaker();
                 let Some(_admission) = breaker.admit(member.id) else {
+                    if let Some(refusal) = held_in_cache().await {
+                        return Err(refusal);
+                    }
                     indeterminate = true;
                     continue;
                 };
+                let mut timed_out = false;
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
                     // A member without the blob (404) or any upstream error
@@ -4443,6 +4469,7 @@ async fn try_resolve_virtual_blob(
                                 breaker.record(member.id, &member.key, true);
                                 // Not evidence the blob is absent (#3836).
                                 indeterminate = true;
+                                timed_out = true;
                                 break;
                             }
                         },
@@ -4451,21 +4478,35 @@ async fn try_resolve_virtual_blob(
                     // Only a deadline miss trips the breaker here: the error
                     // `Response` no longer says whether an unavailable member
                     // answered `5xx` or `429`, so such an answer leaves the
-                    // count as it is, and any other answer closes it.
-                    if !fetched
-                        .as_ref()
-                        .is_err_and(proxy_helpers::is_member_unavailable_response)
-                    {
+                    // count as it is, and any other answer closes it. A hold's
+                    // refusal comes from the member's cache and says nothing
+                    // about its upstream.
+                    if !fetched.as_ref().is_err_and(|e| {
+                        proxy_helpers::is_member_unavailable_response(e)
+                            || proxy_helpers::is_member_hold_response(e)
+                    }) {
                         breaker.record(member.id, &member.key, false);
                     }
                     match fetched {
                         Ok(result) => {
                             return Ok(Some(VirtualBlobResolution::RemoteStream { result }))
                         }
+                        // The member holds the blob: terminal, as a held
+                        // cache entry is in the two-phase walk.
+                        Err(error) if proxy_helpers::is_member_hold_response(&error) => {
+                            return Err(error);
+                        }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
                             continue;
                         }
+                    }
+                }
+                // A member passed over at the deadline still answers a hold
+                // its cache records.
+                if timed_out {
+                    if let Some(refusal) = held_in_cache().await {
+                        return Err(refusal);
                     }
                 }
             }
@@ -4741,6 +4782,12 @@ async fn try_resolve_virtual_manifest(
                 Some(&member_accept),
             )
             .await;
+            // The member holds the manifest: terminal, as a held cache entry
+            // is in the two-phase walk. A lower member's copy is not served.
+            let outcome = match outcome.into_hold_refusal() {
+                Ok(refusal) => return Err(refusal),
+                Err(outcome) => outcome,
+            };
             indeterminate |= outcome.is_indeterminate();
             upstream_unavailable = matches!(outcome, UpstreamFetchOutcome::Unavailable);
             if let Some((content, content_type)) = outcome.into_fetched() {
@@ -5441,6 +5488,11 @@ enum UpstreamFetchOutcome {
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// The Remote holds the object: its cached copy is inside a hold (`409`),
+    /// or was rejected (`403`). As indeterminate as [`Self::Indeterminate`]
+    /// for a caller that only asks that, but a virtual walk answers it
+    /// instead of passing the member over for a lower member's copy.
+    Held(Response),
 }
 
 impl UpstreamFetchOutcome {
@@ -5459,7 +5511,16 @@ impl UpstreamFetchOutcome {
             UpstreamFetchOutcome::Indeterminate
                 | UpstreamFetchOutcome::Unavailable
                 | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::Held(_)
         )
+    }
+
+    /// The hold's refusal, if the Remote holds the object.
+    fn into_hold_refusal(self) -> Result<Response, Self> {
+        match self {
+            UpstreamFetchOutcome::Held(refusal) => Ok(refusal),
+            other => Err(other),
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -5534,6 +5595,9 @@ async fn try_upstream_fetch_with_accept(
         Err(error) if upstream_error_is_definitive_miss(&error) => UpstreamFetchOutcome::Missing,
         Err(error) if proxy_helpers::is_upstream_auth_failure(&error) => {
             UpstreamFetchOutcome::UpstreamAuthFailed
+        }
+        Err(error) if proxy_helpers::is_member_hold_response(&error) => {
+            UpstreamFetchOutcome::Held(error)
         }
         // #4527: a permanent refusal from the token endpoint (an anonymous
         // 401/403) is a miss, though it carries `MemberUnavailable`.
@@ -22099,6 +22163,141 @@ mod virtual_blob_streaming_fallback_tests {
                 .execute(pool)
                 .await;
         }
+    }
+
+    /// A higher Remote member under a Package Age Policy hold and a lower
+    /// Remote member without one, both serving the same blob and manifest.
+    /// The hold is terminal in both virtual walks: the blob, the manifest by
+    /// tag and the manifest by digest answer the higher member's 409, also
+    /// once its download breaker is open, and the lower member is never
+    /// asked.
+    #[tokio::test]
+    async fn virtual_oci_walk_answers_a_held_higher_member() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let layer = b"held-higher-member-layer".to_vec();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{digest}\",\"size\":{}}},\
+             \"layers\":[]}}",
+            layer.len()
+        )
+        .into_bytes();
+        let mdigest = format!("sha256:{}", sha256_hex(&manifest));
+        let high = MockServer::start().await;
+        let low = MockServer::start().await;
+        for srv in [&high, &low] {
+            for m in ["GET", "HEAD"] {
+                Mock::given(method(m))
+                    .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", "application/octet-stream")
+                            .insert_header("docker-content-digest", digest.as_str())
+                            .set_body_bytes(layer.clone()),
+                    )
+                    .mount(srv)
+                    .await;
+                for r in ["1.0", mdigest.as_str()] {
+                    Mock::given(method(m))
+                        .and(wm_path(format!("/v2/myimage/manifests/{r}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .insert_header(
+                                    "content-type",
+                                    "application/vnd.oci.image.manifest.v1+json",
+                                )
+                                .insert_header("docker-content-digest", mdigest.as_str())
+                                .set_body_bytes(manifest.clone()),
+                        )
+                        .mount(srv)
+                        .await;
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("oci-vheld-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (hi_id, hi_key) = insert_remote_repo(&pool, &high.uri()).await;
+        let (lo_id, _) = insert_remote_repo(&pool, &low.uri()).await;
+        tdh::enable_proxy_quarantine(&pool, hi_id, 60 * 24).await;
+        let (virt_id, _) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, hi_id, 1).await;
+        link_member(&pool, virt_id, lo_id, 2).await;
+
+        let blob = |what: Result<Option<VirtualBlobResolution>, Response>| match what {
+            Err(resp) => Ok(resp.status()),
+            Ok(Some(VirtualBlobResolution::RemoteStream { .. })) => {
+                Err("a member's stream".to_string())
+            }
+            Ok(Some(_)) => Err("another resolution".to_string()),
+            Ok(None) => Err("a miss".to_string()),
+        };
+        let mut failures = Vec::new();
+        let mut expect_409 = |case: &str, got: Result<StatusCode, String>| {
+            if got != Ok(StatusCode::CONFLICT) {
+                failures.push(format!(
+                    "{case}: expected the held member's 409, got {got:?}"
+                ));
+            }
+        };
+
+        let first =
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+        expect_409("blob", blob(first));
+        for (case, reference) in [
+            ("manifest by tag", "1.0"),
+            ("manifest by digest", mdigest.as_str()),
+        ] {
+            let got = match super::try_resolve_virtual_manifest(
+                &state, None, virt_id, "myimage", reference, None,
+            )
+            .await
+            {
+                Err(resp) => Ok(resp.status()),
+                Ok(Some((_, _, _, member, _))) => Err(format!("served by {}", member.key)),
+                Ok(None) => Err("a miss".to_string()),
+            };
+            expect_409(case, got);
+        }
+
+        // The held entry is in the higher member's cache; its download
+        // breaker opens, so its upstream is not asked.
+        for _ in 0..200 {
+            let (held,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+            )
+            .bind(hi_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or((0,));
+            if held > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let breaker = state
+            .proxy_service
+            .as_ref()
+            .expect("proxy")
+            .member_breaker();
+        for _ in 0..16 {
+            breaker.record(hi_id, &hi_key, true);
+        }
+        let open = breaker.admit(hi_id).is_none();
+        let behind_open =
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+        expect_409("blob behind an open breaker", blob(behind_open));
+
+        let low_asked = low.received_requests().await.map_or(0, |r| r.len());
+        cleanup(&pool, &[virt_id, hi_id, lo_id]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(open, "the higher member's breaker is open");
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(low_asked, 0, "the lower member is never asked");
     }
 
     /// Render the resolver output through the real handler helper and collect
