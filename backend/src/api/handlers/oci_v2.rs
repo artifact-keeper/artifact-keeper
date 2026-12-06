@@ -8477,6 +8477,7 @@ async fn handle_get_blob(
 async fn try_mount_blob(
     state: &SharedState,
     claims: &crate::services::auth_service::Claims,
+    may_read: bool,
     target_repo_id: Uuid,
     target_location: &crate::storage::StorageLocation,
     image_name: &str,
@@ -8497,6 +8498,11 @@ async fn try_mount_blob(
     // target. A public repo confers the read baseline; otherwise the caller
     // needs an actual `read` grant. Token repo-scope applies even to admins.
     enforce_token_repo_scope(claims, source.id).ok()?;
+    // A credential that may not read artifacts reads as anonymous
+    // (GHSA-cq62-w9h8-9q63): a public source only.
+    if !may_read && !source.visibility.allows_anonymous_read() {
+        return None;
+    }
     if !source.visibility.allows_authenticated_read() {
         match state
             .permission_service
@@ -8668,8 +8674,11 @@ async fn handle_start_upload(
     // that cannot be satisfied returns None and falls through to the normal
     // upload path, as the spec requires.
     if let (Some(mount), Some(from)) = (query_mount, query_mount_from) {
+        // GHSA-cq62-w9h8-9q63: mounting reads the source repository, so a
+        // token without `read:artifacts` mounts only from a public one.
+        let may_read = oci_scopes_grant(&token_scopes, OCI_SCOPE_READ);
         if let Some(resp) = try_mount_blob(
-            state, &claims, repo_id, &location, image_name, &image, mount, from,
+            state, &claims, may_read, repo_id, &location, image_name, &image, mount, from,
         )
         .await
         {

@@ -7424,6 +7424,10 @@ pub async fn try_authorize_virtual_members(
 ) -> Result<Vec<Repository>, Response> {
     use crate::api::handlers::repositories::{member_grant_visibility, member_passes_token_scope};
 
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts walks the
+    // members an anonymous caller walks (public ones), not its grants' nor
+    // the `internal` ones.
+    let auth = crate::api::middleware::auth::read_principal(auth);
     if members.is_empty() {
         return Ok(members);
     }

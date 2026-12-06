@@ -36,7 +36,9 @@ use crate::services::repository_service::{
 /// repositories' packages with it. Token scope is confinement, not a
 /// privilege boundary, so it narrows admins too.
 fn repo_visibility_for(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts lists
+    // what an anonymous caller lists.
+    match crate::api::middleware::auth::read_principal(auth) {
         None => RepoVisibility::PublicOnly,
         // Repo-scoped token: restrict strictly to the token's allowed set,
         // whether its owner is an admin or not (#3901).
@@ -145,7 +147,7 @@ async fn resolve_package_filter(
         Err(AppError::NotFound(_)) => return Ok(ResolvedRepoFilter::empty()),
         Err(error) => return Err(error),
     }
-    if auth.is_some_and(|a| !a.has_scope("read:artifacts")) {
+    if auth.is_some_and(|a| !a.reads_artifacts()) {
         return Ok(ResolvedRepoFilter::empty());
     }
 

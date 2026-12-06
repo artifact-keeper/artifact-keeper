@@ -40,6 +40,22 @@ easy to assume the other way round:
   all route through the repository action check, deny-by-default, exactly as they
   do for a private repository.
 
+**A token's scopes are its ceiling.** An API token (or a JWT exchanged from
+one) whose scopes do not include `read:artifacts` (or a broader `read`, `*` or
+`admin`) reads exactly what an anonymous caller reads: public repositories,
+never an `internal` one, and never a `private` one through its owner's grants.
+That covers native format routes, REST reads, listings and search. A service
+account token minted for `trigger:sync`, `promote:artifacts` or publishing
+only therefore sees no `internal` repository; give it `read:artifacts` as well
+if it needs to read. Repository configuration (the repository record and the
+repository list, settings, virtual membership, routing rules, labels, the
+release link, the proxy-cache cap, the Remote MCP catalog, cache seed jobs)
+also accepts `read:repositories` or `write:repositories` in its place; artifact
+bytes, paths and artifact listings do not. Rejecting a staged artifact accepts
+`promote:artifacts`, as promoting does, and the curation sync and version
+actions keep working with `trigger:sync`. A download ticket carries
+`read:artifacts`. (GHSA-cq62-w9h8-9q63)
+
 **"Any resolved principal" is wider than "every employee with a login".** It is
 every identity the instance authenticates, including:
 

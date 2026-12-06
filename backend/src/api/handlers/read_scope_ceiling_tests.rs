@@ -1,0 +1,768 @@
+//! GHSA-cq62-w9h8-9q63: an API token whose scopes do not grant
+//! `read:artifacts` reads exactly what an anonymous caller reads.
+//!
+//! Router-level: every request goes through `create_router`, so the auth
+//! middleware, `repo_visibility_middleware`, `require_visible`, the artifact
+//! and tree gates and the listing helpers are the production ones. One test
+//! per route class:
+//!
+//! * native format reads (`/general`, `/pypi`), decided by the middleware;
+//! * REST reads of a repository by key, decided by `require_visible`;
+//! * REST reads of an artifact by id and the tree browser;
+//! * listings and search;
+//! * the curation sync flow, which a `trigger:sync` token keeps;
+//! * download tickets, which now carry `read:artifacts`.
+//!
+//! The principals: a service account with no grant whose token carries
+//! `trigger:sync` only (the authorization matrix's `sa`, #6862), the same
+//! account with `trigger:sync` and `read:artifacts`, and a user holding
+//! `reader` on a private repository with a `write:artifacts`-only token and a
+//! `read:artifacts` token.
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use uuid::Uuid;
+
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+
+    const ARTIFACT_PATH: &str = "cq62/1.0.0/cq62.bin";
+
+    struct Repo {
+        id: Uuid,
+        key: String,
+        artifact: Uuid,
+        bytes: Bytes,
+    }
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        /// `internal` generic repository, one artifact.
+        internal: Repo,
+        /// `private` generic repository, one artifact; `owner` reads it.
+        private: Repo,
+        /// `internal` pypi repository (a second native format).
+        internal_pypi: (Uuid, String),
+        /// `internal` staging repository the service account administers
+        /// curation for (`developer` on it: the tenant gate).
+        staging: (Uuid, String),
+        /// Unique artifact name, for search.
+        name: String,
+        sa: Uuid,
+        owner: Uuid,
+        /// `trigger:sync` only.
+        sync: String,
+        /// `trigger:sync` + `read:artifacts`.
+        sync_read: String,
+        /// The private repository's reader, `write:artifacts` only.
+        owner_write: String,
+        /// The private repository's reader, `read:artifacts`.
+        owner_read: String,
+    }
+
+    async fn set_visibility(pool: &sqlx::PgPool, id: Uuid, vis: &str) {
+        sqlx::query("UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1")
+            .bind(id)
+            .bind(vis)
+            .execute(pool)
+            .await
+            .expect("set visibility");
+    }
+
+    impl Rig {
+        async fn new(pool: sqlx::PgPool) -> Self {
+            let (internal_id, internal_key, dir) =
+                tdh::create_repo(&pool, "local", "generic").await;
+            let (private_id, private_key, private_dir) =
+                tdh::create_repo(&pool, "local", "generic").await;
+            let (pypi_id, pypi_key, _) = tdh::create_repo(&pool, "local", "pypi").await;
+            let (staging_id, staging_key, _) = tdh::create_repo(&pool, "staging", "rpm").await;
+            for (id, vis) in [
+                (internal_id, "internal"),
+                (private_id, "private"),
+                (pypi_id, "internal"),
+                (staging_id, "internal"),
+            ] {
+                set_visibility(&pool, id, vis).await;
+            }
+            let state = tdh::build_state(pool.clone(), dir.to_str().expect("utf8"));
+
+            let (sa, _) = tdh::create_service_account(&pool).await;
+            let (owner, _) = tdh::create_user(&pool).await;
+            tdh::grant_repo_role(&pool, private_id, owner, "reader").await;
+            tdh::grant_repo_role(&pool, staging_id, sa, "developer").await;
+
+            let name = format!("cq62-{}", Uuid::new_v4().simple());
+            let seed = |id: Uuid, key: String, dir: std::path::PathBuf, marker: &'static str| {
+                let state = state.clone();
+                let pool = pool.clone();
+                let name = name.clone();
+                async move {
+                    let bytes = Bytes::from_static(marker.as_bytes());
+                    let info = tdh::make_repo_info(id, &key, &dir, "local", None);
+                    let artifact = tdh::seed_artifact(
+                        &state,
+                        &pool,
+                        &info,
+                        &format!("cq62/{id}"),
+                        ARTIFACT_PATH,
+                        &name,
+                        "1.0.0",
+                        "application/octet-stream",
+                        bytes.clone(),
+                        owner,
+                    )
+                    .await;
+                    Repo {
+                        id,
+                        key,
+                        artifact,
+                        bytes,
+                    }
+                }
+            };
+            let internal = seed(internal_id, internal_key, dir, "cq62 internal bytes").await;
+            let private = seed(private_id, private_key, private_dir, "cq62 private bytes").await;
+
+            let auth = crate::services::auth_service::AuthService::new(
+                pool.clone(),
+                Arc::new(state.config.clone()),
+            );
+            let mint = |user: Uuid, scopes: &[&str]| {
+                let auth = &auth;
+                let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+                async move {
+                    let (token, _) = auth
+                        .generate_api_token(user, "cq62", scopes, Some(1))
+                        .await
+                        .expect("mint token");
+                    format!("Bearer {token}")
+                }
+            };
+            let sync = mint(sa, &["trigger:sync"]).await;
+            let sync_read = mint(sa, &["trigger:sync", "read:artifacts"]).await;
+            let owner_write = mint(owner, &["write:artifacts"]).await;
+            let owner_read = mint(owner, &["read:artifacts"]).await;
+
+            Self {
+                pool,
+                state,
+                internal,
+                private,
+                internal_pypi: (pypi_id, pypi_key),
+                staging: (staging_id, staging_key),
+                name,
+                sa,
+                owner,
+                sync,
+                sync_read,
+                owner_write,
+                owner_read,
+            }
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            bearer: Option<&str>,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Bytes) {
+            let app = crate::api::routes::create_router(self.state.clone());
+            let mut req = Request::builder().method(method).uri(uri);
+            if let Some(b) = bearer {
+                req = req.header("authorization", b);
+            }
+            let body = match body {
+                Some(v) => {
+                    req = req.header("content-type", "application/json");
+                    Body::from(v.to_string())
+                }
+                None => Body::empty(),
+            };
+            tdh::send(app, req.body(body).expect("request")).await
+        }
+
+        /// A further API token for `user`.
+        async fn mint(&self, user: Uuid, scopes: &[&str]) -> String {
+            let auth = crate::services::auth_service::AuthService::new(
+                self.pool.clone(),
+                Arc::new(self.state.config.clone()),
+            );
+            let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+            let (token, _) = auth
+                .generate_api_token(user, "cq62", scopes, Some(1))
+                .await
+                .expect("mint token");
+            format!("Bearer {token}")
+        }
+
+        async fn get(&self, bearer: Option<&str>, uri: &str) -> (StatusCode, Bytes) {
+            self.send("GET", bearer, uri, None).await
+        }
+
+        /// `bearer` must get from `uri` what it gets for a key naming no
+        /// repository (`missing`), not a success, and never `bytes`.
+        async fn assert_hidden(
+            &self,
+            who: &str,
+            bearer: &str,
+            uri: &str,
+            missing: &str,
+            bytes: &[u8],
+        ) {
+            let (status, body) = self.get(Some(bearer), uri).await;
+            let (m_status, m_body) = self.get(Some(bearer), missing).await;
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                !status.is_success(),
+                "{who}: GET {uri} must be refused, got {status}: {text}"
+            );
+            assert_eq!(
+                (status, &body),
+                (m_status, &m_body),
+                "{who}: GET {uri} must answer exactly like a missing repository ({missing})"
+            );
+            assert!(
+                !body.windows(bytes.len()).any(|w| w == bytes),
+                "{who}: GET {uri} served the artifact bytes"
+            );
+        }
+
+        async fn assert_reads(&self, who: &str, bearer: &str, uri: &str) -> Bytes {
+            let (status, body) = self.get(Some(bearer), uri).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{who}: GET {uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            body
+        }
+
+        async fn teardown(self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = ANY($1)")
+                .bind(vec![self.sa, self.owner])
+                .execute(&self.pool)
+                .await;
+            for id in [
+                self.internal.id,
+                self.private.id,
+                self.internal_pypi.0,
+                self.staging.0,
+            ] {
+                tdh::cleanup(&self.pool, id, Uuid::nil()).await;
+            }
+            tdh::cleanup_user(&self.pool, self.sa).await;
+            tdh::cleanup_user(&self.pool, self.owner).await;
+        }
+    }
+
+    /// The pure decision `require_visible` takes, against every answer of the
+    /// Lean model (`formal/ArtifactKeeper/Auth/ReadBaseline.lean`).
+    #[test]
+    fn read_baseline_matches_the_lean_vectors() {
+        use crate::api::handlers::repositories::{read_baseline, ReadBaseline, ReadCaller};
+        use crate::models::repository::RepositoryVisibility;
+        const VECTORS: &str = include_str!("../../../../formal/vectors/read_baseline.txt");
+        let mut header_cases = None;
+        let mut cases = 0usize;
+        for line in VECTORS.lines() {
+            if let Some(n) = line.strip_prefix("# cases: ") {
+                header_cases = Some(n.parse::<usize>().expect("case count"));
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (input, expected) = line.split_once(" => ").expect("`input => answer`");
+            let tokens: Vec<&str> = input.split(' ').collect();
+            let ["baseline", caller, vis] = tokens[..] else {
+                panic!("unexpected vector line {line:?}");
+            };
+            let caller = match caller {
+                "anon" => None,
+                bits => {
+                    let bit = |i: usize| bits.as_bytes()[i] == b'1';
+                    Some(ReadCaller {
+                        reads: bit(0),
+                        in_scope: bit(1),
+                        is_admin: bit(2),
+                    })
+                }
+            };
+            let vis = match vis {
+                "public" => RepositoryVisibility::Public,
+                "internal" => RepositoryVisibility::Internal,
+                "private" => RepositoryVisibility::Private,
+                other => panic!("unknown visibility {other:?}"),
+            };
+            let got = match read_baseline(caller, vis) {
+                ReadBaseline::Allow => "allow",
+                ReadBaseline::Hidden => "hidden",
+                ReadBaseline::IfGranted => "if-granted",
+                ReadBaseline::IfAnonymousRule => "if-anonymous-rule",
+            };
+            assert_eq!(got, expected, "{line}");
+            cases += 1;
+        }
+        assert_eq!(Some(cases), header_cases, "every vector line was replayed");
+    }
+
+    /// The middleware's classification: reads drop a credential that may not
+    /// read artifacts; writes, the pub upload negotiation (a write carried by
+    /// GET) and credentials that may read keep it.
+    #[test]
+    fn native_reads_as_anonymous_classification() {
+        use crate::api::middleware::auth::{reads_as_anonymous, AuthExtension};
+        use axum::http::Method;
+        let tok = |scopes: &[&str]| AuthExtension {
+            is_api_token: true,
+            scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let sync = tok(&["trigger:sync"]);
+        let write = tok(&["write:artifacts"]);
+        let read = tok(&["read:artifacts"]);
+        let bare_read = tok(&["read"]);
+        let session = AuthExtension::default();
+        let get = Method::GET;
+        let p = "/pypi/k/simple/";
+        assert!(reads_as_anonymous(Some(&sync), &get, p));
+        assert!(reads_as_anonymous(Some(&write), &Method::HEAD, p));
+        assert!(reads_as_anonymous(
+            Some(&sync),
+            &Method::POST,
+            "/pypi/k/pypi"
+        ));
+        assert!(!reads_as_anonymous(Some(&read), &get, p));
+        assert!(!reads_as_anonymous(Some(&bare_read), &get, p));
+        assert!(!reads_as_anonymous(Some(&session), &get, p));
+        assert!(!reads_as_anonymous(None, &get, p));
+        assert!(!reads_as_anonymous(
+            Some(&write),
+            &Method::PUT,
+            "/npm/k/pkg"
+        ));
+        assert!(!reads_as_anonymous(
+            Some(&write),
+            &Method::POST,
+            "/lfs/k/objects/batch"
+        ));
+        for upload in [
+            "/pub/k/api/packages/versions/new",
+            "/pub/k/api/packages/versions/newUploadFinish",
+        ] {
+            assert!(!reads_as_anonymous(Some(&write), &get, upload), "{upload}");
+        }
+        for read_path in [
+            "/pub/k/api/packages/versions/new/x",
+            "/pub//api/packages/versions/new",
+            "/pub/k/api/packages/demo",
+        ] {
+            assert!(
+                reads_as_anonymous(Some(&write), &get, read_path),
+                "{read_path}"
+            );
+        }
+    }
+
+    fn missing_key() -> String {
+        format!("cq62-missing-{}", Uuid::new_v4().simple())
+    }
+
+    /// Native format routes (`repo_visibility_middleware`): the matrix found
+    /// 285 cells where the `trigger:sync` token read an `internal`
+    /// repository. It must get the anonymous answer, which for an unknown key
+    /// is the same.
+    #[tokio::test]
+    async fn native_reads_without_read_scope_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let general = |key: &str| format!("/general/{key}/{ARTIFACT_PATH}");
+        let pypi = |key: &str| format!("/pypi/{key}/simple/");
+
+        // Red on main: 200 with the bytes / the index.
+        for (uri, miss) in [
+            (general(&rig.internal.key), general(&missing)),
+            (pypi(&rig.internal_pypi.1), pypi(&missing)),
+        ] {
+            rig.assert_hidden("trigger:sync", &rig.sync, &uri, &miss, &rig.internal.bytes)
+                .await;
+            let (anon, _) = rig.get(None, &uri).await;
+            let (tok, _) = rig.get(Some(&rig.sync), &uri).await;
+            assert_eq!(
+                tok, anon,
+                "trigger:sync: GET {uri} must answer as anonymous"
+            );
+        }
+        // The owner's grant does not reach through a write-only token.
+        rig.assert_hidden(
+            "write:artifacts",
+            &rig.owner_write,
+            &general(&rig.private.key),
+            &general(&missing),
+            &rig.private.bytes,
+        )
+        .await;
+
+        // Controls: the read scope reads.
+        let body = rig
+            .assert_reads(
+                "trigger:sync+read",
+                &rig.sync_read,
+                &general(&rig.internal.key),
+            )
+            .await;
+        assert_eq!(body, rig.internal.bytes);
+        rig.assert_reads(
+            "trigger:sync+read",
+            &rig.sync_read,
+            &pypi(&rig.internal_pypi.1),
+        )
+        .await;
+        let body = rig
+            .assert_reads(
+                "read:artifacts",
+                &rig.owner_read,
+                &general(&rig.private.key),
+            )
+            .await;
+        assert_eq!(body, rig.private.bytes);
+        rig.teardown().await;
+    }
+
+    /// The owner's grant on a `private` repository does not reach through a
+    /// token without `read:artifacts`, on any route class (native, REST by
+    /// key, artifact by id, listing).
+    #[tokio::test]
+    async fn private_grants_do_not_reach_through_a_token_without_read_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let p = &rig.private;
+        let unknown = Uuid::new_v4();
+        for (uri, miss) in [
+            (
+                format!("/general/{}/{ARTIFACT_PATH}", p.key),
+                format!("/general/{missing}/{ARTIFACT_PATH}"),
+            ),
+            (
+                format!("/api/v1/repositories/{}/download/{ARTIFACT_PATH}", p.key),
+                format!("/api/v1/repositories/{missing}/download/{ARTIFACT_PATH}"),
+            ),
+            (
+                format!("/api/v1/artifacts/{}", p.artifact),
+                format!("/api/v1/artifacts/{unknown}"),
+            ),
+        ] {
+            rig.assert_hidden("write:artifacts", &rig.owner_write, &uri, &miss, &p.bytes)
+                .await;
+            rig.assert_reads("read:artifacts", &rig.owner_read, &uri)
+                .await;
+        }
+        let list = format!("/api/v1/repositories?q={}&per_page=100", p.key);
+        let (_, body) = rig.get(Some(&rig.owner_write), &list).await;
+        assert!(
+            !String::from_utf8_lossy(&body).contains(&p.key),
+            "write:artifacts: GET {list} names the private repository"
+        );
+        rig.teardown().await;
+    }
+
+    /// Repository CONFIGURATION is not artifact content: a token holding a
+    /// repositories scope (and no `read:artifacts`) keeps reading the
+    /// repository record, its labels and the listing past the anonymous
+    /// baseline, while its artifacts stay hidden.
+    #[tokio::test]
+    async fn config_reads_accept_a_repositories_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let key = rig.internal.key.clone();
+        for scope in ["read:repositories", "write:repositories"] {
+            let tok = rig.mint(rig.sa, &[scope]).await;
+            for uri in [
+                format!("/api/v1/repositories/{key}"),
+                format!("/api/v1/repositories/{key}/labels"),
+            ] {
+                rig.assert_reads(scope, &tok, &uri).await;
+            }
+            let list = format!("/api/v1/repositories?q={key}&per_page=100");
+            let (status, body) = rig.get(Some(&tok), &list).await;
+            assert!(status.is_success(), "{scope}: GET {list}: {status}");
+            assert!(
+                String::from_utf8_lossy(&body).contains(&key),
+                "{scope}: GET {list} must name the internal repository"
+            );
+            rig.assert_hidden(
+                scope,
+                &tok,
+                &format!("/api/v1/repositories/{key}/download/{ARTIFACT_PATH}"),
+                &format!("/api/v1/repositories/{missing}/download/{ARTIFACT_PATH}"),
+                &rig.internal.bytes,
+            )
+            .await;
+        }
+        rig.teardown().await;
+    }
+
+    /// REST reads of a repository by key (`require_visible`).
+    #[tokio::test]
+    async fn rest_repository_reads_without_read_scope_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let templates = [
+            "/api/v1/repositories/{}".to_string(),
+            "/api/v1/repositories/{}/artifacts".to_string(),
+            format!("/api/v1/repositories/{{}}/download/{ARTIFACT_PATH}"),
+        ];
+        for t in &templates {
+            let miss = t.replace("{}", &missing);
+            rig.assert_hidden(
+                "trigger:sync",
+                &rig.sync,
+                &t.replace("{}", &rig.internal.key),
+                &miss,
+                &rig.internal.bytes,
+            )
+            .await;
+            rig.assert_hidden(
+                "write:artifacts",
+                &rig.owner_write,
+                &t.replace("{}", &rig.private.key),
+                &miss,
+                &rig.private.bytes,
+            )
+            .await;
+            rig.assert_reads(
+                "trigger:sync+read",
+                &rig.sync_read,
+                &t.replace("{}", &rig.internal.key),
+            )
+            .await;
+            rig.assert_reads(
+                "read:artifacts",
+                &rig.owner_read,
+                &t.replace("{}", &rig.private.key),
+            )
+            .await;
+        }
+        rig.teardown().await;
+    }
+
+    /// REST reads of an artifact by id, and the tree browser.
+    #[tokio::test]
+    async fn artifact_and_tree_reads_without_read_scope_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let unknown = Uuid::new_v4();
+        for (who, bearer, read_bearer, repo) in [
+            ("trigger:sync", &rig.sync, &rig.sync_read, &rig.internal),
+            (
+                "write:artifacts",
+                &rig.owner_write,
+                &rig.owner_read,
+                &rig.private,
+            ),
+        ] {
+            for t in ["/api/v1/artifacts/{}", "/api/v1/artifacts/{}/stats"] {
+                rig.assert_hidden(
+                    who,
+                    bearer,
+                    &t.replace("{}", &repo.artifact.to_string()),
+                    &t.replace("{}", &unknown.to_string()),
+                    &repo.bytes,
+                )
+                .await;
+                rig.assert_reads(
+                    who,
+                    read_bearer,
+                    &t.replace("{}", &repo.artifact.to_string()),
+                )
+                .await;
+            }
+            let tree = format!("/api/v1/tree?repository_key={}", repo.key);
+            let (status, body) = rig.get(Some(bearer), &tree).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{who}: GET {tree}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            rig.assert_reads(who, read_bearer, &tree).await;
+        }
+        rig.teardown().await;
+    }
+
+    /// Listings and search must not name a repository the token may not read.
+    #[tokio::test]
+    async fn listings_without_read_scope_are_anonymous() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let listings = [
+            format!("/api/v1/repositories?q={}&per_page=100", rig.internal.key),
+            format!("/api/v1/repositories?q={}&per_page=100", rig.private.key),
+            format!("/api/v1/search/advanced?name={}&per_page=100", rig.name),
+        ];
+        for (who, bearer, read_bearer, repo) in [
+            ("trigger:sync", &rig.sync, &rig.sync_read, &rig.internal),
+            (
+                "write:artifacts",
+                &rig.owner_write,
+                &rig.owner_read,
+                &rig.private,
+            ),
+        ] {
+            for uri in &listings {
+                let (status, body) = rig.get(Some(bearer), uri).await;
+                let text = String::from_utf8_lossy(&body);
+                assert!(
+                    !text.contains(&repo.key),
+                    "{who}: GET {uri} ({status}) names {}: {text}",
+                    repo.key
+                );
+            }
+            // Control: with the read scope the repository is listed.
+            let uri = format!("/api/v1/repositories?q={}&per_page=100", repo.key);
+            let body = rig.assert_reads(who, read_bearer, &uri).await;
+            assert!(
+                String::from_utf8_lossy(&body).contains(&repo.key),
+                "{who}: {uri}"
+            );
+            let uri = format!("/api/v1/search/advanced?name={}&per_page=100", rig.name);
+            let body = rig.assert_reads(who, read_bearer, &uri).await;
+            assert!(
+                String::from_utf8_lossy(&body).contains(&repo.key),
+                "{who}: {uri}"
+            );
+        }
+        rig.teardown().await;
+    }
+
+    /// The curation flow a `trigger:sync` service account exists for still
+    /// works without `read:artifacts`: triggering a sync and the version
+    /// actions pass authorization (the staging repository is not configured,
+    /// so they answer 409 and 400). Reading the staging repository's packages
+    /// needs the read scope.
+    #[tokio::test]
+    async fn curation_sync_keeps_working_for_a_scoped_service_account() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let key = rig.staging.1.clone();
+        let missing = missing_key();
+        for bearer in [&rig.sync, &rig.sync_read] {
+            let (status, body) = rig
+                .send(
+                    "POST",
+                    Some(bearer),
+                    &format!("/api/v1/curation/repos/{key}/sync"),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "sync must pass authorization and report the unconfigured repository: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let (status, body) = rig
+                .send(
+                    "POST",
+                    Some(bearer),
+                    &format!("/api/v1/curation/repos/{key}/versions"),
+                    None,
+                )
+                .await;
+            assert!(
+                !matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                ),
+                "version create must pass the curation gate, got {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let search = |k: &str| format!("/api/v1/curation/repos/{k}/packages/search");
+        rig.assert_hidden(
+            "trigger:sync",
+            &rig.sync,
+            &search(&key),
+            &search(&missing),
+            b"\0cq62",
+        )
+        .await;
+        rig.assert_reads("trigger:sync+read", &rig.sync_read, &search(&key))
+            .await;
+        rig.teardown().await;
+    }
+
+    /// A download ticket still downloads from a private repository, on the
+    /// native route and the REST one: tickets now carry `read:artifacts`.
+    #[tokio::test]
+    async fn download_tickets_still_read_private_repositories() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        for path in [
+            format!("/general/{}/{ARTIFACT_PATH}", rig.private.key),
+            format!(
+                "/api/v1/repositories/{}/download/{ARTIFACT_PATH}",
+                rig.private.key
+            ),
+        ] {
+            let (status, body) = rig
+                .send(
+                    "POST",
+                    Some(&rig.owner_read),
+                    "/api/v1/auth/ticket",
+                    Some(serde_json::json!({"purpose": "download", "resource_path": path})),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "mint: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let ticket = serde_json::from_slice::<serde_json::Value>(&body).expect("json")
+                ["ticket"]
+                .as_str()
+                .expect("ticket")
+                .to_string();
+            let (status, body) = rig.get(None, &format!("{path}?ticket={ticket}")).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "ticket download {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(body, rig.private.bytes, "ticket download {path}");
+        }
+        rig.teardown().await;
+    }
+}

@@ -3909,9 +3909,11 @@ mod action_gate_structural_tests {
     #[test]
     fn the_rest_visibility_gate_asks_for_the_read_action() {
         let src = include_str!("../api/handlers/repositories.rs");
+        // The lookup lives in `require_visible_with`, which `require_visible`
+        // and `require_config_visible` share (GHSA-cq62-w9h8-9q63).
         let at = src
-            .find("pub(crate) async fn require_visible")
-            .expect("require_visible must exist");
+            .find("async fn require_visible_with(")
+            .expect("require_visible_with must exist");
         let body_end = at
             + src[at..]
                 .find("\n}\n")
