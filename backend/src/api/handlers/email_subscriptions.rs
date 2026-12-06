@@ -43,12 +43,9 @@ const MAX_RECIPIENTS_PER_SUBSCRIPTION: usize = 32;
 const VALID_EVENT_TYPES: &[&str] = &[
     "artifact.uploaded",
     "artifact.deleted",
-    "scan.completed",
-    "scan.failed",
+    "proxy_scan.vulnerable",
     "repository.created",
     "repository.deleted",
-    "license.violation",
-    "vulnerability.detected",
     "age_gate.queued",
     "age_gate.approved",
     "age_gate.rejected",
@@ -535,7 +532,7 @@ mod tests {
     fn test_validate_event_types_accepts_known_tokens() {
         validate_event_types(&[
             "artifact.uploaded".to_string(),
-            "scan.completed".to_string(),
+            "proxy_scan.vulnerable".to_string(),
         ])
         .expect("known event types must validate");
     }
@@ -660,7 +657,7 @@ mod tests {
             ],
             event_types: vec![
                 "artifact.uploaded".to_string(),
-                "scan.completed".to_string(),
+                "proxy_scan.vulnerable".to_string(),
             ],
             enabled: false,
             created_at: Utc::now(),
@@ -679,7 +676,7 @@ mod tests {
             response.event_types,
             vec![
                 "artifact.uploaded".to_string(),
-                "scan.completed".to_string()
+                "proxy_scan.vulnerable".to_string()
             ]
         );
         assert!(!response.enabled);
@@ -714,12 +711,12 @@ mod tests {
     fn test_create_request_deserialize_full() {
         let json = r#"{
             "recipients": ["ops@x.com"],
-            "event_types": ["scan.completed"],
+            "event_types": ["proxy_scan.vulnerable"],
             "enabled": true
         }"#;
         let req: CreateEmailSubscriptionRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.recipients, vec!["ops@x.com".to_string()]);
-        assert_eq!(req.event_types, vec!["scan.completed".to_string()]);
+        assert_eq!(req.event_types, vec!["proxy_scan.vulnerable".to_string()]);
         assert!(req.enabled);
     }
 
@@ -727,7 +724,7 @@ mod tests {
     fn test_create_request_enabled_defaults_to_true() {
         let json = r#"{
             "recipients": ["ops@x.com"],
-            "event_types": ["scan.completed"]
+            "event_types": ["proxy_scan.vulnerable"]
         }"#;
         let req: CreateEmailSubscriptionRequest = serde_json::from_str(json).unwrap();
         assert!(req.enabled, "missing `enabled` field must default to true");
@@ -778,15 +775,27 @@ mod tests {
     }
 
     #[test]
-    fn test_valid_event_types_includes_scan_class() {
-        assert!(VALID_EVENT_TYPES.contains(&"scan.completed"));
-        assert!(VALID_EVENT_TYPES.contains(&"scan.failed"));
+    fn test_valid_event_types_includes_proxy_scan_class() {
+        assert!(VALID_EVENT_TYPES.contains(&"proxy_scan.vulnerable"));
     }
 
     #[test]
-    fn test_valid_event_types_includes_security_classes() {
-        assert!(VALID_EVENT_TYPES.contains(&"license.violation"));
-        assert!(VALID_EVENT_TYPES.contains(&"vulnerability.detected"));
+    fn test_valid_event_types_rejects_dead_scan_tokens() {
+        // #5160: these four tokens were subscribable but nothing ever emitted
+        // them (the dead-subscription class of #4419 / #3411). They are
+        // replaced by `proxy_scan.vulnerable`, which has a real producer.
+        for dead in [
+            "scan.completed",
+            "scan.failed",
+            "license.violation",
+            "vulnerability.detected",
+        ] {
+            assert!(!VALID_EVENT_TYPES.contains(&dead));
+            assert!(
+                validate_event_types(&[dead.to_string()]).is_err(),
+                "{dead} must no longer be subscribable"
+            );
+        }
     }
 
     #[test]
