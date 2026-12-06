@@ -929,6 +929,12 @@ fn csrf_guard(request: &Request) -> Option<Response> {
 /// and its path segment: no header, no cookie and no auth extension, and it
 /// sets no session (it hands off to `/auth/sso/complete`). The cookie
 /// therefore authenticates nothing here and there is nothing to forge.
+///
+/// The full path, `/api/v1` prefix included, is required. Inside the `/api/v1`
+/// nest axum strips the prefix from `request.uri()`, so the path comes from
+/// [`axum::extract::OriginalUri`] when the router recorded one. An unprefixed
+/// `/auth/sso/saml/{id}/acs` is not exempt, so a route mounted at that path
+/// outside `/api/v1` cannot skip the guard.
 fn is_saml_acs_post(request: &Request) -> bool {
     if request.method() != Method::POST {
         return false;
@@ -937,8 +943,7 @@ fn is_saml_acs_post(request: &Request) -> bool {
         .extensions()
         .get::<axum::extract::OriginalUri>()
         .map_or_else(|| request.uri().path(), |uri| uri.path());
-    let rest = path.strip_prefix("/api/v1").unwrap_or(path);
-    rest.strip_prefix("/auth/sso/saml/")
+    path.strip_prefix("/api/v1/auth/sso/saml/")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(id, tail)| !id.is_empty() && tail == "acs")
 }
@@ -6582,11 +6587,13 @@ mod tests {
         };
         for uri in [
             "/api/v1/auth/sso/saml/0b6f2c1e/acs",
-            "/auth/sso/saml/my-idp/acs",
+            "/api/v1/auth/sso/saml/my-idp/acs",
         ] {
             assert!(csrf_guard(&build(Method::POST, uri)).is_none(), "{uri}");
         }
         for uri in [
+            "/auth/sso/saml/my-idp/acs",
+            "/v1/auth/sso/saml/my-idp/acs",
             "/api/v1/auth/sso/saml//acs",
             "/api/v1/auth/sso/saml/x/acs/extra",
             "/api/v1/auth/sso/saml/x/login",
@@ -6598,6 +6605,36 @@ mod tests {
         }
         // Only the POST.
         assert!(csrf_guard(&build(Method::PUT, "/api/v1/auth/sso/saml/x/acs")).is_some());
+
+        // Inside the `/api/v1` nest the URI has lost its prefix; the
+        // `OriginalUri` the router records decides.
+        let nested = |original: &str| {
+            let mut request = build(Method::POST, "/auth/sso/saml/my-idp/acs");
+            request
+                .extensions_mut()
+                .insert(axum::extract::OriginalUri(original.parse().unwrap()));
+            request
+        };
+        assert!(csrf_guard(&nested("/api/v1/auth/sso/saml/my-idp/acs")).is_none());
+        assert!(csrf_guard(&nested("/auth/sso/saml/my-idp/acs")).is_some());
+    }
+
+    /// A cookie-only form POST to the unprefixed ACS path, from a client that
+    /// sends no Fetch Metadata, is an ordinary simple cookie mutation: refused.
+    #[test]
+    fn csrf_unprefixed_saml_acs_path_is_not_exempt() {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/sso/saml/my-idp/acs")
+            .header(COOKIE, "ak_access_token=session-jwt")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let refusal = csrf_guard(&request).expect("the unprefixed path must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
     }
 
     /// A cookie-authenticated `POST` needs the proof exactly when its
