@@ -194,6 +194,37 @@ methods, and a `no-cors` request with one is a `TypeError`.) -/
 def unpreflightedMutation (m : Method) (ct : ContentType) : Prop :=
   m = .post ∧ (ct = .absent ∨ ct = .formUrlencoded ∨ ct = .multipart ∨ ct = .textPlain)
 
+/-! ## The classifiers, case by case
+
+Each table below is the whole classifier, stated as a theorem so a change to
+any row fails the build. The oracle vectors (`vectors/csrf_contract.txt`)
+replay the same rows through the Rust functions, so a change on either side
+fails one of the two. -/
+
+/-- Only a parseable, non-safelisted essence is not safelisted: an absent,
+repeated, unreadable or unparseable `Content-Type` fails closed. -/
+theorem contentTypeSafelisted_eq_false_iff (ct : ContentType) :
+    contentTypeSafelisted ct = false ↔ ct = .other := by
+  cases ct <;> simp [contentTypeSafelisted]
+
+/-- `same-origin` and `none` are the only proofs `Sec-Fetch-Site` can carry:
+`same-site`, `cross-site`, any other value, an unreadable one and an absent
+header are not. -/
+theorem declaresSameOrigin_iff (h : Headers) :
+    declaresSameOrigin h = true ↔ (h.secFetchSite = .sameOrigin ∨ h.secFetchSite = .none_) := by
+  rcases h with ⟨auth, key, cookie, sfm, sfs, acc, xrw, ct⟩
+  cases sfs <;> simp [declaresSameOrigin]
+
+/-- `none` (a user-initiated navigation) is a proof. -/
+theorem none_is_proof (h : Headers) :
+    declaresSameOrigin { h with secFetchSite := .none_ } = true := by
+  simp [declaresSameOrigin]
+
+/-- The state-changing methods are exactly `POST`, `PUT`, `PATCH`, `DELETE`. -/
+theorem isStateChanging_iff (m : Method) :
+    isStateChanging m = true ↔ (m = .post ∨ m = .put ∨ m = .patch ∨ m = .delete) := by
+  cases m <;> simp [isStateChanging]
+
 /-- A simple mutation is a state-changing one. -/
 theorem simple_is_state_changing (m : Method) (ct : ContentType)
     (hs : isSimpleMutation m ct = true) : isStateChanging m = true := by

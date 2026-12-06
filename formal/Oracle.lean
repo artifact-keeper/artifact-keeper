@@ -1,3 +1,4 @@
+import ArtifactKeeper.Oracle.CsrfContract
 import ArtifactKeeper.Oracle.QuarantineDownloadGate
 
 /-!
@@ -15,7 +16,8 @@ open ArtifactKeeper.Oracle
 
 /-- Each model: its name, the answer function, and the cases to emit. -/
 def models : List (String × (List String → String) × List String) :=
-  [("quarantine_download_gate", QuarantineDownloadGate.answer, QuarantineDownloadGate.cases)]
+  [("quarantine_download_gate", QuarantineDownloadGate.answer, QuarantineDownloadGate.cases),
+   ("csrf_contract", CsrfContract.answer, CsrfContract.cases)]
 
 def main (args : List String) : IO UInt32 := do
   let stdout ← IO.getStdout
