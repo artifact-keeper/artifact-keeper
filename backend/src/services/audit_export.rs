@@ -594,6 +594,8 @@ pub mod details {
         pub scan_on_upload: bool,
         pub scan_on_proxy: bool,
         pub block_on_policy_violation: bool,
+        /// Opt-in to blocking only when a fix is available (#5233).
+        pub block_only_if_fix_available: bool,
         pub severity_threshold: String,
         /// `fail_open` / `fail_closed` / `record_only`.
         pub proxy_scan_action: String,
