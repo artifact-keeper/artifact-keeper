@@ -1551,7 +1551,9 @@ mod tests {
     }
 
     /// The browser shape: only the session cookie is sent (the refresh cookie
-    /// is scoped to /auth/refresh) and there is no body (#4831).
+    /// is scoped to /auth/refresh) and there is no body (#4831). The web UI
+    /// sends `X-Requested-With` on every API call, which the CSRF contract
+    /// requires of a cookie-authenticated POST (GHSA-w5vm-m86f-xwmj).
     #[tokio::test]
     async fn logout_with_session_cookies_only_revokes_refresh_token_family() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1567,6 +1569,7 @@ mod tests {
             .method("POST")
             .uri("/logout")
             .header("cookie", format!("ak_access_token={}", tokens.access_token))
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::empty())
             .unwrap();
         send_logout(&pool, &state, req).await;
