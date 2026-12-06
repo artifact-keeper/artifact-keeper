@@ -1232,6 +1232,37 @@ pub struct GateRow<'a> {
     pub quarantine_until: Option<DateTime<Utc>>,
 }
 
+/// The quarantine half of [`enforce_download_gate`] for one row the caller
+/// already read, with the same answers: 409 while the artifact is held, 403
+/// when it was rejected or the hold is a scan-policy hold (#4510).
+///
+/// For a path that hands the bytes on without downloading them, such as a
+/// promotion copying the artifact into another repository: what may not be
+/// downloaded from its own repository may not leave it that way either.
+///
+/// Deliberately leaves out the scan-policy half
+/// ([`enforce_scan_policy_gate`]). A promotion evaluates the scan policy
+/// itself, as its promotion policy, and an administrator's
+/// `skip_policy_check` overrides that, so a scan-policy block (one with no
+/// hold behind it) can be promoted past by an administrator. A hold, a
+/// rejection, and a scan-policy hold recorded as a hold cannot.
+pub async fn enforce_hold_gate(db: &PgPool, row: &GateRow<'_>) -> Result<()> {
+    match check_download_allowed(row.quarantine_status, row.quarantine_until, Utc::now()) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(refine_hold_refusal(db, row.artifact_id, row.repository_id, e).await),
+    }
+}
+
+/// [`enforce_hold_gate`] over several rows that hold the same bytes, or bytes
+/// handed on together (the aliases of an OCI manifest and of its child
+/// manifests): every row must pass, and the first refusal is returned.
+pub async fn enforce_hold_gate_rows(db: &PgPool, rows: &[GateRow<'_>]) -> Result<()> {
+    for row in rows {
+        enforce_hold_gate(db, row).await?;
+    }
+    Ok(())
+}
+
 /// [`enforce_download_gate`] over several rows that hold the same bytes (the
 /// aliases of one OCI manifest digest, #5457): every row must pass, and the
 /// first refusal is returned with the row it came from. No rows passes, as an
