@@ -1629,6 +1629,61 @@ impl RepositoryService {
         }
     }
 
+    /// The set form of [`Self::user_can_access_repo`]: which of
+    /// `candidate_ids` `user_id` may access with `access`, in one query
+    /// whatever the number of candidates (GHSA-m5cg-2v6v-hf7w), through
+    /// [`PermissionService::repository_access_set`]: the same tenant gate,
+    /// and for an `Action` the same decision as the action check
+    /// `user_can_access_repo` makes. Like it, this does not look at
+    /// visibility or admin status: callers decide those first. Order is not
+    /// preserved.
+    ///
+    /// [`PermissionService::repository_access_set`]: crate::services::permission_service::PermissionService::repository_access_set
+    pub async fn repo_ids_user_can_access(
+        &self,
+        candidate_ids: &[Uuid],
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        self.access_set(
+            crate::services::permission_service::AccessCandidates::Ids(candidate_ids),
+            user_id,
+            access,
+        )
+        .await
+    }
+
+    /// [`Self::repo_ids_user_can_access`] over every `private` repository,
+    /// without sending their ids: the private half of a cross-repository
+    /// read scope (GHSA-m5cg-2v6v-hf7w).
+    pub async fn private_repo_ids_user_can_access(
+        &self,
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        self.access_set(
+            crate::services::permission_service::AccessCandidates::AllPrivate,
+            user_id,
+            access,
+        )
+        .await
+    }
+
+    async fn access_set(
+        &self,
+        candidates: crate::services::permission_service::AccessCandidates<'_>,
+        user_id: Uuid,
+        access: RepoAccess,
+    ) -> Result<Vec<Uuid>> {
+        let (action, tenant_only) = match access {
+            RepoAccess::TenantOnly => ("read", true),
+            RepoAccess::Action(action) => (action, false),
+        };
+        crate::services::permission_service::PermissionService::new(self.db.clone())
+            .repository_access_set(user_id, candidates, action, tenant_only)
+            .await
+    }
+
     /// Narrow `candidate_ids` to the repositories this caller is allowed to
     /// SEE, preserving the caller's input order (issue #3163).
     ///
@@ -3647,7 +3702,14 @@ mod action_gate_structural_tests {
     /// rustfmt puts the explanatory comment next to the variant it explains.
     const MARKER_WINDOW: usize = 1200;
 
-    const CALL: &str = ".user_can_access_repo(";
+    /// The repository access checks that take a `RepoAccess`: the single
+    /// check and its set forms (GHSA-m5cg-2v6v-hf7w), which must name their
+    /// question just the same.
+    const CALLS: [&str; 3] = [
+        ".user_can_access_repo(",
+        ".repo_ids_user_can_access(",
+        ".private_repo_ids_user_can_access(",
+    ];
     const MARKER: &str = "TENANT-GATE-ONLY";
 
     /// Largest index `<= at` that is a UTF-8 char boundary of `src` — the
@@ -3704,41 +3766,46 @@ mod action_gate_structural_tests {
     fn every_user_can_access_repo_call_names_its_action() {
         let mut unnamed: Vec<String> = Vec::new();
         let mut unjustified: Vec<String> = Vec::new();
-        let mut seen = 0usize;
+        let mut seen = [0usize; CALLS.len()];
 
         for (name, src) in rust_sources() {
-            let mut from = 0usize;
-            while let Some(rel) = src[from..].find(CALL) {
-                let at = from + rel;
-                from = at + CALL.len();
-                if !is_call_site(&src, at) {
-                    continue;
-                }
-                seen += 1;
+            for (call_index, call) in CALLS.iter().enumerate() {
+                let mut from = 0usize;
+                while let Some(rel) = src[from..].find(call) {
+                    let at = from + rel;
+                    from = at + call.len();
+                    if !is_call_site(&src, at) {
+                        continue;
+                    }
+                    seen[call_index] += 1;
 
-                let args_end = floor_boundary(&src, (at + ARG_WINDOW).min(src.len()));
-                let args = &src[at..args_end];
-                let line_no = src[..at].bytes().filter(|b| *b == b'\n').count() + 1;
-                let site = format!("{name}:{line_no}");
+                    let args_end = floor_boundary(&src, (at + ARG_WINDOW).min(src.len()));
+                    let args = &src[at..args_end];
+                    let line_no = src[..at].bytes().filter(|b| *b == b'\n').count() + 1;
+                    let site = format!("{name}:{line_no}");
 
-                if !args.contains("RepoAccess::") {
-                    unnamed.push(site);
-                    continue;
-                }
-                if args.contains("RepoAccess::TenantOnly") {
-                    let before = &src[floor_boundary(&src, at.saturating_sub(MARKER_WINDOW))..at];
-                    if !before.contains(MARKER) && !args.contains(MARKER) {
-                        unjustified.push(site);
+                    if !args.contains("RepoAccess::") {
+                        unnamed.push(site);
+                        continue;
+                    }
+                    if args.contains("RepoAccess::TenantOnly") {
+                        let before =
+                            &src[floor_boundary(&src, at.saturating_sub(MARKER_WINDOW))..at];
+                        if !before.contains(MARKER) && !args.contains(MARKER) {
+                            unjustified.push(site);
+                        }
                     }
                 }
             }
         }
 
-        assert!(
-            seen > 0,
-            "#3331: no `{CALL}` call sites found at all — the scan is broken, \
-             not the code"
-        );
+        for (call, seen) in CALLS.iter().zip(seen) {
+            assert!(
+                seen > 0,
+                "#3331: no `{call}` call sites found at all: the scan is broken, \
+                 not the code"
+            );
+        }
         assert!(
             unnamed.is_empty(),
             "#3331: these repository access checks do not name a `RepoAccess` \
@@ -3813,6 +3880,439 @@ mod action_gate_structural_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[(self.next() % xs.len() as u64) as usize]
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.next() % 100 < pct
+        }
+    }
+
+    const ACTIONS: &[&[&str]] = &[
+        &[],
+        &["read"],
+        &["write"],
+        &["read", "write"],
+        &["admin"],
+        &["delete"],
+    ];
+    const CONDS: &[&str] = &[
+        "{}",
+        "{}",
+        r#"{"allowed_cidrs":["10.0.0.0/8"]}"#,
+        r#"{"allowed_cidrs":["192.168.0.0/16","172.16.0.0/12"]}"#,
+        r#"{"mcp_namespaces":["acme/*"]}"#,
+    ];
+    const IPS: &[Option<&str>] = &[
+        None,
+        Some("10.1.2.3"),
+        Some("192.168.7.7"),
+        Some("172.16.0.9"),
+        Some("8.8.8.8"),
+    ];
+
+    /// GHSA-m5cg-2v6v-hf7w, randomised (adopted from the verification
+    /// review): random combinations of global and per-repository roles (reader,
+    /// developer, admin), direct user / service_account / group / anonymous
+    /// rules on the repository and on its project, empty (deny), read,
+    /// write-only, admin and delete action sets, allowed_cidrs and
+    /// mcp_namespaces conditions, and the request's verified client IP.
+    /// The set form must agree with user_can_access_repo for read, write
+    /// and the tenant gate, over given ids and over every private repository.
+    #[tokio::test]
+    async fn set_form_matches_single_path_randomised_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        const TRIALS: usize = 60;
+        const M: usize = 6;
+        // `AK_SET_FORM_SEED` (or the verifier's `VERIFIER_SEED`) replays a run.
+        let seed: u64 = ["AK_SET_FORM_SEED", "VERIFIER_SEED"]
+            .iter()
+            .find_map(|var| std::env::var(var).ok()?.parse().ok())
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed);
+        let project = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects (id, key, name) VALUES ($1, $2, $2)")
+            .bind(project)
+            .bind(format!("setform-{}", project.simple()))
+            .execute(&pool)
+            .await
+            .expect("project");
+        let mut repos = Vec::new();
+        for i in 0..M {
+            let id = tdh::create_repo(&pool, "local", "generic").await.0;
+            let vis = if i == M - 1 { "internal" } else { "private" };
+            sqlx::query(
+                "UPDATE repositories SET visibility = $4::repository_visibility, project_id = CASE WHEN $2 THEN $3 ELSE NULL END WHERE id = $1",
+            )
+            .bind(id)
+            .bind(i % 2 == 0)
+            .bind(project)
+            .bind(vis)
+            .execute(&pool)
+            .await
+            .expect("repo shape");
+            repos.push(id);
+        }
+        let service = RepositoryService::new(pool.clone());
+        let mut mismatches = Vec::new();
+        let mut checked = 0usize;
+        let mut positives = [0usize; 3];
+        let mut users = Vec::new();
+        let mut groups = Vec::new();
+        for trial in 0..TRIALS {
+            let user = tdh::create_user(&pool).await.0;
+            users.push(user);
+            if rng.chance(30) {
+                sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .expect("sa");
+            }
+            let group = tdh::create_group(&pool).await.0;
+            groups.push(group);
+            if rng.chance(60) {
+                sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+                    .bind(user)
+                    .bind(group)
+                    .execute(&pool)
+                    .await
+                    .expect("member");
+            }
+            let role = |rng: &mut Rng| {
+                rng.pick(&[None, None, Some("reader"), Some("developer"), Some("admin")])
+            };
+            let mut role_rows: Vec<(Option<Uuid>, &str)> = Vec::new();
+            if rng.chance(35) {
+                if let Some(r) = role(&mut rng) {
+                    role_rows.push((None, r));
+                }
+            }
+            for repo in &repos {
+                if rng.chance(20) {
+                    if let Some(r) = role(&mut rng) {
+                        role_rows.push((Some(*repo), r));
+                    }
+                }
+            }
+            for (repo, r) in &role_rows {
+                sqlx::query(
+                    "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                     SELECT $1, id, $2 FROM roles WHERE name = $3 ON CONFLICT DO NOTHING",
+                )
+                .bind(user)
+                .bind(*repo)
+                .bind(*r)
+                .execute(&pool)
+                .await
+                .expect("role");
+            }
+            let mut rule_desc = Vec::new();
+            let mut targets: Vec<(&str, Uuid)> = repos.iter().map(|r| ("repository", *r)).collect();
+            targets.push(("project", project));
+            for (ttype, target) in targets {
+                for (ptype, principal) in [
+                    ("user", user),
+                    ("service_account", user),
+                    ("group", group),
+                    ("anonymous", Uuid::nil()),
+                ] {
+                    if !rng.chance(if ptype == "anonymous" { 5 } else { 22 }) {
+                        continue;
+                    }
+                    let picked: &[&str] = if ptype == "anonymous" {
+                        &["read"]
+                    } else {
+                        rng.pick(ACTIONS)
+                    };
+                    let actions: Vec<String> = picked.iter().map(|s| s.to_string()).collect();
+                    let cond = rng.pick(CONDS);
+                    // The anonymous principal is shared across trials: keep it
+                    // unique per (target) by skipping on conflict.
+                    sqlx::query(
+                        "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions, conditions) \
+                         VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(ptype)
+                    .bind(principal)
+                    .bind(ttype)
+                    .bind(target)
+                    .bind(&actions)
+                    .bind(cond)
+                    .execute(&pool)
+                    .await
+                    .expect("rule");
+                    rule_desc.push(format!("{ptype}->{ttype}:{target} {actions:?} {cond}"));
+                }
+            }
+            let ip: Option<std::net::IpAddr> = rng.pick(IPS).map(|s| s.parse().unwrap());
+            let svc = &service;
+            let repos_ref = &repos;
+            let (results, n) =
+                crate::api::middleware::client_ip::with_client_ip_scope(ip, async move {
+                    let mut out = Vec::new();
+                    let mut n = 0usize;
+                    for (label, access) in [
+                        ("read", RepoAccess::READ),
+                        ("write", RepoAccess::Action("write")),
+                        ("tenant", RepoAccess::TenantOnly),
+                    ] {
+                        let set = svc
+                            .repo_ids_user_can_access(repos_ref, user, access)
+                            .await
+                            .expect("set");
+                        let all_private = svc
+                            .private_repo_ids_user_can_access(user, access)
+                            .await
+                            .expect("all");
+                        for (i, repo) in repos_ref.iter().enumerate() {
+                            let single = svc
+                                .user_can_access_repo(*repo, user, access)
+                                .await
+                                .expect("single");
+                            // `access` is each of RepoAccess::READ,
+                            // RepoAccess::Action("write") and RepoAccess::TenantOnly
+                            // (TENANT-GATE-ONLY: compared with the single check
+                            // here, never served).
+                            n += 1;
+                            out.push((
+                                label,
+                                i,
+                                *repo,
+                                single,
+                                set.contains(repo),
+                                if i == M - 1 {
+                                    !all_private.contains(repo)
+                                } else {
+                                    all_private.contains(repo)
+                                },
+                                i == M - 1,
+                            ));
+                        }
+                    }
+                    (out, n)
+                })
+                .await;
+            checked += n;
+            for (label, i, repo, single, in_set, in_all, is_internal) in results {
+                if single {
+                    positives[match label {
+                        "read" => 0,
+                        "write" => 1,
+                        _ => 2,
+                    }] += 1;
+                }
+                let all_ok = if is_internal {
+                    in_all
+                } else {
+                    in_all == single
+                };
+                if single != in_set || !all_ok {
+                    mismatches.push(format!(
+                        "trial {trial} ip {ip:?} {label} repo#{i} {repo}: single={single} ids_set={in_set} all_private_ok={all_ok}; roles={role_rows:?}; rules={rule_desc:?}"
+                    ));
+                }
+            }
+            // Drop this trial's anonymous rules so later trials start clean.
+            let _ = sqlx::query("DELETE FROM permissions WHERE principal_type = 'anonymous' AND (target_id = ANY($1) OR target_id = $2)")
+                .bind(&repos)
+                .bind(project)
+                .execute(&pool)
+                .await;
+        }
+        println!("set-form property: seed {seed:#x}, {TRIALS} trials, {checked} comparisons, positives read/write/tenant = {positives:?}, mismatches = {}", mismatches.len());
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = ANY($1)")
+            .bind(&users)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(
+            "DELETE FROM permissions WHERE principal_id = ANY($1) OR principal_id = ANY($2)",
+        )
+        .bind(&users)
+        .bind(&groups)
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+            .bind(&groups)
+            .execute(&pool)
+            .await;
+        for u in &users {
+            tdh::cleanup_user(&pool, *u).await;
+        }
+        for r in &repos {
+            tdh::cleanup(&pool, *r, Uuid::nil()).await;
+        }
+        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            .bind(project)
+            .execute(&pool)
+            .await;
+        assert!(
+            mismatches.is_empty(),
+            "set form disagrees with user_can_access_repo in {} cases, first: {}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" || ")
+        );
+        assert!(
+            positives.iter().all(|p| *p > 0),
+            "degenerate sample: {positives:?}"
+        );
+    }
+
+    /// GHSA-m5cg-2v6v-hf7w: `repo_ids_user_can_access` is the set form of
+    /// `user_can_access_repo` and must answer exactly as it does, for READ and
+    /// for the tenant gate alone, on a batch of N repositories: a global role
+    /// carrying read, a direct grant, a group grant, a write-only grant, no
+    /// grant, and a global reader whose write-only rule overrides the role
+    /// (applicable rules decide alone). Each grant covers N repositories of
+    /// the batch; one more repository carries none. The every-private-repository
+    /// form (`private_repo_ids_user_can_access`) is compared as well.
+    #[tokio::test]
+    async fn user_can_access_repo_agrees_with_the_set_form_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        const N: usize = 8;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut granted = Vec::new();
+        for _ in 0..N {
+            granted.push(tdh::create_repo(&pool, "local", "generic").await.0);
+        }
+        let (ungranted, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let mut batch = granted.clone();
+        batch.push(ungranted);
+        sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = ANY($1)")
+            .bind(&batch)
+            .execute(&pool)
+            .await
+            .expect("private");
+        let (group, _) = tdh::create_group(&pool).await;
+        let mut users = Vec::new();
+        for _ in 0..6 {
+            users.push(tdh::create_user(&pool).await.0);
+        }
+        let [global_reader, direct, grouped, writer, none, overridden] = users[..] else {
+            unreachable!()
+        };
+        for user in [global_reader, overridden] {
+            sqlx::query(
+                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                 SELECT $1, r.id, NULL FROM roles r WHERE r.name = 'reader'",
+            )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("global reader role");
+        }
+        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+            .bind(grouped)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("group member");
+        for repo in &granted {
+            for (kind, principal, action) in [
+                ("user", direct, "read"),
+                ("group", group, "read"),
+                ("user", writer, "write"),
+                ("user", overridden, "write"),
+            ] {
+                tdh::grant_permission(&pool, kind, principal, "repository", *repo, &[action]).await;
+            }
+        }
+
+        let service = RepositoryService::new(pool.clone());
+        let mut answers = Vec::new();
+        for (name, user) in [
+            ("global reader role", global_reader),
+            ("direct read grant", direct),
+            ("group read grant", grouped),
+            ("write-only grant", writer),
+            ("no grant", none),
+            ("global reader, write-only rule", overridden),
+        ] {
+            let read_set = service
+                .repo_ids_user_can_access(&batch, user, RepoAccess::READ)
+                .await
+                .expect("read set");
+            let all_private = service
+                .private_repo_ids_user_can_access(user, RepoAccess::READ)
+                .await
+                .expect("all private");
+            // TENANT-GATE-ONLY: the tenant half is compared on its own here;
+            // nothing is served on it.
+            let tenant_set = service
+                .repo_ids_user_can_access(&batch, user, RepoAccess::TenantOnly)
+                .await
+                .expect("tenant set");
+            for repo in &batch {
+                let read = service
+                    .user_can_access_repo(*repo, user, RepoAccess::READ)
+                    .await
+                    .expect("read");
+                answers.push((name, "read", *repo, read, read_set.contains(repo)));
+                answers.push((name, "read", *repo, read, all_private.contains(repo)));
+                // TENANT-GATE-ONLY: compared against the set form, not served.
+                let tenant = service
+                    .user_can_access_repo(*repo, user, RepoAccess::TenantOnly)
+                    .await
+                    .expect("tenant");
+                answers.push((name, "tenant", *repo, tenant, tenant_set.contains(repo)));
+            }
+        }
+
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = ANY($1)")
+            .bind(&users)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = ANY($1)")
+            .bind(&granted)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group)
+            .execute(&pool)
+            .await;
+        for user in &users {
+            tdh::cleanup_user(&pool, *user).await;
+        }
+        for repo in &batch {
+            tdh::cleanup(&pool, *repo, Uuid::nil()).await;
+        }
+
+        let reads = |name: &str, repo: Uuid| match name {
+            "global reader role" => true,
+            "direct read grant" | "group read grant" => repo != ungranted,
+            "global reader, write-only rule" => repo == ungranted,
+            _ => false,
+        };
+        for (name, access, repo, single, set) in answers {
+            assert_eq!(
+                single, set,
+                "{name} {access} on {repo}: the set form disagrees with user_can_access_repo"
+            );
+            if access == "read" {
+                assert_eq!(single, reads(name, repo), "{name}: READ on {repo}");
+            }
+        }
+    }
+
     use crate::models::repository::{
         ReplicationPriority, Repository, RepositoryFormat, RepositoryType,
     };
