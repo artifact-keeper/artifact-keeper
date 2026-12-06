@@ -16,8 +16,8 @@ use std::time::Instant;
 use axum::{
     extract::{OriginalUri, Request, State},
     http::{
-        header::{AUTHORIZATION, COOKIE},
-        HeaderMap, HeaderName, Method, StatusCode,
+        header::{AUTHORIZATION, COOKIE, HOST, ORIGIN},
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
     },
     middleware::Next,
     response::{IntoResponse, Response},
@@ -958,6 +958,170 @@ fn csrf_forbidden_response() -> Response {
         .into_response()
 }
 
+/// Whether the request is authenticated by an HTTP `Basic` `Authorization`
+/// header (GHSA-755g-4f83-vxj7).
+///
+/// `Basic` is the one header credential a browser attaches by itself: once
+/// the user has answered the native prompt that a `WWW-Authenticate: Basic`
+/// challenge raises, the browser keeps the credential in its HTTP
+/// authentication cache and sends it again, unasked, on later requests to the
+/// same origin, including a form submission from another site. Bearer, Token,
+/// ApiKey, scheme-less and `X-API-Key` credentials are only ever sent by code
+/// that already holds them. Decided by [`resolve_credential`], like
+/// [`credential_is_session_cookie`], so it is exactly "a `Basic` header is the
+/// credential `extract_token` uses".
+fn credential_is_basic_authorization(headers: &HeaderMap) -> bool {
+    matches!(
+        resolve_credential(headers),
+        (CredentialSource::Authorization, ExtractedToken::Basic(_))
+    )
+}
+
+/// Whether a state-changing request authenticated with HTTP `Basic` was sent
+/// by a browser on behalf of another origin, and must be refused
+/// (GHSA-755g-4f83-vxj7).
+///
+/// HTTP authentication has no `SameSite`: a browser re-sends a cached `Basic`
+/// credential on a cross-site form `POST`, either pre-emptively (the path is
+/// inside the protection space) or after the `401` challenge the format routes
+/// answer it with. The cookie contract ([`violates_csrf_contract`]) exempts
+/// every header credential, so this rule covers the one a browser can attach
+/// on its own. The request is refused when it is a `POST`, `PUT`, `PATCH` or
+/// `DELETE` and the browser's own headers say another origin sent it:
+///
+/// * **`Sec-Fetch-Site` present** and neither `same-origin` nor `none` (see
+///   [`declares_same_origin`]; a value that cannot be read counts as foreign);
+/// * **`Sec-Fetch-Site: none`** (a request the user started from the browser
+///   itself) with an **`Origin`** that is present and foreign: `none` says no
+///   page initiated the request, so a foreign `Origin` contradicts it and the
+///   request is treated as cross-origin;
+/// * **`Sec-Fetch-Site` absent** (a plain-HTTP origin, or a browser without
+///   Fetch Metadata) and an **`Origin`** that is not the origin the request was
+///   sent to ([`origin_is_request_origin`]). Browsers send `Origin` on every
+///   `POST`, and `Origin: null` (a sandboxed frame, or `Referrer-Policy:
+///   no-referrer`) counts as foreign.
+///
+/// Native clients (pip, twine, npm, maven, gradle, helm, docker, cargo, go,
+/// nuget, conda, curl) send neither header, so they are never refused. Node's
+/// `fetch` sends `Sec-Fetch-Mode: cors` but neither of these, which is why
+/// `Sec-Fetch-Mode` is not read. `X-Requested-With` is not accepted as a proof
+/// here: a same-origin page already carries one of the two signals above, and
+/// a request with neither is a native client, which passes.
+///
+/// Both headers are forbidden request headers that page script cannot set or
+/// remove, and a request that carries neither is let through, so this can
+/// only ever refuse what a browser marks as foreign.
+fn violates_basic_csrf_contract(method: &Method, headers: &HeaderMap, uri: &Uri) -> bool {
+    if !is_state_changing_method(method) || !credential_is_basic_authorization(headers) {
+        return false;
+    }
+    let foreign_origin = || {
+        headers
+            .get(ORIGIN)
+            .is_some_and(|origin| !origin_is_request_origin(origin, headers, uri))
+    };
+    let Some(site) = headers.get("sec-fetch-site") else {
+        return foreign_origin();
+    };
+    if !declares_same_origin(headers) {
+        return true;
+    }
+    // `same-origin` passes as it is: a same-origin form on a page with
+    // `Referrer-Policy: no-referrer` sends `Origin: null`. `none` passes only
+    // when no foreign `Origin` contradicts it.
+    let is_none = site
+        .to_str()
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    is_none && foreign_origin()
+}
+
+/// Whether the `Origin` header names the origin the request was sent to: its
+/// host and port equal those of the `Host` header (or, without one, the
+/// request URI's authority, as HTTP/2 carries it).
+///
+/// Only the authority is compared, because a TLS-terminating proxy hands the
+/// backend `http` for an `https` origin; the port is made explicit from the
+/// `Origin`'s scheme on both sides, so `Origin: https://ak.example` matches
+/// `Host: ak.example` and `Host: ak.example:443`. Everything else fails closed
+/// and counts as another origin: `null`, a value that is not visible ASCII,
+/// a scheme other than `http`/`https`, a value (or `Host`) carrying a path,
+/// query, fragment, userinfo or space, and a request with no `Host` to compare
+/// with. Nothing is canonicalised beyond case and the default port, so a
+/// trailing dot (`ak.test.`) or an `https` origin against `Host: ak.test:80`
+/// is foreign too. `X-Forwarded-Host` is not read: a proxy that rewrites
+/// `Host` without preserving it makes a same-origin browser `POST` on a
+/// plain-HTTP deployment (no Fetch Metadata) look foreign, and it is refused.
+/// Such a request is authenticated by the browser's cached `Basic`
+/// credential, which the web UI never uses.
+fn origin_is_request_origin(origin: &HeaderValue, headers: &HeaderMap, uri: &Uri) -> bool {
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some((scheme, origin_authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        "443"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "80"
+    } else {
+        return false;
+    };
+    let host = match headers.get(HOST) {
+        Some(h) => h.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    // `host[:port]` with the port made explicit, lowercased; `None` when the
+    // value is not a bare authority.
+    let normalize = |authority: &str| -> Option<String> {
+        let authority = authority.trim();
+        if authority.is_empty() || authority.contains(['/', '@', '?', '#', ' ']) {
+            return None;
+        }
+        let authority = authority.to_ascii_lowercase();
+        // An IPv6 literal (`[::1]:8080`) has colons inside the brackets.
+        let has_port = authority.rsplit(']').next().unwrap_or("").contains(':');
+        Some(if has_port {
+            authority
+        } else {
+            format!("{authority}:{default_port}")
+        })
+    };
+    match (normalize(origin_authority), normalize(host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 403 for a `Basic`-authenticated mutation a browser sent from another
+/// origin. Distinct from the cookie refusal, because the fix on the caller's
+/// side is different: a native client never sees this.
+fn basic_csrf_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "State-changing requests authenticated with HTTP Basic credentials must \
+         not come from another site (CSRF protection): the browser re-sends \
+         Basic credentials it cached from its login prompt on cross-site \
+         requests. Use a native client or an API token, or the web UI.",
+    )
+        .into_response()
+}
+
+/// Enforce the `Basic` half of the CSRF contract
+/// ([`violates_basic_csrf_contract`]) for one request.
+///
+/// Called by [`csrf_guard`], which also runs at the head of
+/// [`repo_visibility_middleware`]: the native format routes are the routes
+/// whose `401` carries the `Basic` challenge, so they are where a browser
+/// holds a cached `Basic` credential.
+fn basic_csrf_guard(request: &Request) -> Option<Response> {
+    violates_basic_csrf_contract(request.method(), request.headers(), request.uri())
+        .then(basic_csrf_forbidden_response)
+}
+
 /// Enforce the CSRF contract for one request, if it applies.
 ///
 /// Returns `Some(403)` for a request to refuse, `None` to continue. Called at
@@ -965,15 +1129,20 @@ fn csrf_forbidden_response() -> Response {
 /// session cookie ([`auth_middleware`], [`optional_auth_middleware`],
 /// [`repository_download_auth_middleware`], [`admin_middleware`] and
 /// [`repo_visibility_middleware`]), so the check cannot be skipped by
-/// whichever one a route happens to mount.
+/// whichever one a route happens to mount. Covers both ambient credentials:
+/// the session cookie ([`violates_csrf_contract`]) and a `Basic` credential
+/// the browser cached ([`basic_csrf_guard`]).
 ///
 /// The one exemption is the SAML assertion consumer service
-/// ([`is_saml_acs_post`]).
+/// ([`is_saml_acs_post`]), from both rules: its handler reads no credential.
 fn csrf_guard(request: &Request) -> Option<Response> {
     if is_saml_acs_post(request) {
         return None;
     }
-    violates_csrf_contract(request.method(), request.headers()).then(csrf_forbidden_response)
+    if violates_csrf_contract(request.method(), request.headers()) {
+        return Some(csrf_forbidden_response());
+    }
+    basic_csrf_guard(request)
 }
 
 /// Whether this is the SAML ACS form POST (`POST /api/v1/auth/sso/saml/{id}/acs`).
@@ -1014,12 +1183,26 @@ fn is_saml_acs_post(request: &Request) -> bool {
 /// and all worth protecting), while the in-middleware calls reach the routes
 /// mounted *outside* `/api/v1` that accept the cookie: the native format
 /// routes behind [`repo_visibility_middleware`] (including `/ext`) and any
-/// route behind the other authentication middlewares. Routes that accept no
-/// cookie (`/v2`, which reads only `Authorization`; the MCP credential
-/// exchange, which reads the assertion in its body) need no check. Running
+/// route behind the other authentication middlewares. `/v2` accepts no cookie
+/// but reads a `Basic` `Authorization` header itself, so it carries
+/// [`basic_csrf_middleware`] (GHSA-755g-4f83-vxj7). The MCP credential
+/// exchange reads only the assertion in its body and needs no check. Running
 /// the predicate twice on the overlap costs one header lookup.
 pub async fn csrf_middleware(request: Request, next: Next) -> Response {
     match csrf_guard(&request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    }
+}
+
+/// The `Basic` half of the CSRF contract ([`basic_csrf_guard`]) as a layer,
+/// for routes that read a `Basic` `Authorization` header themselves and sit
+/// behind no authentication middleware: the OCI distribution API (`/v2`),
+/// whose handlers parse the header in `oci_v2::extract_oci_credential`
+/// (GHSA-755g-4f83-vxj7). It accepts no session cookie, so the cookie rule is
+/// not applied there.
+pub async fn basic_csrf_middleware(request: Request, next: Next) -> Response {
+    match basic_csrf_guard(&request) {
         Some(refusal) => refusal,
         None => next.run(request).await,
     }
@@ -3624,7 +3807,10 @@ pub async fn repo_visibility_middleware(
     // The format routes resolve the session cookie like any other credential
     // (`extract_visibility_token` falls back to it), so the CSRF contract
     // applies here too (GHSA-w5vm-m86f-xwmj): before this, a cookie-only
-    // multipart POST from a same-site page could publish a package.
+    // multipart POST from a same-site page could publish a package. The guard
+    // also refuses a cross-site mutation authenticated by the `Basic`
+    // credential a browser cached from these routes' challenge
+    // (GHSA-755g-4f83-vxj7).
     if let Some(refusal) = csrf_guard(&request) {
         return refusal;
     }
@@ -6936,6 +7122,273 @@ mod tests {
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         assert!(violates_csrf_contract(&Method::POST, &headers));
         assert_eq!(csrf_forbidden_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    // GHSA-755g-4f83-vxj7: the `Basic` credential a browser cached from the
+    // native prompt is ambient too. A state-changing request it authenticates
+    // is refused when the browser marks it as sent by another origin
+    // (`Sec-Fetch-Site`, or `Origin` without Fetch Metadata); a request with
+    // neither header is a native client and passes.
+
+    /// `Authorization: Basic` plus the given headers, `Host: ak.test`.
+    fn basic_headers(extra: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        headers.insert(HOST, "ak.test".parse().unwrap());
+        for (k, v) in extra {
+            headers.insert(*k, v.parse().unwrap());
+        }
+        headers
+    }
+
+    fn basic_violates(method: &Method, headers: &HeaderMap) -> bool {
+        violates_basic_csrf_contract(method, headers, &Uri::from_static("/pypi/r/"))
+    }
+
+    /// Red before the fix: nothing refused a Basic-authenticated cross-site
+    /// form POST, because only the cookie was in scope.
+    #[test]
+    fn basic_csrf_cross_site_form_post_is_refused() {
+        let headers = basic_headers(&[
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("origin", "https://attacker.example"),
+            ("content-type", "multipart/form-data; boundary=x"),
+        ]);
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(basic_violates(&method, &headers), "{method}");
+        }
+        assert_eq!(
+            basic_csrf_forbidden_response().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn basic_csrf_fetch_metadata_decides_when_present() {
+        for (site, refused) in [
+            ("cross-site", true),
+            ("same-site", true),
+            ("bogus", true),
+            ("same-origin", false),
+            ("none", false),
+            ("Same-Origin", false),
+        ] {
+            // A matching `Origin` does not rescue a foreign stamp.
+            let headers = basic_headers(&[("sec-fetch-site", site), ("origin", "https://ak.test")]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}"
+            );
+        }
+        let mut opaque = basic_headers(&[]);
+        opaque.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &opaque));
+    }
+
+    /// `Sec-Fetch-Site: none` says the user started the request from the
+    /// browser itself, so a foreign `Origin` beside it is refused. A
+    /// same-origin stamp is believed as it is: a same-origin form on a page
+    /// with `Referrer-Policy: no-referrer` sends `Origin: null`.
+    #[test]
+    fn basic_csrf_none_stamp_with_a_foreign_origin_is_refused() {
+        for (site, origin, refused) in [
+            ("none", None, false),
+            ("none", Some("https://ak.test"), false),
+            ("NONE", Some("https://attacker.example"), true),
+            ("none", Some("https://attacker.example"), true),
+            ("none", Some("null"), true),
+            ("same-origin", Some("null"), false),
+            ("same-origin", Some("https://attacker.example"), false),
+        ] {
+            let mut headers = basic_headers(&[("sec-fetch-site", site)]);
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, origin.parse().unwrap());
+            }
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}, Origin: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_csrf_origin_decides_without_fetch_metadata() {
+        for (origin, refused) in [
+            ("http://attacker.example", true),
+            ("https://ak.test.attacker.example", true),
+            ("http://ak.test:8080", true),
+            ("null", true),
+            ("ak.test", true),
+            ("ftp://ak.test", true),
+            ("http://user@ak.test", true),
+            // Not a bare authority: path, query, fragment, space.
+            ("http://ak.test/", true),
+            ("http://ak.test/x", true),
+            ("http://ak.test?x", true),
+            ("http://ak.test#x", true),
+            ("http://ak .test", true),
+            ("http://", true),
+            // Not canonicalised: a trailing dot is another host.
+            ("http://ak.test.", true),
+            ("http://ak.test", false),
+            ("https://ak.test", false),
+            ("HTTPS://AK.TEST", false),
+            ("http://ak.test:80", false),
+        ] {
+            let headers = basic_headers(&[("origin", origin)]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Origin: {origin}"
+            );
+        }
+        // The default port is made explicit on both sides.
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:443".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(ORIGIN, "http://ak.test".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h), "http://ak.test is :80");
+        // IPv6 literals.
+        let mut h = basic_headers(&[("origin", "http://[::1]:8080")]);
+        h.insert(HOST, "[::1]:8080".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(HOST, "[::1]".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // The default port of an IPv6 literal.
+        let mut h = basic_headers(&[("origin", "http://[::1]")]);
+        h.insert(HOST, "[::1]:80".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // An unreadable `Origin` is foreign.
+        let mut h = basic_headers(&[]);
+        h.insert(ORIGIN, HeaderValue::from_bytes(b"http://\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A `Host` that is not a bare authority never matches.
+        for host in [
+            "ak.test/x",
+            "ak.test?x",
+            "ak.test#x",
+            "u@ak.test",
+            "ak .test",
+        ] {
+            let mut h = basic_headers(&[("origin", "http://ak.test")]);
+            h.insert(HOST, host.parse().unwrap());
+            assert!(basic_violates(&Method::POST, &h), "Host: {host}");
+        }
+    }
+
+    /// The fail-closed cases a deployment can meet, pinned as refusals.
+    #[test]
+    fn basic_csrf_fail_closed_shapes_are_refused() {
+        // A proxy that rewrites `Host` and forwards the original in
+        // `X-Forwarded-Host`, over plain HTTP: `X-Forwarded-Host` is not read.
+        let mut h = basic_headers(&[
+            ("origin", "http://ak.test"),
+            ("x-forwarded-host", "ak.test"),
+        ]);
+        h.insert(HOST, "backend:8080".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // An `https` origin against `Host: ak.test:80` (443 is not 80).
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:80".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A trailing dot on either side.
+        let mut h = basic_headers(&[("origin", "http://ak.test")]);
+        h.insert(HOST, "ak.test.".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        let h = basic_headers(&[("origin", "http://ak.test.")]);
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// HTTP/2 carries the authority in the URI, not in `Host`.
+    #[test]
+    fn basic_csrf_origin_falls_back_to_the_uri_authority() {
+        let mut headers = basic_headers(&[("origin", "https://ak.test")]);
+        headers.remove(HOST);
+        let h2 = Uri::from_static("https://ak.test/pypi/r/");
+        assert!(!violates_basic_csrf_contract(&Method::POST, &headers, &h2));
+        let other = Uri::from_static("https://other.test/pypi/r/");
+        assert!(violates_basic_csrf_contract(
+            &Method::POST,
+            &headers,
+            &other
+        ));
+        // Nothing to compare with: foreign.
+        assert!(basic_violates(&Method::POST, &headers));
+    }
+
+    /// Native clients send neither `Sec-Fetch-Site` nor `Origin`. Node's
+    /// `fetch` adds `Sec-Fetch-Mode: cors`, which is not read.
+    #[test]
+    fn basic_csrf_native_clients_pass() {
+        for extra in [
+            &[][..],
+            &[("content-type", "multipart/form-data; boundary=x")][..],
+            &[("sec-fetch-mode", "cors"), ("accept", "*/*")][..],
+            &[(
+                "accept",
+                "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+            )][..],
+        ] {
+            let headers = basic_headers(extra);
+            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!basic_violates(&method, &headers), "{method} {extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn basic_csrf_reads_and_other_credentials_are_out_of_scope() {
+        let foreign = [
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://attacker.example"),
+        ];
+        let headers = basic_headers(&foreign);
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!basic_violates(&method, &headers), "{method}");
+        }
+        // Credentials a browser never attaches by itself.
+        for authz in [
+            "Bearer t",
+            "Token t",
+            "ApiKey k",
+            "rawcargotoken",
+            "two words",
+        ] {
+            let mut h = basic_headers(&foreign);
+            h.insert(AUTHORIZATION, authz.parse().unwrap());
+            assert!(!basic_violates(&Method::POST, &h), "{authz}");
+        }
+        let mut h = basic_headers(&foreign);
+        h.remove(AUTHORIZATION);
+        h.insert(&X_API_KEY, "k".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // Lowercase `basic` is parsed as Basic, so it is in scope.
+        let mut h = basic_headers(&foreign);
+        h.insert(AUTHORIZATION, "basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// `csrf_guard` applies both halves: the cookie contract and the Basic one.
+    #[test]
+    fn csrf_guard_refuses_a_cross_site_basic_mutation() {
+        let mut builder = Request::builder().method(Method::POST).uri("/pypi/r/");
+        for (k, v) in basic_headers(&[("sec-fetch-site", "cross-site")]).iter() {
+            builder = builder.header(k, v);
+        }
+        let request = builder.body(axum::body::Body::empty()).unwrap();
+        let refusal = csrf_guard(&request).expect("refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert!(basic_csrf_guard(&request).is_some());
+        let native = Request::builder()
+            .method(Method::POST)
+            .uri("/pypi/r/")
+            .header(AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(csrf_guard(&native).is_none());
     }
 
     #[test]
