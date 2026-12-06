@@ -201,11 +201,14 @@ impl MemberBreaker {
     /// only keep this breaker open after the upstream has recovered. Nor is
     /// a refusal by the member's own upstream limits (#6400): the upstream
     /// was not asked, so it must neither close an open breaker nor reset the
-    /// failure count.
+    /// failure count. Nor is a hold's refusal (`409` / `403`): a held entry
+    /// is refused from the member's own cache, which says nothing about its
+    /// upstream, and a held member is asked even while its breaker is open.
     pub fn record_fetch<T>(&self, member: Uuid, member_key: &str, fetched: &Result<T, AppError>) {
         if fetched.as_ref().is_err_and(|e| {
             crate::services::upstream_circuit::is_upstream_circuit_open(e)
                 || crate::services::upstream_limits::is_limit_refusal(e)
+                || matches!(e, AppError::Conflict(_) | AppError::Authorization(_))
         }) {
             return;
         }
@@ -430,6 +433,27 @@ mod tests {
                 probe.is_probe(),
                 "the breaker is still half-open, not closed"
             );
+        }
+    }
+
+    /// A hold's refusal comes from the member's own cache, and a held member
+    /// is asked while its breaker is open: the refusal neither closes an open
+    /// breaker nor resets the failure count.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_refusal_is_not_recorded() {
+        let failed: Result<(), AppError> = Err(AppError::BadGateway("connection refused".into()));
+        for held in [
+            Err::<(), AppError>(AppError::Conflict("held".into())),
+            Err(AppError::Authorization("rejected".into())),
+        ] {
+            let b = MemberBreaker::new(2, OPEN);
+            let id = Uuid::new_v4();
+            b.record_fetch(id, "m", &failed);
+            b.record_fetch(id, "m", &held);
+            b.record_fetch(id, "m", &failed);
+            assert!(b.admit(id).is_none(), "two failures around a hold open it");
+            b.record_fetch(id, "m", &held);
+            assert!(b.admit(id).is_none(), "and a hold does not close it");
         }
     }
 

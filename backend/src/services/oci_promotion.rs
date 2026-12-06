@@ -178,7 +178,6 @@ pub(crate) async fn prepare(
         .fetch_optional(db)
         .await?;
 
-        copy_object_if_missing(source, target, &key, Some(body.clone())).await?;
         manifests.push(WalkedManifest {
             digest,
             content_type,
@@ -186,6 +185,28 @@ pub(crate) async fn prepare(
             body,
             source_row,
         });
+    }
+
+    // A hold on any alias (tag or digest path) of any manifest the copy
+    // carries holds the image: the root under another tag, or a child an
+    // index names, would otherwise reach the target with no hold (#5457).
+    // Checked before the first object is written.
+    let digests: Vec<&str> = manifests.iter().map(|m| m.digest.as_str()).collect();
+    let aliases = crate::services::oci_manifests::alias_rows(db, source_repo_id, &digests).await?;
+    let gate: Vec<_> = aliases
+        .iter()
+        .map(crate::services::oci_manifests::AliasRow::gate_row)
+        .collect();
+    crate::services::quarantine_service::enforce_hold_gate_rows(db, &gate).await?;
+
+    for m in &manifests {
+        copy_object_if_missing(
+            source,
+            target,
+            &manifest_storage_key(&m.digest),
+            Some(m.body.clone()),
+        )
+        .await?;
     }
 
     let rows: Vec<(String, i64, String)> = sqlx::query_as(
@@ -251,6 +272,17 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Every object key this image wrote (or found) in the target storage:
+    /// each manifest and each blob. What a promotion that fails after
+    /// [`prepare`] journals for storage GC.
+    pub(crate) fn storage_keys(&self) -> Vec<String> {
+        self.manifests
+            .iter()
+            .map(|m| manifest_storage_key(&m.digest))
+            .chain(self.blobs.iter().map(|b| b.storage_key.clone()))
+            .collect()
+    }
+
     /// Every digest [`Self::register_in_tx`] takes the manifest lock on: each
     /// manifest, and each child an index among them names. Pure.
     pub(crate) fn manifest_lock_digests(&self) -> Vec<String> {
