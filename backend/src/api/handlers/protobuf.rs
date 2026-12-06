@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tracing::info;
 
+use crate::api::handlers::protobuf_federation as federation;
 use crate::api::handlers::protobuf_wire as wire;
 use crate::api::handlers::protobuf_wire::proto::{v1 as pb1, v1beta1 as pb1b};
 use crate::api::handlers::protobuf_wire::{ids, Codec};
@@ -437,6 +438,11 @@ struct UploadContent {
     dep_refs: Vec<ModuleRef>,
     #[serde(default)]
     label_refs: Vec<LabelRef>,
+    /// The registry holding each dependency commit, by commit id. Only
+    /// v1beta1's `Upload` names one (#6010): it is the API the CLI pushes
+    /// over when a dependency lives on another registry.
+    #[serde(skip)]
+    dep_registries: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1872,7 +1878,7 @@ async fn upload(
     };
 
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
-    let user_id = require_auth_basic_scope(auth, "protobuf", "write:artifacts")?.user_id;
+    let user_id = require_auth_basic_scope(auth.clone(), "protobuf", "write:artifacts")?.user_id;
     let repo = resolve_protobuf_repo(&state.db, &repo_key).await?;
 
     proxy_helpers::reject_write_if_not_hosted(&repo.repo_type)?;
@@ -1939,7 +1945,15 @@ async fn upload(
         // by the commit id the CLI sent, and the digest the CLI verifies this
         // commit against covers every dependency's own b5, which this
         // repository holds only for the modules it hosts itself (#5066).
-        let b5 = resolve_push_b5(&state, &repo, &decoded_files, &dep_names).await?;
+        let (b5, external_graph) = resolve_push_b5(
+            &state,
+            &repo,
+            auth.as_ref(),
+            &decoded_files,
+            &dep_names,
+            &content.dep_registries,
+        )
+        .await?;
         // Over the CLI's codec a commit without a b5 is one every later
         // request would refuse, so it is refused here, before its bundle is
         // stored, labelled or queued for sync. The JSON codec records bare
@@ -1948,7 +1962,7 @@ async fn upload(
         if let (true, B5Outcome::UnresolvedDeps(deps)) = (codec.is_proto(), &b5) {
             return Err(connect_unresolved_deps(&module_name, deps));
         }
-        let protobuf_metadata = build_protobuf_metadata(
+        let mut protobuf_metadata = build_protobuf_metadata(
             &module_name,
             &commit_digest,
             content.files.len(),
@@ -1956,6 +1970,11 @@ async fn upload(
             &ids::commit(&module_name, &commit_digest),
             &b5,
         );
+        // The foreign commits the b5 was composed from, recorded with it so
+        // GetGraph can answer them without asking the upstream again (#6010).
+        if !external_graph.is_empty() {
+            protobuf_metadata[federation::METADATA_KEY] = external_graph.to_metadata();
+        }
 
         // Check for duplicate (idempotent)
         let existing = sqlx::query(
@@ -2678,6 +2697,9 @@ async fn get_graph(
     let mut queue: std::collections::VecDeque<(String, Option<String>)> =
         std::collections::VecDeque::new();
     let mut walked: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // Dependencies held by another registry, as recorded at push time with
+    // each commit that depends on them (#6010).
+    let mut external = federation::ExternalGraph::default();
 
     for resource_ref in &body.resource_refs {
         queue.push_back(resolve_resource_ref(&state, &repo, resource_ref, codec).await?);
@@ -2700,6 +2722,9 @@ async fn get_graph(
         }
 
         let metadata: Option<serde_json::Value> = row.get("metadata");
+        if codec.is_proto() {
+            external.merge(federation::ExternalGraph::from_metadata(metadata.as_ref()));
+        }
         let commit_edges = extract_graph_edges(&metadata, &commit.id);
         // The JSON codec answers the commits asked for and their direct
         // edges, as it always has; only the CLI's codec walks the closure.
@@ -2720,7 +2745,7 @@ async fn get_graph(
     let resp = GetGraphResponse { commits, edges };
     if codec.is_proto() {
         return Ok(wire::respond_proto(&pb1::GetGraphResponse {
-            graph: Some(pb_graph(&state, &repo, &resp.commits, &resp.edges).await?),
+            graph: Some(pb_graph(&state, &repo, &resp.commits, &resp.edges, &external).await?),
         }));
     }
     Ok(wire::respond_json(&resp))
@@ -3258,6 +3283,7 @@ impl UploadRequest {
                             _ => None,
                         })
                         .collect(),
+                    dep_registries: Default::default(),
                 })
                 .collect(),
         }
@@ -3268,6 +3294,13 @@ impl UploadRequest {
     /// content. The dep refs are therefore attached to every content, which is
     /// what they apply to.
     fn from_pb(req: pb1b::UploadRequest) -> Self {
+        // The registry beside each commit id is what a dependency held by
+        // another registry is resolved through (#6010).
+        let dep_registries: std::collections::BTreeMap<String, String> = req
+            .dep_refs
+            .iter()
+            .map(|d| (d.commit_id.clone(), d.registry.clone()))
+            .collect();
         let dep_refs: Vec<ModuleRef> = req
             .dep_refs
             .into_iter()
@@ -3312,6 +3345,7 @@ impl UploadRequest {
                             _ => None,
                         })
                         .collect(),
+                    dep_registries: dep_registries.clone(),
                 })
                 .collect(),
         }
@@ -3407,11 +3441,12 @@ fn connect_unresolved_deps(module_name: &str, deps: &[String]) -> Response {
         "failed_precondition",
         &format!(
             "cannot resolve the dependencies [{1}] of module '{0}'. A hosted repository \
-             resolves a dependency by the commit id it recorded at push time, so this is a \
-             dependency held by another registry, or one recorded as a bare module name, \
-             which names no commit to compose a digest from. Push the dependency here \
-             first, or serve the module through a virtual repository with the upstream \
-             registry as a member.",
+             resolves a dependency by its commit id: a commit pushed to this repository, or \
+             a commit held by another registry (such as buf.build), which is looked up \
+             through a remote protobuf repository whose upstream URL is that registry \
+             (for example https://buf.build) and that the pusher can read. Create such a \
+             remote repository, or depend on a commit pushed here. A dependency recorded as \
+             a bare module name names no commit and cannot be resolved.",
             module_name,
             deps.join(", ")
         ),
@@ -3582,20 +3617,40 @@ async fn resolve_dep_b5s(
     Ok((digests, unresolved))
 }
 
-/// The b5 a commit being pushed is given. Naming the dependencies that went
-/// unresolved beats recording a digest computed from an incomplete set.
+/// The b5 a commit being pushed is given, and the foreign dependency graph it
+/// was composed from. Naming the dependencies that went unresolved beats
+/// recording a digest computed from an incomplete set.
+///
+/// A dependency this repository does not hold is looked up on the registry
+/// the client said holds it, through the remote repository configured for
+/// that registry (#6010). Without a registry (v1's `Upload`, the JSON codec)
+/// only this repository's own commits resolve, as before.
 async fn resolve_push_b5(
     state: &SharedState,
     repo: &RepoInfo,
+    auth: Option<&AuthExtension>,
     files: &[(String, Vec<u8>)],
     deps: &[String],
-) -> Result<B5Outcome, Response> {
-    let (digests, unresolved) = resolve_dep_b5s(state, repo, deps).await?;
-    Ok(if unresolved.is_empty() {
+    dep_registries: &std::collections::BTreeMap<String, String>,
+) -> Result<(B5Outcome, federation::ExternalGraph), Response> {
+    let (mut digests, mut unresolved) = resolve_dep_b5s(state, repo, deps).await?;
+    let mut external = federation::ExternalGraph::default();
+    if !unresolved.is_empty() && !dep_registries.is_empty() {
+        external = federation::resolve(state, auth, &unresolved, dep_registries).await?;
+        unresolved.retain(|id| match external.commit(id) {
+            Some(commit) => {
+                digests.push(commit.b5_digest.clone());
+                false
+            }
+            None => true,
+        });
+    }
+    let outcome = if unresolved.is_empty() {
         B5Outcome::Resolved(wire::b5_digest(files, &digests))
     } else {
         B5Outcome::UnresolvedDeps(unresolved)
-    })
+    };
+    Ok((outcome, external))
 }
 
 /// Bring a stored commit's metadata up to what a push records now, when the
@@ -3666,6 +3721,15 @@ fn merge_backfilled_metadata(
         if let Some(deps) = fresh_object.get("dependencies") {
             merged.insert("dependencies".to_string(), deps.clone());
         }
+        // The foreign graph belongs to the same composition (#6010).
+        match fresh_object.get(federation::METADATA_KEY) {
+            Some(graph) => {
+                merged.insert(federation::METADATA_KEY.to_string(), graph.clone());
+            }
+            None => {
+                merged.remove(federation::METADATA_KEY);
+            }
+        }
         merged.remove("b5UnresolvedDeps");
     }
     (&merged != stored_object).then_some(serde_json::Value::Object(merged))
@@ -3714,8 +3778,9 @@ async fn pb_graph(
     repo: &RepoInfo,
     commits: &[CommitInfo],
     edges: &[GraphEdge],
+    external: &federation::ExternalGraph,
 ) -> Result<pb1::Graph, Response> {
-    let pb_commits_list = pb_commits(state, repo, commits).await?;
+    let mut pb_commits_list = pb_commits(state, repo, commits).await?;
 
     // `GraphEdge::from_commit_id` is the artifact row's own uuid, so the edge
     // is tied back to the commit it was extracted from by position in the
@@ -3737,9 +3802,11 @@ async fn pb_graph(
         // built against and the id the graph's node carries as it stands. A
         // bare module name (the JSON codec's `depRefs`) names no commit, and
         // the node has to be one, so it is refused for the same reason its b5
-        // is -- see `dep_b5`.
+        // is -- see `dep_b5`. A commit held by another registry resolves to
+        // the record its push made of it (#6010).
         let to_commit_id = match commit_by_derived_id(state, repo, &edge.to_commit_id).await? {
             Some(_) => edge.to_commit_id.clone(),
+            None if external.commit(&edge.to_commit_id).is_some() => edge.to_commit_id.clone(),
             None => {
                 return Err(connect_unresolved_deps(
                     &from.module_id,
@@ -3757,10 +3824,32 @@ async fn pb_graph(
         });
     }
 
+    // The foreign commits travel in the same lists, and `registry_commit_ids`
+    // tells the CLI which registry holds each: that is where it resolves
+    // their names and downloads them from.
+    let mut registry_commit_ids = Vec::with_capacity(external.commits.len());
+    for commit in &external.commits {
+        pb_commits_list.push(commit.to_pb()?);
+        registry_commit_ids.push(pb1::graph::RegistryCommitId {
+            commit_id: commit.id.clone(),
+            registry: commit.registry.clone(),
+        });
+    }
+    for edge in &external.edges {
+        pb_edges.push(pb1::graph::Edge {
+            from_node: Some(pb1::graph::Node {
+                commit_id: edge.from_commit_id.clone(),
+            }),
+            to_node: Some(pb1::graph::Node {
+                commit_id: edge.to_commit_id.clone(),
+            }),
+        });
+    }
+
     Ok(pb1::Graph {
         commits: pb_commits_list,
         edges: pb_edges,
-        registry_commit_ids: Vec::new(),
+        registry_commit_ids,
     })
 }
 
