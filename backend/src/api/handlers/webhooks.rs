@@ -703,7 +703,8 @@ pub async fn create_webhook(
     // generation, or any DB write, and record the RBAC-deny. Read/list webhook
     // handlers are unchanged (non-admin owners keep their existing read access).
     crate::services::audit_service::enforce_admin_audited(
-        auth.is_admin,
+        // Unrestricted admins only: token scope binds ahead of admin (#3901).
+        auth.require_unscoped_admin("this action").is_ok(),
         state.db.clone(),
         auth.user_id,
         crate::services::audit_service::ResourceType::Setting,
@@ -1054,7 +1055,7 @@ pub async fn delete_webhook(
     // GHSA-qcmj: deleting a webhook is a management action, not a read.
     // Require admin (scope-aware via GHSA-vvc3) rather than the softer
     // creator/repo-access gate, matching the contract `create_webhook` uses.
-    auth.require_admin()?;
+    auth.require_unscoped_admin("webhook administration")?;
 
     // Snapshot for the audit row before the row is gone (#4710).
     let snapshot: Option<(String, String, Vec<String>, Option<Uuid>)> =
@@ -1190,7 +1191,7 @@ pub async fn enable_webhook(
     Path(id): Path<Uuid>,
 ) -> Result<()> {
     // GHSA-qcmj: enabling a webhook is a management action -> admin only.
-    auth.require_admin()?;
+    auth.require_unscoped_admin("webhook administration")?;
     set_webhook_enabled(&state, id, true).await?;
     audit_webhook_change(
         &state,
@@ -1224,7 +1225,7 @@ pub async fn disable_webhook(
     Path(id): Path<Uuid>,
 ) -> Result<()> {
     // GHSA-qcmj: disabling a webhook is a management action -> admin only.
-    auth.require_admin()?;
+    auth.require_unscoped_admin("webhook administration")?;
     set_webhook_enabled(&state, id, false).await?;
     audit_webhook_change(
         &state,
@@ -1267,7 +1268,7 @@ pub async fn test_webhook(
 ) -> Result<Json<TestWebhookResponse>> {
     // GHSA-qcmj: firing a test delivery is a management/egress-triggering
     // action, not a read -> require admin (scope-aware via GHSA-vvc3).
-    auth.require_admin()?;
+    auth.require_unscoped_admin("webhook administration")?;
 
     use sqlx::Row;
 
@@ -1490,7 +1491,7 @@ pub async fn redeliver(
     // GHSA-qcmj: re-sending a delivery triggers outbound egress, the same
     // management/egress class as `test` -> require admin (scope-aware via
     // GHSA-vvc3). Read-only delivery LISTing stays on the visibility gate.
-    auth.require_admin()?;
+    auth.require_unscoped_admin("webhook administration")?;
 
     // Get original delivery
     let delivery = sqlx::query!(
@@ -1668,8 +1669,11 @@ pub async fn rotate_webhook_secret(
     use axum::response::IntoResponse;
 
     // GHSA-qcmj: rotating the signing secret is a management action -> admin
-    // only (scope-aware via GHSA-vvc3), matching `create_webhook`.
-    auth.require_admin()?;
+    // only (scope-aware via GHSA-vvc3), matching `create_webhook`. Under the
+    // effective-admin fold (GHSA-8jr5-m466-gr96) `is_admin` is false for every
+    // repository-restricted credential, so this refuses a restricted admin
+    // token even for an in-scope webhook; only an unrestricted admin rotates.
+    auth.require_unscoped_admin("webhook administration")?;
 
     let new_secret = webhook_secret_crypto::generate_secret();
     let new_encrypted = webhook_secret_crypto::encrypt_secret(&new_secret).map_err(|e| {
@@ -6622,5 +6626,55 @@ mod tests {
 
             cleanup_claim_test(&pool, webhook_id).await;
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_create_a_webhook() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_b, _kb, _db) = tdh::create_repo(&pool, "local", "generic").await;
+        let (owner, _) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let body: CreateWebhookRequest = serde_json::from_value(serde_json::json!({
+            "name": "scoped-admin-hook",
+            "url": "https://hooks.example.com/scoped-admin",
+            "events": ["artifact_uploaded"],
+            "repository_id": repo_b,
+        }))
+        .expect("webhook body");
+        let r = create_webhook(State(state), Extension(scoped_admin()), Json(body))
+            .await
+            .map(|_| ());
+        let _ = sqlx::query("DELETE FROM webhooks WHERE repository_id = $1")
+            .bind(repo_b)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_b, owner).await;
+        assert!(forbidden(&r), "webhook create: {r:?}");
     }
 }

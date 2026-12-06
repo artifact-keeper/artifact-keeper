@@ -979,6 +979,16 @@ fn enforce_token_repo_scope(
     }
 }
 
+/// The OCI form of `AuthExtension::with_scope_gated_admin`'s repository fold
+/// (GHSA-8jr5-m466-gr96, #3901): a credential pinned to a repository list is
+/// never an effective admin, so it acts only through its owner's real
+/// repository roles and grants. Every admin bypass on the `/v2` surface reads
+/// this, never `claims.is_admin` directly. (The action-scope half of the fold
+/// is enforced separately through `oci_scopes_grant`, see #3322.)
+fn oci_effective_admin(claims: &crate::services::auth_service::Claims) -> bool {
+    claims.is_admin && claims.allowed_repo_ids.is_none()
+}
+
 /// The READ-path form of [`enforce_token_repo_scope`] (#3704).
 ///
 /// A **public** repository satisfies the scope ceiling for a read, via the same
@@ -1075,7 +1085,7 @@ async fn require_oci_repo_write_access(
     enforce_token_repo_scope(claims, repo_id)?;
     match state
         .permission_service
-        .check_repository_action(claims.sub, repo_id, action, claims.is_admin)
+        .check_repository_action(claims.sub, repo_id, action, oci_effective_admin(claims))
         .await
     {
         Ok(true) => Ok(()),
@@ -1245,7 +1255,7 @@ async fn oci_read_permitted(
     enforce_scan_pull_scope(claims, repo_key)?;
     enforce_token_repo_scope_on_read(claims, repo_id, requested_key, visibility)?;
 
-    if claims.is_admin || claims.scan_pull_repo.is_some() {
+    if oci_effective_admin(claims) || claims.scan_pull_repo.is_some() {
         return Ok(());
     }
 
@@ -1264,7 +1274,12 @@ async fn oci_read_permitted(
     // `repository-owner` row repository creation seeds) always wins.
     match state
         .permission_service
-        .check_repository_action(claims.sub, repo_id, OCI_READ_ACTION, claims.is_admin)
+        .check_repository_action(
+            claims.sub,
+            repo_id,
+            OCI_READ_ACTION,
+            oci_effective_admin(claims),
+        )
         .await
     {
         Ok(true) => return Ok(()),
@@ -6897,7 +6912,7 @@ async fn try_mount_blob(
     if !source.visibility.allows_authenticated_read() {
         match state
             .permission_service
-            .check_repository_action(claims.sub, source.id, "read", claims.is_admin)
+            .check_repository_action(claims.sub, source.id, "read", oci_effective_admin(claims))
             .await
         {
             Ok(true) => {}
@@ -13460,7 +13475,7 @@ async fn handle_catalog(
 /// admins — goes through the per-repository read decision. Pure decision fn
 /// (no I/O) so it is unit-testable.
 fn catalog_view_unrestricted(claims: &crate::services::auth_service::Claims) -> bool {
-    claims.is_admin && claims.allowed_repo_ids.is_none() && claims.scan_pull_repo.is_none()
+    oci_effective_admin(claims) && claims.scan_pull_repo.is_none()
 }
 
 /// Phase 1 of the catalog read filter (#3269): enumerate the distinct
@@ -13673,7 +13688,8 @@ async fn handle_delete_manifest(
     // repo-write principal permanently destroy a released image, bypassing the
     // promotion/approval controls. Reject it for non-approvers; admins are the
     // release-approvers (approve_promotion requires is_admin) and retain the
-    // retraction escape hatch. The promotion service writes via its own RAW SQL
+    // retraction escape hatch. A repository-restricted admin credential is
+    // not an approver (GHSA-8jr5-m466-gr96), so it takes the same refusal. The promotion service writes via its own RAW SQL
     // path and is unaffected. Mirrors the manifest-PUT promotion_only gate.
     let promotion_only = sqlx::query_scalar!(
         "SELECT promotion_only FROM repositories WHERE id = $1",
@@ -13686,7 +13702,7 @@ async fn handle_delete_manifest(
     .unwrap_or(false);
     if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(
         promotion_only,
-        claims.is_admin,
+        oci_effective_admin(&claims),
     ) {
         return oci_error(
             StatusCode::FORBIDDEN,
@@ -22470,6 +22486,128 @@ mod oci_blob_upload_streaming_tests {
             normal_status,
             StatusCode::ACCEPTED,
             "delete on a normal (non-promotion_only) repo must be unaffected (202)"
+        );
+    }
+
+    /// GHSA-8jr5-m466-gr96: a repository-restricted admin credential is not a
+    /// release-approver. Pinned to the very `promotion_only` repository it
+    /// targets (so the token's repository ceiling passes) and holding a real
+    /// `delete` grant (so the write gate passes), it must still take the
+    /// promotion_only 403 and leave the released tag intact. Before the fold
+    /// the raw `claims.is_admin` let it through the retraction escape hatch.
+    /// An unrestricted admin token keeps that escape hatch.
+    #[tokio::test]
+    async fn repo_restricted_admin_token_cannot_delete_from_promotion_only_repo() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        tdh::grant_repo_actions(
+            &f.inner.pool,
+            f.inner.repo_id,
+            f.inner.user_id,
+            &["read", "write", "delete"],
+        )
+        .await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(f.inner.user_id)
+            .execute(&f.inner.pool)
+            .await
+            .expect("promote user to admin");
+        f.inner.set_promotion_only(true).await;
+        let digest = format!("sha256:{}", "d".repeat(64));
+        for tag in ["rel", "rel2"] {
+            sqlx::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+                 VALUES ($1, 'app', $2, $3, 'application/vnd.oci.image.manifest.v1+json')",
+            )
+            .bind(f.inner.repo_id)
+            .bind(tag)
+            .bind(&digest)
+            .execute(&f.inner.pool)
+            .await
+            .expect("seed tag");
+        }
+        let auth_service = AuthService::new(
+            f.inner.state.db.clone(),
+            Arc::new(f.inner.state.config.clone()),
+        );
+        let user = sqlx::query_as::<_, crate::models::user::User>(
+            r#"SELECT id, username, email, password_hash, display_name, auth_provider,
+                      external_id, is_admin, is_active, is_service_account, must_change_password,
+                      totp_secret, totp_enabled, totp_backup_codes, totp_verified_at,
+                      failed_login_attempts, locked_until, last_failed_login_at,
+                      password_changed_at, last_login_at, created_at, updated_at
+               FROM users WHERE id = $1"#,
+        )
+        .bind(f.inner.user_id)
+        .fetch_one(&f.inner.pool)
+        .await
+        .expect("fetch admin user");
+        let pinned_auth = format!(
+            "Bearer {}",
+            auth_service
+                .generate_tokens_with_repo_scope(&user, Some(vec![f.inner.repo_id]))
+                .expect("mint repository-restricted admin token")
+                .access_token
+        );
+        let unrestricted_auth = format!(
+            "Bearer {}",
+            auth_service
+                .generate_tokens(&user)
+                .expect("mint admin token")
+                .access_token
+        );
+
+        let (pinned_status, _ph, pinned_body) = send(
+            f.app(),
+            request(
+                Method::DELETE,
+                format!("/{}/app/manifests/rel", f.inner.repo_key),
+                &pinned_auth,
+                Bytes::new(),
+            ),
+        )
+        .await;
+        let surviving: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1 AND tag = 'rel'",
+        )
+        .bind(f.inner.repo_id)
+        .fetch_one(&f.inner.pool)
+        .await
+        .expect("count rel tag");
+        let (unrestricted_status, _uh, _ub) = send(
+            f.app(),
+            request(
+                Method::DELETE,
+                format!("/{}/app/manifests/rel2", f.inner.repo_key),
+                &unrestricted_auth,
+                Bytes::new(),
+            ),
+        )
+        .await;
+
+        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+            .bind(f.inner.user_id)
+            .execute(&f.inner.pool)
+            .await
+            .expect("demote user");
+        f.teardown().await;
+
+        assert_eq!(
+            pinned_status,
+            StatusCode::FORBIDDEN,
+            "a repository-restricted admin token must not use the promotion_only \
+             retraction escape hatch: {}",
+            String::from_utf8_lossy(&pinned_body)
+        );
+        assert_eq!(
+            surviving, 1,
+            "the refused delete must leave the released tag"
+        );
+        assert_eq!(
+            unrestricted_status,
+            StatusCode::ACCEPTED,
+            "an unrestricted admin token keeps the retraction escape hatch (202)"
         );
     }
 
@@ -44364,7 +44502,7 @@ mod action_scope_structural_tests {
             .find("async fn authenticate_oci_read(")
             .expect("authenticate_oci_read must exist");
         let bypass = SRC
-            .find("if claims.is_admin || claims.scan_pull_repo.is_some()")
+            .find("if oci_effective_admin(claims) || claims.scan_pull_repo.is_some()")
             .expect("the oci_read_permitted admin bypass must exist");
         let body_end = gate + SRC[gate..].find("\n}\n").expect("body must terminate");
         let body = &SRC[gate..body_end];
