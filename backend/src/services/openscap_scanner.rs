@@ -335,6 +335,7 @@ impl OpenScapScanner {
                     // #3013: a failed XCCDF rule is a configuration /
                     // compliance violation, not a known weakness.
                     finding_class: crate::models::security::FindingClass::Policy,
+                    match_basis: crate::models::security::MatchBasis::EngineReported,
                 }
             })
             .collect()

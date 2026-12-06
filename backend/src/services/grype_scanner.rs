@@ -1772,6 +1772,7 @@ impl GrypeScanner {
                         .as_ref()
                         .and_then(|u| u.first().cloned()),
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::EngineReported,
                 }
             })
             .collect()

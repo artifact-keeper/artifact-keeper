@@ -435,6 +435,23 @@ pub fn merge_artifact_self_findings(
             })
         };
 
+        let match_basis = {
+            fn rank(b: crate::models::security::MatchBasis) -> u8 {
+                match b {
+                    crate::models::security::MatchBasis::VersionEvaluated => 4,
+                    crate::models::security::MatchBasis::EngineReported => 3,
+                    crate::models::security::MatchBasis::NoVersionBounds => 2,
+                    crate::models::security::MatchBasis::AmbiguousIdentity => 1,
+                    crate::models::security::MatchBasis::Unknown => 0,
+                }
+            }
+            members
+                .iter()
+                .map(|&i| findings[i].match_basis)
+                .max_by_key(|b| rank(*b))
+                .unwrap_or(base.match_basis)
+        };
+
         let merged = RawFinding {
             severity: base.severity,
             title: base.title.clone(),
@@ -451,6 +468,7 @@ pub fn merge_artifact_self_findings(
                 .iter()
                 .map(|&i| findings[i].finding_class)
                 .fold(base.finding_class, |acc, c| acc.most_severe(c)),
+            match_basis,
         };
 
         merged_at.insert(members[0], merged);
@@ -545,6 +563,7 @@ mod tests {
             source: Some(source.to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
