@@ -319,7 +319,7 @@ pub(crate) async fn try_consume_approval(
 /// the 409 message actionable (pending-vs-absent) when no approved row is
 /// consumable.
 pub(crate) async fn count_pending_approvals(
-    db: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
@@ -352,26 +352,46 @@ pub(crate) async fn count_pending_approvals(
 /// 409 whose wording distinguishes pending vs absent. On success the row is spent
 /// and cannot be replayed.
 ///
-/// `conn` runs the claim: the promotion's own insert transaction, so a
-/// promotion refused or failed after its copy rolls the claim back and does
-/// not spend the approval. `db` reads the pending count for the refusal.
+/// `conn` runs the claim and the reads behind its refusal: the promotion's
+/// own insert transaction, so a promotion refused or failed after its copy
+/// rolls the claim back and does not spend the approval.
 /// [`require_consumable_approval`] checks the same row exists, without
 /// spending it, before anything is copied.
 pub(crate) async fn require_and_consume_approval(
-    conn: impl sqlx::PgExecutor<'_>,
-    db: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
 ) -> Result<()> {
-    let claimed = try_consume_approval(conn, artifact_id, source_repo_id, target_repo_id).await?;
+    let claimed =
+        try_consume_approval(&mut *conn, artifact_id, source_repo_id, target_repo_id).await?;
     if claimed == 1 {
         return Ok(());
     }
-    // Nothing claimed: distinguish pending vs absent for an actionable message.
-    let pending = count_pending_approvals(db, artifact_id, source_repo_id, target_repo_id).await?;
-    let outcome = classify_approval_consume(0, pending);
-    Err(approval_required_conflict(&outcome))
+    // Nothing claimed. An approved row for the pair that could not be claimed
+    // was spent, or is being spent by a promotion still in flight (its row
+    // lock is skipped): that approval has been used. Otherwise distinguish
+    // pending vs absent for an actionable message.
+    let (approved,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)::BIGINT FROM promotion_approvals
+        WHERE artifact_id = $1
+          AND source_repo_id = $2
+          AND target_repo_id = $3
+          AND status = 'approved'
+        "#,
+    )
+    .bind(artifact_id)
+    .bind(source_repo_id)
+    .bind(target_repo_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let pending =
+        count_pending_approvals(&mut *conn, artifact_id, source_repo_id, target_repo_id).await?;
+    Err(approval_required_conflict(&classify_approval_consume(
+        approved, pending,
+    )))
 }
 
 /// Refuse, with [`require_and_consume_approval`]'s 409, an approval-required
@@ -4444,8 +4464,13 @@ mod tests {
                 make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
             assert!(!is_consumed(&s.pool, approval).await, "starts unconsumed");
 
-            let res =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let res = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             assert!(res.is_ok(), "an approved+unconsumed row must be consumable");
             assert!(
                 is_consumed(&s.pool, approval).await,
@@ -4465,14 +4490,27 @@ mod tests {
             let _approval =
                 make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
 
-            let first =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let first = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             assert!(first.is_ok(), "first consume must succeed");
 
-            let second =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let second = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             match second {
-                Err(AppError::Conflict(_)) => {}
+                Err(AppError::Conflict(msg)) => assert!(
+                    msg.contains("already been used"),
+                    "a spent approval is reported as used, got {msg:?}"
+                ),
                 other => panic!(
                     "replay of a spent approval must be a 409 Conflict, got ok={:?}",
                     other.is_ok()
@@ -4499,8 +4537,13 @@ mod tests {
                 "the seeded pending request must be counted"
             );
 
-            let res =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let res = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             match res {
                 Err(AppError::Conflict(msg)) => assert!(
                     msg.contains("pending"),
@@ -4530,8 +4573,13 @@ mod tests {
                 "no approval exists for this pair"
             );
 
-            let res =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let res = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             assert!(
                 matches!(res, Err(AppError::Conflict(_))),
                 "an absent approval must be a 409 Conflict"
@@ -4555,8 +4603,13 @@ mod tests {
             let _approval =
                 make_approved_approval(&s.pool, s.artifact, s.src, other_target, s.requester).await;
 
-            let res =
-                require_and_consume_approval(&s.pool, &s.pool, s.artifact, s.src, s.tgt).await;
+            let res = require_and_consume_approval(
+                &mut s.pool.acquire().await.expect("conn"),
+                s.artifact,
+                s.src,
+                s.tgt,
+            )
+            .await;
             assert!(
                 matches!(res, Err(AppError::Conflict(_))),
                 "an approval for a different target must NOT authorize this pair"

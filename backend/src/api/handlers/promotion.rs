@@ -1329,8 +1329,7 @@ async fn insert_promoted_artifact_row(
     // copy it authorizes: a refusal or failure below rolls it back.
     if consume_approval {
         super::approval::require_and_consume_approval(
-            &mut *tx,
-            db,
+            &mut tx,
             artifact.id,
             artifact.repository_id,
             target_repo_id,
