@@ -456,7 +456,19 @@ pub(crate) fn member_read_visibility(auth: Option<&AuthExtension>) -> MemberVisi
 /// applies the scope half. Composed, they are `require_visible` exactly.
 pub(crate) fn member_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
     // GHSA-cq62-w9h8-9q63: anonymous unless the credential may read artifacts.
-    match crate::api::middleware::auth::read_principal(auth) {
+    grant_visibility_of(crate::api::middleware::auth::read_principal(auth))
+}
+
+/// [`member_grant_visibility`] for a read of virtual MEMBERSHIP (which member
+/// repositories a virtual has: configuration, not contents), so a
+/// repositories scope reaches it as well as `read:artifacts`, as
+/// [`require_config_visible`] decides for the virtual itself.
+pub(crate) fn member_config_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
+    grant_visibility_of(auth.filter(|a| reads_repository_config(a)))
+}
+
+fn grant_visibility_of(principal: Option<&AuthExtension>) -> RepoVisibility {
+    match principal {
         None => RepoVisibility::PublicOnly,
         Some(a) if a.is_admin => RepoVisibility::All,
         Some(a) => RepoVisibility::User(a.user_id),
@@ -15546,7 +15558,9 @@ pub(crate) async fn visible_virtual_members(
     // are `require_visible` exactly. Using `visibility_for_auth` here instead
     // got both halves wrong for a repo-scoped token -- see
     // `member_grant_visibility`.
-    let visibility = member_grant_visibility(Some(auth));
+    // GHSA-cq62-w9h8-9q63: membership is configuration, so the config form,
+    // which a repositories scope reaches.
+    let visibility = member_config_grant_visibility(Some(auth));
     let member_ids: Vec<Uuid> = members.iter().map(|row| row.member_repo_id).collect();
     let granted: std::collections::HashSet<Uuid> = service
         .filter_visible_repo_ids(&member_ids, &visibility)

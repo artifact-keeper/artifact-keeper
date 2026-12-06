@@ -776,6 +776,132 @@ mod tests {
         rig.teardown().await;
     }
 
+    /// Filing an approval request is the first half of a promotion, so a
+    /// `promote:artifacts`-only token files it (201), as it promotes; a
+    /// `trigger:sync` token of the same owner gets the unknown-key answer.
+    #[tokio::test]
+    async fn approval_request_accepts_the_promote_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let (target_id, target_key, _) = tdh::create_repo(&rig.pool, "local", "generic").await;
+        set_visibility(&rig.pool, target_id, "internal").await;
+        tdh::grant_repo_role(&rig.pool, rig.internal.id, rig.owner, "reader").await;
+        let sync = rig.mint(rig.owner, &["trigger:sync"]).await;
+        let request = |source: &str| {
+            serde_json::json!({
+                "source_repository": source,
+                "target_repository": target_key,
+                "artifact_id": rig.internal.artifact,
+                "notes": "cq62",
+            })
+        };
+        let uri = "/api/v1/approval/request";
+        let (hidden, hidden_body) = rig
+            .send("POST", Some(&sync), uri, Some(request(&rig.internal.key)))
+            .await;
+        let (missing, _) = rig
+            .send("POST", Some(&sync), uri, Some(request(&missing_key())))
+            .await;
+        let (filed, filed_body) = rig
+            .send(
+                "POST",
+                Some(&rig.owner_promote),
+                uri,
+                Some(request(&rig.internal.key)),
+            )
+            .await;
+        let _ = sqlx::query("DELETE FROM promotion_approvals WHERE artifact_id = $1")
+            .bind(rig.internal.artifact)
+            .execute(&rig.pool)
+            .await;
+        tdh::cleanup(&rig.pool, target_id, Uuid::nil()).await;
+        assert_eq!(
+            filed,
+            StatusCode::CREATED,
+            "promote:artifacts: POST {uri}: {}",
+            String::from_utf8_lossy(&filed_body)
+        );
+        assert!(
+            hidden == StatusCode::NOT_FOUND && hidden == missing,
+            "trigger:sync: POST {uri} must answer like a missing source ({missing}), got {hidden}: {}",
+            String::from_utf8_lossy(&hidden_body)
+        );
+        rig.teardown().await;
+    }
+
+    /// A write refused to a credential that may not read artifacts answers
+    /// exactly as a key naming no repository: the `trigger:sync` token on an
+    /// `internal` repository, and the owner's `promote:artifacts` token on a
+    /// `private` one the owner reads. A token that reads keeps the 403.
+    #[tokio::test]
+    async fn write_denial_without_read_scope_hides_the_repository() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let missing = missing_key();
+        let put = |key: &str| format!("/general/{key}/cq62/2.0.0/new.bin");
+        let send_put = |bearer: &str, key: &str| {
+            let app = crate::api::routes::create_router(rig.state.clone());
+            let req = Request::builder()
+                .method("PUT")
+                .uri(put(key))
+                .header("authorization", bearer)
+                .header("content-type", "application/octet-stream")
+                .body(Body::from("cq62 write"))
+                .expect("request");
+            async move { tdh::send(app, req).await }
+        };
+        for (who, bearer, key) in [
+            ("trigger:sync", &rig.sync, &rig.internal.key),
+            ("promote:artifacts", &rig.owner_promote, &rig.private.key),
+        ] {
+            let (status, body) = send_put(bearer, key).await;
+            let (m_status, m_body) = send_put(bearer, &missing).await;
+            assert_eq!(
+                (status, &body),
+                (m_status, &m_body),
+                "{who}: PUT {} must answer exactly like a missing repository",
+                put(key)
+            );
+        }
+        let (status, _) = send_put(&rig.sync_read, &rig.internal.key).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "trigger:sync+read: a reader keeps the 403"
+        );
+        rig.teardown().await;
+    }
+
+    /// Virtual membership is configuration: a `read:repositories` token lists
+    /// an `internal` virtual's members, which a `trigger:sync` token cannot
+    /// see at all.
+    #[tokio::test]
+    async fn virtual_members_accept_a_repositories_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        let (virt_id, virt_key, _) = tdh::create_repo(&rig.pool, "virtual", "generic").await;
+        set_visibility(&rig.pool, virt_id, "internal").await;
+        tdh::link_virtual_member(&rig.pool, virt_id, rig.internal.id, 1).await;
+        let tok = rig.mint(rig.sa, &["read:repositories"]).await;
+        let uri = format!("/api/v1/repositories/{virt_key}/members");
+        let (status, body) = rig.get(Some(&tok), &uri).await;
+        let (sync, _) = rig.get(Some(&rig.sync), &uri).await;
+        tdh::cleanup(&rig.pool, virt_id, Uuid::nil()).await;
+        assert!(
+            status.is_success() && String::from_utf8_lossy(&body).contains(&rig.internal.key),
+            "read:repositories: GET {uri} ({status}) must list the member: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(sync, StatusCode::NOT_FOUND, "trigger:sync: GET {uri}");
+        rig.teardown().await;
+    }
+
     /// Publishing includes reading: a `write:artifacts`-only token keeps
     /// reading what its owner may read. `mvn deploy` GETs
     /// `maven-metadata.xml` before it uploads; on a private repository the

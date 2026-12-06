@@ -3437,7 +3437,9 @@ async fn read_rules_exist(
 /// a `private` one needs a grant carrying `read` (`RepoAccess::READ`). A
 /// caller who CAN read keeps the 403 (#3524): it already knows the repository
 /// exists, and the refusal says why. A lookup error fails closed with a
-/// retryable 503, never a 403 that would re-open the oracle.
+/// retryable 503, never a 403 that would re-open the oracle. A credential
+/// whose scopes allow no artifact read is decided as anonymous
+/// (GHSA-cq62-w9h8-9q63): outside a public repository it gets the 404.
 async fn write_denial(
     db: &sqlx::PgPool,
     ext: &AuthExtension,
@@ -3445,6 +3447,19 @@ async fn write_denial(
     visibility: RepositoryVisibility,
     action: &str,
 ) -> Response {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts reads
+    // only what an anonymous caller reads, so outside a public repository it
+    // gets the unknown-key answer, whatever its owner may read.
+    if visibility != RepositoryVisibility::Public && !ext.reads_artifacts() {
+        tracing::warn!(
+            repository_id = %repo_id,
+            user_id = %ext.user_id,
+            action,
+            "repository write denied to a credential that may not read artifacts; \
+             answering the existence-hiding 404"
+        );
+        return not_found_response();
+    }
     if visibility.allows_authenticated_read() {
         return forbidden_permission_response();
     }
