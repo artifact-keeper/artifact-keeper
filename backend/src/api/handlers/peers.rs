@@ -978,42 +978,18 @@ pub async fn create_replication_token(
         )));
     }
 
+    let auth_service = crate::services::auth_service::AuthService::new(
+        state.db.clone(),
+        std::sync::Arc::new(state.config.clone()),
+    );
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-    let principal_id = sqlx::query_scalar::<_, Uuid>(
-        r#"
-        INSERT INTO users (
-            username, email, password_hash, auth_provider,
-            is_active, is_admin, is_service_account, must_change_password
-        )
-        VALUES ($1, $2, NULL, 'local', true, false, true, false)
-        ON CONFLICT (username) DO UPDATE
-            SET is_active = true,
-                is_admin = false,
-                is_service_account = true,
-                must_change_password = false,
-                password_hash = NULL,
-                auth_provider = 'local',
-                updated_at = NOW()
-        RETURNING id
-        "#,
-    )
-    .bind(format!("_ak_peer_{}", id.simple()))
-    .bind(format!(
-        "_ak_peer_{}@peer.artifact-keeper.internal",
-        id.simple()
-    ))
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-
-    let auth_service = crate::services::auth_service::AuthService::new(
-        state.db.clone(),
-        std::sync::Arc::new(state.config.clone()),
-    );
+    let principal_id = auth_service
+        .ensure_peer_replication_principal(&mut tx, id)
+        .await?;
     let minted = auth_service
         .generate_peer_replication_token_in_tx(
             &mut tx,
