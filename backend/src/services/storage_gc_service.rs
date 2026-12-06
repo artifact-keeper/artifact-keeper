@@ -7111,6 +7111,9 @@ mod tests {
             user_id: fixture.user_id,
             username: fixture.username.clone(),
             is_admin: true,
+            // An unrestricted session: `Default` is the deny-by-default
+            // `Restricted([])`, which the instance-wide GC gate refuses.
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             ..Default::default()
         };
         let on_demand = run_storage_gc(

@@ -1771,8 +1771,10 @@ pub async fn rotate_webhook_secret(
     use axum::response::IntoResponse;
 
     // GHSA-qcmj: rotating the signing secret is a management action -> admin
-    // only (scope-aware via GHSA-vvc3), matching `create_webhook`.
-    auth.require_unscoped_admin("webhook administration")?;
+    // only (scope-aware via GHSA-vvc3), matching `create_webhook`. The
+    // token's repository scope is checked right below (#5235), so a
+    // repository-restricted admin rotates only an in-scope webhook.
+    auth.require_admin()?;
     // #5235: the response holds the new secret, so the token's repository scope
     // binds too. An out-of-scope webhook takes the read gate's 404 and is not
     // rotated.

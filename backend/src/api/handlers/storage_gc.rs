@@ -417,10 +417,13 @@ mod tests {
         .await
         .expect("insert soft-deleted probe row");
 
+        // An unrestricted admin: `Default` is the deny-by-default
+        // `Restricted([])` scope, which storage GC refuses (#3901).
         let admin = AuthExtension {
             user_id: fixture.user_id,
             username: fixture.username.clone(),
             is_admin: true,
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             ..Default::default()
         };
         let app = router()
