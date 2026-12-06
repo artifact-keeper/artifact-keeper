@@ -11,6 +11,7 @@ Every committed vector is the model's own answer.
                                                                        (`extractToken`)
   violates <method> <auth> <key> <cookie> <site> <xrw> <ct>
                                                     =>  refuse | pass (`violates`)
+  basic <method> <auth> <site> <origin>             =>  refuse | pass (`violatesBasic`)
 
   method  get | head | post | put | patch | delete | options
   auth    - (absent) | opaque | bearer | token | apikey | basic | bare | spaced | empty
@@ -19,6 +20,7 @@ Every committed vector is the model's own answer.
   site    - (absent) | opaque | same-origin | none | same-site | cross-site | other
   xrw     0 | 1   (`X-Requested-With` present)
   ct      - (absent) | repeated | opaque | unparseable | form | multipart | text | other
+  origin  - (absent) | same | foreign   (against `Host: ak.test`)
 
 The Rust test maps each token to the concrete header values it stands for
 (`bearer` is `Bearer t`, `spaced` is a value with a space and no known scheme,
@@ -60,6 +62,9 @@ def parseCt : String → Option ContentType
   | "multipart" => some .multipart | "text" => some .textPlain | "other" => some .other
   | _ => none
 
+def parseOrigin : String → Option OriginClass
+  | "-" => some .absent | "same" => some .same | "foreign" => some .foreign | _ => none
+
 def fmtSource : Source → String
   | .authorization => "authorization" | .apiKey => "apiKey" | .cookie => "cookie"
   | .none => "none"
@@ -91,6 +96,11 @@ def answer : List String → String
     | some m, some a, some k, some c, some s, some x, some ct =>
       if violates m (mkHeaders a k c s x ct) then "refuse" else "pass"
     | _, _, _, _, _, _, _ => "BADARGS"
+  | ["basic", m, a, s, o] =>
+    match parseMethod m, authHdr a, parseSite s, parseOrigin o with
+    | some m, some a, some s, some o =>
+      if violatesBasic m (mkHeaders a .absent false s false .absent) o then "refuse" else "pass"
+    | _, _, _, _ => "BADARGS"
   | _ => "BADARGS"
 
 def methods : List String := ["get", "head", "post", "put", "patch", "delete", "options"]
@@ -99,6 +109,7 @@ def auths : List String :=
 def keys : List String := ["-", "opaque", "text", "empty"]
 def sites : List String :=
   ["-", "opaque", "same-origin", "none", "same-site", "cross-site", "other"]
+def origins : List String := ["-", "same", "foreign"]
 def cts : List String :=
   ["-", "repeated", "opaque", "unparseable", "form", "multipart", "text", "other"]
 
@@ -110,9 +121,10 @@ def creds : List (String × String × String) :=
   [("-", "-", "1"), ("-", "-", "0"), ("bearer", "-", "1"), ("spaced", "-", "1"),
    ("opaque", "-", "1"), ("-", "text", "1"), ("-", "opaque", "1")]
 
-/-- Every classifier row, the full credential product, and `violates` over
+/-- Every classifier row, the full credential product, `violates` over
 every method, credential combination, `Sec-Fetch-Site` class, proof and
-`Content-Type` class. -/
+`Content-Type` class, and `violatesBasic` over every method, `Authorization`
+token, `Sec-Fetch-Site` class and `Origin` class. -/
 def cases : List String :=
   let safelisted := cts.map fun ct => s!"safelisted {ct}"
   let proof := sites.map fun s => s!"proof {s}"
@@ -121,6 +133,9 @@ def cases : List String :=
   let viol :=
     methods.flatMap fun m => creds.flatMap fun (a, k, c) => sites.flatMap fun s =>
       ["0", "1"].flatMap fun x => cts.map fun ct => s!"violates {m} {a} {k} {c} {s} {x} {ct}"
-  safelisted ++ proof ++ source ++ viol
+  let basic :=
+    methods.flatMap fun m => auths.flatMap fun a => sites.flatMap fun s =>
+      origins.map fun o => s!"basic {m} {a} {s} {o}"
+  safelisted ++ proof ++ source ++ viol ++ basic
 
 end ArtifactKeeper.Oracle.CsrfContract
