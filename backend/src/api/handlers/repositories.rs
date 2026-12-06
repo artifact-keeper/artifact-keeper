@@ -303,11 +303,16 @@ pub(crate) async fn require_repo_action(
 /// `pub(crate)` so sibling handler modules with repository-configuration
 /// subresources (e.g. the per-repo scan/security config in `security.rs`,
 /// #2750) can apply the same gate instead of duplicating it.
+///
+/// The token's repository scope is checked first, admin or not (#3901):
+/// `require_repo_access` before the admin arm, so the gate holds even where a
+/// caller has not already checked the scope.
 pub(crate) async fn require_repo_admin(
     auth: &AuthExtension,
     repo_id: Uuid,
     permission_service: &crate::services::permission_service::PermissionService,
 ) -> Result<()> {
+    require_repo_access(auth, repo_id)?;
     if auth.is_admin {
         return Ok(());
     }
@@ -26678,6 +26683,56 @@ mod tests {
         tdh::cleanup(&pool, other_id, dev_id).await;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    /// DB-backed (#3901): `require_repo_admin` checks the token's repository
+    /// scope before its admin arm and before the role lookup. An admin token
+    /// restricted to one repository, and a `repository-owner` member's token
+    /// restricted to another, are refused outside their scope;
+    /// `get_npm_scope_policy` relied on this helper alone.
+    #[tokio::test]
+    async fn require_repo_admin_confined_to_token_scope_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (other_id, _other_key, other_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        tdh::grant_repo_role(&pool, repo_id, owner_id, "repository-owner").await;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let perms = &state.permission_service;
+        let scoped = |mut a: AuthExtension, ids: Vec<Uuid>| {
+            a.is_api_token = true;
+            a.allowed_repo_ids = AccessScope::Restricted(ids);
+            a
+        };
+        let mut admin = tdh::admin_auth(admin_id, &admin_name);
+        admin.scopes = Some(vec!["admin".to_string()]);
+        let scoped_admin = scoped(admin, vec![other_id]);
+        let scoped_owner = scoped(tdh::make_auth(owner_id, &owner_name), vec![other_id]);
+
+        let admin_out = require_repo_admin(&scoped_admin, repo_id, perms).await;
+        let admin_in = require_repo_admin(&scoped_admin, other_id, perms).await;
+        let owner_out = require_repo_admin(&scoped_owner, repo_id, perms).await;
+
+        tdh::cleanup(&pool, repo_id, owner_id).await;
+        tdh::cleanup(&pool, other_id, admin_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+
+        let forbidden = |r: &Result<()>| matches!(r, Err(AppError::Authorization(_)));
+        assert!(
+            forbidden(&admin_out),
+            "scoped admin outside scope: {admin_out:?}"
+        );
+        assert!(admin_in.is_ok(), "scoped admin inside scope: {admin_in:?}");
+        assert!(
+            forbidden(&owner_out),
+            "owner token outside scope: {owner_out:?}"
+        );
     }
 
     /// DB-backed (#5253): `mcp_caller_is_repo_admin` on an MCP repository is

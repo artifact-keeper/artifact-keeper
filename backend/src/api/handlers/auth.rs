@@ -4048,8 +4048,9 @@ mod personal_token_repo_selector_tests {
     }
 
     /// Service-account tokens (admin only): the selector is validated as a
-    /// personal token's is (#4226), and an admin token that is itself
-    /// repository-restricted passes that restriction on (#4225).
+    /// personal token's is (#4226). An admin token that is itself
+    /// repository-restricted is not an effective admin (GHSA-8jr5-m466-gr96),
+    /// so it cannot mint one at all, narrowed, widened or inherited.
     #[tokio::test]
     async fn service_account_token_mint_validates_and_inherits_restrictions() {
         let Some(rig) = setup().await else {
@@ -4114,23 +4115,12 @@ mod personal_token_repo_selector_tests {
         for body in [
             json!({"name": "w", "scopes": ["read:artifacts"], "repo_selector": {"match_formats": ["ansible"]}}),
             json!({"name": "w", "scopes": ["read:artifacts"], "repository_ids": [rig.repo_b.0]}),
+            json!({"name": "inherited", "scopes": ["read:artifacts"]}),
         ] {
             let (status, resp) = post(&rig, Cred::Token(&parent), &path, body.clone()).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body} -> {resp}");
         }
-        let (status, child) = post(
-            &rig,
-            Cred::Token(&parent),
-            &path,
-            json!({"name": "inherited", "scopes": ["read:artifacts"]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{child}");
-        assert_eq!(
-            stored_selector(&rig.pool, child["id"].as_str().unwrap()).await,
-            Some(json!({"match_repos": [rig.repo_a.0]}))
-        );
-        assert_eq!(token_count(&rig.pool, sa).await, 3);
+        assert_eq!(token_count(&rig.pool, sa).await, 2);
 
         let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(sa)
