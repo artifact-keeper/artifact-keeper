@@ -3487,3 +3487,7 @@ mod replication_peer_identity_gate_5455 {
         );
     }
 }
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod csrf_router_tests;
