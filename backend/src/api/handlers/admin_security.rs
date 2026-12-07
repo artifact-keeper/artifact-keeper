@@ -1923,6 +1923,8 @@ mod tests {
                     package_name: Some("werkzeug".to_string()),
                     package_version: Some("0.15.0".to_string()),
                     fixed_version: None,
+                    fix_state: "unknown".to_string(),
+                    match_type: "unknown".to_string(),
                     title: None,
                 }],
             )

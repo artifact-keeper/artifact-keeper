@@ -81,7 +81,8 @@ ALTER TABLE proxy_scan_findings
     ADD COLUMN IF NOT EXISTS match_type TEXT;
 
 ALTER TABLE proxy_scan_results
-    ADD COLUMN IF NOT EXISTS has_fix_available BOOLEAN;
+    ADD COLUMN IF NOT EXISTS has_fix_available BOOLEAN,
+    ADD COLUMN IF NOT EXISTS max_fixable_severity TEXT;
 
 -- Default false keeps every existing repository on the historical
 -- block-on-any posture; only an explicit opt-in narrows the gate.

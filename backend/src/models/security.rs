@@ -1205,6 +1205,22 @@ pub fn findings_fix_available(findings: &[RawFinding]) -> Option<bool> {
     all_without_fix.then_some(false)
 }
 
+/// The highest severity among blocking findings that are fixable or have
+/// unknown fix evidence (#5233 review). This is the severity the
+/// fix-available opt-in gates on: an explicit no-fix finding cannot justify
+/// blocking, so it must not contribute its severity. `None` means no such
+/// finding exists (all blocking findings explicitly report no fix, or there
+/// are no blocking findings) and the caller should fail closed only when the
+/// digest-level evidence is unknown/legacy.
+pub fn findings_max_fixable_severity(findings: &[RawFinding]) -> Option<Severity> {
+    findings
+        .iter()
+        .filter(|f| f.severity != Severity::Info)
+        .filter(|f| finding_fix_available(f) != Some(false))
+        .map(|f| f.severity)
+        .min()
+}
+
 /// A raw finding produced by a scanner before it is persisted.
 #[derive(Debug, Clone, Serialize)]
 pub struct RawFinding {

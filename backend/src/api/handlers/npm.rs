@@ -22449,6 +22449,7 @@ mod proxy_scan_block_tests {
                 0,
                 None,
                 None,
+                None,
                 Some("grype-0.99.0-test"),
                 Some(fx.repo_id),
                 // Graded as the coordinate the request names, as the inline
