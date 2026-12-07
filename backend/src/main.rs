@@ -2357,6 +2357,7 @@ fn build_oidc_bootstrap_request(
         map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
         auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
         pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
+        allowed_signing_algs: std::env::var("OIDC_ALLOWED_SIGNING_ALGS").ok(),
     })
 }
 
