@@ -7,7 +7,7 @@
 -- writes artifact_id), and Postgres doesn't validate it since every row
 -- starts NULL. Adding it still takes SHARE ROW EXCLUSIVE on `artifacts`, so
 -- each attempt waits at most 5s for the locks and backs off, up to five
--- attempts, like 340. The index the SET NULL needs comes in 450, built
+-- attempts, like 340. The index the SET NULL needs comes in 462, built
 -- concurrently.
 DO $$
 DECLARE
