@@ -559,7 +559,9 @@ once a backlog is older than the window, uploads queue behind the part of it
 queued more than the window before them, so a backlog that keeps growing still
 needs more worker slots. Rescans come after everything else. Each kind's
 `ak_scan_queue_oldest_pending_seconds` shows how long its oldest due job has
-waited.
+waited, per `priority_band`: `client_waiting`, `hosted`, `backfill`, `legacy`
+(a hosted scan 1.12.0 queued below the backfill, claimed as hosted) and
+`rescan` (rescans and proxy re-grades).
 `POST /api/v1/security/scan` with a `repository_id` and
 `POST /api/v1/admin/rescan-for-inventory` queue one job per artifact, so
 with the queue on no hosted scan runs in the process that took the request.
@@ -649,16 +651,27 @@ on the API pods while repositories need those. At startup the backend logs an
 error when grype is missing and the queue is off, or when it is missing on a
 worker.
 
-The worker publishes `ak_scan_queue_depth`,
-`ak_scan_queue_oldest_pending_seconds`, `ak_scan_queue_wait_seconds`,
-`ak_scan_queue_consumers`, `ak_scan_worker_slots_in_flight`,
-`ak_scan_worker_slots_capacity`, `ak_scan_jobs_total` and
-`ak_scan_job_duration_seconds`. Depth with no consumers means nothing drains the
-queue, depth with the slots at capacity means add workers. Every worker reads
-the same table, so take `max()` of the depth, oldest-pending and consumers
-gauges across pods, never `sum()`. The slots are per pod and do add up, and the
-wait and duration histograms export buckets, so `histogram_quantile()` works
-across workers. The in-flight
+Every instance with the queue on, worker or not, publishes
+`ak_scan_queue_depth{kind,priority_band,state}`,
+`ak_scan_queue_oldest_pending_seconds{kind,priority_band}` and
+`ak_scan_queue_consumers`, so they keep reporting with the workers scaled to
+zero. The worker publishes `ak_scan_queue_wait_seconds{kind,priority_band}`,
+`ak_scan_worker_slots_in_flight`, `ak_scan_worker_slots_capacity`,
+`ak_scan_jobs_total` and `ak_scan_job_duration_seconds`. Depth with no
+consumers means nothing drains the queue, depth with the slots at capacity
+means add workers. Every instance reads the same table, so take `max()` of the
+depth, oldest-pending and consumers gauges across pods, never `sum()`, then
+add up the bands: `sum by (kind) (max by (kind, priority_band) (ak_scan_queue_depth{state="pending"}))`.
+The slots are per pod and do add up, and the wait and duration histograms
+export buckets, so `histogram_quantile()` works across workers.
+
+`ak_scans_in_flight{scanner}` counts the scanner runs in progress on each
+instance, on every scan path (queued, in-process, proxy pulls, repository and
+admin rescans), labelled by scan type (`grype`, `dependency`, `image`,
+`filesystem`, `incus`, `openscap` and so on). It is per pod, so `sum()` it. A
+scan waiting for the Trivy scanner adapter to become ready counts while it
+waits, so `sum(ak_scans_in_flight{scanner=~"image|filesystem|incus"}) > 0` or
+pending depth above zero is enough to wake an adapter scaled to zero. The in-flight
 table's `ak_proxy_scan_queue_refused_total` and `ak_proxy_scan_abandoned_total`
 still count the pulls that take that path.
 
