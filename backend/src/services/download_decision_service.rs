@@ -579,3 +579,708 @@ pub async fn enforce_proxy(db: &PgPool, repository: &str, path: &str) -> Result<
     service.enforce(db, target).await
 }
 
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — bounded error-body assertions are not an artifact path (#1608).
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::request_context::{
+        with_client_ip_scope, with_correlation_scope, with_principal_scope, CorrelationId,
+    };
+    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    fn config(values: &[(&str, &str)]) -> Result<DownloadDecisionConfig> {
+        DownloadDecisionConfig::from_values(|key| {
+            values
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    }
+
+    fn service(
+        server: &MockServer,
+        mode: DownloadDecisionFailureMode,
+        ttl: u64,
+    ) -> DownloadDecisionService {
+        DownloadDecisionService::new(DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            failure_mode: mode,
+            timeout_ms: 500,
+            cache_ttl_seconds: ttl,
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn request() -> DecisionRequest {
+        let caller = Caller::current();
+        DecisionRequest {
+            artifact: ArtifactMetadata {
+                repository: "npm-remote".into(),
+                repository_type: "remote".into(),
+                format: "npm".into(),
+                artifact_id: Some(Uuid::from_u128(1)),
+                path: "lodash/-/lodash-4.17.21.tgz".into(),
+                package: Some("lodash".into()),
+                version: Some("4.17.21".into()),
+                sha256: Some("abc123".into()),
+            },
+            user: caller.user,
+            client_ip: caller.client_ip,
+            correlation_id: caller.correlation_id,
+        }
+    }
+
+    fn key(user: Option<Uuid>, ip: Option<IpAddr>) -> DecisionKey {
+        DecisionKey {
+            target: Target::Artifact(Uuid::from_u128(1)),
+            user,
+            client_ip: ip,
+        }
+    }
+
+    async fn ask(service: &DownloadDecisionService, key: &DecisionKey) -> Answer {
+        service
+            .answer(key, async {
+                service
+                    .call(&request())
+                    .await
+                    .map_err(|message| AppError::Internal(message.into()))
+            })
+            .await
+    }
+
+    async fn mount(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn config_defaults_and_disabled_urls() {
+        for values in [
+            vec![],
+            vec![("AK_DOWNLOAD_DECISION_URL", "")],
+            vec![("AK_DOWNLOAD_DECISION_URL", "  ")],
+        ] {
+            let settings = config(&values).unwrap();
+            assert!(settings.url.is_none());
+            assert_eq!(settings.timeout_ms, 2000);
+            assert_eq!(settings.failure_mode, DownloadDecisionFailureMode::Closed);
+            assert_eq!(settings.cache_ttl_seconds, 60);
+            assert!(settings.secret.is_none());
+            assert!(settings.repositories.is_empty());
+        }
+    }
+
+    #[test]
+    fn config_validates_transport_and_bounds_without_echoing_credentials() {
+        for endpoint in [
+            "https://policy.example.com/check?token=hidden",
+            "http://localhost:1234",
+            "http://127.0.0.2",
+            "http://[::1]",
+        ] {
+            assert!(
+                config(&[("AK_DOWNLOAD_DECISION_URL", endpoint)]).is_ok(),
+                "{endpoint}"
+            );
+        }
+        for endpoint in [
+            "http://policy.example.com",
+            "http://localhost.example.com",
+            "http://0.0.0.0",
+            "ftp://policy.example.com",
+            "file:///tmp/policy",
+            "not a URL",
+            "https://alice:hidden@policy.example.com",
+            "https://policy.example.com/#hidden",
+        ] {
+            let error = config(&[("AK_DOWNLOAD_DECISION_URL", endpoint)])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("AK_DOWNLOAD_DECISION_URL"));
+            assert!(!error.contains("hidden"));
+        }
+        for (name, invalid) in [
+            ("TIMEOUT_MS", "49"),
+            ("TIMEOUT_MS", "30001"),
+            ("TIMEOUT_MS", "invalid"),
+            ("CACHE_TTL_SECONDS", "86401"),
+            ("CACHE_TTL_SECONDS", "-1"),
+            ("FAILURE_MODE", "ignore"),
+        ] {
+            assert!(config(&[(&format!("AK_DOWNLOAD_DECISION_{name}"), invalid)]).is_err());
+        }
+        let settings = config(&[
+            ("AK_DOWNLOAD_DECISION_TIMEOUT_MS", "30000"),
+            ("AK_DOWNLOAD_DECISION_FAILURE_MODE", "open"),
+            ("AK_DOWNLOAD_DECISION_CACHE_TTL_SECONDS", "0"),
+            (
+                "AK_DOWNLOAD_DECISION_REPOSITORIES",
+                " npm-remote, maven-remote , ,",
+            ),
+            ("AK_DOWNLOAD_DECISION_SECRET", "test-secret"),
+        ])
+        .unwrap();
+        assert_eq!(settings.timeout_ms, 30000);
+        assert_eq!(settings.failure_mode, DownloadDecisionFailureMode::Open);
+        assert_eq!(settings.cache_ttl_seconds, 0);
+        assert_eq!(settings.repositories, ["npm-remote", "maven-remote"]);
+        assert_eq!(settings.secret.as_deref(), Some("test-secret"));
+    }
+
+    #[tokio::test]
+    async fn feature_off_does_not_touch_database_or_endpoint() {
+        let server = MockServer::start().await;
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://127.0.0.1:1/unused")
+            .unwrap();
+        assert!(!enabled());
+        enforce(&db, Uuid::new_v4()).await.unwrap();
+        enforce_proxy(&db, "npm-remote", "lodash").await.unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allow_and_deny_with_sanitized_visible_reason() {
+        let server = MockServer::start().await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 0);
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        assert!(ask(&service, &key(None, None)).await.denial.is_none());
+        server.reset().await;
+        mount(&server, ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "deny", "reason": "CVE-2026-0001\nrequest an exception\u{0}", "ttl_seconds": 300}))).await;
+        let answer = ask(&service, &key(None, None)).await;
+        assert_eq!(answer.ttl, Duration::from_secs(300));
+        let reason = answer.denial.clone().unwrap();
+        assert_eq!(reason, "CVE-2026-0001request an exception");
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://127.0.0.1:1/unused")
+            .unwrap();
+        let response = service
+            .finish(
+                &db,
+                &key(None, None),
+                None,
+                Answer {
+                    denial: Some(reason.clone()),
+                    ttl: answer.ttl,
+                },
+            )
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(&reason));
+        assert_eq!(
+            sanitize_reason(&"é".repeat(2048)).chars().count(),
+            MAX_REASON_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_failures_obey_each_failure_mode_and_are_not_cached() {
+        let server = MockServer::start().await;
+        for mode in [
+            DownloadDecisionFailureMode::Open,
+            DownloadDecisionFailureMode::Closed,
+        ] {
+            for template in [
+                ResponseTemplate::new(500),
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(1000))
+                    .set_body_json(serde_json::json!({"decision": "allow"})),
+                ResponseTemplate::new(200).set_body_string("not JSON"),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"decision": "unknown"})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"decision": "allow", "ttl_seconds": -1})),
+                ResponseTemplate::new(200).set_body_string("x".repeat(MAX_RESPONSE_BYTES + 1)),
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "https://policy.example.com/check"),
+            ] {
+                server.reset().await;
+                mount(&server, template).await;
+                let service = service(&server, mode, 60);
+                for _ in 0..2 {
+                    let answer = ask(&service, &key(None, None)).await;
+                    assert_eq!(
+                        answer.denial.is_none(),
+                        mode == DownloadDecisionFailureMode::Open
+                    );
+                }
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_uses_failure_mode() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        for mode in [
+            DownloadDecisionFailureMode::Open,
+            DownloadDecisionFailureMode::Closed,
+        ] {
+            let service = DownloadDecisionService::new(DownloadDecisionConfig {
+                url: Some(url::Url::parse(&format!("http://{address}/")).unwrap()),
+                failure_mode: mode,
+                ..DownloadDecisionConfig::default()
+            })
+            .unwrap();
+            assert_eq!(
+                ask(&service, &key(None, None)).await.denial.is_none(),
+                mode == DownloadDecisionFailureMode::Open
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_request_and_principal_context_are_preserved() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let mut service = service(&server, DownloadDecisionFailureMode::Closed, 0);
+        service.config.secret = Some("test-secret".into());
+        let principal = RequestPrincipal {
+            id: Uuid::from_u128(2),
+            username: "alice".into(),
+        };
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        with_principal_scope(
+            Some(principal.clone()),
+            with_client_ip_scope(
+                Some(ip),
+                with_correlation_scope(CorrelationId::new("request-123"), async {
+                    assert!(ask(&service, &key(Some(principal.id), Some(ip)))
+                        .await
+                        .denial
+                        .is_none());
+                }),
+            ),
+        )
+        .await;
+        assert!(ask(&service, &key(None, None)).await.denial.is_none());
+        let requests = server.received_requests().await.unwrap();
+        for received in &requests {
+            let header = received
+                .headers
+                .get("x-artifactkeeper-signature")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let (timestamp, signatures) = webhook_signing::parse_header(header).unwrap();
+            assert!(webhook_signing::within_replay_window(
+                chrono::Utc::now().timestamp(),
+                timestamp,
+                300
+            ));
+            assert_eq!(
+                signatures,
+                [webhook_signing::compute_v1_signature(
+                    "test-secret",
+                    timestamp,
+                    &received.body
+                )]
+            );
+        }
+        let authenticated: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(authenticated["user"]["username"], "alice");
+        assert_eq!(authenticated["user"]["id"], principal.id.to_string());
+        assert_eq!(authenticated["client_ip"], ip.to_string());
+        assert_eq!(authenticated["correlation_id"], "request-123");
+        assert_eq!(authenticated["package"], "lodash");
+        assert_eq!(authenticated["version"], "4.17.21");
+        let anonymous: serde_json::Value = requests[1].body_json().unwrap();
+        assert!(anonymous["user"].is_null());
+        assert!(anonymous["client_ip"].is_null());
+        assert!(anonymous["correlation_id"].is_null());
+        assert!(!anonymous.as_object().unwrap().contains_key("user_agent"));
+    }
+
+    #[tokio::test]
+    async fn cache_coalesces_misses_isolates_callers_and_expires() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(10))
+                .set_body_json(serde_json::json!({"decision": "allow", "ttl_seconds": 1})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        let anonymous = key(None, None);
+        let answers = futures::future::join_all((0..20).map(|_| ask(&service, &anonymous))).await;
+        assert!(answers.iter().all(|answer| answer.denial.is_none()));
+        ask(&service, &anonymous).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        ask(&service, &key(Some(Uuid::from_u128(2)), None)).await;
+        ask(&service, &key(None, Some("203.0.113.7".parse().unwrap()))).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        ask(&service, &anonymous).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn zero_cache_setting_overrides_endpoint_ttl_and_ttl_is_bounded() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"decision": "deny", "ttl_seconds": u64::MAX})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 0);
+        for _ in 0..2 {
+            assert_eq!(
+                ask(&service, &key(None, None)).await.ttl,
+                Duration::from_secs(MAX_TTL_SECONDS)
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn repository_filter_is_exact_and_optional() {
+        let settings = config(&[("AK_DOWNLOAD_DECISION_REPOSITORIES", "npm-remote")]).unwrap();
+        assert_eq!(settings.repositories, ["npm-remote"]);
+    }
+    #[tokio::test]
+    async fn repository_filter_skips_endpoint_and_proxy_lookup() {
+        let server = MockServer::start().await;
+        let settings = DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            repositories: vec!["maven-remote".into()],
+            ..DownloadDecisionConfig::default()
+        };
+        initialize(&settings).unwrap();
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://127.0.0.1:1/unused")
+            .unwrap();
+        enforce_proxy(&db, "npm-remote", "lodash/-/lodash-4.17.21.tgz")
+            .await
+            .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn row_gate_quarantine_precedes_endpoint_and_deny_reaches_client() {
+        use crate::api::handlers::test_db_helpers::{seed_artifact, Fixture};
+        use crate::services::quarantine_service::{
+            enforce_download_gate, enforce_download_gate_for_row, enforce_download_gate_rows,
+            DownloadGateRow, GateRow,
+        };
+        let Some(fx) = Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            cache_ttl_seconds: 0,
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        let id = seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            "lodash/-/lodash-4.17.21.tgz",
+            "lodash/-/lodash-4.17.21.tgz",
+            "lodash",
+            "4.17.21",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"package"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1").bind(id).execute(&fx.pool).await.unwrap();
+        let error = enforce_download_gate(&fx.pool, id).await.unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = NULL, quarantine_until = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        mount(&server, ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "deny", "reason": "request an exception at https://policy.example.com/x"}))).await;
+        let row = DownloadGateRow {
+            artifact_id: id,
+            repository_id: fx.repo_id,
+            quarantine_status: None,
+            quarantine_until: None,
+            scan_policy_applies: false,
+        };
+        let errors = [
+            enforce_download_gate(&fx.pool, id).await.unwrap_err(),
+            enforce_download_gate_for_row(&fx.pool, &row)
+                .await
+                .unwrap_err(),
+            enforce_download_gate_rows(
+                &fx.pool,
+                &[GateRow {
+                    artifact_id: id,
+                    repository_id: fx.repo_id,
+                    quarantine_status: None,
+                    quarantine_until: None,
+                }],
+            )
+            .await
+            .unwrap_err()
+            .1,
+        ];
+        for error in errors {
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("https://policy.example.com/x"));
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let payload: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(payload["package"], "lodash");
+        assert_eq!(payload["version"], "4.17.21");
+        assert_eq!(payload["artifact_id"], id.to_string());
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_response_boundary_preserves_scan_refusal_and_decides_cached_downloads() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+        let Some(fx) = Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        let principal = RequestPrincipal {
+            id: fx.user_id,
+            username: "alice".into(),
+        };
+        let (_, pending) = with_proxy_scope(with_principal_scope(Some(principal), async {
+            note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
+            note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
+            StatusCode::FORBIDDEN
+        }))
+        .await;
+        assert_eq!(pending.len(), 1);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // A failed format response discards its pending decisions.
+        drop(pending);
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"decision": "deny", "reason": "consumption refused"}),
+            ),
+        )
+        .await;
+        for _ in 0..2 {
+            let (_, pending) = with_proxy_scope(with_principal_scope(
+                Some(RequestPrincipal {
+                    id: fx.user_id,
+                    username: "alice".into(),
+                }),
+                async {
+                    note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
+                    StatusCode::OK
+                },
+            ))
+            .await;
+            assert_eq!(
+                enforce_pending_proxy(&fx.pool, pending)
+                    .await
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let payload: serde_json::Value = requests[0].body_json().unwrap();
+        assert!(payload["artifact_id"].is_null());
+        assert!(payload["package"].is_null());
+        assert!(payload["version"].is_null());
+        assert_eq!(payload["repository"], fx.repo_key);
+        assert_eq!(payload["user"]["username"], "alice");
+        fx.teardown().await;
+    }
+    #[tokio::test]
+    async fn proxy_catalog_identity_and_sidecar_checksum_are_preserved() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+        let Some(fx) = Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        let catalog_id = Uuid::new_v4();
+        let path = "lodash/-/lodash-4.17.21.tgz";
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts \
+             (id, repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
+             VALUES ($1, $2, $3, $4, $5, 7, $6)",
+        )
+        .bind(catalog_id)
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(format!("proxy-cache/{}/{path}/__content__", fx.repo_key))
+        .bind(format!(
+            "proxy-cache/{}/{path}/__cache_meta__.json",
+            fx.repo_key
+        ))
+        .bind("a".repeat(64))
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let target = Target::Proxy {
+            repository: fx.repo_key.clone(),
+            path: path.into(),
+        };
+        for _ in 0..2 {
+            service
+                .enforce_as(&fx.pool, target.clone(), Caller::current(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(service.proxy_ids.get(&target).await, Some(catalog_id));
+        assert!(service
+            .cache
+            .get(&DecisionKey {
+                target: Target::Artifact(catalog_id),
+                user: None,
+                client_ip: None,
+            })
+            .await
+            .is_some());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let payload: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(payload["artifact_id"], catalog_id.to_string());
+        assert_eq!(payload["sha256"], "a".repeat(64));
+        assert!(payload["package"].is_null());
+        assert!(payload["version"].is_null());
+        assert_eq!(payload["repository_type"], "remote");
+        assert_eq!(payload["format"], "npm");
+        let older_target = Target::Proxy {
+            repository: fx.repo_key.clone(),
+            path: "older.tgz".into(),
+        };
+        service
+            .enforce_as(
+                &fx.pool,
+                older_target,
+                Caller::current(),
+                Some("b".repeat(64)),
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let payload: serde_json::Value = requests[1].body_json().unwrap();
+        assert!(payload["artifact_id"].is_null());
+        assert_eq!(payload["sha256"], "b".repeat(64));
+        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE id = $1")
+            .bind(catalog_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        fx.teardown().await;
+    }
+    #[tokio::test]
+    async fn handler_authentication_updates_only_its_request_principal() {
+        use crate::util::request_context::record_principal;
+        let alice = RequestPrincipal {
+            id: Uuid::from_u128(2),
+            username: "alice".into(),
+        };
+        with_principal_scope(None, async {
+            assert!(current_principal().is_none());
+            record_principal(Some(alice.clone()));
+            assert_eq!(current_principal(), Some(alice.clone()));
+            with_principal_scope(None, async {
+                assert!(current_principal().is_none());
+            })
+            .await;
+            assert_eq!(current_principal(), Some(alice));
+            assert!(tokio::spawn(async { current_principal() })
+                .await
+                .unwrap()
+                .is_none());
+        })
+        .await;
+        assert!(current_principal().is_none());
+    }
+    #[tokio::test]
+    async fn stored_oci_blob_uses_catalog_identity_and_digest() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+        let Some(fx) = Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        let id = Uuid::new_v4();
+        let sha256 = "a".repeat(64);
+        let digest = format!("sha256:{sha256}");
+        sqlx::query("INSERT INTO oci_blobs (id, repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, 7, $4)")
+            .bind(id).bind(fx.repo_id).bind(&digest).bind(format!("oci/blobs/{digest}"))
+            .execute(&fx.pool).await.unwrap();
+        let target = Target::OciBlob {
+            repository: fx.repo_key.clone(),
+            path: format!("v2/example/blobs/{digest}"),
+            digest,
+        };
+        for _ in 0..2 {
+            service
+                .enforce_as(&fx.pool, target.clone(), Caller::current(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(service.proxy_ids.get(&target).await, Some(id));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let payload: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(payload["artifact_id"], id.to_string());
+        assert_eq!(payload["sha256"], sha256);
+        assert_eq!(payload["format"], "docker");
+        assert!(payload["package"].is_null());
+        assert!(payload["version"].is_null());
+        sqlx::query("DELETE FROM oci_blobs WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        fx.teardown().await;
+    }
+}
