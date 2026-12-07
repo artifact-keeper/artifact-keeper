@@ -11,7 +11,7 @@ New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR;
 
 ## [1.13.0] - 2026-12-06
 
-**1.13.0 is a minor release: 161 entries across about 165 merged pull requests since 1.12.4, including four security fixes with GitHub security advisories (GHSA-cq62-w9h8-9q63, GHSA-755g-4f83-vxj7, GHSA-m5cg-2v6v-hf7w, GHSA-r9h6-3vp3-mpx9), and 22 migrations (401 to 459).** It also contains every fix shipped in 1.12.5, including GHSA-jx5x-9mjr-9hfj, GHSA-w5vm-m86f-xwmj and GHSA-8jr5-m466-gr96. Several security fixes refuse requests that 1.12.x accepted (API tokens without an artifact read or write scope, cross-site `Basic` mutations, artifacts served as active content), and several defaults change (the database admission gate, the upstream circuit breaker, `503` instead of `404` from virtual walks during a member outage, retention passes); the upgrade notes in `.github/release-notes/1.13.0.md` list each one with the setting that restores the old behaviour. The scanner adapter image moves to 1.7.3, a version bump for a test-only change (#6613).
+**1.13.0 is a minor release: 162 entries across about 166 merged pull requests since 1.12.4, including four security fixes with GitHub security advisories (GHSA-cq62-w9h8-9q63, GHSA-755g-4f83-vxj7, GHSA-m5cg-2v6v-hf7w, GHSA-r9h6-3vp3-mpx9), and 22 migrations (401 to 459).** It also contains every fix shipped in 1.12.5, including GHSA-jx5x-9mjr-9hfj, GHSA-w5vm-m86f-xwmj and GHSA-8jr5-m466-gr96. Several security fixes refuse requests that 1.12.x accepted (API tokens without an artifact read or write scope, cross-site `Basic` mutations, artifacts served as active content), and several defaults change (the database admission gate, the upstream circuit breaker, `503` instead of `404` from virtual walks during a member outage, retention passes); the upgrade notes in `.github/release-notes/1.13.0.md` list each one with the setting that restores the old behaviour. The scanner adapter image moves to 1.7.3, a version bump for a test-only change (#6613).
 
 ### Sponsors
 
@@ -562,6 +562,8 @@ Thanks to the external contributors and issue reporters who shaped this release.
   - **HTML, SVG and XML files in Generic repositories (hosted documentation, coverage reports) now download instead of rendering in the browser.** Serve such sites from a separate origin if they must render.
   - **Every response outside the device page and Swagger UI carries a `sandbox` CSP,** so some browsers (Chrome among them) may refuse to show a PDF inline; download it instead.
   - **JavaScript files are served as `text/plain`, without a `charset` parameter.** Package managers read the bytes and are unaffected; a page that loads a script from the instance with `<script src>` no longer runs it.
+
+- **serde_json moves to 1.0.157** (#6931). 1.0.154 is affected by two RustSec advisories published on 2026-12-06: RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack) and RUSTSEC-2026-0649 (deserializing a `RawValue` from a `Map` skips JSON validation). 1.0.157 is the patched release; only the lockfile changes, and no configuration change is needed.
 
 ## [1.12.4] - 2026-11-21
 
