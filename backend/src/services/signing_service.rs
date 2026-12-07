@@ -31,11 +31,11 @@ use zeroize::Zeroizing;
 /// unique index that keeps provisioning idempotent (migration 167).
 pub const HEX_REGISTRY_KEY_NAME: &str = "hex-registry";
 
-/// Key strength for hex registry keys. Hex fixes the signature algorithm
-/// (RSA + SHA-512) but not the modulus size; 2048 matches what `mix
-/// hex.registry build` produces via `openssl genrsa` and keeps provisioning
-/// fast.
-pub const HEX_REGISTRY_KEY_ALGORITHM: &str = "rsa2048";
+/// Key strength for new hex registry keys. Hex fixes the signature algorithm
+/// (RSA + SHA-512) but not the modulus size, and the client verifies any size
+/// with `public_key:verify/4`. 4096 is above the RSA-3072 floor for signatures
+/// (#6814). Keys provisioned before stay in use until they are revoked.
+pub const HEX_REGISTRY_KEY_ALGORITHM: &str = "rsa4096";
 
 /// Second key (lock *class*) for the two-key `pg_advisory_xact_lock(int4,
 /// int4)` that serializes hex registry key provisioning per repository. The
@@ -1846,7 +1846,7 @@ created_at:{created_at}\n",
     /// Keygen is CPU-bound and runs on the blocking pool (via
     /// `generate_key_material`). The partial unique index dedupes the resulting
     /// *row*, but it cannot dedupe the *work*: without serialization, N
-    /// concurrent callers each complete a full RSA-2048 keygen and N-1 of them
+    /// concurrent callers each complete a full RSA keygen and N-1 of them
     /// throw the result away on conflict. A transaction-scoped advisory lock
     /// keyed on the repository makes the check-then-generate sequence atomic, so
     /// exactly one keygen runs per repository and the losers wake up and read
@@ -2253,9 +2253,10 @@ created_at:{created_at}\n",
     /// consumer to re-pin regardless, and there is no overlap window to
     /// preserve. Replacing a hex registry key is therefore expressed as
     /// **revoke** ([`Self::revoke_key`]), which leaves the old row as an audit
-    /// record and lets [`Self::get_or_create_hex_registry_key`] provision a
-    /// fresh key on the next registry fetch. Rejecting rotation keeps exactly
-    /// one supported way to do it, and that way works.
+    /// record. The revoke route provisions the replacement, and
+    /// [`Self::get_or_create_hex_registry_key`] still does on the next registry
+    /// fetch when that failed. Rejecting rotation keeps exactly one supported
+    /// way to do it, and that way works.
     pub async fn rotate_key(
         &self,
         old_key_id: Uuid,
@@ -2278,7 +2279,7 @@ created_at:{created_at}\n",
         if old_key.name == HEX_REGISTRY_KEY_NAME && old_key.repository_id.is_some() {
             return Err(AppError::Conflict(
                 "The hex registry key is addressed by name and cannot be rotated; revoke it \
-                 instead — the next registry fetch provisions a replacement, and consumers \
+                 instead, which provisions a replacement, and consumers \
                  must re-pin the new key with `mix hex.repo add --public-key`"
                     .to_string(),
             ));
@@ -4580,7 +4581,7 @@ mod tests {
     /// This is the regression test for the index/lookup predicate mismatch. The
     /// unique index used to omit `is_active`, while the lookup required it. A
     /// revoked key therefore stayed *invisible to the lookup but visible to the
-    /// index*: every subsequent request ran a full RSA-2048 keygen, hit
+    /// index*: every subsequent request ran a full RSA keygen, hit
     /// `ON CONFLICT DO NOTHING` against the revoked row, re-selected nothing and
     /// returned `AppError::Internal` — a permanent 500 with no API-reachable
     /// recovery, and an anonymous CPU-burn on the way. Revoking a leaked key is
@@ -4671,7 +4672,7 @@ mod tests {
 
     /// Concurrent provisioning collapses onto ONE key — and, thanks to the
     /// advisory lock, one keygen. The unique index alone dedupes the row but not
-    /// the work: without serialization each caller completes a full RSA-2048
+    /// the work: without serialization each caller completes a full RSA
     /// keygen and all but one throw it away.
     #[tokio::test]
     async fn hex_registry_key_concurrent_provisioning_yields_one_key() {
@@ -4708,6 +4709,70 @@ mod tests {
             "concurrent provisioning must leave exactly one active key"
         );
         let _ = &service;
+    }
+
+    /// New hex registry keys are RSA-4096. A key provisioned before keeps
+    /// signing until it is revoked, and its replacement is RSA-4096 (#6814)
+    #[tokio::test]
+    async fn hex_registry_key_is_rsa_4096_and_an_existing_2048_key_stays_until_revoked_6814() {
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::signature::Verifier;
+        use rsa::traits::PublicKeyParts;
+
+        let Some(pool) = rotation_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let service = rotation_test_service(pool.clone());
+        let modulus_bits = |key: &SigningKey| {
+            RsaPublicKey::from_public_key_pem(&key.public_key_pem)
+                .expect("public key")
+                .n()
+                .bits()
+        };
+
+        let fresh = seed_hex_repo(&pool).await;
+        let key = service.get_or_create_hex_registry_key(fresh).await.unwrap();
+        assert_eq!(key.algorithm, "rsa4096");
+        assert_eq!(modulus_bits(&key), 4096);
+
+        let upgraded = seed_hex_repo(&pool).await;
+        let old = service
+            .create_key(CreateKeyRequest {
+                repository_id: Some(upgraded),
+                name: HEX_REGISTRY_KEY_NAME.to_string(),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        let served = service
+            .get_or_create_hex_registry_key(upgraded)
+            .await
+            .unwrap();
+        assert_eq!(served.id, old.id, "an existing key must keep signing");
+        assert_eq!(modulus_bits(&served), 2048);
+        let signature = service.sign_hex_registry(&served, b"payload").unwrap();
+        rsa::pkcs1v15::VerifyingKey::<Sha512>::new(
+            RsaPublicKey::from_public_key_pem(&served.public_key_pem).unwrap(),
+        )
+        .verify(
+            b"payload",
+            &rsa::pkcs1v15::Signature::try_from(signature.as_slice()).unwrap(),
+        )
+        .expect("the existing key still signs the registry");
+
+        service.revoke_key(old.id, None).await.unwrap();
+        let replacement = service
+            .get_or_create_hex_registry_key(upgraded)
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, old.id);
+        assert_eq!(replacement.algorithm, "rsa4096");
+        assert_eq!(modulus_bits(&replacement), 4096);
     }
 
     /// The hex registry key is addressed by NAME, so a renamed successor is a
