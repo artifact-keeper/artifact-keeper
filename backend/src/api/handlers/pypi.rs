@@ -12654,6 +12654,7 @@ mod tests {
             content_length: len,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -12772,6 +12773,7 @@ mod tests {
             content_length: Some(content.len() as u64),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -13338,6 +13340,7 @@ mod tests {
             content_length,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -19878,6 +19881,7 @@ mod tests {
             content_length: Some(data_len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
 
@@ -24837,6 +24841,7 @@ mod content_encoding_forwarding_tests {
             content_length: Some(len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: encoding.map(str::to_owned),
             commit_sha: None,
             stale_since: None,

@@ -621,6 +621,11 @@ pub struct StreamingFetchResult {
     /// Forwarded verbatim on the outbound response so clients that require
     /// an ETag on the resolve HEAD (e.g. `huggingface_hub`) get one.
     pub etag: Option<String>,
+    /// Upstream `Last-Modified` when known, verbatim: forwarded with the
+    /// `ETag` so a client that versions a file by its modification date sees
+    /// the upstream's, on a fresh fetch and on a cache hit. `None` for local
+    /// artifact reads, which have no upstream date.
+    pub last_modified: Option<String>,
     /// Upstream `Content-Encoding` when the cached/streamed bytes are content
     /// coded — see [`UpstreamResponse::content_encoding`]. Must be forwarded
     /// with the body on every serve (fresh, cache hit, stale-if-error) or the
@@ -651,6 +656,7 @@ impl From<StreamHandle> for StreamingFetchResult {
             // Remote/cache stream: not a local artifact row, so unrecorded.
             artifact_id: None,
             etag: handle.headers.etag,
+            last_modified: handle.headers.last_modified,
             content_encoding: handle.headers.content_encoding,
             commit_sha: handle.headers.commit_sha,
             stale_since: handle.headers.stale_since,
@@ -2159,6 +2165,7 @@ fn head_only_result(headers: UpstreamHeaders) -> StreamingFetchResult {
         content_length: headers.content_length,
         artifact_id: None,
         etag: headers.etag,
+        last_modified: headers.last_modified,
         content_encoding: headers.content_encoding,
         commit_sha: headers.commit_sha,
         stale_since: None,
@@ -9557,6 +9564,7 @@ impl ProxyService {
                 // Proxy-cache stream: not our artifact row (#1278), unrecorded.
                 artifact_id: None,
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 // Replay the coding the bytes were stored under, or a hit serves
                 // compressed data labelled as identity.
                 content_encoding: metadata.content_encoding.clone(),
@@ -9751,6 +9759,7 @@ impl ProxyService {
             content_type: upstream.content_type.clone(),
             content_length: upstream.content_length,
             etag: upstream.etag.clone(),
+            last_modified: upstream.last_modified.clone(),
             content_encoding: upstream.content_encoding.clone(),
             commit_sha: upstream.commit_sha.clone(),
             // A fresh upstream open is never a stale serve (#4581).
@@ -10114,6 +10123,7 @@ impl ProxyService {
                 content_type: metadata.content_type.clone(),
                 content_length: Some(metadata.size_bytes as u64),
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 content_encoding: metadata.content_encoding.clone(),
                 commit_sha: metadata.upstream_commit_sha.clone(),
                 // #4581: mark the stale serve so the response carries
@@ -10166,6 +10176,7 @@ impl ProxyService {
                     content_type: result.content_type,
                     content_length: result.content_length,
                     etag: result.etag,
+                    last_modified: result.last_modified,
                     content_encoding: result.content_encoding,
                     commit_sha: result.commit_sha,
                     // #4640: a kept copy carries no #4581 stale marker.
@@ -22600,10 +22611,23 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         assert_eq!(r.content_length, Some(12345));
         assert_eq!(r.content_type.as_deref(), Some("application/octet-stream"));
+    }
+
+    /// A cold `HEAD` answers with the upstream's modification date too, so it
+    /// describes the same file as the `GET` that follows.
+    #[test]
+    fn test_head_only_result_carries_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let result = head_only_result(UpstreamHeaders {
+            last_modified: Some(date.to_string()),
+            ..UpstreamHeaders::default()
+        });
+        assert_eq!(result.last_modified.as_deref(), Some(date));
     }
 
     /// Many small chunks should not regress to the buffering antipattern.
