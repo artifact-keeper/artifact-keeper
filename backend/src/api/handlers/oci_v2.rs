@@ -3623,11 +3623,15 @@ fn default_docker_mirror_repo() -> Option<&'static str> {
 /// it). Cached for the lifetime of the process; changes require a pod
 /// restart.
 ///
-/// When set, a read whose path names no repository and that carries
-/// containerd's `?ns=<registry>` is routed to the Remote of that registry
-/// ([`ns_mirror_repo_key`]). Off by default: like Docker-mirror mode it
-/// answers keys naming no repository from a Remote, which brings back the
-/// #3730 missing-vs-private distinction for anonymous callers (see
+/// When set, `ns` decides the registry of a read carrying containerd's
+/// `?ns=<registry>`: an `ns` naming another registry is served only by the
+/// Remote of that registry ([`ns_mirror_repo_key`]), with the whole path as
+/// the image name, and never by a repository of this registry; an `ns` naming
+/// this registry ([`ns_names_this_registry`]), or no `ns`, resolves the
+/// path's first segment as a repository key. So whether a path's first
+/// segment names a local repository never changes the answer to an `ns`
+/// read. Off by default: a path naming no repository is answered from a
+/// Remote, the opt-in carve-out of #3730 (see
 /// [`resolve_repo_for_anonymous_capable_read`]). Off, `ns` routes nothing;
 /// it only keeps another registry's reads off the Docker Hub mirror.
 fn ns_mirror_routing() -> bool {
@@ -3643,7 +3647,17 @@ tokio::task_local! {
     /// registry-mirror protocol sends a pull of `<registry>/<image>` to a mirror
     /// as `/v2/<image>/...?ns=<registry>`
     /// (<https://github.com/containerd/containerd/blob/main/docs/hosts.md>).
-    static MIRROR_NAMESPACE: Option<String>;
+    static MIRROR_NAMESPACE: Option<MirrorNamespace>;
+}
+
+/// A non-empty `ns` of the `/v2` request being served.
+#[derive(Clone, Debug)]
+struct MirrorNamespace {
+    /// The registry `ns` names, lowercased.
+    registry: String,
+    /// Whether that registry is this one ([`ns_names_this_registry`]);
+    /// computed only while [`ns_mirror_routing`] is on, `false` otherwise.
+    names_this_registry: bool,
 }
 
 /// `/v2` middleware: expose the request's `ns` to repository resolution.
@@ -3654,8 +3668,70 @@ async fn scope_mirror_namespace(
     let ns = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
         .find(|(key, _)| key == "ns")
         .map(|(_, value)| value.to_ascii_lowercase())
-        .filter(|ns| !ns.is_empty());
+        .filter(|ns| !ns.is_empty())
+        .map(|registry| MirrorNamespace {
+            // Only routing reads it.
+            names_this_registry: ns_mirror_routing()
+                && ns_names_this_registry(
+                    &registry,
+                    crate::api::extractors::trusted_external_url(),
+                    req.headers(),
+                    req.uri(),
+                ),
+            registry,
+        });
     MIRROR_NAMESPACE.scope(ns, next.run(req)).await
+}
+
+/// `host[:port]` with the port dropped when it is a scheme default (`:443`,
+/// `:80`), as containerd names a registry with or without it.
+fn strip_default_port(host: &str) -> &str {
+    host.strip_suffix(":443")
+        .or_else(|| host.strip_suffix(":80"))
+        .unwrap_or(host)
+}
+
+/// Whether the `ns` registry is this registry: the host of `AK_EXTERNAL_URL`
+/// (`external_url`), or a host the request was addressed to (`Host`, the
+/// request URI's authority, `X-Forwarded-Host`), compared on `host[:port]`
+/// with a default port dropped. containerd sends `ns` to a mirror endpoint
+/// whose `host[:port]` differs from the registry's, e.g. `https://ak.example:443`
+/// mirroring `ak.example`. The request headers are the client's own, which is
+/// harmless here: an `ns` naming this registry selects only what a request
+/// without `ns` reads (the path's repository key), never a Remote.
+fn ns_names_this_registry(
+    ns: &str,
+    external_url: Option<&str>,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let ns = strip_default_port(ns);
+    let external = external_url
+        .and_then(|external| url::Url::parse(external).ok())
+        .and_then(|url| {
+            let host = url.host_str()?.to_owned();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        });
+    let addressed = [
+        headers.get(axum::http::header::HOST),
+        headers.get("x-forwarded-host"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| value.to_str().ok())
+    .flat_map(|value| value.split(','))
+    .map(str::to_owned)
+    .chain(
+        uri.authority()
+            .map(|authority| authority.as_str().to_owned()),
+    );
+    external
+        .into_iter()
+        .chain(addressed)
+        .any(|host| strip_default_port(&host.trim().to_ascii_lowercase()) == ns)
 }
 
 /// Whether a Remote whose upstream is `upstream_url` proxies the registry `ns`.
@@ -3675,13 +3751,13 @@ fn upstream_serves_namespace(upstream_url: &str, ns: &str) -> bool {
     })
 }
 
-/// The repository a read carrying `?ns=<registry>` falls back to when its path
-/// names no repository and [`ns_mirror_routing`] is on. Docker Hub under
-/// Docker-mirror mode keeps the
-/// configured `AK_DEFAULT_DOCKER_MIRROR_REPO` (a Virtual's members and access
-/// rules included); otherwise it is the one OCI Remote whose upstream is that
-/// registry. `None` (no Remote, or several, for the registry) is answered as
-/// a key naming no repository, so another registry's image is never served.
+/// The repository that serves a read carrying `?ns=<registry>` for another
+/// registry when [`ns_mirror_routing`] is on. Docker Hub under Docker-mirror
+/// mode keeps the configured `AK_DEFAULT_DOCKER_MIRROR_REPO` (a Virtual's
+/// members and access rules included); otherwise it is the one OCI Remote
+/// whose upstream is that registry. `None` (no Remote, or several, for the
+/// registry) is answered as a key naming no repository, so another registry's
+/// image is never served.
 async fn ns_mirror_repo_key(db: &PgPool, ns: &str) -> Result<Option<String>, sqlx::Error> {
     if is_docker_hub(ns) {
         if let Some(key) = default_docker_mirror_repo() {
@@ -3765,16 +3841,21 @@ async fn resolve_repo(db: &PgPool, image_name: &str) -> Result<OciRepoInfo, Resp
 /// upstream and the key space is no longer this registry's (#3759 review).
 ///
 /// containerd mirror routing (`AK_OCI_NS_MIRROR_ROUTING`, [`ns_mirror_routing`])
-/// is the same carve-out, and is opt-in and off by default for that reason. With
-/// it on, a key that misses on a read carrying `?ns=<registry>` is re-resolved
-/// to the Remote of that registry, so an anonymous
-/// `GET /v2/<guess>/x/manifests/latest?ns=<registry>` answers a PUBLIC Remote's
-/// 200/404 for a missing key and the challenge for a private one. With it off,
-/// `ns` re-resolves nothing: a missing key reaches here as `None` (or, under
-/// Docker-mirror mode, as the mirror for a Docker Hub `ns` exactly as without
-/// `ns`; any other registry stays `None` rather than being served by the
-/// Docker Hub mirror), so a missing key and a private one keep answering the
-/// identical challenge whatever `ns` says.
+/// does not reopen the oracle, flag on or off. With it on, a read carrying an
+/// `ns` that names another registry is resolved by `ns` alone, before and
+/// instead of the path's repository key: an anonymous
+/// `GET /v2/<guess>/x/manifests/latest?ns=<registry>` reaches the Remote of
+/// that registry (or `None`) whether `<guess>` is a private repository, a
+/// public one or no repository at all, so the answer says nothing about this
+/// registry's keys. Answering a path that names no repository from a Remote is
+/// still an opt-in, which is why the flag is off by default. An `ns` naming
+/// this registry resolves the key as a read without `ns` does, minus the
+/// Docker-mirror fallback, so a missing key and a private one meet here as
+/// above. With it off, `ns` re-resolves nothing: a missing key reaches here
+/// as `None` (or, under Docker-mirror mode, as the mirror for a Docker Hub
+/// `ns` exactly as without `ns`; any other registry stays `None` rather than
+/// being served by the Docker Hub mirror), so a missing key and a private one
+/// keep answering the identical challenge whatever `ns` says.
 async fn resolve_repo_for_anonymous_capable_read(
     state: &SharedState,
     is_anon: bool,
@@ -3899,7 +3980,6 @@ async fn resolve_repo_inner_with(
     image_name: &str,
     mirror_fallback: bool,
 ) -> Result<Option<(OciRepoInfo, String)>, Response> {
-    use sqlx::Row;
     // Split: "test/python" → repo_key="test", image="python"
     // Or:    "myrepo/org/image" → repo_key="myrepo", image="org/image"
     let repo_key = requested_repo_key(image_name);
@@ -3942,6 +4022,32 @@ async fn resolve_repo_inner_with(
         .await
     };
 
+    // Reads only: writes ([`resolve_repo_for_write`]) are never routed by
+    // `ns`. The `from` source of a cross-repository blob mount is resolved as
+    // a read; a source resolved elsewhere just declines the mount.
+    let ns = if mirror_fallback {
+        MIRROR_NAMESPACE.try_with(Clone::clone).ok().flatten()
+    } else {
+        None
+    };
+    let routing = ns_mirror_routing();
+
+    // 0. `ns` first ([`ns_mirror_routing`]): an `ns` naming another registry
+    //    is served by that registry's Remote alone, with the whole path as
+    //    the image name, and the path's first segment is never looked up as
+    //    a repository key of this registry. Either way the answer does not
+    //    depend on which repositories this registry has (#3730).
+    if let Some(ns) = ns.as_ref().filter(|ns| routing && !ns.names_this_registry) {
+        let repo = match ns_mirror_repo_key(db, &ns.registry)
+            .await
+            .map_err(map_db_err)?
+        {
+            Some(key) => select_repo_by_key(key).await.map_err(map_db_err)?,
+            None => None,
+        };
+        return resolved_repo(repo, image_name.to_string(), map_db_err);
+    }
+
     // 1. Try the literal repo_key first (existing behavior preserved).
     let mut repo = select_repo_by_key(repo_key.to_string())
         .await
@@ -3958,15 +4064,13 @@ async fn resolve_repo_inner_with(
     //    `docker-hub-cache`), and the proxy code path (`is_docker_hub`,
     //    `normalize_docker_image`, blob/manifest cache) takes over with
     //    image="library/postgres". A containerd mirror request names its
-    //    registry in `?ns=`: with `AK_OCI_NS_MIRROR_ROUTING` on it is routed
-    //    by it ([`ns_mirror_repo_key`]); with it off, a registry other than
-    //    Docker Hub is a miss, never the Docker Hub mirror.
+    //    registry in `?ns=`: with `AK_OCI_NS_MIRROR_ROUTING` on, an `ns`
+    //    reaching here names this registry and its keys are not re-resolved
+    //    elsewhere; with it off, a registry other than Docker Hub is a miss,
+    //    never the Docker Hub mirror.
     if repo.is_none() && mirror_fallback {
-        let mirror_key = match MIRROR_NAMESPACE.try_with(Clone::clone).ok().flatten() {
-            Some(ns) if ns_mirror_routing() => {
-                ns_mirror_repo_key(db, &ns).await.map_err(map_db_err)?
-            }
-            Some(ns) if !is_docker_hub(&ns) => None,
+        let mirror_key = match &ns {
+            Some(ns) if routing || !is_docker_hub(&ns.registry) => None,
             _ => default_docker_mirror_repo().map(str::to_owned),
         };
         if let Some(mirror_key) = mirror_key {
@@ -3981,6 +4085,16 @@ async fn resolve_repo_inner_with(
         }
     }
 
+    resolved_repo(repo, effective_image, map_db_err)
+}
+
+/// The descriptor of the repository row [`resolve_repo_inner_with`] resolved,
+/// serving `effective_image`.
+fn resolved_repo(
+    repo: Option<PgRow>,
+    effective_image: String,
+    map_db_err: impl Fn(sqlx::Error) -> Response,
+) -> Result<Option<(OciRepoInfo, String)>, Response> {
     // `None` = the key names no repository. The caller decides how to answer
     // that: the existence-hiding 404 for a credentialed caller, or -- for an
     // anonymous one -- the same challenge a private repository gives (#3730).
@@ -3988,25 +4102,25 @@ async fn resolve_repo_inner_with(
         return Ok(None);
     };
 
-    let resolved_key: String = repo.try_get("key").map_err(map_db_err)?;
+    let resolved_key: String = repo.try_get("key").map_err(&map_db_err)?;
     // `/v2` does not pass through the repository-visibility middleware, so
     // the resolved repository is recorded on the request span here (#4455).
     crate::api::middleware::request_span::record_repository_key(&resolved_key);
-    let format: String = repo.try_get("format").map_err(map_db_err)?;
+    let format: String = repo.try_get("format").map_err(&map_db_err)?;
 
     let location = crate::storage::StorageLocation {
-        backend: repo.try_get("storage_backend").map_err(map_db_err)?,
-        path: repo.try_get("storage_path").map_err(map_db_err)?,
+        backend: repo.try_get("storage_backend").map_err(&map_db_err)?,
+        path: repo.try_get("storage_path").map_err(&map_db_err)?,
     };
 
     Ok(Some((
         OciRepoInfo {
-            id: repo.try_get("id").map_err(map_db_err)?,
+            id: repo.try_get("id").map_err(&map_db_err)?,
             key: resolved_key,
             location,
-            repo_type: repo.try_get("repo_type").map_err(map_db_err)?,
-            upstream_url: repo.try_get("upstream_url").map_err(map_db_err)?,
-            visibility: repo.try_get("visibility").map_err(map_db_err)?,
+            repo_type: repo.try_get("repo_type").map_err(&map_db_err)?,
+            upstream_url: repo.try_get("upstream_url").map_err(&map_db_err)?,
+            visibility: repo.try_get("visibility").map_err(&map_db_err)?,
             image: effective_image,
         },
         format,
@@ -49072,9 +49186,11 @@ mod oci_read_authz_tests {
 
     /// containerd's registry-mirror protocol sends `/v2/<image>/...?ns=<registry>`.
     /// With `AK_OCI_NS_MIRROR_ROUTING` on, through the real `/v2` router: a
-    /// path naming no repository is served by the one OCI Remote whose
-    /// upstream is that registry; a path naming a repository is served as
-    /// addressed; an unknown registry, a registry two Remotes proxy, and a
+    /// read is served by the one OCI Remote whose upstream is the `ns`
+    /// registry; a path naming a repository is served as addressed only
+    /// without `ns` or with an `ns` naming this registry (here, the `Host` the
+    /// request was sent to, with its default port); an unknown registry, even
+    /// on a path naming a repository, a registry two Remotes proxy, and a
     /// write fail closed as a key naming no repository.
     #[tokio::test]
     async fn test_ns_routes_containerd_mirror_reads_to_the_matching_remote() {
@@ -49114,7 +49230,20 @@ mod oci_read_authz_tests {
         let blob = |ns: &str| format!("/library/{IMAGE}/blobs/{}?ns={ns}", f.blob_digest);
 
         let routed = f.call("GET", blob(&host), &anon).await;
-        let addressed = f
+        let addressed = f.call("GET", f.blob_path(), &anon).await;
+        let this_registry = format!("ak-{}.example.test", Uuid::new_v4());
+        let addressed_to_this_registry = tdh::send(
+            router(None).with_state(f.state.clone()),
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?ns={this_registry}", f.blob_path()))
+                .header(axum::http::header::HOST, format!("{this_registry}:443"))
+                .header(AUTHORIZATION, &anon)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await;
+        let addressed_to_unknown = f
             .call(
                 "GET",
                 format!("{}?ns=unknown.example.test", f.blob_path()),
@@ -49146,7 +49275,18 @@ mod oci_read_authz_tests {
         assert_eq!(
             addressed.0,
             StatusCode::OK,
-            "a path naming a repository is served as addressed, whatever `ns` says"
+            "without `ns`, a path naming a repository is served as addressed"
+        );
+        assert_eq!(
+            addressed_to_this_registry.0,
+            StatusCode::OK,
+            "an `ns` naming this registry is served as addressed"
+        );
+        assert_eq!(
+            addressed_to_unknown.0,
+            StatusCode::UNAUTHORIZED,
+            "`ns` decides the registry: a path naming a repository is not served for a \
+             registry no Remote proxies"
         );
         assert_eq!(
             unknown.0,
@@ -49165,15 +49305,258 @@ mod oci_read_authz_tests {
         );
     }
 
-    /// Resolve a read of `image_name`, a path naming no repository, as the
-    /// `/v2` middleware scopes a request carrying `?ns=<ns>`.
+    /// One `/v2` request through `f`'s router, reduced to `(status,
+    /// [WWW-Authenticate, Content-Type, Docker-Distribution-Api-Version,
+    /// Content-Length], body)` with the client's own `key` normalised out, for
+    /// the #3730 comparisons of a private repository's key and a missing one.
+    async fn ns_probe(
+        f: &ReadFixture,
+        method: &str,
+        path: String,
+        key: &str,
+        auth: &str,
+    ) -> (StatusCode, Vec<Option<String>>, String) {
+        let (status, body, headers) = f.call_with_headers(method, path, auth).await;
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).replace(key, "<key>"))
+        };
+        let headers = vec![
+            header("WWW-Authenticate"),
+            header("Content-Type"),
+            header("Docker-Distribution-Api-Version"),
+            header("Content-Length"),
+        ];
+        let body = String::from_utf8_lossy(&body).replace(key, "<key>");
+        (status, headers, body)
+    }
+
+    /// Resolve a read of `image_name` as the `/v2` middleware scopes a
+    /// request carrying `?ns=<ns>`, an `ns` naming another registry.
     async fn resolve_read_with_ns(pool: &PgPool, image_name: &str, ns: &str) -> Option<String> {
+        resolve_read_scoped(pool, image_name, ns, false).await
+    }
+
+    async fn resolve_read_scoped(
+        pool: &PgPool,
+        image_name: &str,
+        ns: &str,
+        names_this_registry: bool,
+    ) -> Option<String> {
+        let scoped = MirrorNamespace {
+            registry: ns.to_owned(),
+            names_this_registry,
+        };
         match MIRROR_NAMESPACE
-            .scope(Some(ns.to_owned()), resolve_repo_inner(pool, image_name))
+            .scope(Some(scoped), resolve_repo_inner(pool, image_name))
             .await
         {
             Ok(resolved) => resolved.map(|(repo, _)| repo.key),
             Err(_) => panic!("resolving {image_name} with ns={ns} failed"),
+        }
+    }
+
+    #[test]
+    fn test_ns_names_this_registry() {
+        use axum::http::{HeaderValue, Uri};
+        let names =
+            |ns: &str, external: Option<&str>, headers: &[(&'static str, &str)], uri: &str| {
+                let mut map = HeaderMap::new();
+                for (name, value) in headers {
+                    map.insert(*name, HeaderValue::from_str(value).expect("header"));
+                }
+                ns_names_this_registry(ns, external, &map, &uri.parse::<Uri>().expect("uri"))
+            };
+        let path = "/v2/lumnus/app/manifests/1";
+        // AK_EXTERNAL_URL, with or without the scheme's default port.
+        assert!(names("ak.example", Some("https://AK.example"), &[], path));
+        assert!(names(
+            "ak.example:443",
+            Some("https://ak.example/"),
+            &[],
+            path
+        ));
+        assert!(names(
+            "ak.example:8443",
+            Some("https://ak.example:8443"),
+            &[],
+            path
+        ));
+        assert!(!names(
+            "ak.example",
+            Some("https://ak.example:8443"),
+            &[],
+            path
+        ));
+        // The host the request was addressed to.
+        assert!(names(
+            "ak.example",
+            None,
+            &[("host", "ak.example:443")],
+            path
+        ));
+        assert!(names("ak.example", None, &[("host", "AK.example")], path));
+        assert!(names(
+            "ak.example",
+            None,
+            &[
+                ("host", "ak-internal:8080"),
+                ("x-forwarded-host", "edge.example, ak.example")
+            ],
+            path
+        ));
+        assert!(names(
+            "ak.example",
+            None,
+            &[],
+            &format!("https://ak.example{path}")
+        ));
+        // Another registry, a look-alike, a non-default port.
+        assert!(!names(
+            "quay.io",
+            Some("https://ak.example"),
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names(
+            "ak.example.attacker.test",
+            None,
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names(
+            "ak.example:5000",
+            None,
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names("ak.example", None, &[], path));
+    }
+
+    /// `ns` routing on: `ns` decides the registry before the path's first
+    /// segment is looked up. A path whose first segment is a repository of
+    /// this registry, read with an `ns` naming another registry (a host unique
+    /// to this test), resolves as a key naming no repository while no Remote
+    /// proxies that registry, and to that Remote once one does; it is never
+    /// answered by the repository of this registry. With an `ns` naming this
+    /// registry, or with no `ns`, the same path resolves to the repository.
+    #[tokio::test]
+    async fn test_ns_routing_on_resolves_ns_before_repository_keys() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let (local, local_key, local_dir) = tdh::create_repo(&pool, "local", "docker").await;
+        let image = format!("{local_key}/app");
+        let missing = format!("no-such-repo-ns-{}/app", Uuid::new_v4());
+        let other = format!("ns-other-{}.example.test", Uuid::new_v4());
+
+        let other_without_remote = resolve_read_with_ns(&pool, &image, &other).await;
+        let remote = create_remote(&pool, "docker", &format!("https://{other}")).await;
+        let remote_key = repo_key_of(&pool, remote).await;
+        let other_with_remote = resolve_read_with_ns(&pool, &image, &other).await;
+        let this_registry = resolve_read_scoped(&pool, &image, "ak.example.test", true).await;
+        let this_registry_missing =
+            resolve_read_scoped(&pool, &missing, "ak.example.test", true).await;
+        let without_ns = resolve_repo_inner(&pool, &image)
+            .await
+            .map(|resolved| resolved.map(|(repo, _)| repo.key));
+
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![local, remote])
+            .execute(&pool)
+            .await
+            .expect("delete repositories");
+        let _ = std::fs::remove_dir_all(local_dir);
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        assert_eq!(
+            other_without_remote, None,
+            "an `ns` naming another registry is not answered by this registry's repository"
+        );
+        assert_eq!(
+            other_with_remote.as_deref(),
+            Some(remote_key.as_str()),
+            "an `ns` naming another registry is answered by its Remote, whatever the path's \
+             first segment names"
+        );
+        assert_eq!(this_registry.as_deref(), Some(local_key.as_str()));
+        assert_eq!(this_registry_missing, None);
+        assert!(
+            matches!(&without_ns, Ok(Some(key)) if *key == local_key),
+            "without `ns` the path's repository resolves"
+        );
+    }
+
+    /// #3730 with `ns` routing ON: an anonymous read naming another registry
+    /// in `ns` gets the identical answer whether the path's first segment is a
+    /// PRIVATE repository of this registry or no repository at all -- served by
+    /// the PUBLIC Remote of that registry when one exists (200 with the layer)
+    /// and the challenge when none does -- compared as the full `(status,
+    /// WWW-Authenticate, Content-Type, Docker-Distribution-Api-Version,
+    /// Content-Length, body)` tuple with the client's own key normalised out.
+    /// Blob reads stand for every read verb: they all resolve through
+    /// [`resolve_repo_for_anonymous_capable_read`], whose `ns` step returns
+    /// before the path's key is looked up, and a blob is the one read a
+    /// Remote serves from its cache with no upstream.
+    #[tokio::test]
+    async fn test_ns_routing_on_anonymous_probe_of_private_key_matches_missing_key() {
+        let Some(private) = ReadFixture::setup().await else {
+            return;
+        };
+        let Some(remote) = ReadFixture::setup().await else {
+            private.teardown().await;
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let host = format!("ns-{}.example.test", Uuid::new_v4());
+        sqlx::query(
+            "UPDATE repositories SET repo_type = 'remote', upstream_url = $2, is_public = true \
+             WHERE id = $1",
+        )
+        .bind(remote.repo_id)
+        .bind(format!("https://{host}"))
+        .execute(&remote.pool)
+        .await
+        .expect("make the second fixture a public remote");
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let missing_key = format!("no-such-repo-ns-{}", Uuid::new_v4());
+
+        let unknown = format!("ns-unknown-{}.example.test", Uuid::new_v4());
+        let blob =
+            |key: &str, ns: &str| format!("/{key}/{IMAGE}/blobs/{}?ns={ns}", remote.blob_digest);
+        let mut pairs = Vec::new();
+        for ns in [&host, &unknown] {
+            for method in ["GET", "HEAD"] {
+                let key = &private.repo_key;
+                let of_private = ns_probe(&remote, method, blob(key, ns), key, &anon).await;
+                let key = &missing_key;
+                let of_missing = ns_probe(&remote, method, blob(key, ns), key, &anon).await;
+                pairs.push((ns.clone(), method, of_private, of_missing));
+            }
+        }
+
+        remote.teardown().await;
+        private.teardown().await;
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        for (ns, method, of_private, of_missing) in &pairs {
+            let expected = if *ns == host {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(
+                of_missing.0, expected,
+                "ns={ns} {method}: a missing key is answered for the `ns` registry"
+            );
+            assert_eq!(
+                of_private, of_missing,
+                "#3730, ns={ns} {method}: with `ns` routing on an anonymous caller must get \
+                 the SAME (status, headers, body) for a private repository's key as for a key \
+                 naming no repository"
+            );
         }
     }
 
@@ -49400,29 +49783,6 @@ mod oci_read_authz_tests {
         let anon = format!("Bearer {ANONYMOUS_TOKEN}");
         let missing_key = format!("no-such-repo-ns-{}", Uuid::new_v4());
 
-        async fn probe(
-            f: &ReadFixture,
-            method: &str,
-            path: String,
-            key: &str,
-            auth: &str,
-        ) -> (StatusCode, Vec<Option<String>>, String) {
-            let (status, body, headers) = f.call_with_headers(method, path, auth).await;
-            let header = |name: &str| {
-                headers
-                    .get(name)
-                    .map(|v| String::from_utf8_lossy(v.as_bytes()).replace(key, "<key>"))
-            };
-            let headers = vec![
-                header("WWW-Authenticate"),
-                header("Content-Type"),
-                header("Docker-Distribution-Api-Version"),
-                header("Content-Length"),
-            ];
-            let body = String::from_utf8_lossy(&body).replace(key, "<key>");
-            (status, headers, body)
-        }
-
         let mut pairs = Vec::new();
         for ns in [other.as_str(), "docker.io"] {
             for (verb, method, suffix) in [
@@ -49435,7 +49795,7 @@ mod oci_read_authz_tests {
                 ),
                 ("GET tags/list", "GET", format!("{IMAGE}/tags/list")),
             ] {
-                let private = probe(
+                let private = ns_probe(
                     &f,
                     method,
                     format!("/{}/{suffix}?ns={ns}", f.repo_key),
@@ -49443,7 +49803,7 @@ mod oci_read_authz_tests {
                     &anon,
                 )
                 .await;
-                let missing = probe(
+                let missing = ns_probe(
                     &f,
                     method,
                     format!("/{missing_key}/{suffix}?ns={ns}"),

@@ -136,23 +136,34 @@ stale-metadata one.
 
 An anonymous `/v2` read of a key naming no repository answers the same `401`
 challenge as a private repository (#3730), so a pull without credentials does
-not tell the two apart. Two opt-in server settings answer keys naming no
-repository from a Remote instead, and with a **public** Remote an anonymous
-caller then can tell them apart again: a missing key gets the Remote's
-`200`/`404`, a private repository the challenge. Both are off by default; turn
-them on only where the mirror's key space is meant to be upstream's.
+not tell the two apart. Two opt-in server settings answer reads from a Remote
+instead. Both are off by default; turn them on only where the mirror's key
+space is meant to be upstream's.
 
 - `AK_DEFAULT_DOCKER_MIRROR_REPO=<key>` (Docker-mirror mode): a read whose
   first path segment names no repository is served by that repository, which
-  is what dockerd's `registry-mirrors` needs.
-- `AK_OCI_NS_MIRROR_ROUTING=true` (containerd mirror routing, off by default):
-  a read whose first path segment names no repository and that carries
-  containerd's `?ns=<registry>` is served by the one OCI Remote whose upstream
-  URL is that registry. A registry that no Remote proxies, or several do, is
-  answered as a key naming no repository. With Docker-mirror mode also on,
-  `ns=docker.io` keeps going to `AK_DEFAULT_DOCKER_MIRROR_REPO`.
+  is what dockerd's `registry-mirrors` needs. With a **public** mirror an
+  anonymous caller can tell a missing key (the mirror's `200`/`404`) from a
+  private repository (the challenge) again.
+- `AK_OCI_NS_MIRROR_ROUTING=true` (containerd mirror routing): containerd's
+  `?ns=<registry>` decides which registry a read is for. An `ns` naming
+  another registry is served only by the one OCI Remote whose upstream URL is
+  that registry, with the whole path as the image name; the path's first
+  segment is not looked up as a repository key of this server, so the answer
+  is the same whether it names a local repository or none, and a local
+  repository never answers another registry's pull. A registry that no Remote
+  proxies, or several do, is answered as a key naming no repository. With
+  Docker-mirror mode also on, `ns=docker.io` goes to
+  `AK_DEFAULT_DOCKER_MIRROR_REPO`. Reads with no `ns`, or with an `ns` naming
+  this server (the host of `AK_EXTERNAL_URL`, or the host the request was sent
+  to, default port optional), resolve the path's first segment as a repository
+  key as usual; with such an `ns`, a key naming no repository is not passed on
+  to the Docker mirror. Behind a proxy that rewrites `Host` without setting
+  `X-Forwarded-Host`, set `AK_EXTERNAL_URL` so this server's own name is
+  recognised; otherwise such an `ns` is treated as another registry.
 
-Neither applies to writes. With `AK_OCI_NS_MIRROR_ROUTING` off, `ns` routes
+Neither applies to writes (the `from` source of a cross-repository blob mount
+is resolved like a read; a mount it cannot serve becomes a plain upload). With `AK_OCI_NS_MIRROR_ROUTING` off, `ns` routes
 nothing, with one exception that only narrows: under Docker-mirror mode a read
 whose `ns` names a registry other than docker.io is answered as a key naming no
 repository instead of being served the Docker Hub mirror's image.
@@ -182,7 +193,9 @@ mirrors:
 
 Without the setting, the same nodes need a host per registry that names the
 Remote's key in the path (`[host."https://ak.example.com/v2/quay-remote"]` with
-`override_path = true`).
+`override_path = true`). containerd sends `ns` on those requests too, so with
+the setting on such a path would be read as image `quay-remote/...` of quay.io:
+drop `override_path` from a node's `hosts.toml` when the setting is turned on.
 
 ## Reading through a virtual repository
 
