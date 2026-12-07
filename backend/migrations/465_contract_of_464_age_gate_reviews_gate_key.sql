@@ -1,6 +1,6 @@
 -- The age_gate_reviews key gains gate and the scan digest, so one version can hold an age, a curation and a scan row per refused file (#5152)
 -- Contract: the previous release upserts ON CONFLICT (repository_id, package_name, package_version), the key this drops,
--- so an upgrade to the release with 452 and 453 can't roll (docs/operations/online-migrations.md)
+-- so an upgrade to the release with 464 and 465 can't roll (docs/operations/online-migrations.md)
 
 -- The old UNIQUE (repository_id, package_name, package_version) forbids an age row and a scan row for one version
 -- Its generated name sits at the 63-char identifier limit, so it is looked up rather than hardcoded
