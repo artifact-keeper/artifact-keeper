@@ -50,7 +50,7 @@ use rustls::{NamedGroup, ProtocolVersion, SupportedProtocolVersion};
 pub const ENV_PROVIDER: &str = "AK_TLS_PROVIDER";
 /// Under `aws-lc-rs`: `on` (default) offers the X25519MLKEM768 hybrid first,
 /// `off` offers no ML-KEM group, `required` offers only the hybrid. Ignored
-/// under `ring`, with a warning, or an error for `required`.
+/// under `ring`, with a warning, except `required`, which refuses to start.
 pub const ENV_PQ: &str = "AK_TLS_PQ";
 
 /// The crypto backend of the installed provider.
@@ -100,9 +100,11 @@ pub enum SelectionNote {
     UnknownProvider(String),
     /// `AK_TLS_PQ` held something unknown; ring is used. Logged at error.
     UnknownPq(String),
-    /// `AK_TLS_PQ` was set under ring, which has no hybrid. Logged at warn,
-    /// or at error for `required`, which ring cannot meet.
+    /// `AK_TLS_PQ` was set under ring, which has no hybrid. Logged at warn.
     PqIgnoredUnderRing(String),
+    /// `AK_TLS_PQ=required` with a provider other than aws-lc-rs (named
+    /// here), which would fall back to ring. [`install`] refuses it.
+    PqRequiredUnmet(String),
 }
 
 /// The effective setting, as installed.
@@ -257,9 +259,13 @@ pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
     let pq_raw = setting(pq);
     match setting(provider).as_deref() {
         Some("ring") => {
-            let notes = pq_raw
-                .map(|v| vec![SelectionNote::PqIgnoredUnderRing(v)])
-                .unwrap_or_default();
+            let notes = match pq_raw {
+                None => Vec::new(),
+                Some(v) if parse_pq(&v) == Some(PqMode::Required) => {
+                    vec![SelectionNote::PqRequiredUnmet("ring".to_string())]
+                }
+                Some(v) => vec![SelectionNote::PqIgnoredUnderRing(v)],
+            };
             ring_selected(notes)
         }
         None | Some("aws-lc-rs" | "aws_lc_rs") => {
@@ -282,7 +288,13 @@ pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
                 provider,
             }
         }
-        Some(other) => ring_selected(vec![SelectionNote::UnknownProvider(other.to_string())]),
+        Some(other) => {
+            let mut notes = vec![SelectionNote::UnknownProvider(other.to_string())];
+            if pq_raw.as_deref().and_then(parse_pq) == Some(PqMode::Required) {
+                notes.push(SelectionNote::PqRequiredUnmet(other.to_string()));
+            }
+            ring_selected(notes)
+        }
     }
 }
 
@@ -298,11 +310,21 @@ fn backend_name(provider: &CryptoProvider) -> String {
 
 /// Install `selected` as the process-default rustls provider.
 ///
-/// Idempotent for the same selection. Fails when a provider with a
+/// Refuses `AK_TLS_PQ=required` without aws-lc-rs before installing
+/// anything: ring would run classical groups only, so the process fails
+/// closed. Idempotent for the same selection. Fails when a provider with a
 /// different group list is already the process default (something else
 /// installed one first), because then the process would not run what the
 /// settings say. Every entry point treats the failure as fatal.
 pub fn install(selected: Selected) -> Result<&'static TlsSelection, String> {
+    if let Some(unmet) = selected
+        .selection
+        .notes
+        .iter()
+        .find(|n| matches!(n, SelectionNote::PqRequiredUnmet(_)))
+    {
+        return Err(note_message(unmet).1);
+    }
     let Selected {
         selection,
         provider,
@@ -357,10 +379,18 @@ fn note_message(note: &SelectionNote) -> (bool, String) {
             format!("{ENV_PQ}={v:?} is not on, off or required; using ring"),
         ),
         SelectionNote::PqIgnoredUnderRing(v) => (
-            parse_pq(v) == Some(PqMode::Required),
+            false,
             format!(
                 "{ENV_PQ}={v:?} is ignored: {ENV_PROVIDER}=ring offers no \
                  post-quantum group"
+            ),
+        ),
+        SelectionNote::PqRequiredUnmet(p) => (
+            true,
+            format!(
+                "{ENV_PQ}=required cannot be met with {ENV_PROVIDER}={p:?}: only \
+                 aws-lc-rs offers the post-quantum hybrid. Refusing to start; \
+                 unset {ENV_PROVIDER} or {ENV_PQ}"
             ),
         ),
     }
@@ -631,21 +661,28 @@ mod tests {
         );
     }
 
-    /// ring has no hybrid, so `required` cannot be met there: ring runs with
-    /// its classical groups and the note is logged at error, not warn.
+    /// ring has no hybrid, so `required` cannot be met there, nor with a
+    /// mistyped provider that would fall back to ring: install refuses,
+    /// which every entry point treats as fatal.
     #[test]
-    fn pq_required_under_ring_is_an_error_note() {
-        let s = select(Some("ring"), Some("Required"));
-        assert_eq!(s.selection.kind, ProviderKind::Ring);
-        assert_eq!(s.selection.pq, PqMode::Off);
-        assert_eq!(groups(&s), CLASSICAL);
-        assert_eq!(
-            s.selection.notes,
-            [SelectionNote::PqIgnoredUnderRing("required".into())]
-        );
-        let (error, msg) = note_message(&s.selection.notes[0]);
-        assert!(error, "logged at error");
-        assert!(msg.contains("AK_TLS_PROVIDER=ring"), "{msg}");
+    fn pq_required_without_aws_lc_rs_refuses_to_install() {
+        for (p, notes) in [
+            ("ring", vec![SelectionNote::PqRequiredUnmet("ring".into())]),
+            (
+                "openssl",
+                vec![
+                    SelectionNote::UnknownProvider("openssl".into()),
+                    SelectionNote::PqRequiredUnmet("openssl".into()),
+                ],
+            ),
+        ] {
+            let s = select(Some(p), Some("Required"));
+            assert_eq!(s.selection.notes, notes, "{p}");
+            let err = install(s).expect_err("required without aws-lc-rs must not install");
+            assert!(err.contains("AK_TLS_PQ=required cannot be met"), "{err}");
+            assert!(err.contains("Refusing to start"), "{err}");
+        }
+        assert!(installed().is_none(), "nothing was installed");
     }
 
     #[test]
@@ -749,11 +786,6 @@ mod tests {
         let labels = metric_labels(&select(None, Some("required")).selection);
         assert!(labels.contains(&("pq".into(), "required".into())));
         assert!(labels.contains(&("kx_groups".into(), "X25519MLKEM768".into())));
-        let labels = metric_labels(&select(Some("ring"), Some("required")).selection);
-        assert!(
-            labels.contains(&("pq".into(), "off".into())),
-            "ring is classical"
-        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ combined with X25519) first. Two startup settings turn it down or off.
 | Variable | Values | Default |
 |---|---|---|
 | `AK_TLS_PROVIDER` | `aws-lc-rs`, `ring` | `aws-lc-rs` |
-| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`), `required` | `on`; ignored under `ring`, with a warning, or an error for `required` |
+| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`), `required` | `on`; ignored under `ring`, with a warning, except `required`, which refuses to start there |
 
 Values are trimmed and case-insensitive. An unknown value of either variable
 logs an error naming it and uses `ring`.
@@ -49,8 +49,10 @@ own choice:
 without X25519MLKEM768, or one that only speaks TLS 1.2, fails the handshake
 (`received fatal alert: HandshakeFailure`) instead of settling on a
 classical group. Turn it on once every rustls peer negotiates the hybrid;
-managed Redis endpoints often do not yet. Under `ring` it cannot be met:
-the backend logs an error and runs ring's classical groups.
+managed Redis endpoints often do not yet. It needs aws-lc-rs: with
+`AK_TLS_PROVIDER=ring`, or a provider value that would fall back to ring,
+the server, `db-migrate` and `ak-mcp-introspector` refuse to start and name
+both variables, rather than run classical groups only.
 
 ## What the setting reaches
 
