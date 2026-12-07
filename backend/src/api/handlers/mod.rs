@@ -384,6 +384,12 @@ mod virtual_members_notice_tests;
 #[cfg(test)]
 mod repo_read_existence_tests;
 
+/// Router-level tests that stored HTML, SVG, XML and JavaScript are sandboxed
+/// and never rendered or loaded as active content in the instance origin.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod active_content_headers_tests;
+
 /// #4570: router-level tests that a Git LFS batch download action can be
 /// followed on a private repository.
 #[cfg(ak_test_shard = "router")]
