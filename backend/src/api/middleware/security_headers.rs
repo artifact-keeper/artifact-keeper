@@ -139,19 +139,31 @@ pub fn is_javascript_type(essence: &str) -> bool {
     )
 }
 
-/// Whether one CSP header value has a strict `sandbox` directive: one that
-/// grants nothing back (no `allow-*` token). A value can hold several
-/// policies separated by commas.
-fn has_strict_sandbox(value: &HeaderValue) -> bool {
-    value.to_str().is_ok_and(|s| {
-        s.split(',').flat_map(|policy| policy.split(';')).any(|d| {
-            let mut words = d.split_ascii_whitespace();
-            words
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
-                && !words.any(|w| w.to_ascii_lowercase().starts_with("allow-"))
+/// Whether one CSP policy has a strict `sandbox`: one that grants nothing
+/// back (no `allow-*` token).
+///
+/// A browser honours only the first occurrence of a directive in a policy
+/// and ignores the rest, so only the first `sandbox` directive counts:
+/// `sandbox allow-scripts; sandbox` is not strict.
+fn policy_has_strict_sandbox(policy: &str) -> bool {
+    policy
+        .split(';')
+        .find_map(|directive| {
+            let mut words = directive.split_ascii_whitespace();
+            let name = words.next()?;
+            name.eq_ignore_ascii_case("sandbox")
+                .then(|| !words.any(|w| w.to_ascii_lowercase().starts_with("allow-")))
         })
-    })
+        .unwrap_or(false)
+}
+
+/// Whether one CSP header value holds a policy with a strict `sandbox`. A
+/// value can hold several policies separated by commas, each enforced on its
+/// own.
+fn has_strict_sandbox(value: &HeaderValue) -> bool {
+    value
+        .to_str()
+        .is_ok_and(|s| s.split(',').any(policy_has_strict_sandbox))
 }
 
 /// Keep a response that is not a trusted page from running as active content.
@@ -235,6 +247,10 @@ mod tests {
     use super::*;
     use axum::{body::Body, middleware, routing::get, Router};
     use tower::ServiceExt;
+
+    /// The default policy every non-trusted response must carry, written out
+    /// so that the tests catch a change to [`SANDBOX_CSP`].
+    const EXPECTED_SANDBOX_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
     async fn test_handler() -> &'static str {
         "OK"
@@ -324,7 +340,9 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert_eq!(csp, SANDBOX_CSP);
+        // The literal, not the constant: a change to the default policy must
+        // show up here.
+        assert_eq!(csp, EXPECTED_SANDBOX_CSP);
     }
 
     #[tokio::test]
@@ -474,7 +492,10 @@ mod tests {
             let h = headers_for("/api/v1/tree/content", set, false).await;
             assert_eq!(hv(&h, "content-disposition"), Some("attachment"), "{ct}");
             assert_eq!(hv(&h, "content-type"), Some(ct), "{ct}: type is kept");
-            assert_eq!(hv(&h, "content-security-policy"), Some(SANDBOX_CSP));
+            assert_eq!(
+                hv(&h, "content-security-policy"),
+                Some(EXPECTED_SANDBOX_CSP)
+            );
             assert_eq!(hv(&h, "x-content-type-options"), Some("nosniff"));
         }
     }
@@ -534,7 +555,10 @@ mod tests {
             let h = headers_for("/general/r/x", set, false).await;
             assert_eq!(hv(&h, "content-type"), Some(ct));
             assert_eq!(hv(&h, "content-disposition"), None, "{ct}");
-            assert_eq!(hv(&h, "content-security-policy"), Some(SANDBOX_CSP));
+            assert_eq!(
+                hv(&h, "content-security-policy"),
+                Some(EXPECTED_SANDBOX_CSP)
+            );
         }
     }
 
@@ -705,6 +729,70 @@ mod tests {
         let h = headers_for(
             "/x",
             &[("content-security-policy", "default-src 'none', sandbox")],
+            false,
+        )
+        .await;
+        assert_eq!(h.get_all("content-security-policy").iter().count(), 1);
+    }
+
+    #[test]
+    fn only_the_first_sandbox_directive_of_a_policy_counts() {
+        for (policy, strict) in [
+            ("sandbox", true),
+            ("sandbox; default-src 'none'", true),
+            ("default-src 'none'; SANDBOX", true),
+            ("sandbox; sandbox allow-scripts", true),
+            ("sandbox allow-forms", false),
+            ("sandbox allow-scripts allow-same-origin; sandbox", false),
+            ("sandbox Allow-Scripts; default-src 'none'; sandbox", false),
+            ("default-src 'none'", false),
+            ("", false),
+            // Only a directive named `sandbox`, not one that contains it.
+            ("x-sandbox; sandboxed", false),
+        ] {
+            assert_eq!(policy_has_strict_sandbox(policy), strict, "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strict_sandbox_after_a_permissive_one_does_not_count() {
+        // The browser ignores the second `sandbox` of a policy, so these
+        // allow script and a strict policy must be added beside them.
+        for own in [
+            "sandbox allow-scripts allow-same-origin; sandbox",
+            "sandbox allow-scripts; default-src 'none'; SANDBOX",
+            "default-src 'none', sandbox allow-scripts; sandbox",
+        ] {
+            let set: &'static [(&str, &str)] =
+                Box::leak(Box::new([("content-security-policy", own)]));
+            let h = headers_for("/ext/p/x", set, false).await;
+            assert_eq!(
+                all(&h, "content-security-policy"),
+                vec![own.as_bytes(), &b"sandbox"[..]],
+                "{own}"
+            );
+        }
+        // Over two header lines: the strict line is a policy of its own.
+        let h = headers_for(
+            "/ext/p/x",
+            &[
+                (
+                    "content-security-policy",
+                    "sandbox allow-scripts allow-same-origin; sandbox",
+                ),
+                ("content-security-policy", "sandbox"),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(h.get_all("content-security-policy").iter().count(), 2);
+        // A strict sandbox first stays alone; the later one is ignored.
+        let h = headers_for(
+            "/ext/p/x",
+            &[(
+                "content-security-policy",
+                "sandbox; sandbox allow-scripts allow-same-origin",
+            )],
             false,
         )
         .await;

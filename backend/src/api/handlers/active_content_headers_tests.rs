@@ -76,6 +76,33 @@ mod tests {
             || essence == "text/jscript"
     }
 
+    /// Whether some enforced CSP of `h` sandboxes without granting script or
+    /// the origin back. Independent of the production check on purpose, and
+    /// as a browser reads it: each header line and each comma-separated
+    /// policy is enforced on its own, and within a policy only the first
+    /// `sandbox` directive counts.
+    fn strictly_sandboxed(h: &HeaderMap) -> bool {
+        h.get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .flat_map(|v| {
+                v.to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .split(',')
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .any(|policy| {
+                let first_sandbox = policy
+                    .split(';')
+                    .find(|d| d.split_ascii_whitespace().next() == Some("sandbox"));
+                first_sandbox.is_some_and(|d| {
+                    !d.split_ascii_whitespace()
+                        .any(|w| w == "allow-scripts" || w == "allow-same-origin")
+                })
+            })
+    }
+
     fn essence(h: &HeaderMap) -> String {
         h.get(header::CONTENT_TYPE)
             .map(|v| v.to_str().unwrap())
@@ -96,19 +123,8 @@ mod tests {
         {
             out.push("no X-Content-Type-Options: nosniff".into());
         }
-        let csps: Vec<String> = h
-            .get_all(header::CONTENT_SECURITY_POLICY)
-            .iter()
-            .map(|v| v.to_str().unwrap().to_ascii_lowercase())
-            .collect();
-        let sandboxed = csps.iter().any(|p| {
-            p.split(';').any(|d| {
-                let mut words = d.split_ascii_whitespace();
-                words.next() == Some("sandbox")
-                    && !words.any(|w| w == "allow-scripts" || w == "allow-same-origin")
-            })
-        });
-        if !sandboxed {
+        if !strictly_sandboxed(h) {
+            let csps: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
             out.push(format!("CSP is not sandboxed: {csps:?}"));
         }
         // Every item of every Content-Type line: a browser reads them as one
@@ -352,16 +368,40 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(essence(&headers), "text/html");
         assert_eq!(headers.get(header::CONTENT_DISPOSITION), None);
-        assert!(
-            headers
-                .get_all(header::CONTENT_SECURITY_POLICY)
-                .iter()
-                .any(|v| v
-                    .to_str()
-                    .unwrap()
-                    .split(';')
-                    .any(|d| d.trim() == "sandbox")),
-            "{headers:?}"
-        );
+        assert!(strictly_sandboxed(&headers), "{headers:?}");
+    }
+
+    /// OCI and format-route answers, including errors, carry the sandbox
+    /// too: the middleware covers every route, not only the read routes
+    /// above.
+    #[tokio::test]
+    async fn oci_and_format_route_responses_are_sandboxed() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut rig = Rig::new(pool).await;
+        let npm = rig.repo("npm").await;
+        let oci = rig.repo("docker").await;
+        let mut answers = Vec::new();
+        for uri in [
+            "/v2/".to_string(),
+            "/v2/_catalog".to_string(),
+            format!("/v2/{oci}/x/manifests/latest"),
+            format!("/v2/{oci}/x/blobs/sha256:{}", "0".repeat(64)),
+            format!("/npm/{npm}/left-pad"),
+            format!("/pypi/{npm}/simple/"),
+        ] {
+            let (status, _, headers) = rig.get(&uri).await;
+            answers.push((uri, status, headers));
+        }
+        rig.teardown().await;
+        // The probes must reach the handlers, not stop at auth.
+        assert_eq!(answers[0].1, StatusCode::OK, "{:?}", answers[0].0);
+        let unsandboxed: Vec<_> = answers
+            .iter()
+            .filter(|(_, _, h)| !strictly_sandboxed(h))
+            .map(|(uri, status, h)| format!("GET {uri}: {status} {h:?}"))
+            .collect();
+        assert!(unsandboxed.is_empty(), "{}", unsandboxed.join("\n"));
     }
 }
