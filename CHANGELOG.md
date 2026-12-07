@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.12.6] - 2026-12-07
+
+**1.12.6 is a security patch release on 1.12 with one fix: serde_json 1.0.157 for RUSTSEC-2026-0650 and RUSTSEC-2026-0649. No migrations, no behaviour changes, no API removals.** Upgrade from 1.12.5 directly; upgrading is recommended for every 1.12 install, and no configuration change is needed.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Security
+
+- **serde_json moves to 1.0.157** (#6934, #6931). 1.0.154 is affected by two RustSec advisories published on 2026-12-06: RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack) and RUSTSEC-2026-0649 (deserializing a `RawValue` from a `Map` skips JSON validation). 1.0.157 is the patched release; only the lockfile changes, and no configuration change is needed.
+
 ## [1.12.5] - 2026-12-06
 
 **1.12.5 is a security patch release on 1.12: three security fixes with GitHub security advisories, a fail-closed quarantine gate, dependency updates for RustSec advisories, and about 14 fixes. No migrations, no API removals.** Upgrade from 1.12.4 directly. Two behaviour changes to plan for: a repository-restricted API token is no longer treated as an administrator, even when its owner is one, so automation that used one for admin actions needs an unrestricted admin token (#6892, #6886); and a script that calls the API with the session cookie must send `X-Requested-With` on a form, multipart, `text/plain` or bodyless `POST` (#6891, #6885). Read the upgrade notes in the release before upgrading.
