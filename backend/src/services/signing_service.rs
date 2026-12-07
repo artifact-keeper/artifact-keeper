@@ -21,7 +21,6 @@ use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -51,19 +50,17 @@ const HEX_REGISTRY_KEY_LOCK_CLASS: i32 = 0x4845_5801; // "HEX\x01"
 ///
 /// The digest is **not** a free choice: each consuming ecosystem fixes it, and
 /// a signature made with the wrong one is well-formed but rejected by the
-/// client that has to verify it. The variants exist because three different
-/// clients disagree:
+/// client that has to verify it. The variants exist because the clients
+/// disagree:
 ///
-/// * [`RsaDigest::Sha1`] — apk's `.SIGN.RSA.` index signature. apk-tools maps
-///   the signature entry's `RSA` infix to SHA-1 (`RSA256`/`RSA512` select the
-///   others); `abuild-sign` correspondingly runs `openssl dgst -sha1 -sign`.
-///   Only used for that index signature, where the format leaves no choice.
-/// * [`RsaDigest::Sha256`] — the Debian/Conda metadata default.
-/// * [`RsaDigest::Sha512`] — fixed by the hex registry protocol, whose client
+/// * [`RsaDigest::Sha256`]: the Debian/Conda metadata default, and apk's
+///   `.SIGN.RSA256.` index signature. apk-tools picks the digest from the
+///   signature entry's infix (`RSA` is SHA-1, `RSA256` SHA-256, `RSA512`
+///   SHA-512), so the entry name and this digest must match.
+/// * [`RsaDigest::Sha512`]: fixed by the hex registry protocol, whose client
 ///   verifies with `public_key:verify(Payload, sha512, ...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RsaDigest {
-    Sha1,
     Sha256,
     Sha512,
 }
@@ -1589,18 +1586,15 @@ created_at:{created_at}\n",
     }
 
     /// Sign an Alpine `APKINDEX` segment with the repository's active signing
-    /// key, using the digest apk fixes for a `.SIGN.RSA.` entry: **SHA-1**.
+    /// key, using the digest of a `.SIGN.RSA256.` entry: **SHA-256** (#6813).
     ///
     /// `data` must be the *compressed* bytes of the index gzip stream — apk
     /// digests the raw segment bytes as they appear on the wire, not the
     /// APKINDEX text. See `alpine::build_apk_signature_segment` for the
-    /// framing that carries the result.
-    ///
-    /// Cannot reuse [`SigningService::sign_data`]: a SHA-256 signature under a
-    /// `.SIGN.RSA.` entry is well-formed but apk verifies it against a SHA-1
-    /// digest and fails with `BAD signature` (#3021).
+    /// framing that carries the result, whose entry name must name this
+    /// digest or apk answers `BAD signature` (#3021).
     pub async fn sign_apk_index(&self, repo_id: Uuid, data: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.sign_data_with_digest(repo_id, data, RsaDigest::Sha1)
+        self.sign_data_with_digest(repo_id, data, RsaDigest::Sha256)
             .await
     }
 
@@ -1777,9 +1771,6 @@ created_at:{created_at}\n",
     ) -> Result<Vec<u8>> {
         let private_key = self.load_rsa_private_key(key)?;
         let signature = match digest {
-            RsaDigest::Sha1 => RsaSigningKey::<Sha1>::new(private_key)
-                .sign(data)
-                .to_bytes(),
             RsaDigest::Sha256 => RsaSigningKey::<Sha256>::new(private_key)
                 .sign(data)
                 .to_bytes(),

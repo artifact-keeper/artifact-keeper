@@ -53,7 +53,7 @@ pub fn router() -> Router<SharedState> {
         // Alternative upload endpoint
         .route("/:repo_key/upload", post(upload_package_post))
         // Public key endpoint for signature verification. The filename is the
-        // one apk derives from the `.SIGN.RSA.` tar entry and looks up in
+        // one apk derives from the `.SIGN.RSA256.` tar entry and looks up in
         // `/etc/apk/keys/`, so both come from the same constant.
         .route(
             &format!("/:repo_key/:branch/keys/{APK_SIGNING_KEY_FILENAME}"),
@@ -676,10 +676,16 @@ fn push_optional_field(
 }
 
 /// Filename of the public key apk must have in `/etc/apk/keys/` to verify our
-/// index, and therefore the suffix of the `.SIGN.RSA.` tar entry: apk derives
-/// the key file to load from everything after the `.SIGN.RSA.` prefix. Must
-/// stay identical to the filename served by the `public_key` route.
+/// index, and therefore the suffix of the signature tar entry: apk derives
+/// the key file to load from everything after the [`APK_SIGNATURE_PREFIX`].
+/// Must stay identical to the filename served by the `public_key` route.
 const APK_SIGNING_KEY_FILENAME: &str = "artifact-keeper.rsa.pub";
+
+/// Prefix of the index signature tar entry. `RSA256` tells apk to verify an
+/// RSA PKCS#1 v1.5 signature over SHA-256, which apk-tools reads since 2.7.0
+/// (Alpine 3.6). Must match the digest `SigningService::sign_apk_index` uses
+/// (#6813).
+const APK_SIGNATURE_PREFIX: &str = ".SIGN.RSA256.";
 
 /// Tar block size. Every tar entry is a 512-byte header followed by its content
 /// zero-padded up to a multiple of this.
@@ -708,7 +714,7 @@ fn apk_tar_header(path: &str, size: usize, mtime: u64) -> std::io::Result<tar::H
 /// Build the **index segment**: a complete gzip stream wrapping a tar that
 /// holds the single `APKINDEX` entry.
 ///
-/// These exact compressed bytes are what an apk `.SIGN.RSA` signature covers
+/// These exact compressed bytes are what an apk index signature covers
 /// (see [`build_apk_signature_segment`]) and what is served verbatim when the
 /// repository has no signing key, so the bytes must not be rebuilt between
 /// signing and serving.
@@ -726,13 +732,13 @@ fn build_apkindex_segment(apkindex_text: &str, mtime: u64) -> std::io::Result<Ve
 /// Build the **signature segment**: the leading gzip stream that carries the
 /// RSA signature over an index segment.
 ///
-/// apk's `.SIGN.RSA` contract, as implemented by `abuild-sign` and apk-tools'
+/// apk's `.SIGN.RSA*` contract, as implemented by `abuild-sign` and apk-tools'
 /// `apk_sign_ctx_*` multipart gzip reader, is *not* "an extra file inside the
 /// index tar". A signed `APKINDEX.tar.gz` is a concatenation of two independent
 /// gzip streams:
 ///
 /// ```text
-///   [gzip stream 1]  tar: `.SIGN.RSA.<pubkey filename>` = raw RSA signature
+///   [gzip stream 1]  tar: `.SIGN.RSA256.<pubkey filename>` = raw RSA signature
 ///   [gzip stream 2]  tar: `APKINDEX` (+ end-of-archive blocks)
 /// ```
 ///
@@ -743,13 +749,13 @@ fn build_apkindex_segment(apkindex_text: &str, mtime: u64) -> std::io::Result<Ve
 ///   served — apk digests each gzip segment's raw input, not its inflated
 ///   contents. (`abuild-sign` correspondingly signs the whole unsigned
 ///   `APKINDEX.tar.gz` file.)
-/// * The digest is **SHA-1**, which apk fixes for the `RSA` infix. That is
-///   handled by `SigningService::sign_apk_index`.
+/// * The digest is the one the entry name's infix selects, **SHA-256** for
+///   `RSA256`. That is handled by `SigningService::sign_apk_index`.
 /// * The signature tar is **cut**: it ends immediately after the padded entry,
 ///   with no end-of-archive blocks (`abuild-tar --cut`). The zero blocks would
 ///   terminate apk's tar reader before it ever reached the index entry.
 fn build_apk_signature_segment(signature: &[u8], mtime: u64) -> std::io::Result<Vec<u8>> {
-    let entry_name = format!(".SIGN.RSA.{APK_SIGNING_KEY_FILENAME}");
+    let entry_name = format!("{APK_SIGNATURE_PREFIX}{APK_SIGNING_KEY_FILENAME}");
     let header = apk_tar_header(&entry_name, signature.len(), mtime)?;
 
     let mut tar = Vec::with_capacity(TAR_BLOCK_SIZE * 2 + signature.len());
@@ -3747,8 +3753,8 @@ mod tests {
     // (apk-tools 2.14, alpine:3.20) decomposes into a 2-gzip-member file whose
     // signature member inflates to exactly 1024 tar bytes for a 256-byte
     // signature, whose tail is byte-identical to the unsigned index, and whose
-    // signature verifies with `openssl dgst -sha1 -verify` against those tail
-    // bytes.
+    // signature verifies with `openssl dgst -verify` against those tail bytes.
+    // The digest is SHA-256 under a `.SIGN.RSA256.` entry since #6813.
     // -----------------------------------------------------------------------
 
     const SAMPLE_APKINDEX: &str =
@@ -3763,10 +3769,10 @@ mod tests {
     }
 
     /// Sign exactly the way `SigningService::sign_apk_index` does: RSA PKCS#1
-    /// v1.5 over SHA-1.
-    fn sign_sha1(private: &rsa::RsaPrivateKey, data: &[u8]) -> Vec<u8> {
+    /// v1.5 over SHA-256.
+    fn sign_sha256(private: &rsa::RsaPrivateKey, data: &[u8]) -> Vec<u8> {
         use rsa::signature::{SignatureEncoding, Signer};
-        rsa::pkcs1v15::SigningKey::<sha1::Sha1>::new(private.clone())
+        rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private.clone())
             .sign(data)
             .to_bytes()
             .to_vec()
@@ -3862,12 +3868,12 @@ mod tests {
             .collect();
         assert_eq!(
             entries,
-            vec![(".SIGN.RSA.artifact-keeper.rsa.pub".to_string(), 256)]
+            vec![(".SIGN.RSA256.artifact-keeper.rsa.pub".to_string(), 256)]
         );
     }
 
     /// The end-to-end contract, checked the way apk-tools checks it: RSA
-    /// PKCS#1 v1.5 / SHA-1 over the compressed bytes of the index segment.
+    /// PKCS#1 v1.5 / SHA-256 over the compressed bytes of the index segment.
     ///
     /// Fails on the pre-#3021 implementation, which signed the *uncompressed*
     /// APKINDEX text with SHA-256 and buried the result inside the index tar.
@@ -3877,7 +3883,7 @@ mod tests {
 
         let (private, public) = test_rsa_keypair();
         let index = build_apkindex_segment(SAMPLE_APKINDEX, 0).expect("build index");
-        let signature = sign_sha1(&private, &index);
+        let signature = sign_sha256(&private, &index);
         let signed = assemble_apkindex(
             index.clone(),
             Some(build_apk_signature_segment(&signature, 0).expect("build sig")),
@@ -3893,32 +3899,32 @@ mod tests {
                 .path()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with(".SIGN.RSA."));
+                .starts_with(".SIGN.RSA256."));
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
             (len, bytes)
         };
 
         let signed_bytes = &signed[first_len..];
-        let verifying = rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new(public.clone());
+        let verifying = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public.clone());
         verifying
             .verify(
                 signed_bytes,
                 &rsa::pkcs1v15::Signature::try_from(recovered.as_slice()).unwrap(),
             )
-            .expect("apk verifies SHA-1 over the compressed index segment");
+            .expect("apk verifies SHA-256 over the compressed index segment");
 
-        // The digest is not interchangeable: apk maps the `RSA` infix to SHA-1
-        // only, so a SHA-256 signature under the same entry name is rejected.
-        let sha256_verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public);
+        // The digest is not interchangeable: apk maps the `RSA256` infix to
+        // SHA-256 only, so a SHA-1 signature under the same entry name fails.
+        let sha1_verifier = rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new(public);
         assert!(
-            sha256_verifier
+            sha1_verifier
                 .verify(
                     signed_bytes,
                     &rsa::pkcs1v15::Signature::try_from(recovered.as_slice()).unwrap(),
                 )
                 .is_err(),
-            "the signature must be a SHA-1 signature, not a SHA-256 one"
+            "the signature must be a SHA-256 signature, not a SHA-1 one"
         );
     }
 
@@ -3969,7 +3975,7 @@ mod tests {
         assert_eq!(tar_block_padding(513), 511);
     }
 
-    /// apk turns the `.SIGN.RSA.` entry's suffix into the `/etc/apk/keys/`
+    /// apk turns the signature entry's suffix into the `/etc/apk/keys/`
     /// filename it loads, and the `public_key` route publishes that same
     /// filename. Both read this constant, so this pins the value operators
     /// have already installed.
@@ -4749,7 +4755,8 @@ mod db_cov_tests {
         let (status, body) = tdh::send(app, tdh::get(format!("/{k}/{dir}/APKINDEX.tar.gz"))).await;
         assert_eq!(status, axum::http::StatusCode::OK);
 
-        let gz = flate2::read::GzDecoder::new(&body[..]);
+        // Multi-member: a signed index leads with the signature stream.
+        let gz = flate2::read::MultiGzDecoder::new(&body[..]);
         let mut archive = tar::Archive::new(gz);
         for entry in archive.entries().expect("tar entries") {
             let mut entry = entry.expect("tar entry");
@@ -4785,6 +4792,102 @@ mod db_cov_tests {
         );
         assert!(text.contains("P:dtf-marker\n"));
         assert!(!text.contains("I:0\n"));
+        fx.teardown().await;
+    }
+
+    /// Give `repo_id` an active RSA key that signs its metadata.
+    pub(super) async fn attach_rsa_signing_key(
+        pool: &sqlx::PgPool,
+        state: &crate::api::SharedState,
+        repo_id: uuid::Uuid,
+    ) {
+        use crate::services::signing_service::{CreateKeyRequest, SigningService};
+        let svc = SigningService::new(pool.clone(), &state.config.jwt_secret);
+        let key = svc
+            .create_key(CreateKeyRequest {
+                repository_id: Some(repo_id),
+                name: format!("apk-sign-{repo_id}"),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key");
+        svc.update_signing_config(repo_id, Some(key.id), true, false, false)
+            .await
+            .expect("attach signing key");
+    }
+
+    /// Check a served `APKINDEX.tar.gz` the way apk-tools does: the leading
+    /// gzip stream holds one `.SIGN.RSA256.<key file>` entry whose signature
+    /// verifies with SHA-256 over every byte after that stream, against the
+    /// PEM the repository advertises.
+    pub(super) fn assert_rsa256_index_signature(body: &[u8], public_pem: &str) {
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::signature::Verifier;
+
+        let mut rest: &[u8] = body;
+        let mut decoder = flate2::bufread::GzDecoder::new(&mut rest);
+        let mut sig_tar = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut sig_tar).expect("inflate signature stream");
+        drop(decoder);
+        let signed_bytes = rest;
+
+        let mut archive = tar::Archive::new(&sig_tar[..]);
+        let mut entry = archive
+            .entries()
+            .expect("tar entries")
+            .next()
+            .expect("signature entry")
+            .expect("tar entry");
+        assert_eq!(
+            entry.path().expect("path").to_string_lossy(),
+            ".SIGN.RSA256.artifact-keeper.rsa.pub",
+            "apk must be told to verify with SHA-256"
+        );
+        let mut signature = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut signature).expect("read signature");
+        let signature = rsa::pkcs1v15::Signature::try_from(signature.as_slice()).expect("sig");
+
+        let public = rsa::RsaPublicKey::from_public_key_pem(public_pem).expect("served key");
+        rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public.clone())
+            .verify(signed_bytes, &signature)
+            .expect("SHA-256 signature over the index segment");
+        assert!(
+            rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new(public)
+                .verify(signed_bytes, &signature)
+                .is_err(),
+            "the index must not carry a SHA-1 signature"
+        );
+    }
+
+    /// A hosted repository with a signing key serves an index apk verifies
+    /// with SHA-256 against the key it advertises (#6813)
+    #[tokio::test]
+    async fn test_hosted_index_is_signed_with_rsa_sha256_6813() {
+        let Some(fx) = tdh::Fixture::setup("local", "alpine").await else {
+            return;
+        };
+        attach_rsa_signing_key(&fx.pool, &fx.state, fx.repo_id).await;
+        let text = publish_marker_and_fetch_index(&fx).await;
+        assert!(text.contains("P:dtf-marker\n"), "{text}");
+
+        let k = fx.repo_key.clone();
+        let (status, body) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/v3.21/main/aarch64/APKINDEX.tar.gz")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, pem) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/v3.21/keys/artifact-keeper.rsa.pub")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_rsa256_index_signature(&body, std::str::from_utf8(&pem).expect("utf-8 pem"));
         fx.teardown().await;
     }
 
@@ -5849,6 +5952,42 @@ mod virtual_apkindex_5622 {
                 "remote {remote}: upstream package: {text:?}"
             );
         }
+    }
+
+    /// A Virtual that merges a hosted member re-signs the merged index with
+    /// its own key, under `.SIGN.RSA256.` like a hosted repository (#6813)
+    #[tokio::test]
+    async fn test_virtual_merged_index_is_signed_with_rsa_sha256_6813() {
+        let server = upstream().await;
+        let Some(rig) = Rig::new(&[
+            Member::Hosted { with_package: true },
+            Member::Remote(format!("{}/ok", server.uri())),
+        ])
+        .await
+        else {
+            return;
+        };
+        let virtual_id = rig.repos[0].0;
+        super::db_cov_tests::attach_rsa_signing_key(&rig.fx.pool, &rig.state, virtual_id).await;
+        let (status, body, _) = rig.get_index().await;
+        let (key_status, pem, _) = tdh::send_with_headers(
+            tdh::router_anon(super::router(), rig.state.clone()),
+            tdh::get(format!(
+                "/{}/v3.21/keys/artifact-keeper.rsa.pub",
+                rig.virtual_key
+            )),
+        )
+        .await;
+        rig.teardown().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(key_status, StatusCode::OK);
+        let text = index_text(&body);
+        assert!(text.contains("P:dtf-marker\n"), "{text}");
+        assert!(text.contains("P:upstream-pkg\n"), "{text}");
+        super::db_cov_tests::assert_rsa256_index_signature(
+            &body,
+            std::str::from_utf8(&pem).expect("utf-8 pem"),
+        );
     }
 
     /// (c) Every member unavailable answers a retryable 503, never a `200`
