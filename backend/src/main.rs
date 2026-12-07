@@ -121,8 +121,11 @@ fn load_env_file() {
 fn load_env_and_install_tls_provider(
 ) -> Result<&'static artifact_keeper_backend::tls_provider::TlsSelection> {
     load_env_file();
-    artifact_keeper_backend::tls_provider::install_process_provider()
-        .map_err(|e| artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}")))
+    artifact_keeper_backend::tls_provider::install_process_provider().map_err(|e| {
+        // Tracing is not up yet, so the exit path's error log goes nowhere.
+        eprintln!("artifact-keeper: TLS crypto provider: {e}");
+        artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}"))
+    })
 }
 
 /// Core server logic extracted so it can be called from both the normal entrypoint
@@ -4009,6 +4012,29 @@ mod tests {
 
         std::env::remove_var("AK_ENV_FILE");
         std::env::remove_var("AK_TLS_PQ");
+    }
+
+    /// AK_TLS_PQ=required with ring set in AK_ENV_FILE stops the server
+    /// before anything is installed (#6806).
+    #[test]
+    fn pq_required_under_ring_in_ak_env_file_refuses_to_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_file = dir.path().join("ak.env");
+        std::fs::write(&env_file, "AK_TLS_PROVIDER=ring\nAK_TLS_PQ=required\n")
+            .expect("write env file");
+        std::env::remove_var("AK_TLS_PQ");
+        std::env::remove_var("AK_TLS_PROVIDER");
+        std::env::set_var("AK_ENV_FILE", &env_file);
+
+        let err = load_env_and_install_tls_provider().expect_err("must refuse to start");
+        assert!(
+            err.to_string().contains("AK_TLS_PQ=required cannot be met"),
+            "{err}"
+        );
+
+        std::env::remove_var("AK_ENV_FILE");
+        std::env::remove_var("AK_TLS_PQ");
+        std::env::remove_var("AK_TLS_PROVIDER");
     }
 
     #[test]

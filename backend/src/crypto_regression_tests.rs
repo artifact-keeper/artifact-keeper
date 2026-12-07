@@ -559,18 +559,21 @@ mod rollbacks {
 /// hybrid and nothing else, so only a post-quantum peer is reached. One
 /// install per nextest process, as in `rollbacks`.
 mod pq_required {
-    use crate::tls_provider::{install, select, PqMode, ProviderKind};
+    use crate::tls_provider::{
+        install, required_handshake_hint, select, PqMode, ProviderKind, TlsSelection,
+    };
     use crate::tls_test_support::{
         backend_https_get, backend_redis_ping, spawn_peer, HandshakeOutcome, Negotiated, PeerApp,
         PeerSpec, ReqwestTls,
     };
     use rustls::{NamedGroup, ProtocolVersion};
 
-    fn require_pq() {
+    fn require_pq() -> &'static TlsSelection {
         let selection = install(select(None, Some("required"))).expect("install required");
         assert_eq!(selection.kind, ProviderKind::AwsLcRs);
         assert_eq!(selection.pq, PqMode::Required);
         assert_eq!(selection.kx_groups, [NamedGroup::X25519MLKEM768]);
+        selection
     }
 
     async fn redis(spec: PeerSpec) -> (redis::RedisResult<String>, HandshakeOutcome) {
@@ -617,7 +620,11 @@ mod pq_required {
             PeerSpec::x25519_only(),
         ] {
             let (pong, seen) = redis(spec.clone()).await;
-            pong.expect_err("no common group, so the handshake must fail");
+            let err = pong.expect_err("no common group, so the handshake must fail");
+            // What the cache logs beside the error the Redis client returns.
+            let hint = required_handshake_hint(&err.to_string())
+                .unwrap_or_else(|| panic!("no hint for {err}"));
+            assert!(hint.contains("X25519MLKEM768"), "{hint}");
             assert_eq!(seen.offered_groups, [NamedGroup::X25519MLKEM768]);
             let err = seen.result.expect_err("server must refuse");
             assert!(err.contains("NoKxGroupsInCommon"), "{spec:?}: {err}");

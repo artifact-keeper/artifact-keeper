@@ -98,7 +98,8 @@ impl PqMode {
 pub enum SelectionNote {
     /// `AK_TLS_PROVIDER` held something unknown; ring is used. Logged at error.
     UnknownProvider(String),
-    /// `AK_TLS_PQ` held something unknown; ring is used. Logged at error.
+    /// `AK_TLS_PQ` held something unknown. [`install`] refuses it: a typo
+    /// such as `require` must not fall back to classical groups.
     UnknownPq(String),
     /// `AK_TLS_PQ` was set under ring, which has no hybrid. Logged at warn.
     PqIgnoredUnderRing(String),
@@ -253,8 +254,9 @@ fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
 /// [`ENV_PQ`]. Pure: reads no environment and installs nothing.
 ///
 /// Values are trimmed and case-insensitive. Unset means aws-lc-rs with the
-/// hybrid on. An unknown value of either variable falls back to ring, the
-/// conservative choice for a mistyped rollback, and is reported as a note.
+/// hybrid on. An unknown provider falls back to ring, the conservative
+/// choice for a mistyped rollback, and is reported as a note. An unknown
+/// `AK_TLS_PQ` is reported as a note that [`install`] refuses.
 pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
     let pq_raw = setting(pq);
     match setting(provider).as_deref() {
@@ -310,19 +312,19 @@ fn backend_name(provider: &CryptoProvider) -> String {
 
 /// Install `selected` as the process-default rustls provider.
 ///
-/// Refuses `AK_TLS_PQ=required` without aws-lc-rs before installing
-/// anything: ring would run classical groups only, so the process fails
-/// closed. Idempotent for the same selection. Fails when a provider with a
+/// Refuses an unknown `AK_TLS_PQ` value and `AK_TLS_PQ=required` without
+/// aws-lc-rs before installing anything: either could leave the process on
+/// classical groups only, so it fails closed. Idempotent for the same selection. Fails when a provider with a
 /// different group list is already the process default (something else
 /// installed one first), because then the process would not run what the
 /// settings say. Every entry point treats the failure as fatal.
 pub fn install(selected: Selected) -> Result<&'static TlsSelection, String> {
-    if let Some(unmet) = selected
-        .selection
-        .notes
-        .iter()
-        .find(|n| matches!(n, SelectionNote::PqRequiredUnmet(_)))
-    {
+    if let Some(unmet) = selected.selection.notes.iter().find(|n| {
+        matches!(
+            n,
+            SelectionNote::PqRequiredUnmet(_) | SelectionNote::UnknownPq(_)
+        )
+    }) {
         return Err(note_message(unmet).1);
     }
     let Selected {
@@ -367,6 +369,27 @@ pub fn installed() -> Option<&'static TlsSelection> {
     INSTALLED.get()
 }
 
+/// Context for a failed outbound handshake while `required` is in effect
+/// (#6806): the groups this process offered, so the log says why a peer
+/// without ML-KEM was refused. `None` otherwise.
+pub fn required_handshake_hint(error: &str) -> Option<String> {
+    installed().and_then(|s| handshake_hint(s, error))
+}
+
+pub(crate) fn handshake_hint(selection: &TlsSelection, error: &str) -> Option<String> {
+    let error = error.to_ascii_lowercase();
+    (selection.pq == PqMode::Required
+        && ["handshake", "peerincompatible", "alert"]
+            .iter()
+            .any(|w| error.contains(w)))
+    .then(|| {
+        format!(
+            "{ENV_PQ}=required offers only {}; a peer without it fails the handshake",
+            selection.kx_groups_label()
+        )
+    })
+}
+
 /// The log line for a note, and whether it is an error (else a warning).
 fn note_message(note: &SelectionNote) -> (bool, String) {
     match note {
@@ -376,7 +399,10 @@ fn note_message(note: &SelectionNote) -> (bool, String) {
         ),
         SelectionNote::UnknownPq(v) => (
             true,
-            format!("{ENV_PQ}={v:?} is not on, off or required; using ring"),
+            format!(
+                "{ENV_PQ}={v:?} is not on, off or required. Refusing to start; \
+                 fix or unset {ENV_PQ}"
+            ),
         ),
         SelectionNote::PqIgnoredUnderRing(v) => (
             false,
@@ -661,11 +687,30 @@ mod tests {
         );
     }
 
+    /// Only a handshake failure under `required` gets the hint (#6806).
+    #[test]
+    fn handshake_hint_only_under_required_and_only_for_handshakes() {
+        let required = select(None, Some("required")).selection;
+        let on = select(None, None).selection;
+        let tls = "received fatal alert: HandshakeFailure";
+        let hint = handshake_hint(&required, tls).expect("hint");
+        assert!(
+            hint.contains("AK_TLS_PQ=required offers only X25519MLKEM768"),
+            "{hint}"
+        );
+        assert_eq!(handshake_hint(&on, tls), None);
+        assert_eq!(
+            handshake_hint(&required, "Connection refused (os error 61)"),
+            None
+        );
+    }
+
     /// ring has no hybrid, so `required` cannot be met there, nor with a
     /// mistyped provider that would fall back to ring: install refuses,
     /// which every entry point treats as fatal.
     #[test]
     fn pq_required_without_aws_lc_rs_refuses_to_install() {
+        let before = installed().cloned();
         for (p, notes) in [
             ("ring", vec![SelectionNote::PqRequiredUnmet("ring".into())]),
             (
@@ -682,7 +727,7 @@ mod tests {
             assert!(err.contains("AK_TLS_PQ=required cannot be met"), "{err}");
             assert!(err.contains("Refusing to start"), "{err}");
         }
-        assert!(installed().is_none(), "nothing was installed");
+        assert_eq!(installed().cloned(), before, "nothing was installed");
     }
 
     #[test]
@@ -697,18 +742,19 @@ mod tests {
         assert!(note_message(&s.selection.notes[0]).0, "logged at error");
     }
 
+    /// A typo in `AK_TLS_PQ` (`require` for `required`) must not land on
+    /// classical groups: install refuses it (#6806).
     #[test]
-    fn unknown_pq_value_uses_ring_with_an_error_note() {
-        let s = select(None, Some("maybe"));
-        assert_eq!(s.selection.kind, ProviderKind::Ring);
-        assert_eq!(groups(&s), CLASSICAL);
-        assert_eq!(
-            s.selection.notes,
-            [SelectionNote::UnknownPq("maybe".into())]
-        );
-        let (error, msg) = note_message(&s.selection.notes[0]);
-        assert!(error, "logged at error");
-        assert!(msg.contains("on, off or required"), "{msg}");
+    fn unknown_pq_value_refuses_to_install() {
+        let before = installed().cloned();
+        for v in ["maybe", "require"] {
+            let s = select(None, Some(v));
+            assert_eq!(s.selection.notes, [SelectionNote::UnknownPq(v.into())]);
+            let err = install(s).expect_err("an unknown AK_TLS_PQ must not install");
+            assert!(err.contains("not on, off or required"), "{err}");
+            assert!(err.contains("Refusing to start"), "{err}");
+        }
+        assert_eq!(installed().cloned(), before, "nothing was installed");
     }
 
     #[test]

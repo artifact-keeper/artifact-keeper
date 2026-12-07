@@ -9,8 +9,10 @@ combined with X25519) first. Two startup settings turn it down or off.
 | `AK_TLS_PROVIDER` | `aws-lc-rs`, `ring` | `aws-lc-rs` |
 | `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`), `required` | `on`; ignored under `ring`, with a warning, except `required`, which refuses to start there |
 
-Values are trimmed and case-insensitive. An unknown value of either variable
-logs an error naming it and uses `ring`.
+Values are trimmed and case-insensitive. An unknown `AK_TLS_PROVIDER` logs an
+error naming it and uses `ring`. An unknown `AK_TLS_PQ` (a typo such as
+`require`) stops the process at startup with an error naming it, so a typo
+never lands on classical groups.
 
 They are read once at startup, by every entry point:
 
@@ -45,10 +47,14 @@ own choice:
 - A server that ranks its own groups (OpenSSL 3.5's default list puts X25519
   ahead of P-384) keeps its choice.
 
-`AK_TLS_PQ=required` offers the hybrid and nothing else. A Redis server
-without X25519MLKEM768, or one that only speaks TLS 1.2, fails the handshake
-(`received fatal alert: HandshakeFailure`) instead of settling on a
-classical group. Turn it on once every rustls peer negotiates the hybrid;
+`AK_TLS_PQ=required` offers the hybrid and nothing else, on the connections
+that follow these settings: the rustls process-default provider, which today
+means Redis. Postgres (sqlx's own ring config) and the native-tls
+connections ignore it. A Redis server without X25519MLKEM768, or one that
+only speaks TLS 1.2, fails the handshake instead of settling on a classical
+group. The npm packument cache then serves from its in-process layer and
+logs a warning naming the Redis `host:port`, the error, and the groups
+`required` offered. Turn it on once every rustls peer negotiates the hybrid;
 managed Redis endpoints often do not yet. It needs aws-lc-rs: with
 `AK_TLS_PROVIDER=ring`, or a provider value that would fall back to ring,
 the server, `db-migrate` and `ak-mcp-introspector` refuse to start and name
