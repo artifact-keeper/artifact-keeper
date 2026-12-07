@@ -60,11 +60,23 @@ pub fn router() -> Router<SharedState> {
         // Twine upload
         .route("/:repo_key/", post(upload))
         // Simple index root
-        .route("/:repo_key/simple/", get(simple_root))
-        .route("/:repo_key/simple", get(simple_root))
+        .route(
+            "/:repo_key/simple/",
+            get(simple_root).layer(axum::middleware::map_response(mark_inline_index)),
+        )
+        .route(
+            "/:repo_key/simple",
+            get(simple_root).layer(axum::middleware::map_response(mark_inline_index)),
+        )
         // Package index
-        .route("/:repo_key/simple/:project/", get(simple_project))
-        .route("/:repo_key/simple/:project", get(simple_project))
+        .route(
+            "/:repo_key/simple/:project/",
+            get(simple_project).layer(axum::middleware::map_response(mark_inline_index)),
+        )
+        .route(
+            "/:repo_key/simple/:project",
+            get(simple_project).layer(axum::middleware::map_response(mark_inline_index)),
+        )
         // Download & metadata
         .route(
             "/:repo_key/simple/:project/:filename",
@@ -87,6 +99,17 @@ pub fn router() -> Router<SharedState> {
             "/:repo_key/pypi/",
             post(xmlrpc).layer(DefaultBodyLimit::max(PYPI_XMLRPC_MAX_BODY_BYTES)),
         )
+}
+
+/// The simple index is an HTML page AK builds itself (its anchors rewritten,
+/// upstream pages included), meant to be browsable: mark it so the global
+/// security headers send it inline rather than as an attachment. It is still
+/// sandboxed there.
+async fn mark_inline_index(mut response: Response) -> Response {
+    response
+        .extensions_mut()
+        .insert(crate::api::middleware::security_headers::SandboxedInlinePage);
+    response
 }
 
 // ---------------------------------------------------------------------------
