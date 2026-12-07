@@ -1544,9 +1544,10 @@ jobs:
         # rarely the arm that fires; it is here because this is where the
         # decision is actually made, and a gate that lives only in a different
         # job is one refactor away from being bypassed.
+        env:
+          VER: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          VER="${{ steps.version.outputs.version }}"
           F=".github/release-notes/${VER}.md"
           if [ -f "$F" ]; then
             echo "Using curated release notes: $F"
