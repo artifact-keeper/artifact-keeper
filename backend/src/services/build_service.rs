@@ -2,6 +2,8 @@
 //!
 //! Manages build lifecycle: creation, status updates, and artifact attachment.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
@@ -46,6 +48,14 @@ pub struct BuildArtifact {
     pub checksum_sha256: String,
     pub size_bytes: i64,
     pub created_at: DateTime<Utc>,
+}
+
+/// A build record removed by [`BuildService::delete`]
+#[derive(Debug, Clone, FromRow)]
+pub struct DeletedBuild {
+    pub id: Uuid,
+    pub name: String,
+    pub build_number: i32,
 }
 
 /// Input for creating a new build.
@@ -137,6 +147,32 @@ impl BuildService {
             .ok_or_else(|| AppError::NotFound(format!("Build {} not found", build_id)))
     }
 
+    /// The creator of each of `build_ids` that exists. A missing build has no
+    /// entry, a build created before the creator was recorded maps to `None`
+    pub async fn owners(&self, build_ids: &[Uuid]) -> Result<HashMap<Uuid, Option<Uuid>>> {
+        let rows: Vec<(Uuid, Option<Uuid>)> =
+            sqlx::query_as("SELECT id, created_by FROM builds WHERE id = ANY($1)")
+                .bind(build_ids)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Delete the build records `build_ids`. Their `build_artifacts` rows go
+    /// with them (`ON DELETE CASCADE`), the artifacts in repositories are not
+    /// touched. Returns the builds that were deleted
+    pub async fn delete(&self, build_ids: &[Uuid]) -> Result<Vec<DeletedBuild>> {
+        if build_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as("DELETE FROM builds WHERE id = ANY($1) RETURNING id, name, build_number")
+            .bind(build_ids)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// Update build status and compute duration_ms if finished_at is provided.
     pub async fn update_status(
         &self,
@@ -184,20 +220,46 @@ impl BuildService {
         Ok(build)
     }
 
-    /// The artifacts attached to any of `build_ids`, oldest first
-    pub async fn list_artifacts(&self, build_ids: &[Uuid]) -> Result<Vec<BuildArtifact>> {
-        sqlx::query_as(
+    /// The artifacts attached to each of `build_ids`, at most `per_build`
+    /// per build, oldest first (#6046, #6240).
+    ///
+    /// The per-build `LIMIT` sits inside the lateral subquery without an
+    /// `ORDER BY`, so Postgres stops reading a build's rows at the cap
+    /// instead of sorting all of them: one writer attaching a huge number of
+    /// artifacts to a build cannot make every read of it (or every list page
+    /// it appears on) scan them all. For a build over the cap, which
+    /// `per_build` rows come back is unspecified. `artifact_count` still
+    /// reports the full number to the build's creator and administrators;
+    /// any other caller gets the number of artifacts it is shown (#6281).
+    pub async fn list_artifacts(
+        &self,
+        build_ids: &[Uuid],
+        per_build: i64,
+    ) -> Result<Vec<BuildArtifact>> {
+        if build_ids.is_empty() || per_build <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<BuildArtifact> = sqlx::query_as(
             r#"
-            SELECT id, build_id, module_name, name, path, checksum_sha256, size_bytes, created_at
-            FROM build_artifacts
-            WHERE build_id = ANY($1)
-            ORDER BY created_at, id
+            SELECT a.id, a.build_id, a.module_name, a.name, a.path,
+                   a.checksum_sha256, a.size_bytes, a.created_at
+            FROM unnest($1::uuid[]) AS b(id)
+            CROSS JOIN LATERAL (
+                SELECT ba.id, ba.build_id, ba.module_name, ba.name, ba.path,
+                       ba.checksum_sha256, ba.size_bytes, ba.created_at
+                FROM build_artifacts ba
+                WHERE ba.build_id = b.id
+                LIMIT $2
+            ) a
             "#,
         )
         .bind(build_ids)
+        .bind(per_build)
         .fetch_all(&self.db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        rows.sort_by_key(|x| (x.created_at, x.id));
+        Ok(rows)
     }
 
     /// Bulk insert artifacts for a build and update the artifact_count.

@@ -15,11 +15,12 @@ use std::time::Duration;
 
 use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -43,9 +44,12 @@ use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::queue_push_sync_tasks_for_upload;
 // The bearer challenge is built in the middleware half so this module and
 // `guest_access_guard` emit byte-identical `WWW-Authenticate` values (#3854).
-use crate::api::middleware::auth::{verify_basic_password, BasicPasswordOutcome};
+use crate::api::middleware::auth::{verify_basic_password, AuthExtension, BasicPasswordOutcome};
 use crate::api::middleware::oci_errors::{www_authenticate_header, OCI_TOKEN_SERVICE};
-use crate::api::middleware::rate_limit::LoginRateLimitState;
+use crate::api::middleware::rate_limit::{
+    enforce_registry_rate_limit, full_request_path, rate_limiting_active, LoginRateLimitState,
+    RegistryRateLimitState,
+};
 use crate::api::SharedState;
 use crate::error::AppError;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
@@ -265,6 +269,39 @@ fn oci_member_unavailable() -> Response {
         "UNAVAILABLE",
         "A repository member is temporarily unavailable, retry shortly",
     )
+}
+
+/// The `/v2` answer for a Remote's refusal by its own upstream limits
+/// (#6400, #6589): a spent `bytes_per_day` is `429 TOOMANYREQUESTS` with
+/// `Retry-After` (the quota envelope renders the refusal's OCI body), an
+/// object over `max_object_bytes` is `502 UPSTREAM_OBJECT_TOO_LARGE`. Either
+/// way the client is told what it can do, which the generic
+/// `503 UNAVAILABLE` did not: retry after the budget resets, or not at all.
+fn oci_limit_refusal(refusal: proxy_helpers::UpstreamLimitRefusal) -> Response {
+    match refusal {
+        proxy_helpers::UpstreamLimitRefusal::Budget(_) => refusal.into_response(),
+        proxy_helpers::UpstreamLimitRefusal::TooLarge(ref message) => {
+            let mut response = oci_error(
+                StatusCode::BAD_GATEWAY,
+                crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+                message,
+            );
+            response
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            response.extensions_mut().insert(refusal);
+            response
+        }
+    }
+}
+
+/// The `/v2` answer of a walk, or a direct Remote fetch, that ended because a
+/// member could not answer: its limit refusal when it met one (#6589), else
+/// the generic `503 UNAVAILABLE`.
+fn oci_unavailable_answer(refusal: Option<proxy_helpers::UpstreamLimitRefusal>) -> Response {
+    refusal
+        .map(oci_limit_refusal)
+        .unwrap_or_else(oci_member_unavailable)
 }
 
 fn oci_internal_error(message: &str) -> Response {
@@ -627,13 +664,17 @@ async fn authenticate_oci_read(
     Ok(
         authenticate_oci_read_with_scopes(state, headers, base_url, scope)
             .await?
-            .map(|(claims, _)| claims),
+            .map(|(claims, _, _)| claims),
     )
 }
 
 /// A caller and its API-token action scopes (`None` for a JWT or password
 /// login), as [`authenticate_oci_read_with_scopes`] returns them.
-type OciReadAuth = (crate::services::auth_service::Claims, Option<Vec<String>>);
+type OciReadAuth = (
+    crate::services::auth_service::Claims,
+    Option<Vec<String>>,
+    bool,
+);
 
 /// [`authenticate_oci_read`] that also returns the API-token action scopes,
 /// for a read that must know whether the caller could also push (#5606).
@@ -646,15 +687,15 @@ async fn authenticate_oci_read_with_scopes(
     if is_anonymous_token(headers) {
         return Ok(None);
     }
-    let (claims, token_scopes) =
+    let (claims, token_scopes, is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => return Err(oci_auth_failure(e, base_url, Some(scope))),
         };
     if !oci_scopes_grant(&token_scopes, OCI_SCOPE_READ) {
         return Err(oci_forbidden_scope(OCI_SCOPE_READ));
     }
-    Ok(Some((claims, token_scopes)))
+    Ok(Some((claims, token_scopes, is_service_account)))
 }
 
 /// Whether the caller of a HEAD may push to `repo` (#5606): a hosted
@@ -674,7 +715,7 @@ async fn caller_may_push(
     auth: Option<&OciReadAuth>,
     repo: &OciRepoInfo,
 ) -> bool {
-    let Some((claims, token_scopes)) = auth else {
+    let Some((claims, token_scopes, _is_service_account)) = auth else {
         return false;
     };
     stores_own_manifests(&repo.repo_type)
@@ -684,9 +725,16 @@ async fn caller_may_push(
             .is_ok()
 }
 
-/// The outcome of one `/v2` credential verification.
-type OciAuthResult =
-    Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError>;
+/// The outcome of one `/v2` credential verification:
+/// `(claims, token_scopes, is_service_account)`.
+type OciAuthResult = Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+>;
 
 /// A credential the quota pre-check already verified for this request, with
 /// the `Authorization` value it verified.
@@ -749,7 +797,7 @@ pub(crate) async fn check_write_repository(
         authorization,
         result: result.clone(),
     });
-    let Ok((claims, token_scopes)) = result else {
+    let Ok((claims, token_scopes, _is_service_account)) = result else {
         return refused(preverified);
     };
     if !oci_scopes_grant(&token_scopes, OCI_SCOPE_WRITE) {
@@ -783,25 +831,40 @@ pub(crate) async fn run_with_preverified<F: std::future::Future>(
 /// The verification [`check_write_repository`] made for this request, when
 /// it verified the same `Authorization` value.
 fn preverified_result(headers: &HeaderMap) -> Option<OciAuthResult> {
+    preverified_for_request(headers).map(|preverified| preverified.result)
+}
+
+/// The full preverified credential, so the rate-limit layer can reuse the
+/// quota pre-check's verification instead of verifying a Basic password twice.
+fn preverified_for_request(headers: &HeaderMap) -> Option<PreverifiedOci> {
     PREVERIFIED_OCI
-        .try_with(|p| {
-            (headers.get(AUTHORIZATION) == Some(&p.authorization)).then(|| p.result.clone())
+        .try_with(|preverified| {
+            (headers.get(AUTHORIZATION) == Some(&preverified.authorization))
+                .then(|| preverified.clone())
         })
         .ok()
         .flatten()
 }
 
 /// Authenticate an OCI request and also return the API-token scopes if the
-/// caller presented one. Returns `(claims, None)` when the caller authenticated
-/// via JWT or password (no scope restriction), and `(claims, Some(scopes))`
-/// when they presented an API token. Used by write/delete handlers that must
-/// enforce GHSA-vvc3-h39c-mrq5 scope gating (`pull,push` for writes,
-/// `pull,push,delete` for destructive operations).
+/// caller presented one. Returns `(claims, None, is_service_account)` when the
+/// caller authenticated via JWT or password (no scope restriction), and
+/// `(claims, Some(scopes), is_service_account)` when they presented an API
+/// token. Used by write/delete handlers that must enforce GHSA-vvc3-h39c-mrq5
+/// scope gating (`pull,push` for writes, `pull,push,delete` for destructive
+/// operations).
 async fn authenticate_oci_with_scopes(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+> {
     let result = match preverified_result(headers) {
         Some(result) => result,
         None => verify_oci_credential(db, config, headers).await,
@@ -809,7 +872,7 @@ async fn authenticate_oci_with_scopes(
     // The OCI surface authenticates in the handler rather than through the
     // auth middleware; note the principal for the `Request completed` log
     // line's `user` field all the same (#4674).
-    if let Ok((claims, _)) = &result {
+    if let Ok((claims, _, _)) = &result {
         crate::api::middleware::request_span::record_user(&claims.username);
     }
     result
@@ -820,7 +883,14 @@ async fn verify_oci_credential(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<(crate::services::auth_service::Claims, Option<Vec<String>>), OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        Option<Vec<String>>,
+        bool,
+    ),
+    OciAuthError,
+> {
     let credential = extract_oci_credential(headers).ok_or(OciAuthError::Invalid)?;
     // Any attempt that fails because validation could not be completed ends
     // the whole chain with `Unavailable` (#4750): trying the next credential
@@ -841,7 +911,8 @@ async fn verify_oci_credential(
             match auth_service.validate_access_token_async(&token).await {
                 Ok(claims) => {
                     let scopes = claims.scopes.clone();
-                    return Ok((claims, scopes));
+                    let is_service_account = claims.is_service_account;
+                    return Ok((claims, scopes, is_service_account));
                 }
                 Err(e) if unavailable(&e) => return Err(OciAuthError::Unavailable),
                 Err(_) => {}
@@ -887,7 +958,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, Some(scopes)));
+                return Ok((claims, Some(scopes), validation.user.is_service_account));
             }
             Err(OciAuthError::Invalid)
         }
@@ -945,7 +1016,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, Some(scopes)));
+                return Ok((claims, Some(scopes), validation.user.is_service_account));
             }
 
             // Username/password authentication for a secret that is not
@@ -978,7 +1049,7 @@ async fn verify_oci_credential(
                             .validate_access_token(&tokens.access_token)
                             .map_err(|_| OciAuthError::Invalid)
                     })?;
-                return Ok((claims, None));
+                return Ok((claims, None, user.is_service_account));
             }
 
             // A JWT-shaped password: accept a valid AK access token as the
@@ -1036,7 +1107,7 @@ async fn verify_oci_credential(
                                 .validate_access_token(&tokens.access_token)
                                 .map_err(|_| OciAuthError::Invalid)
                         })
-                        .map(|claims| (claims, scopes));
+                        .map(|claims| (claims, scopes, user.is_service_account));
                 }
             }
 
@@ -1149,6 +1220,16 @@ fn enforce_token_repo_scope(
         Some(ids) if !ids.contains(&repo_id) => Err(oci_denied_repo_access()),
         _ => Ok(()), // None = unrestricted; matches AccessScope::grants
     }
+}
+
+/// The OCI form of `AuthExtension::with_scope_gated_admin`'s repository fold
+/// (GHSA-8jr5-m466-gr96, #3901): a credential pinned to a repository list is
+/// never an effective admin, so it acts only through its owner's real
+/// repository roles and grants. Every admin bypass on the `/v2` surface reads
+/// this, never `claims.is_admin` directly. (The action-scope half of the fold
+/// is enforced separately through `oci_scopes_grant`, see #3322.)
+fn oci_effective_admin(claims: &crate::services::auth_service::Claims) -> bool {
+    claims.is_admin && claims.allowed_repo_ids.is_none()
 }
 
 /// The READ-path form of [`enforce_token_repo_scope`] (#3704).
@@ -1306,7 +1387,7 @@ async fn oci_write_decision(
     enforce_token_repo_scope(claims, repo_id)?;
     match state
         .permission_service
-        .check_repository_action(claims.sub, repo_id, action, claims.is_admin)
+        .check_repository_action(claims.sub, repo_id, action, oci_effective_admin(claims))
         .await
     {
         Ok(true) => Ok(()),
@@ -1476,7 +1557,7 @@ async fn oci_read_permitted(
     enforce_scan_pull_scope(claims, repo_key)?;
     enforce_token_repo_scope_on_read(claims, repo_id, requested_key, visibility)?;
 
-    if claims.is_admin || claims.scan_pull_repo.is_some() {
+    if oci_effective_admin(claims) || claims.scan_pull_repo.is_some() {
         return Ok(());
     }
 
@@ -1495,7 +1576,12 @@ async fn oci_read_permitted(
     // `repository-owner` row repository creation seeds) always wins.
     match state
         .permission_service
-        .check_repository_action(claims.sub, repo_id, OCI_READ_ACTION, claims.is_admin)
+        .check_repository_action(
+            claims.sub,
+            repo_id,
+            OCI_READ_ACTION,
+            oci_effective_admin(claims),
+        )
         .await
     {
         Ok(true) => return Ok(()),
@@ -1573,6 +1659,29 @@ pub(crate) fn manifest_storage_key(digest: &str) -> String {
 /// is unit-testable. (#3104 review)
 fn manifest_digest_reference_matches(reference: &str, computed_digest: &str) -> bool {
     !reference.starts_with("sha256:") || reference.eq_ignore_ascii_case(computed_digest)
+}
+
+/// An OCI tag, per the distribution spec: `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`.
+///
+/// Checked against the raw reference text, so a percent-escape (`a%20b`) is
+/// not a tag: this registry does not percent-decode references, so accepting
+/// one would store a name no conforming client can address (#5869).
+fn is_valid_oci_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether a manifest PUT reference may be stored: a `sha256:` digest (whose
+/// hash [`manifest_digest_reference_matches`] verifies against the body) or a
+/// valid tag. Anything else, such as `bad!tag`, `-lead`, a 129-character name
+/// or a non-sha256 digest, answers `400 TAG_INVALID` instead of `201` (#5869).
+fn manifest_put_reference_is_valid(reference: &str) -> bool {
+    reference.starts_with("sha256:") || is_valid_oci_tag(reference)
 }
 
 fn upload_storage_key(uuid: &Uuid) -> String {
@@ -3241,6 +3350,16 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    // 0. #6581: the per-(repository, digest) manifest lock on this manifest
+    //    and, for an index, its children, before any index write, so a
+    //    lifecycle unwind of the same digests either sees this push's rows
+    //    (it waits for the commit) or finishes before they are written.
+    let mut locked = vec![manifest_digest.to_string()];
+    if matches!(class, ManifestClass::Index) {
+        locked.extend(extract_child_digests(manifest_body));
+    }
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
+
     // 1. Tag upsert (identical SQL/semantics to the previous standalone form),
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
@@ -4519,6 +4638,7 @@ pub async fn resolve_virtual_blob(
         .await
         .ok()
         .flatten()
+        .map(|(resolution, _)| resolution)
 }
 
 /// [`resolve_virtual_blob`] that reports a database error instead of reading
@@ -4533,7 +4653,7 @@ async fn try_resolve_virtual_blob(
     image_name: &str,
     digest: &str,
     is_head: bool,
-) -> Result<Option<VirtualBlobResolution>, Response> {
+) -> Result<Option<(VirtualBlobResolution, Option<Uuid>)>, Response> {
     let cache_key = VirtualResolveKey::new(repo_id, VirtualResolveKind::Blob, image_name, digest);
 
     let Some((members, cacheable)) =
@@ -4547,17 +4667,27 @@ async fn try_resolve_virtual_blob(
     // upstream is not evidence that the blob does not exist, and recording it
     // as a negative makes the next request fail without asking anyone.
     let mut indeterminate = false;
+    // #6417: a member that could not answer at all (an upstream 5xx or 429, a
+    // transport failure, the download deadline, an open circuit). A walk no
+    // member served then answers `503 UNAVAILABLE` + `Retry-After`, not the
+    // `404 BLOB_UNKNOWN` a client reports as a missing layer (#5504).
+    let mut unavailable = false;
+    // #6589: member refusals by their own upstream limits (a spent budget, a
+    // blob over `max_object_bytes`). The walk answers the highest-priority
+    // one in place of that 503 when no member serves and no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     for member in &members {
         let local = match sqlx::query!(
-            "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             member.id,
             digest
         )
         .fetch_optional(&state.db)
         .await
         {
-            Ok(row) => row.map(|row| (row.size_bytes, row.storage_key)),
+            Ok(row) => row.map(|row| (row.id, row.size_bytes, row.storage_key)),
             Err(e) => {
                 warn!(member = %member.key, digest = %digest, "virtual blob lookup failed: {}", e);
                 lookup_failed.get_or_insert_with(|| oci_db_error(&e));
@@ -4567,10 +4697,11 @@ async fn try_resolve_virtual_blob(
         // #5793: a hosted member serves the blob only under an image that
         // holds it, exactly as a direct pull of the member.
         let local = match local {
-            Some(row) => {
+            Some((blob_id, size_bytes, storage_key)) => {
                 let member_repo = oci_repo_info_from_member(member, image_name);
                 match blob_scope_allows(state, &member_repo, digest).await {
-                    Ok(allowed) => allowed.then_some(row),
+                    Ok(true) => Some((blob_id, size_bytes, storage_key)),
+                    Ok(false) => None,
                     Err(e) => {
                         lookup_failed.get_or_insert_with(|| oci_db_error(&e));
                         None
@@ -4580,8 +4711,15 @@ async fn try_resolve_virtual_blob(
             None => None,
         };
 
-        if let Some(resolution) = local_blob_resolution(local, member) {
-            return Ok(Some(resolution));
+        let (local_blob_resolution_row, local_blob_id) = match local {
+            Some((blob_id, size_bytes, storage_key)) => {
+                (Some((size_bytes, storage_key)), Some(blob_id))
+            }
+            None => (None, None),
+        };
+
+        if let Some(resolution) = local_blob_resolution(local_blob_resolution_row, member) {
+            return Ok(Some((resolution, local_blob_id)));
         }
 
         if should_attempt_remote_member(
@@ -4607,13 +4745,41 @@ async fn try_resolve_virtual_blob(
                 // rejects them — but never poisons the proxy cache. This is
                 // the same serve posture the plain-Remote path already ships.
                 let expected_checksum = digest.strip_prefix("sha256:").map(str::to_string);
+                // A member whose cached copy is inside a hold answers the
+                // hold, read from its own cache, even when its upstream is
+                // not asked: the hold is terminal, never passed over for a
+                // lower member's copy.
+                let held_in_cache = || async {
+                    for image in candidate_upstream_images(image_name, upstream_url) {
+                        let path = upstream_blob_path(&image, digest);
+                        if let Some(refusal) = proxy_helpers::proxy_cache_hold_refusal(
+                            proxy,
+                            member.id,
+                            &member.key,
+                            upstream_url,
+                            &path,
+                            member.format.clone(),
+                        )
+                        .await
+                        {
+                            return Some(refusal);
+                        }
+                    }
+                    None
+                };
                 // #5810: an open download breaker passes the member over
                 // without dialling it.
                 let breaker = proxy.member_breaker();
                 let Some(_admission) = breaker.admit(member.id) else {
+                    if let Some(refusal) = held_in_cache().await {
+                        return Err(refusal);
+                    }
                     indeterminate = true;
+                    unavailable = true;
+                    limit_refusals.mark_outage();
                     continue;
                 };
+                let mut timed_out = false;
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
                     // A member without the blob (404) or any upstream error
@@ -4642,40 +4808,67 @@ async fn try_resolve_virtual_blob(
                     let fetched = match proxy_helpers::virtual_member_download_deadline(
                         proxy.upstream_read_timeout(),
                     ) {
-                        Some(deadline) => match tokio::time::timeout(deadline, fetch).await {
-                            Ok(fetched) => fetched,
-                            Err(_) => {
-                                proxy_helpers::record_virtual_member_download_deadline_miss(
-                                    &member.key,
-                                    &upstream_path,
-                                    deadline,
-                                );
-                                breaker.record(member.id, &member.key, true);
-                                // Not evidence the blob is absent (#3836).
-                                indeterminate = true;
-                                break;
+                        Some(deadline) => {
+                            match crate::services::upstream_circuit::within_own_deadline(
+                                deadline, fetch,
+                            )
+                            .await
+                            {
+                                Ok(fetched) => fetched,
+                                Err(_) => {
+                                    proxy_helpers::record_virtual_member_download_deadline_miss(
+                                        &member.key,
+                                        &upstream_path,
+                                        deadline,
+                                    );
+                                    breaker.record(member.id, &member.key, true);
+                                    // Not evidence the blob is absent (#3836).
+                                    indeterminate = true;
+                                    unavailable = true;
+                                    limit_refusals.mark_outage();
+                                    timed_out = true;
+                                    break;
+                                }
                             }
-                        },
+                        }
                         None => fetch.await,
                     };
                     // Only a deadline miss trips the breaker here: the error
                     // `Response` no longer says whether an unavailable member
                     // answered `5xx` or `429`, so such an answer leaves the
-                    // count as it is, and any other answer closes it.
-                    if !fetched
-                        .as_ref()
-                        .is_err_and(proxy_helpers::is_member_unavailable_response)
-                    {
+                    // count as it is, and any other answer closes it. A hold's
+                    // refusal comes from the member's cache and says nothing
+                    // about its upstream.
+                    if !fetched.as_ref().is_err_and(|e| {
+                        proxy_helpers::is_member_unavailable_response(e)
+                            || proxy_helpers::is_member_hold_response(e)
+                    }) {
                         breaker.record(member.id, &member.key, false);
                     }
                     match fetched {
                         Ok(result) => {
-                            return Ok(Some(VirtualBlobResolution::RemoteStream { result }))
+                            return Ok(Some((VirtualBlobResolution::RemoteStream { result }, None)))
+                        }
+                        // The member holds the blob: terminal, as a held
+                        // cache entry is in the two-phase walk.
+                        Err(error) if proxy_helpers::is_member_hold_response(&error) => {
+                            return Err(error);
                         }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
+                            if upstream_error_is_unavailable(&error) {
+                                unavailable = true;
+                                limit_refusals.note(&error);
+                            }
                             continue;
                         }
+                    }
+                }
+                // A member passed over at the deadline still answers a hold
+                // its cache records.
+                if timed_out {
+                    if let Some(refusal) = held_in_cache().await {
+                        return Err(refusal);
                     }
                 }
             }
@@ -4684,6 +4877,9 @@ async fn try_resolve_virtual_blob(
 
     if let Some(resp) = lookup_failed {
         return Err(resp);
+    }
+    if unavailable {
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -4805,6 +5001,15 @@ async fn try_resolve_virtual_manifest(
     // failing upstream, or a digest mismatch we refused to serve). A walk that
     // ends empty is only a NEGATIVE when every member gave a definitive answer.
     let mut indeterminate = false;
+    // #6417: set when a member could not answer at all
+    // ([`UpstreamFetchOutcome::Unavailable`]). A walk no member served then
+    // answers `503 UNAVAILABLE` + `Retry-After` rather than the
+    // `404 MANIFEST_UNKNOWN` docker and containerd report as "not found".
+    let mut any_unavailable = false;
+    // #6589: member refusals by their own upstream limits, the highest
+    // priority one answered in place of that 503 when no member had an
+    // outage. Members are visited in priority order.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
     // The `Accept` a Remote member's upstream is asked with: the client's,
     // supplemented with the canonical manifest media types as on the direct
@@ -4951,8 +5156,21 @@ async fn try_resolve_virtual_manifest(
                 Some(&member_accept),
             )
             .await;
+            // The member holds the manifest: terminal, as a held cache entry
+            // is in the two-phase walk. A lower member's copy is not served.
+            let outcome = match outcome.into_hold_refusal() {
+                Ok(refusal) => return Err(refusal),
+                Err(outcome) => outcome,
+            };
             indeterminate |= outcome.is_indeterminate();
-            upstream_unavailable = matches!(outcome, UpstreamFetchOutcome::Unavailable);
+            upstream_unavailable = outcome.is_unavailable();
+            any_unavailable |= upstream_unavailable;
+            if upstream_unavailable {
+                limit_refusals.note(&match outcome.limit_refusal() {
+                    Some(refusal) => refusal.into_response(),
+                    None => proxy_helpers::member_unavailable_response(),
+                });
+            }
             if let Some((content, content_type)) = outcome.into_fetched() {
                 // #1348 round 1, concern #3 (CRITICAL):
                 // When the manifest reference is itself a digest
@@ -5011,7 +5229,9 @@ async fn try_resolve_virtual_manifest(
                     reference = %reference,
                     "virtual member could not answer; strict member fallback ends the walk"
                 );
-                return Err(member_failure.unwrap_or_else(oci_member_unavailable));
+                return Err(
+                    member_failure.unwrap_or_else(|| oci_unavailable_answer(limit_refusals.take()))
+                );
             }
         }
         lookup_failed = earlier_failure.or(member_failure);
@@ -5019,6 +5239,9 @@ async fn try_resolve_virtual_manifest(
 
     if let Some(resp) = lookup_failed {
         return Err(resp);
+    }
+    if any_unavailable {
+        return Err(oci_unavailable_answer(limit_refusals.take()));
     }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
@@ -5049,6 +5272,10 @@ async fn cache_manifest_reference_locally(
     // without caching it (the caller falls back to the computed digest).
     if crate::services::quota::storage::at_quota(&state.db).await {
         return Err("instance storage quota reached; not caching".to_string());
+    }
+    // Likewise at the disk block threshold (#5191).
+    if crate::services::quota::disk::cache_fills_blocked() {
+        return Err("storage volume at its disk threshold; not caching".to_string());
     }
     let digest = compute_sha256(content);
     let storage = state
@@ -5651,6 +5878,16 @@ enum UpstreamFetchOutcome {
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// [`Self::Unavailable`] because the Remote refused the fetch by its own
+    /// upstream limits (#6400): its daily budget is spent, or the manifest is
+    /// over `max_object_bytes`. A walk answers with it when no member serves
+    /// (#6589).
+    LimitRefused(proxy_helpers::UpstreamLimitRefusal),
+    /// The Remote holds the object: its cached copy is inside a hold (`409`),
+    /// or was rejected (`403`). As indeterminate as [`Self::Indeterminate`]
+    /// for a caller that only asks that, but a virtual walk answers it
+    /// instead of passing the member over for a lower member's copy.
+    Held(Response),
 }
 
 impl UpstreamFetchOutcome {
@@ -5669,7 +5906,34 @@ impl UpstreamFetchOutcome {
             UpstreamFetchOutcome::Indeterminate
                 | UpstreamFetchOutcome::Unavailable
                 | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::LimitRefused(_)
+                | UpstreamFetchOutcome::Held(_)
         )
+    }
+
+    /// The hold's refusal, if the Remote holds the object.
+    fn into_hold_refusal(self) -> Result<Response, Self> {
+        match self {
+            UpstreamFetchOutcome::Held(refusal) => Ok(refusal),
+            other => Err(other),
+        }
+    }
+
+    /// Whether the member could not answer at all: [`Self::Unavailable`] or
+    /// [`Self::LimitRefused`].
+    fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            UpstreamFetchOutcome::Unavailable | UpstreamFetchOutcome::LimitRefused(_)
+        )
+    }
+
+    /// The member's limit refusal, if this is one.
+    fn limit_refusal(&self) -> Option<proxy_helpers::UpstreamLimitRefusal> {
+        match self {
+            UpstreamFetchOutcome::LimitRefused(refusal) => Some(refusal.clone()),
+            _ => None,
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -5700,6 +5964,17 @@ impl UpstreamFetchOutcome {
 /// virtual path instead of a second, weaker one.
 fn upstream_error_is_definitive_miss(error: &Response) -> bool {
     error.status() == StatusCode::NOT_FOUND
+}
+
+/// Whether a `proxy_helpers` error [`Response`] says the upstream could not
+/// answer at all (#5504's [`proxy_helpers::MemberUnavailable`]: a 5xx or 429,
+/// a transport failure or timeout), so "not found" is unknowable (#6417). A
+/// permanent refusal from the token endpoint (the anonymous `401`/`403`
+/// #4527 reads as a miss) carries the marker too and is excluded, as in
+/// [`try_upstream_fetch_with_accept`].
+fn upstream_error_is_unavailable(error: &Response) -> bool {
+    proxy_helpers::is_member_unavailable_response(error)
+        && !proxy_helpers::is_token_endpoint_refusal(error)
 }
 
 /// Blob fetches pass `None` and exercise the unchanged code path.
@@ -5745,13 +6020,17 @@ async fn try_upstream_fetch_with_accept(
         Err(error) if proxy_helpers::is_upstream_auth_failure(&error) => {
             UpstreamFetchOutcome::UpstreamAuthFailed
         }
+        Err(error) if proxy_helpers::is_member_hold_response(&error) => {
+            UpstreamFetchOutcome::Held(error)
+        }
         // #4527: a permanent refusal from the token endpoint (an anonymous
         // 401/403) is a miss, though it carries `MemberUnavailable`.
-        Err(error)
-            if proxy_helpers::is_member_unavailable_response(&error)
-                && !proxy_helpers::is_token_endpoint_refusal(&error) =>
-        {
-            UpstreamFetchOutcome::Unavailable
+        // #6589: a refusal by the Remote's own limits is kept.
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
+                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
+                None => UpstreamFetchOutcome::Unavailable,
+            }
         }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
     }
@@ -5778,10 +6057,15 @@ async fn fetch_remote_manifest(
         Some(accept),
     )
     .await;
-    match outcome.upstream_auth_error() {
-        Some(resp) => Err(resp),
-        None => Ok(outcome.into_fetched()),
+    if let Some(resp) = outcome.upstream_auth_error() {
+        return Err(resp);
     }
+    // #6417: an upstream that could not answer is not a missing manifest;
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    if outcome.is_unavailable() {
+        return Err(oci_unavailable_answer(outcome.limit_refusal()));
+    }
+    Ok(outcome.into_fetched())
 }
 
 /// Canonical set of manifest media types we always advertise to an OCI
@@ -5964,8 +6248,19 @@ async fn try_upstream_fetch_streaming_blob_with_range(
         RepositoryFormat::Docker,
         is_head,
     )
-    .await
-    .ok()?;
+    .await;
+    // #6417: an upstream that could not answer is the retryable 503, not the
+    // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
+    // #6589: a refusal by the Remote's own limits is answered as itself.
+    let result = match result {
+        Ok(result) => result,
+        Err(error) if upstream_error_is_unavailable(&error) => {
+            return Some(oci_unavailable_answer(
+                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
+            ));
+        }
+        Err(_) => return None,
+    };
     Some(build_oci_streaming_proxy_response_with_range(
         result,
         digest,
@@ -7296,7 +7591,7 @@ async fn handle_head_blob(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let claims = auth.as_ref().map(|(claims, _)| claims.clone());
+    let claims = auth.as_ref().map(|(claims, _, _)| claims.clone());
 
     // Anonymous tokens may only access public repositories, and a key naming
     // no repository answers them with the same challenge (#3730).
@@ -7426,7 +7721,7 @@ async fn handle_head_blob(
         let resolved =
             try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, true)
                 .await;
-        if let Some(resolution) = match resolved {
+        if let Some((resolution, _local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
         } {
@@ -7524,7 +7819,9 @@ async fn handle_head_blob(
 /// STORED_OBJECT_INTEGRITY` with no body, a larger one is cut short before
 /// its last chunk, so a client never receives a complete-looking corrupt
 /// layer. A range pull is served unverified (only the whole object can be
-/// checked). `DOWNLOAD_VERIFY_CHECKSUMS=false` turns the check off.
+/// checked). `DOWNLOAD_VERIFY_CHECKSUMS=false` turns the check off, and so
+/// does `DOWNLOAD_VERIFY_SKIP_CLIENT_VERIFIED=oci` for this route only (#6468):
+/// every OCI client checks a blob against the digest it pulled.
 ///
 /// The `502` carries [`crate::storage::verify::IntegrityFailure`];
 /// `on_stream_mismatch` runs when a larger blob is the one found corrupt, after
@@ -7544,7 +7841,7 @@ async fn serve_stored_blob(
         ),
         (CONTENT_TYPE, "application/octet-stream".to_string()),
     ];
-    let verify = crate::storage::verify::serve_verification_enabled()
+    let verify = crate::storage::verify::serve_verification_enabled_for("oci")
         .then(|| crate::storage::verify::advertised_sha256(&base_headers))
         .flatten()
         .map(
@@ -7587,6 +7884,113 @@ const BLOB_REPAIR_SPOOL_PREFIX: &str = "oci-blob-repair-";
 
 /// A spool older than this was left by a process that died mid-repair.
 const BLOB_REPAIR_SPOOL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Interval between presigned background integrity checks for one blob (#5217).
+/// `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` overrides the default at runtime.
+/// Clamped to 1 second ..= 365 days, so a huge value cannot overflow
+/// `make_interval` and fail the due query on every pull.
+fn presigned_repair_check_interval(state: &SharedState) -> Duration {
+    Duration::from_secs(clamp_presigned_repair_check_interval_secs(
+        state.config.oci_presign_repair_check_interval_secs,
+    ))
+}
+
+/// Upper bound of `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` (#5217).
+const PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn clamp_presigned_repair_check_interval_secs(secs: u64) -> u64 {
+    secs.clamp(1, PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS)
+}
+
+/// Upper bound on concurrent presigned background blob reads (#5217). After a
+/// deploy every row is eligible, so a cold hot set must not start one full
+/// object read per layer at once.
+const PRESIGNED_REPAIR_MAX_CONCURRENT_READS: usize = 4;
+
+static PRESIGNED_REPAIR_READ_PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            PRESIGNED_REPAIR_MAX_CONCURRENT_READS,
+        ))
+    });
+
+/// Process-local "checked recently" gate in front of the DB claim (#5217).
+/// A hot blob's pulls skip the claim query entirely until the short TTL elapses.
+static PRESIGNED_REPAIR_RECENTLY_CHECKED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn presigned_repair_recently_checked(blob_id: Uuid) -> bool {
+    let mut map = PRESIGNED_REPAIR_RECENTLY_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if map.len() > 8192 {
+        map.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(300));
+    }
+    map.get(&blob_id)
+        .is_some_and(|seen| now.duration_since(*seen) < Duration::from_secs(300))
+}
+
+fn mark_presigned_repair_recently_checked(blob_id: Uuid) {
+    PRESIGNED_REPAIR_RECENTLY_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(blob_id, std::time::Instant::now());
+}
+
+/// Process-local set of Remote blobs a background check found corrupt and
+/// whose repair has not succeeded yet (#5217), keyed by repository id and
+/// canonical digest (one `oci_blobs` row). A presigned redirect for one of
+/// these would hand the client the bytes just found bad, so the GET skips
+/// the redirect and takes the verified streaming serve instead. Cleared by
+/// any successful repair of the blob; the entry also lapses after the check
+/// interval so a blob repaired elsewhere (another replica) is redirected again.
+static PRESIGNED_REPAIR_KNOWN_CORRUPT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(Uuid, String), std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn mark_presigned_blob_known_corrupt(repo_id: Uuid, digest: &str) {
+    let mut map = PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > 8192 {
+        let now = std::time::Instant::now();
+        map.retain(|_, seen| {
+            now.duration_since(*seen)
+                < Duration::from_secs(PRESIGNED_REPAIR_MAX_CHECK_INTERVAL_SECS)
+        });
+    }
+    map.insert(
+        (repo_id, canonical_blob_lookup_digest(digest)),
+        std::time::Instant::now(),
+    );
+}
+
+fn clear_presigned_blob_known_corrupt(repo_id: Uuid, digest: &str) {
+    PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(repo_id, canonical_blob_lookup_digest(digest)));
+}
+
+/// Whether a presigned redirect for this blob must be skipped because a
+/// background check found it corrupt and no repair has succeeded since.
+fn presigned_blob_known_corrupt(state: &SharedState, repo_id: Uuid, digest: &str) -> bool {
+    let window = presigned_repair_check_interval(state);
+    let key = (repo_id, canonical_blob_lookup_digest(digest));
+    let mut map = PRESIGNED_REPAIR_KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match map.get(&key) {
+        Some(seen) if seen.elapsed() < window => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
 
 /// The corrupt stored blob of a Remote repository, and where to refetch it
 /// (#5169). Owned so a repair can outlive the pull that found the corruption.
@@ -7725,6 +8129,7 @@ impl BlobRepair {
     async fn run_logged(&self, state: &SharedState) -> bool {
         match self.run(state).await {
             Ok(()) => {
+                clear_presigned_blob_known_corrupt(self.repo_id, &self.digest);
                 info!(repo = %self.repo_key, digest = %self.digest, storage_key = %self.storage_key, "Repaired a corrupt stored blob from upstream");
                 true
             }
@@ -7766,7 +8171,8 @@ impl BlobRepairClaim {
         let mut running = BLOB_REPAIRS_RUNNING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        running.insert(key.clone()).then_some(Self(key))
+        // Lazy: `then_some` would drop an unused claim while the mutex is held.
+        running.insert(key.clone()).then(|| Self(key))
     }
 }
 
@@ -7779,6 +8185,136 @@ impl Drop for BlobRepairClaim {
     }
 }
 
+/// Record that this blob passed its background integrity check (#5217).
+/// The timestamp is written after the hash so a transient read or crash does
+/// not skip the blob for a full interval; the in-process claim and recent
+/// cache still prevent a stampede while the check runs.
+async fn mark_presigned_repair_checked(db: &PgPool, blob_id: Uuid) -> crate::error::Result<()> {
+    sqlx::query("UPDATE oci_blobs SET presign_repair_checked_at = NOW() WHERE id = $1")
+        .bind(blob_id)
+        .execute(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Whether this blob is due for a periodic presigned background check (#5217).
+/// The decision is read-only; the timestamp is written only after a successful
+/// hash so transient read failures do not suppress the next check.
+async fn presigned_repair_check_due(
+    db: &PgPool,
+    blob_id: Uuid,
+    interval: Duration,
+) -> crate::error::Result<bool> {
+    let due = sqlx::query_scalar::<_, bool>(
+        "SELECT presign_repair_checked_at IS NULL \
+             OR presign_repair_checked_at < NOW() - make_interval(secs => $1) \
+         FROM oci_blobs WHERE id = $2",
+    )
+    .bind(interval.as_secs_f64())
+    .bind(blob_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(due == Some(true))
+}
+
+/// Start the bounded background check a presigned pull cannot do inline
+/// (#5217). The redirect is returned without waiting for this: a Remote blob
+/// is hashed once per interval, and only a mismatch starts the ordinary
+/// upstream repair, so the client's retry finds good bytes. Hosted blobs and
+/// Remotes with no upstream have nothing to repair and are not claimed.
+fn schedule_presigned_repair_check(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    storage: Arc<dyn crate::storage::StorageBackend>,
+    blob_id: Uuid,
+    storage_key: &str,
+    digest: &str,
+    size_bytes: i64,
+) {
+    let Some(repair) = BlobRepair::for_remote(repo, storage_key, digest, size_bytes.max(0) as u64)
+    else {
+        return;
+    };
+    if presigned_repair_recently_checked(blob_id) {
+        return;
+    }
+    let Some(claim) = BlobRepairClaim::take(repair.repo_id, &repair.digest) else {
+        return;
+    };
+    let state = state.clone();
+    let interval = presigned_repair_check_interval(&state);
+    tokio::spawn(async move {
+        let _claim = claim;
+        let due = match presigned_repair_check_due(&state.db, blob_id, interval).await {
+            Ok(due) => due,
+            Err(e) => {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check due query failed: {}", e);
+                // Back off in-process; the DB timestamp stays unwritten so
+                // the next window (or another replica) retries.
+                mark_presigned_repair_recently_checked(blob_id);
+                return;
+            }
+        };
+        if !due {
+            mark_presigned_repair_recently_checked(blob_id);
+            return;
+        }
+        let Ok(_permit) = PRESIGNED_REPAIR_READ_PERMITS.acquire().await else {
+            return;
+        };
+        let stream = match storage.get_stream(&repair.storage_key).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned repair check could not read the stored blob: {}", e);
+                mark_presigned_repair_recently_checked(blob_id);
+                return;
+            }
+        };
+        let (actual_hex, actual_len) = match crate::storage::verify::hash_stream(stream).await {
+            Ok(hash) => hash,
+            Err(e) => {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned repair check could not hash the stored blob: {}", e);
+                mark_presigned_repair_recently_checked(blob_id);
+                return;
+            }
+        };
+        let actual = hex::decode(&actual_hex).unwrap_or_default();
+        let verdict = crate::storage::verify::verdict(
+            &repair.expected_sha256,
+            Some(repair.size_bytes),
+            &actual,
+            actual_len,
+        );
+        if verdict == crate::storage::verify::IntegrityVerdict::Intact {
+            if let Err(e) = mark_presigned_repair_checked(&state.db, blob_id).await {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check timestamp write failed: {}", e);
+            } else {
+                mark_presigned_repair_recently_checked(blob_id);
+            }
+            return;
+        }
+        warn!(repo = %repair.repo_key, digest = %repair.digest, storage_key = %repair.storage_key, "Presigned blob failed the background integrity check; repairing from upstream");
+        crate::services::metrics_service::record_stored_object_integrity_failure("presigned");
+        // Until a repair succeeds, presigned GETs of this blob stream through
+        // the verified serve instead of redirecting to the bad bytes.
+        mark_presigned_blob_known_corrupt(repair.repo_id, &repair.digest);
+        if repair.run_logged(&state).await {
+            if let Err(e) = mark_presigned_repair_checked(&state.db, blob_id).await {
+                warn!(repo = %repair.repo_key, digest = %repair.digest, "Presigned repair check timestamp write failed after repair: {}", e);
+            } else {
+                mark_presigned_repair_recently_checked(blob_id);
+            }
+        } else {
+            // A failed repair is not retried (or the upstream re-fetched) on
+            // every pull: back off in-process and leave the DB timestamp
+            // unwritten so the next window or another replica retries.
+            mark_presigned_repair_recently_checked(blob_id);
+        }
+    });
+}
+
 /// [`serve_stored_blob`], for a Remote treating corruption as a cache miss
 /// (#5169): a blob that fails verification before the headers is refetched,
 /// and when the new bytes hash to the digest the corrupt object is overwritten
@@ -7789,8 +8325,10 @@ impl Drop for BlobRepairClaim {
 /// A larger blob is only found corrupt after its `200` went out, so that pull
 /// is aborted as on a hosted repository and the repair runs behind it, for the
 /// retry. Hosted repositories have no upstream and keep the plain serve. A
-/// sub-range is not verified, so it cannot start a repair; HEAD and a presigned
-/// redirect read nothing here and cannot either.
+/// sub-range is not verified, so it cannot start a repair. HEAD reads nothing
+/// here. A presigned redirect also reads nothing in the request, but schedules
+/// [`schedule_presigned_repair_check`] so the retry benefits from a repair
+/// (#5217).
 #[allow(clippy::too_many_arguments)]
 async fn serve_stored_blob_or_repair(
     state: &SharedState,
@@ -7912,7 +8450,7 @@ async fn handle_get_blob(
     }
 
     let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         repo.id,
         lookup_digest
     )
@@ -7921,6 +8459,9 @@ async fn handle_get_blob(
 
     match blob {
         Ok(Some(b)) => {
+            let blob_id = b.id;
+            let size_bytes = b.size_bytes;
+            let storage_key = b.storage_key;
             let storage = match state.storage_for_repo(&repo.location) {
                 Ok(s) => s,
                 Err(e) => {
@@ -7934,25 +8475,39 @@ async fn handle_get_blob(
             // #2894: offload the transfer to the object store with a 307 to a
             // presigned URL when enabled. A remote repo probes for the object
             // first, because a missing one is re-fetched from upstream below.
-            if let Some(mut redirect) = oci_blob_redirect::try_stored_blob_redirect(
+            // #5217: a blob the background check found corrupt, with its
+            // repair still pending, is streamed and verified instead.
+            if presigned_blob_known_corrupt(state, repo.id, digest) {
+                tracing::debug!(repo = %repo.key, digest = %digest, "GET blob: blob found corrupt, repair pending; streaming verified instead of redirecting");
+            } else if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
                 state,
                 storage.as_ref(),
-                &b.storage_key,
+                &storage_key,
                 digest,
                 repo.repo_type == RepositoryType::Remote,
+                size_bytes,
             )
             .await
             {
-                // The transfer quota counts the blob when the URL is issued.
-                crate::services::quota::http::tag_presigned_download(&mut redirect, b.size_bytes);
+                if repo.repo_type == RepositoryType::Remote {
+                    schedule_presigned_repair_check(
+                        state,
+                        &repo,
+                        storage.clone(),
+                        blob_id,
+                        &storage_key,
+                        digest,
+                        size_bytes,
+                    );
+                }
                 return redirect;
             }
             // Stream the blob straight from the backend instead of buffering the
             // whole (potentially multi-GiB) layer in heap. Content-Length comes
             // from the authoritative oci_blobs.size_bytes column. (#1528)
-            match storage.get_stream(&b.storage_key).await {
+            match storage.get_stream(&storage_key).await {
                 Ok(stream) => {
-                    tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: streaming from migrated oci_blobs (CAS hit)");
+                    tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: streaming from migrated oci_blobs (CAS hit)");
                     // #3586: range-aware streaming so an interrupted pull can
                     // resume (OCI Distribution Spec "resumable pull"). The
                     // window is sliced at chunk boundaries, never buffered.
@@ -7960,8 +8515,8 @@ async fn handle_get_blob(
                         state,
                         &repo,
                         storage.as_ref(),
-                        &b.storage_key,
-                        b.size_bytes,
+                        &storage_key,
+                        size_bytes,
                         range_header,
                         stream,
                         digest,
@@ -7973,10 +8528,10 @@ async fn handle_get_blob(
                     // that cannot be reached must answer the retryable 503,
                     // not the 404 BLOB_UNKNOWN the fall-through ends in.
                     if let Some(resp) = oci_storage_unavailable(&e) {
-                        warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: storage unavailable: {}", e);
+                        warn!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: storage unavailable: {}", e);
                         return resp;
                     }
-                    warn!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "GET blob: oci_blobs row found but storage.get_stream failed - will proxy from upstream: {}", e);
+                    warn!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: oci_blobs row found but storage.get_stream failed - will proxy from upstream: {}", e);
                 }
             }
         }
@@ -7998,7 +8553,7 @@ async fn handle_get_blob(
         let resolved =
             try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, false)
                 .await;
-        if let Some(resolution) = match resolved {
+        if let Some((resolution, local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
         } {
@@ -8018,16 +8573,32 @@ async fn handle_get_blob(
                             )
                         }
                     };
-                    // #2894: presigned 307 for a local member's blob.
-                    if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
+                    // #2894: presigned 307 for a local member's blob, unless
+                    // the background check found it corrupt and its repair is
+                    // still pending (#5217): that one streams verified.
+                    if presigned_blob_known_corrupt(state, member.id, digest) {
+                        tracing::debug!(repo = %member.key, digest = %digest, "GET blob: member blob found corrupt, repair pending; streaming verified instead of redirecting");
+                    } else if let Some(redirect) = oci_blob_redirect::try_stored_blob_redirect(
                         state,
                         storage.as_ref(),
                         &storage_key,
                         digest,
                         false,
+                        size_bytes,
                     )
                     .await
                     {
+                        if let Some(blob_id) = local_blob_id {
+                            schedule_presigned_repair_check(
+                                state,
+                                &oci_repo_info_from_member(&member, &repo.image),
+                                storage.clone(),
+                                blob_id,
+                                &storage_key,
+                                digest,
+                                size_bytes,
+                            );
+                        }
                         return redirect;
                     }
                     // Stream rather than buffer the resolved member blob. (#1528)
@@ -8139,6 +8710,7 @@ async fn handle_get_blob(
 async fn try_mount_blob(
     state: &SharedState,
     claims: &crate::services::auth_service::Claims,
+    may_read: bool,
     target_repo_id: Uuid,
     target_location: &crate::storage::StorageLocation,
     image_name: &str,
@@ -8159,10 +8731,15 @@ async fn try_mount_blob(
     // target. A public repo confers the read baseline; otherwise the caller
     // needs an actual `read` grant. Token repo-scope applies even to admins.
     enforce_token_repo_scope(claims, source.id).ok()?;
+    // A credential that may not read artifacts reads as anonymous
+    // (GHSA-cq62-w9h8-9q63): a public source only.
+    if !may_read && !source.visibility.allows_anonymous_read() {
+        return None;
+    }
     if !source.visibility.allows_authenticated_read() {
         match state
             .permission_service
-            .check_repository_action(claims.sub, source.id, "read", claims.is_admin)
+            .check_repository_action(claims.sub, source.id, "read", oci_effective_admin(claims))
             .await
         {
             Ok(true) => {}
@@ -8287,7 +8864,7 @@ async fn handle_start_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -8330,8 +8907,14 @@ async fn handle_start_upload(
     // that cannot be satisfied returns None and falls through to the normal
     // upload path, as the spec requires.
     if let (Some(mount), Some(from)) = (query_mount, query_mount_from) {
+        // GHSA-cq62-w9h8-9q63: mounting reads the source repository, so it
+        // follows the OCI pull rule (#3408), which deliberately keeps
+        // `read:artifacts` alone: a push token without it mounts only from a
+        // public source. Any other mount falls through to a normal upload
+        // session below, as the spec requires, so `docker push` still works.
+        let may_read = oci_scopes_grant(&token_scopes, OCI_SCOPE_READ);
         if let Some(resp) = try_mount_blob(
-            state, &claims, repo_id, &location, image_name, &image, mount, from,
+            state, &claims, may_read, repo_id, &location, image_name, &image, mount, from,
         )
         .await
         {
@@ -8744,7 +9327,7 @@ async fn handle_patch_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -8988,7 +9571,7 @@ async fn handle_cancel_upload(
     uuid_str: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -9218,7 +9801,7 @@ async fn handle_get_upload_status(
     uuid_str: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -9278,7 +9861,7 @@ async fn handle_complete_upload(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -11402,7 +11985,7 @@ async fn handle_head_manifest(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let claims = auth.as_ref().map(|(claims, _)| claims.clone());
+    let claims = auth.as_ref().map(|(claims, _, _)| claims.clone());
 
     // Anonymous tokens may only access public repositories, and a key naming
     // no repository answers them with the same challenge (#3730).
@@ -12380,8 +12963,7 @@ pub(crate) fn manifest_gate_serves_referrer(
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     use crate::services::proxy_scan_service::{
-        decide_serve, verdict_is_reusable, ProxyScanAction, ProxyScanRow, ServeDecision,
-        VERDICT_CLEAN,
+        decide_serve, ProxyScanAction, ProxyScanRow, ServeDecision, VERDICT_CLEAN,
     };
     let ttl = crate::services::scanner_service::DEDUP_TTL_DAYS as i64;
     let row = match (&referrer.verdict, referrer.scanned_at) {
@@ -12402,9 +12984,11 @@ pub(crate) fn manifest_gate_serves_referrer(
     };
     match posture {
         ReferrerPosture::Unknown => false,
+        // No DB-update grace (#6300) for hosted content: nothing queues a
+        // re-grade of it, so only a verdict from the live build counts.
         ReferrerPosture::Hosted => row.is_some_and(|r| {
             r.verdict == VERDICT_CLEAN
-                && verdict_is_reusable(
+                && crate::services::proxy_scan_service::verdict_is_reusable_under(
                     &r.verdict,
                     r.scanned_at,
                     r.scanner_version.as_deref(),
@@ -12412,6 +12996,8 @@ pub(crate) fn manifest_gate_serves_referrer(
                     ProxyScanAction::FailClosed,
                     ttl,
                     now,
+                    None,
+                    false,
                 )
         }),
         ReferrerPosture::Proxy(action) => {
@@ -13590,6 +14176,14 @@ fn mount_quota_refusal(
 ) -> Result<(), Option<Response>> {
     match decision {
         Ok(None) => Ok(()),
+        // A mount writes no bytes, so the disk threshold (#5191) does not
+        // refuse it. The disk check runs after every quota, so a disk denial
+        // means the mount fits them all.
+        Ok(Some(denial))
+            if denial.scope == crate::services::repository_service::QuotaScope::Disk =>
+        {
+            Ok(())
+        }
         Ok(Some(denial)) => Err(oci_quota_refusal(Ok(Some(denial)))),
         Err(e) => {
             tracing::warn!("blob mount quota check failed; falling back to an upload: {e}");
@@ -13840,16 +14434,7 @@ fn is_valid_replication_image_name(name: &str) -> bool {
 /// own digest (a by-digest child), or an OCI tag
 /// (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
 fn is_valid_replication_reference(reference: &str, digest: &str) -> bool {
-    if reference == digest {
-        return true;
-    }
-    let bytes = reference.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    reference == digest || is_valid_oci_tag(reference)
 }
 
 /// Receive one image blob from a replication peer (#4790).
@@ -13903,20 +14488,12 @@ pub async fn replicate_oci_blob(
         );
     }
 
-    let bytes = match tokio::fs::read(staged.path()).await {
-        Ok(b) => b,
-        Err(e) => {
-            return oci_internal_error(crate::api::handlers::storage_err_message(&e));
-        }
-    };
-    let size_bytes = bytes.len() as i64;
+    // Streamed from the staged file into storage (#6637): the blob is never
+    // read into memory whole. The digest was checked while it was staged.
+    let size_bytes = staged.size_bytes();
     let storage_key = blob_storage_key(&digest);
-    if let Err(e) = storage.put(&storage_key, Bytes::from(bytes)).await {
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
+    if let Err(e) = storage.put_file(&storage_key, staged.path()).await {
+        return oci_internal_error(crate::api::handlers::storage_err_message(&e));
     }
 
     // Commit the `oci_blobs` row on a transaction whose quota admission is the
@@ -14218,7 +14795,7 @@ async fn handle_put_manifest(
     body: Body,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -14264,6 +14841,17 @@ async fn handle_put_manifest(
             StatusCode::CONFLICT,
             "DENIED",
             "Direct uploads are disabled for this repository; publish via promotion",
+        );
+    }
+    // #5869: a reference that is neither a digest nor a valid tag is refused
+    // before anything is read or stored, so `tags/list` never advertises a
+    // name no conforming client can pull or delete.
+    if !manifest_put_reference_is_valid(reference) {
+        return oci_error(
+            StatusCode::BAD_REQUEST,
+            "TAG_INVALID",
+            "manifest reference must be a digest or a tag matching \
+             [a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}",
         );
     }
     let repo_id = repo.id;
@@ -14869,6 +15457,17 @@ async fn fetch_upstream_tags_page(
             "NAME_UNKNOWN",
             "repository not found upstream",
         ),
+        // #6417: an upstream that could not answer is the retryable 503,
+        // marked so a virtual's tag walk can tell it from a refusal.
+        _ if upstream_error_is_unavailable(&resp) => {
+            // #6589: a refusal by the Remote's own limits as itself.
+            let mut unavailable =
+                oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&resp));
+            unavailable
+                .extensions_mut()
+                .insert(proxy_helpers::MemberUnavailable);
+            unavailable
+        }
         _ => oci_error(
             StatusCode::BAD_GATEWAY,
             "UNKNOWN",
@@ -15024,14 +15623,12 @@ async fn tags_list_remote(
 ///
 /// `auth` is the CALLER. Members are narrowed through the same member
 /// visibility filter `resolve_virtual_manifest` and `resolve_virtual_blob`
-/// apply (#3268 review F2): a member contributes its tags when it is public
-/// or the caller holds *any* grant on it (a role assignment or any
-/// fine-grained rule, regardless of the actions it carries), and it passes
-/// the token-scope ceiling. That is deliberately the shared predicate, not a
-/// new one — note it is coarser than the direct read gate, which requires the
-/// `read` action: a principal holding only a write-scoped rule on a private
-/// member is refused a direct tags/list of it but does see its tags here.
-/// Anonymous and ungranted callers see public members only. A denied member
+/// apply (#3268 review F2): a member contributes its tags when it is public,
+/// or when the caller may READ it (the same `check_repository_action` `read`
+/// decision the direct `/v2` read gate makes, #3325) and it passes the
+/// token-scope ceiling. A principal holding only a write-scoped rule on a
+/// private member sees none of its tags here, exactly as a direct tags/list
+/// of it is refused. Anonymous and ungranted callers see public members only. A denied member
 /// contributes nothing, which reads as "no tags there" and leaks neither tag
 /// names nor member existence. Tag pages are computed per request and never
 /// enter the shared negative cache, so there is no principal-independence
@@ -15083,25 +15680,50 @@ async fn tags_list_virtual(
                     )
                     .await
                 } else {
+                    // #6417: a member whose own lookup failed could not
+                    // answer; it is not a member without the image.
                     tags_list_local(&state.db, member_id, &image, member_cursor, member_limit)
                         .await
-                        .ok()
                         .map(|page| page.tags)
+                        .map_err(|_| true)
                 }
             }
         })
         .collect();
 
-    let tag_sets: Vec<Vec<String>> = futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut tag_sets: Vec<Vec<String>> = Vec::new();
+    let mut unavailable = false;
+    for contribution in futures::future::join_all(handles).await {
+        match contribution {
+            Ok(tags) => tag_sets.push(tags),
+            Err(member_unavailable) => unavailable |= member_unavailable,
+        }
+    }
+    let merged = merge_and_dedup_tags(tag_sets);
+    virtual_tags_walk_result(merged, unavailable)
+}
 
-    Ok(merge_and_dedup_tags(tag_sets))
+/// The tag list of a virtual walk (#6417): the merged tags, or, when no
+/// member contributed one and a member could not answer, the retryable
+/// `503 UNAVAILABLE` + `Retry-After` instead of the empty page the caller
+/// answers `404 NAME_UNKNOWN` (#5504). A member that answered keeps the
+/// merge: its tags are served.
+#[allow(clippy::result_large_err)]
+fn virtual_tags_walk_result(
+    merged: Vec<String>,
+    unavailable: bool,
+) -> Result<Vec<String>, Response> {
+    if merged.is_empty() && unavailable {
+        return Err(oci_member_unavailable());
+    }
+    Ok(merged)
 }
 
 /// Fetch tags from a single remote virtual member via upstream proxy.
+///
+/// `Err(true)` when the member could not answer (#6417: an upstream 5xx or
+/// 429, a transport failure), `Err(false)` for any other failure (a 404, a
+/// refusal, an unparseable page), which reads as "no tags there".
 async fn fetch_tags_from_remote_member(
     state: &SharedState,
     member_id: Uuid,
@@ -15110,8 +15732,8 @@ async fn fetch_tags_from_remote_member(
     image_name: &str,
     n_limit: usize,
     last: Option<&str>,
-) -> Option<Vec<String>> {
-    let upstream_url = upstream_url?;
+) -> Result<Vec<String>, bool> {
+    let upstream_url = upstream_url.ok_or(false)?;
     let image = normalize_docker_image(image_name, upstream_url);
     let ctx = TagsFetchCtx {
         state,
@@ -15120,15 +15742,16 @@ async fn fetch_tags_from_remote_member(
         upstream_url,
         image: &image,
     };
-    let (tags, upstream_has_more) = collect_upstream_tags(&ctx, n_limit, last)
-        .await
-        .map_err(|_| {
-            tracing::debug!(
-                "Virtual member '{}': upstream tags/list failed, skipping",
-                member_key
-            );
-        })
-        .ok()?;
+    let (tags, upstream_has_more) =
+        collect_upstream_tags(&ctx, n_limit, last)
+            .await
+            .map_err(|resp| {
+                tracing::debug!(
+                    "Virtual member '{}': upstream tags/list failed, skipping",
+                    member_key
+                );
+                proxy_helpers::is_member_unavailable_response(&resp)
+            })?;
 
     tracing::debug!(
         "Virtual member '{}': fetched {} tags from upstream (has_more={})",
@@ -15136,7 +15759,7 @@ async fn fetch_tags_from_remote_member(
         tags.len(),
         upstream_has_more
     );
-    Some(tags)
+    Ok(tags)
 }
 
 // ---------------------------------------------------------------------------
@@ -15244,6 +15867,77 @@ const REFERRERS_SQL: &str = r#"
     ORDER BY s.created_at, s.manifest_digest
 "#;
 
+/// The referrers of `digest` in one non-virtual repository, as a direct
+/// `referrers` request on it lists them.
+async fn repo_referrer_rows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, ReferrerRow>(REFERRERS_SQL)
+        .bind(repo.id)
+        .bind(digest)
+        .fetch_all(&state.db)
+        .await?;
+    // #5793: on a hosted repository a referrer is listed under `<name>` only
+    // when it resolves under that image, as a pull of it by digest would.
+    if !stores_own_manifests(&repo.repo_type) {
+        return Ok(rows);
+    }
+    let mut scoped = Vec::with_capacity(rows.len());
+    for row in rows {
+        if resolve_hosted_digest(state, repo, &row.manifest_digest)
+            .await?
+            .is_some()
+        {
+            scoped.push(row);
+        }
+    }
+    Ok(scoped)
+}
+
+/// The referrers of `digest` through a Virtual repository (#5792): the
+/// referrers of every member the CALLER may read, in member priority order,
+/// each descriptor listed once (the first member that lists a digest wins).
+///
+/// `auth` is the CALLER. Members are narrowed through the same
+/// [`proxy_helpers::try_authorize_virtual_members`] filter the manifest, blob
+/// and tags walks apply (#3268 review F2), so a member the caller may not read
+/// contributes nothing and its existence is not leaked. The fallible form is
+/// used because the result is aggregated: a failed member query is answered
+/// as a server error, not as an empty index. Each member is read exactly as a
+/// direct `referrers` request on it would be ([`repo_referrer_rows`]); the
+/// expansion already flattens nested Virtual members into their leaves.
+async fn virtual_referrer_rows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, Response> {
+    let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id)
+        .await
+        .map_err(|resp| oci_db_error_from(&resp))?;
+    let members = proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
+        .await
+        .map_err(|resp| oci_db_error_from(&resp))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for member in &members {
+        if member.repo_type == RepositoryType::Virtual {
+            continue;
+        }
+        let member_repo = oci_repo_info_from_member(member, &repo.image);
+        let rows = repo_referrer_rows(state, &member_repo, digest)
+            .await
+            .map_err(|e| oci_db_error(&e))?;
+        merged.extend(
+            rows.into_iter()
+                .filter(|row| seen.insert(row.manifest_digest.clone())),
+        );
+    }
+    Ok(merged)
+}
+
 /// `GET /v2/<name>/referrers/<digest>` (distribution-spec 1.1, #3108).
 ///
 /// Returns an image index whose `manifests` are descriptors of every manifest
@@ -15254,8 +15948,10 @@ const REFERRERS_SQL: &str = r#"
 /// principals.
 ///
 /// Subject edges are recorded at manifest-PUT time (hosted repos, the only
-/// ones that accept pushes), so Remote/Virtual repositories answer from the
-/// same local table — typically the empty index.
+/// ones that accept pushes), so a Remote repository answers from the same
+/// local table — typically the empty index. A Virtual repository owns no
+/// rows: it answers the merged referrers of its members (#5792), see
+/// [`virtual_referrer_rows`].
 async fn handle_referrers(
     state: &SharedState,
     headers: &HeaderMap,
@@ -15264,8 +15960,7 @@ async fn handle_referrers(
     digest: &str,
     query: &std::collections::HashMap<String, String>,
 ) -> Response {
-    let (repo, _claims) = match authorize_oci_repo_read(state, headers, base_url, image_name).await
-    {
+    let (repo, claims) = match authorize_oci_repo_read(state, headers, base_url, image_name).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -15278,29 +15973,19 @@ async fn handle_referrers(
         );
     }
 
-    let rows = match sqlx::query_as::<_, ReferrerRow>(REFERRERS_SQL)
-        .bind(repo.id)
-        .bind(digest)
-        .fetch_all(&state.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => return oci_db_error(&e),
-    };
-    // #5793: on a hosted repository a referrer is listed under `<name>` only
-    // when it resolves under that image, as a pull of it by digest would.
-    let rows = if stores_own_manifests(&repo.repo_type) {
-        let mut scoped = Vec::with_capacity(rows.len());
-        for row in rows {
-            match resolve_hosted_digest(state, &repo, &row.manifest_digest).await {
-                Ok(Some(_)) => scoped.push(row),
-                Ok(None) => {}
-                Err(e) => return oci_db_error(&e),
-            }
+    let rows = if repo.repo_type == RepositoryType::Virtual {
+        // The read gate above authorizes the Virtual PARENT only; the member
+        // set is narrowed to what this caller may read (#3268 review F2).
+        let auth = virtual_caller_auth(claims.as_ref());
+        match virtual_referrer_rows(state, &repo, auth.as_ref(), digest).await {
+            Ok(rows) => rows,
+            Err(resp) => return resp,
         }
-        scoped
     } else {
-        rows
+        match repo_referrer_rows(state, &repo, digest).await {
+            Ok(rows) => rows,
+            Err(e) => return oci_db_error(&e),
+        }
     };
 
     let filter = query.get("artifactType").map(|s| s.as_str());
@@ -15342,7 +16027,7 @@ async fn handle_catalog(
     query: Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let base_url = base_url.as_str();
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, &headers).await {
             Ok(pair) => pair,
             Err(e) => return oci_auth_failure(e, base_url, None),
@@ -15427,7 +16112,7 @@ async fn handle_catalog(
 /// admins — goes through the per-repository read decision. Pure decision fn
 /// (no I/O) so it is unit-testable.
 fn catalog_view_unrestricted(claims: &crate::services::auth_service::Claims) -> bool {
-    claims.is_admin && claims.allowed_repo_ids.is_none() && claims.scan_pull_repo.is_none()
+    oci_effective_admin(claims) && claims.scan_pull_repo.is_none()
 }
 
 /// Phase 1 of the catalog read filter (#3269): enumerate the distinct
@@ -15612,7 +16297,7 @@ async fn handle_delete_manifest(
     reference: &str,
 ) -> Response {
     let scope = push_scope(image_name);
-    let (claims, token_scopes) =
+    let (claims, token_scopes, _is_service_account) =
         match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
@@ -15643,7 +16328,8 @@ async fn handle_delete_manifest(
     // repo-write principal permanently destroy a released image, bypassing the
     // promotion/approval controls. Reject it for non-approvers; admins are the
     // release-approvers (approve_promotion requires is_admin) and retain the
-    // retraction escape hatch. The promotion service writes via its own RAW SQL
+    // retraction escape hatch. A repository-restricted admin credential is
+    // not an approver (GHSA-8jr5-m466-gr96), so it takes the same refusal. The promotion service writes via its own RAW SQL
     // path and is unaffected. Mirrors the manifest-PUT promotion_only gate.
     let promotion_only = sqlx::query_scalar!(
         "SELECT promotion_only FROM repositories WHERE id = $1",
@@ -15656,7 +16342,7 @@ async fn handle_delete_manifest(
     .unwrap_or(false);
     if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(
         promotion_only,
-        claims.is_admin,
+        oci_effective_admin(&claims),
     ) {
         return oci_error(
             StatusCode::FORBIDDEN,
@@ -16020,6 +16706,9 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     digest: &str,
     scope: OciIndexDeleteScope,
 ) -> Result<(), sqlx::Error> {
+    // #6581: the per-(repository, digest) manifest lock a push and the
+    // lifecycle unwind take, before any index row.
+    crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &[digest.to_string()]).await?;
     // Remove tag rows for this delete. A content-addressed delete (the OCI
     // `DELETE .../manifests/<digest>` contract) removes every tag OF THIS IMAGE
     // NAME pointing at that digest: `<name>` in the distribution spec is
@@ -16087,24 +16776,7 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     .unwrap_or(false);
 
     if !digest_still_tagged {
-        // Drop stale index relationships for this digest. Live child edges are
-        // preserved so a still-tagged parent index keeps the child relationship
-        // live and the child's blobs protected.
-        clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
-
-        // #1409: drop the manifest's blob refs so its config + layer blobs
-        // become reclaimable once nothing else references them.
-        delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
-
-        // #3108: drop this manifest's referrers subject edge so a deleted
-        // referrer stops appearing in `GET /v2/<name>/referrers/<digest>`.
-        sqlx::query(
-            "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
-        )
-        .bind(repo_id)
-        .bind(digest)
-        .execute(&mut **tx)
-        .await?;
+        clear_untagged_manifest_edges_in_tx(tx, repo_id, digest).await?;
 
         // #1683 / #4433: a delete that names the manifest by digest deletes
         // the manifest itself, so forget its existence record (kept while a
@@ -16136,6 +16808,285 @@ pub(crate) async fn delete_oci_manifest_content_in_tx(
     }
 
     Ok(())
+}
+
+/// The index edges of a manifest that no tag in the repository names any
+/// more: its `oci_manifest_refs` edges (a child edge stays while its parent is
+/// live, so a still-tagged index keeps its child and the child's blobs), its
+/// `manifest_blob_refs` (#1409, so its config and layer blobs become
+/// reclaimable once nothing else references them) and its referrers subject
+/// edge (#3108). Used by [`delete_oci_manifest_content_in_tx`]; the lifecycle
+/// sweep's unwind ([`unwind_swept_manifests`]) runs the same statements for
+/// a set of digests. The caller holds the manifest's locks.
+async fn clear_untagged_manifest_edges_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    digest: &str,
+) -> Result<(), sqlx::Error> {
+    clear_repo_manifest_refs(&mut **tx, repo_id, digest).await?;
+    delete_manifest_blob_refs(&mut **tx, repo_id, digest).await?;
+    sqlx::query(
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = $2",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The manifest digests whose `artifacts` rows the lifecycle sweep of
+/// repository `$1` stamped `deleted_at = $2` and that the OCI index still
+/// records (a non-OCI repository, or a manifest with nothing left to unwind,
+/// yields nothing), indexes first (a manifest that is the parent of an
+/// `oci_manifest_refs` edge), so a child is unwound after the index that held
+/// it. Same manifest path shape as the reindex scan.
+const SWEPT_MANIFEST_DIGESTS_SQL: &str = concat!(
+    r#"
+    SELECT d.digest
+    FROM (
+        SELECT DISTINCT 'sha256:' || a.checksum_sha256::text AS digest
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = true
+          AND a.deleted_at = $2
+          AND "#,
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+    r#"
+    ) d
+    WHERE EXISTS (SELECT 1 FROM oci_manifests om
+                  WHERE om.repository_id = $1 AND om.digest = d.digest)
+       OR EXISTS (SELECT 1 FROM manifest_blob_refs mbr
+                  WHERE mbr.repository_id = $1 AND mbr.manifest_digest = d.digest)
+       OR EXISTS (SELECT 1 FROM oci_manifest_refs omr
+                  WHERE omr.repository_id = $1
+                    AND (omr.parent_digest = d.digest OR omr.child_digest = d.digest))
+       OR EXISTS (SELECT 1 FROM oci_manifest_subjects s
+                  WHERE s.repository_id = $1 AND s.manifest_digest = d.digest)
+    ORDER BY EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1 AND omr.parent_digest = d.digest
+    ) DESC, d.digest
+    "#
+);
+
+/// The digests of `$2` that repository `$1` no longer holds after a sweep: no
+/// tag (any image name) names it, and no live `artifacts` row stores it (by
+/// checksum, which covers a pre-#2457 migrated row at a generic CAS key, or
+/// by the canonical `oci-manifests/<digest>` key). The same two tests the
+/// sweep's `oci_tags` cascade applies (#1682, #3732), so the unwind never
+/// touches a manifest the cascade kept.
+const SWEPT_MANIFESTS_UNHELD_SQL: &str = r#"
+    SELECT t.d
+    FROM UNNEST($2::text[]) AS t(d)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM oci_tags ot
+        WHERE ot.repository_id = $1 AND ot.manifest_digest = t.d
+    ) AND NOT EXISTS (
+        SELECT 1 FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (
+              a.checksum_sha256 = SUBSTRING(t.d FROM 8)::bpchar
+              OR a.storage_key = 'oci-manifests/' || t.d
+          )
+    )
+"#;
+
+/// [`clear_repo_manifest_refs`] for every digest of `$2` at once: an edge
+/// naming one of them as the PARENT goes unless that parent is itself a live
+/// child, an edge naming one as the CHILD goes unless its parent is live.
+const UNWIND_MANIFEST_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM oci_manifest_refs omr
+    WHERE omr.repository_id = $1
+      AND (
+        (
+          omr.parent_digest = ANY($2)
+          AND NOT EXISTS (
+            SELECT 1 FROM oci_manifest_refs up
+            WHERE up.repository_id = $1
+              AND up.child_digest = omr.parent_digest
+              AND "#,
+    live_parent_sql!("up"),
+    r#"
+          )
+        )
+        OR (
+          omr.child_digest = ANY($2)
+          AND NOT "#,
+    live_parent_sql!("omr"),
+    r#"
+        )
+      )
+    "#
+);
+
+/// [`delete_manifest_blob_refs`] for every digest of `$2` at once. Runs after
+/// [`UNWIND_MANIFEST_REFS_SQL`], so a child whose index goes in the same
+/// chunk is no longer protected by that index's edge.
+const UNWIND_MANIFEST_BLOB_REFS_SQL: &str = concat!(
+    r#"
+    DELETE FROM manifest_blob_refs mbr
+    WHERE mbr.repository_id = $1
+      AND mbr.manifest_digest = ANY($2)
+      AND NOT EXISTS (
+        SELECT 1 FROM oci_manifest_refs omr
+        WHERE omr.repository_id = $1
+          AND omr.child_digest = mbr.manifest_digest
+          AND "#,
+    live_parent_sql!("omr"),
+    r#"
+      )
+    "#
+);
+
+/// Digests unwound per transaction by [`unwind_swept_manifests`]. Each
+/// chunk's transaction holds one advisory lock per digest, so up to this many
+/// at once: within Postgres's default shared lock table
+/// (`max_locks_per_transaction` 64 x `max_connections` 100 slots), but a
+/// deployment that lowered either, or runs many sweeps in parallel, may need
+/// to raise `max_locks_per_transaction`.
+const UNWIND_CHUNK: usize = 500;
+
+/// Passes of [`unwind_swept_manifests`] over the records an earlier pass kept
+/// (a child whose index was in a later chunk, or a deeper index level).
+const UNWIND_MAX_PASSES: usize = 8;
+
+/// What [`unwind_swept_manifests`] did, for logs and tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweptUnwind {
+    /// Swept digests no longer held whose edges were cleared.
+    pub manifests: usize,
+    /// `oci_manifests` records removed.
+    pub records_removed: u64,
+    /// Records kept because a live index still references the manifest.
+    pub records_kept: usize,
+}
+
+/// The rest of the OCI index unwind for the manifests a lifecycle sweep of
+/// `repo_id` trashed in its transaction stamped `deleted_at` (#6581, from
+/// #6489). The sweep's cascade already removed their `oci_tags` rows and the
+/// image links. This removes what a REST or `/v2` delete
+/// ([`delete_oci_manifest_content_in_tx`]) removes once the last tag is gone:
+/// the ref, blob-ref and subject edges and the `oci_manifests` record, which
+/// stays only for a child a live index still references.
+///
+/// Without it the record kept the swept manifest out of the storage GC's
+/// orphan set (arm 2 of its predicate), and an index's record kept its
+/// children's blob refs, until the reconcile (every 6 h by default) retired
+/// it.
+///
+/// Set-based, [`UNWIND_CHUNK`] digests per transaction, a fixed number of
+/// statements each. Each transaction first takes the per-(repository,
+/// digest) manifest lock ([`crate::services::oci_manifests::lock_digests_in_tx`])
+/// that a push takes before its first index write, then the `oci_manifests`
+/// row locks (#4449), and only then reads which digests are still held
+/// ([`SWEPT_MANIFESTS_UNHELD_SQL`]). A concurrent re-push therefore either
+/// committed first, and its tag keeps the manifest, or writes all its rows
+/// after this commit. Records kept because their parent index went in a
+/// later chunk get another pass, up to [`UNWIND_MAX_PASSES`]. A chunk that
+/// fails is logged and skipped; the reconcile is the backstop for it.
+pub(crate) async fn unwind_swept_manifests(
+    db: &PgPool,
+    repo_id: Uuid,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+) -> Result<SweptUnwind, sqlx::Error> {
+    let mut pending: Vec<String> = sqlx::query_scalar(SWEPT_MANIFEST_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(deleted_at)
+        .fetch_all(db)
+        .await?;
+    let mut out = SweptUnwind::default();
+    for pass in 0..UNWIND_MAX_PASSES {
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for chunk in pending.chunks(UNWIND_CHUNK) {
+            match unwind_swept_chunk(db, repo_id, chunk).await {
+                Ok((unwound, n, k)) => {
+                    if pass == 0 {
+                        out.manifests += unwound;
+                    }
+                    removed += n;
+                    kept.extend(k);
+                }
+                Err(e) => tracing::warn!(
+                    repository_id = %repo_id,
+                    digests = chunk.len(),
+                    error = %e,
+                    "Lifecycle: failed to unwind swept manifests' OCI index rows; the reconcile retires them later"
+                ),
+            }
+        }
+        out.records_removed += removed;
+        out.records_kept = kept.len();
+        if kept.is_empty() || removed == 0 {
+            break;
+        }
+        pending = kept;
+    }
+    Ok(out)
+}
+
+/// One transaction of [`unwind_swept_manifests`] over `digests`: returns how
+/// many were no longer held, how many records it removed, and the digests
+/// whose record it kept.
+async fn unwind_swept_chunk(
+    db: &PgPool,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(usize, u64, Vec<String>), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    crate::services::oci_manifests::lock_digests_in_tx(&mut tx, repo_id, digests).await?;
+    sqlx::query(
+        "SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2) \
+         ORDER BY digest FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(digests)
+    .execute(&mut *tx)
+    .await?;
+    let unheld: Vec<String> = sqlx::query_scalar(SWEPT_MANIFESTS_UNHELD_SQL)
+        .bind(repo_id)
+        .bind(digests)
+        .fetch_all(&mut *tx)
+        .await?;
+    if unheld.is_empty() {
+        tx.commit().await?;
+        return Ok((0, 0, Vec::new()));
+    }
+    for sql in [
+        UNWIND_MANIFEST_REFS_SQL,
+        UNWIND_MANIFEST_BLOB_REFS_SQL,
+        "DELETE FROM oci_manifest_subjects WHERE repository_id = $1 AND manifest_digest = ANY($2)",
+    ] {
+        sqlx::query(sql)
+            .bind(repo_id)
+            .bind(&unheld)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `oci_manifests::delete_in_tx` for the whole set: a record stays while
+    // an edge still names it as a child (a live index references it).
+    let removed = sqlx::query(
+        "DELETE FROM oci_manifests om WHERE om.repository_id = $1 AND om.digest = ANY($2) \
+         AND NOT EXISTS (SELECT 1 FROM oci_manifest_refs omr \
+                         WHERE omr.repository_id = $1 AND omr.child_digest = om.digest)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT digest FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2)",
+    )
+    .bind(repo_id)
+    .bind(&unheld)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((unheld.len(), removed, kept))
 }
 
 // ---------------------------------------------------------------------------
@@ -16269,6 +17220,107 @@ async fn catch_all(
 }
 
 // ---------------------------------------------------------------------------
+// Request-rate limiting (#6401)
+// ---------------------------------------------------------------------------
+
+/// State for the OCI request-rate layer. The limiter policy is shared with the
+/// native package routes; `shared` is needed to turn a verified credential
+/// into a principal for the per-user bucket.
+#[derive(Clone)]
+pub(crate) struct OciRegistryRateLimitState {
+    pub(crate) registry: RegistryRateLimitState,
+    pub(crate) shared: SharedState,
+}
+
+/// Paths the content limiter does not charge.
+///
+/// `/v2/token` already has its own credential-exchange limiter; charging the
+/// content limiter there would spend a fresh token's first request budget.
+///
+/// The bare `/v2/` version check is every `docker login` and `docker pull`'s
+/// first request. Its credential handling does not go through
+/// [`preverified_result`], so it could only be charged to the shared client-IP
+/// bucket; behind an ingress without `RATE_LIMIT_TRUSTED_PROXY_CIDRS` that is
+/// one bucket for the whole deployment, and an anonymous flood would make
+/// every authenticated login fail at the ping. The ping serves no content, and
+/// failed Basic password attempts on it are budgeted per (username, IP) by the
+/// Basic password limiter (#5485).
+fn oci_rate_limit_bypassed(path: &str) -> bool {
+    matches!(path, "/v2/token" | "/v2" | "/v2/")
+}
+
+/// Build the principal used by the registry limiter from a verified OCI
+/// credential. The service-account flag comes from credential verification so
+/// the limiter does not issue an extra query on every request (#6401 review).
+fn registry_auth_from_claims(
+    claims: crate::services::auth_service::Claims,
+    is_service_account: bool,
+) -> AuthExtension {
+    let mut auth = AuthExtension::from(claims);
+    auth.is_service_account = is_service_account;
+    auth
+}
+
+/// `/v2` authenticates in handlers rather than in auth middleware, so this
+/// layer verifies the credential once and scopes the result through
+/// [`PREVERIFIED_OCI`]. Handlers then reuse it; a Basic password is never
+/// bcrypt-verified twice for one request. When the quota pre-check already
+/// verified the credential, its preverified result is reused instead.
+pub(crate) async fn oci_registry_rate_limit_middleware(
+    State(state): State<OciRegistryRateLimitState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = full_request_path(&request);
+    if !rate_limiting_active(state.registry.enabled) || oci_rate_limit_bypassed(&path) {
+        return next.run(request).await;
+    }
+
+    let headers = request.headers().clone();
+    let preverified = preverified_for_request(&headers);
+
+    let mut auth = None;
+    if let Some((claims, _, is_service_account)) = preverified
+        .as_ref()
+        .and_then(|preverified| preverified.result.as_ref().ok())
+    {
+        auth = Some(registry_auth_from_claims(
+            claims.clone(),
+            *is_service_account,
+        ));
+    }
+
+    let mut newly_preverified = None;
+    if auth.is_none()
+        && preverified.is_none()
+        && headers.contains_key(AUTHORIZATION)
+        && !is_anonymous_token(&headers)
+    {
+        let authorization = headers
+            .get(AUTHORIZATION)
+            .cloned()
+            .expect("Authorization header was checked above");
+        let result = verify_oci_credential(&state.shared.db, &state.shared.config, &headers).await;
+        if let Ok((claims, _, is_service_account)) = result.as_ref() {
+            auth = Some(registry_auth_from_claims(
+                claims.clone(),
+                *is_service_account,
+            ));
+        }
+        newly_preverified = Some(PreverifiedOci {
+            authorization,
+            result,
+        });
+    }
+
+    let limited = enforce_registry_rate_limit(state.registry, auth, request, next);
+    match newly_preverified.or(preverified) {
+        Some(preverified) => PREVERIFIED_OCI.scope(preverified, limited).await,
+        None => limited.await,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
@@ -16324,7 +17376,7 @@ pub fn version_check_handler() -> axum::routing::MethodRouter<SharedState> {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16402,6 +17454,371 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Registry request-rate limiting (#6401)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn oci_rate_limit_bypass_paths_are_narrow() {
+        assert!(oci_rate_limit_bypassed("/v2/token"));
+        assert!(oci_rate_limit_bypassed("/v2/"));
+        assert!(oci_rate_limit_bypassed("/v2"));
+        assert!(!oci_rate_limit_bypassed("/v2/repo/blobs/sha256:abc"));
+        assert!(!oci_rate_limit_bypassed("/v2/repo/manifests/latest"));
+        assert!(!oci_rate_limit_bypassed("/v2/_catalog"));
+        assert!(!oci_rate_limit_bypassed("/v2/token/extra"));
+    }
+
+    fn rate_limit_test_state(
+        enabled: bool,
+    ) -> (
+        OciRegistryRateLimitState,
+        crate::services::auth_service::Claims,
+    ) {
+        rate_limit_test_state_with(1, 1, false, enabled)
+    }
+
+    /// OCI limiter state over a lazy (never connected) pool: a test that
+    /// passes proves the middleware reused the preverified credential, since
+    /// verifying it again would fail against the pool and fall back to the
+    /// anonymous IP bucket.
+    fn rate_limit_test_state_with(
+        principal_cap: u32,
+        ip_cap: u32,
+        exempt_service_accounts: bool,
+        enabled: bool,
+    ) -> (
+        OciRegistryRateLimitState,
+        crate::services::auth_service::Claims,
+    ) {
+        let pool = crate::api::handlers::test_db_helpers::lazy_pool();
+        let shared = crate::api::handlers::test_db_helpers::build_state(pool, "/tmp/ak-oci-rl");
+        let registry = RegistryRateLimitState {
+            principal: Arc::new(
+                crate::api::middleware::rate_limit::RateLimiter::new(principal_cap, 60)
+                    .named("registry_principal"),
+            ),
+            ip: Arc::new(
+                crate::api::middleware::rate_limit::RateLimiter::new(ip_cap, 60)
+                    .named("registry_ip"),
+            ),
+            exemptions: Arc::new(
+                crate::api::middleware::rate_limit::RateLimitExemptions::new(
+                    Vec::new(),
+                    exempt_service_accounts,
+                ),
+            ),
+            enabled,
+            trusted_proxies: Arc::new(Vec::new()),
+        };
+        (
+            OciRegistryRateLimitState { registry, shared },
+            claims_with_scan_scope(None),
+        )
+    }
+
+    #[tokio::test]
+    async fn registry_auth_from_verified_claims_uses_the_user_id() {
+        let (_state, claims) = rate_limit_test_state(true);
+        let expected = claims.sub;
+        let auth = registry_auth_from_claims(claims, false);
+        assert_eq!(auth.user_id, expected);
+        assert_eq!(auth.username, "_ak_scanner");
+    }
+
+    #[tokio::test]
+    async fn preverified_credential_is_reused_for_the_same_authorization() {
+        let (_, claims) = rate_limit_test_state(true);
+        let authorization = HeaderValue::from_static("Bearer token-value");
+        let result = Ok((claims.clone(), None, false));
+        let headers = HeaderMap::new();
+        assert!(preverified_for_request(&headers).is_none());
+
+        PREVERIFIED_OCI
+            .scope(
+                PreverifiedOci {
+                    authorization: authorization.clone(),
+                    result,
+                },
+                async {
+                    let mut matching = HeaderMap::new();
+                    matching.insert(AUTHORIZATION, authorization);
+                    let preverified = preverified_for_request(&matching)
+                        .expect("matching Authorization must reuse the verification");
+                    let reused = preverified
+                        .result
+                        .expect("the fixture credential verifies")
+                        .0;
+                    assert_eq!(reused.sub, claims.sub);
+                },
+            )
+            .await;
+    }
+
+    const RL_BLOB: &str = "/v2/repo/blobs/sha256:abc";
+
+    fn oci_rate_limited_blob_app(state: OciRegistryRateLimitState) -> Router {
+        Router::new().route(RL_BLOB, get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, oci_registry_rate_limit_middleware),
+        )
+    }
+
+    /// One blob GET from `203.0.113.7`, run inside a [`PREVERIFIED_OCI`]
+    /// scope holding `claims` as the verified credential, as the quota
+    /// pre-check leaves it.
+    async fn send_preverified_blob(
+        app: &Router,
+        claims: &crate::services::auth_service::Claims,
+        is_service_account: bool,
+    ) -> Response {
+        use tower::ServiceExt;
+        let authorization = HeaderValue::from_str(&format!("Bearer token-{}", claims.sub)).unwrap();
+        let request = Request::builder()
+            .uri(RL_BLOB)
+            .header(AUTHORIZATION, authorization.clone())
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(Body::empty())
+            .unwrap();
+        PREVERIFIED_OCI
+            .scope(
+                PreverifiedOci {
+                    authorization,
+                    result: Ok((claims.clone(), None, is_service_account)),
+                },
+                app.clone().oneshot(request),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_charges_preverified_credential_to_principal_bucket() {
+        // Principal bucket 1, IP bucket 100: only the principal bucket can
+        // refuse the second request. Re-verifying instead of reusing the
+        // preverified result fails on the lazy pool, leaves the caller
+        // anonymous and charges the roomy IP bucket, so this would pass.
+        let (state, claims) = rate_limit_test_state_with(1, 100, false, true);
+        let app = oci_rate_limited_blob_app(state);
+
+        let first = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers().get("X-RateLimit-Limit").unwrap(), "1");
+
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get("X-RateLimit-Limit").unwrap(),
+            "1",
+            "the per-principal bucket must be the one that refused"
+        );
+        assert!(refused.headers().contains_key("Retry-After"));
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_exempts_preverified_service_account() {
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        for n in 0..3 {
+            let response = send_preverified_blob(&app, &claims, true).await;
+            assert_eq!(response.status(), StatusCode::OK, "request {n}");
+            assert_eq!(
+                response.headers().get("X-RateLimit-Exempt").unwrap(),
+                "true",
+                "request {n}: a service account must be exempt when \
+                 RATE_LIMIT_EXEMPT_SERVICE_ACCOUNTS is on"
+            );
+        }
+
+        // Control: the same caller without the service-account flag is
+        // limited, so the exemption above came from the carried flag.
+        let (state, claims) = rate_limit_test_state_with(1, 1, true, true);
+        let app = oci_rate_limited_blob_app(state);
+        assert_eq!(
+            send_preverified_blob(&app, &claims, false).await.status(),
+            StatusCode::OK
+        );
+        let refused = send_preverified_blob(&app, &claims, false).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!refused.headers().contains_key("X-RateLimit-Exempt"));
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_gives_preverified_principals_behind_one_ip_separate_budgets() {
+        let (state, alice) = rate_limit_test_state_with(1, 1, false, true);
+        let mut bob = alice.clone();
+        bob.sub = uuid::Uuid::new_v4();
+        bob.username = "bob".to_string();
+        let app = oci_rate_limited_blob_app(state);
+
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &alice, false).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send_preverified_blob(&app, &bob, false).await.status(),
+            StatusCode::OK,
+            "a second principal behind the same IP must have its own budget"
+        );
+    }
+
+    /// The `/v2/` ping is not charged to the content limiter: behind an
+    /// ingress without trusted proxies it could only use the shared IP
+    /// bucket, so an anonymous flood would fail every `docker login`.
+    #[tokio::test]
+    async fn oci_limiter_does_not_charge_the_version_ping() {
+        use tower::ServiceExt;
+        let (state, _) = rate_limit_test_state_with(1, 1, false, true);
+        let app = Router::new()
+            .route("/v2/", get(|| async { "ok" }))
+            .nest(
+                "/v2",
+                Router::new()
+                    .route("/", get(|| async { "ok" }))
+                    .route("/repo/blobs/sha256:abc", get(|| async { "ok" })),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                oci_registry_rate_limit_middleware,
+            ));
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Spend the shared IP bucket on content, then ping repeatedly.
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(anon(RL_BLOB)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for uri in ["/v2/", "/v2", "/v2/", "/v2"] {
+            assert_eq!(
+                app.clone().oneshot(anon(uri)).await.unwrap().status(),
+                StatusCode::OK,
+                "{uri} must not be refused by the content limiter"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_bypasses_token_exchange_and_master_switch() {
+        use tower::ServiceExt;
+        let (enabled_state, _) = rate_limit_test_state(true);
+        let token_app = Router::new().nest(
+            "/v2",
+            Router::new().route("/token", get(|| async { "ok" })).layer(
+                axum::middleware::from_fn_with_state(
+                    enabled_state,
+                    oci_registry_rate_limit_middleware,
+                ),
+            ),
+        );
+        for _ in 0..3 {
+            let response = token_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/token")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let (disabled_state, _) = rate_limit_test_state(false);
+        let disabled_app = Router::new()
+            .route("/v2/repo/blobs/sha256:abc", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                disabled_state,
+                oci_registry_rate_limit_middleware,
+            ));
+        for _ in 0..3 {
+            let response = disabled_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/repo/blobs/sha256:abc")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_limiter_uses_full_path_inside_nested_router() {
+        use tower::ServiceExt;
+        let (state, _) = rate_limit_test_state(true);
+        let app = Router::new().nest(
+            "/v2",
+            Router::new()
+                .route("/token", get(|| async { "ok" }))
+                .route("/repo/blobs/sha256:abc", get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    oci_registry_rate_limit_middleware,
+                )),
+        );
+
+        // The nested router sees `/token`, so token-exchange bypass must read
+        // the full path from `OriginalUri` or these requests would spend the
+        // content bucket (#6401).
+        for _ in 0..3 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/token")
+                        .header("x-forwarded-for", "203.0.113.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let blob = || {
+            Request::builder()
+                .uri("/v2/repo/blobs/sha256:abc")
+                .header("x-forwarded-for", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(blob()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let refused = app.clone().oneshot(blob()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+    }
+
+    // -----------------------------------------------------------------------
     // enforce_scan_pull_scope (#2093)
     // -----------------------------------------------------------------------
 
@@ -16411,6 +17828,7 @@ mod tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
@@ -16459,6 +17877,7 @@ mod tests {
             username: "ci-bot".to_string(),
             email: "ci-bot@artifact-keeper.internal".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids,
             iat: 0,
             iat_ms: None,
@@ -18623,6 +20042,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -19839,6 +21259,101 @@ mod tests {
         assert!(merged.is_empty());
     }
 
+    /// #6417: a virtual tag walk with no tags and an unavailable member is
+    /// the retryable 503, not the empty page answered `404 NAME_UNKNOWN`; a
+    /// member that answered keeps the merge, and an empty walk with every
+    /// member answering stays empty.
+    #[test]
+    fn test_virtual_tags_walk_result_6417() {
+        let down = virtual_tags_walk_result(vec![], true).expect_err("an outage is an error");
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert_eq!(
+            virtual_tags_walk_result(vec!["v1".to_string()], true).unwrap(),
+            vec!["v1".to_string()]
+        );
+        assert!(virtual_tags_walk_result(vec![], false).unwrap().is_empty());
+    }
+
+    /// #6589: a walk (or a direct Remote fetch) that ended on a Remote's own
+    /// limit refusal answers it on `/v2`: a spent budget is the `429` with
+    /// `Retry-After` the quota envelope renders as `TOOMANYREQUESTS`, an
+    /// object over `max_object_bytes` the `502 UPSTREAM_OBJECT_TOO_LARGE`
+    /// envelope. With none it is still the generic `503 UNAVAILABLE`.
+    #[tokio::test]
+    async fn oci_unavailable_answer_is_the_member_limit_refusal_6589() {
+        use http_body_util::BodyExt;
+        let generic = oci_unavailable_answer(None);
+        assert_eq!(generic.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let refusal = crate::services::quota::QuotaRefusal::upstream_budget(
+            "oci-remote",
+            10,
+            10,
+            chrono::Utc::now(),
+            300,
+        );
+        let budget = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::Budget(
+            Box::new(refusal.clone()),
+        )));
+        assert_eq!(budget.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budget.headers()[axum::http::header::RETRY_AFTER], "300");
+        assert_eq!(
+            budget
+                .extensions()
+                .get::<crate::services::quota::QuotaRefusal>(),
+            Some(&refusal),
+            "the quota envelope re-renders it as TOOMANYREQUESTS on /v2"
+        );
+        assert_eq!(refusal.oci_code(), "TOOMANYREQUESTS");
+
+        let large = oci_unavailable_answer(Some(proxy_helpers::UpstreamLimitRefusal::TooLarge(
+            "over the limit".into(),
+        )));
+        assert_eq!(large.status(), StatusCode::BAD_GATEWAY);
+        assert!(proxy_helpers::is_member_unavailable_response(&large));
+        let body = large.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["code"], "UPSTREAM_OBJECT_TOO_LARGE");
+        assert_eq!(body["errors"][0]["message"], "over the limit");
+    }
+
+    /// #6589: a buffered fetch refused by the Remote's own limits is an
+    /// unavailable, indeterminate outcome that carries the refusal.
+    #[test]
+    fn limit_refused_outcome_is_unavailable_6589() {
+        let outcome = UpstreamFetchOutcome::LimitRefused(
+            proxy_helpers::UpstreamLimitRefusal::TooLarge("m".into()),
+        );
+        assert!(outcome.is_unavailable() && outcome.is_indeterminate());
+        assert!(outcome.limit_refusal().is_some());
+        assert!(UpstreamFetchOutcome::Unavailable.is_unavailable());
+        assert!(UpstreamFetchOutcome::Unavailable.limit_refusal().is_none());
+        assert!(!UpstreamFetchOutcome::Missing.is_unavailable());
+    }
+
+    /// #6417: only an upstream that could not answer is unavailable: not a
+    /// 404, not an unmarked failure, and not the token endpoint's permanent
+    /// refusal (#4527) though it carries the marker.
+    #[test]
+    fn test_upstream_error_is_unavailable_6417() {
+        assert!(upstream_error_is_unavailable(
+            &proxy_helpers::member_unavailable_response()
+        ));
+        let miss = (StatusCode::NOT_FOUND, "miss").into_response();
+        assert!(!upstream_error_is_unavailable(&miss));
+        let refused = (StatusCode::BAD_GATEWAY, "refused").into_response();
+        assert!(!upstream_error_is_unavailable(&refused));
+        let mut token = (StatusCode::BAD_GATEWAY, "token").into_response();
+        token
+            .extensions_mut()
+            .insert(proxy_helpers::MemberUnavailable);
+        token
+            .extensions_mut()
+            .insert(proxy_helpers::TokenEndpointRefusal);
+        assert!(!upstream_error_is_unavailable(&token));
+    }
+
     #[test]
     fn test_merge_and_dedup_tags_exact_dedup() {
         let sets = vec![
@@ -21022,7 +22537,7 @@ mod tests {
                     v2_status(&state, headers.clone()).await,
                     verify_oci_credential(&state.db, &state.config, &headers)
                         .await
-                        .map(|(claims, _)| claims.sub)
+                        .map(|(claims, _, _)| claims.sub)
                         .ok(),
                     token_status(&state, headers).await,
                 ));
@@ -21139,7 +22654,7 @@ mod tests {
 // and the swap.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_claims_isactive_regression_tests {
     use super::*;
@@ -21215,7 +22730,7 @@ mod token_claims_isactive_regression_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod blob_pull_streaming_tests {
     use super::*;
@@ -21415,11 +22930,12 @@ mod blob_pull_streaming_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_repair_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+    use crate::storage::{PresignedUrl, PresignedUrlSource, StorageBackend};
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
@@ -21427,6 +22943,56 @@ mod remote_blob_repair_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const GOOD: &[u8] = b"the layer the upstream registry publishes";
+    const PRESIGN_BACKEND: &str = "oci-presign-test";
+
+    /// Filesystem storage that can sign URLs, so the real blob GET takes its
+    /// presigned-redirect branch while the bytes stay on disk for verification.
+    struct SigningStorage {
+        inner: crate::storage::filesystem::FilesystemStorage,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for SigningStorage {
+        async fn put(&self, key: &str, content: Bytes) -> crate::error::Result<()> {
+            self.inner.put(key, content).await
+        }
+
+        async fn get(&self, key: &str) -> crate::error::Result<Bytes> {
+            self.inner.get(key).await
+        }
+
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            self.inner.put_stream(key, stream).await
+        }
+
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            self.inner.exists(key).await
+        }
+
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.inner.delete(key).await
+        }
+
+        fn supports_redirect(&self) -> bool {
+            true
+        }
+
+        async fn get_presigned_url(
+            &self,
+            _key: &str,
+            expires_in: Duration,
+        ) -> crate::error::Result<Option<PresignedUrl>> {
+            Ok(Some(PresignedUrl {
+                url: "https://storage.example.test/signed?X-Amz-Signature=test".to_string(),
+                expires_in,
+                source: PresignedUrlSource::S3,
+            }))
+        }
+    }
 
     /// A repository wired to a wiremock upstream, holding (once `seed` ran) a
     /// stored object that does not hash to its digest.
@@ -21508,6 +23074,77 @@ mod remote_blob_repair_tests {
             self.storage().get(&self.key).await.expect("read object")
         }
 
+        async fn check_timestamp(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+            sqlx::query_scalar(
+                "SELECT presign_repair_checked_at FROM oci_blobs \
+                 WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(self.fx.repo_id)
+            .bind(&self.digest)
+            .fetch_one(&self.fx.pool)
+            .await
+            .expect("read check timestamp")
+        }
+
+        async fn blob_id(&self) -> Uuid {
+            sqlx::query_scalar("SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+                .bind(self.fx.repo_id)
+                .bind(&self.digest)
+                .fetch_one(&self.fx.pool)
+                .await
+                .expect("read blob id")
+        }
+
+        /// Record the last background check as `age_secs` ago.
+        async fn set_check_age(&self, age_secs: f64) {
+            sqlx::query(
+                "UPDATE oci_blobs \
+                 SET presign_repair_checked_at = NOW() - make_interval(secs => $1) \
+                 WHERE repository_id = $2 AND digest = $3",
+            )
+            .bind(age_secs)
+            .bind(self.fx.repo_id)
+            .bind(&self.digest)
+            .execute(&self.fx.pool)
+            .await
+            .expect("set check timestamp");
+        }
+
+        /// Upstream GETs of this blob so far.
+        async fn upstream_hits(&self) -> usize {
+            let path = self.upstream_path();
+            self.server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path() == path)
+                .count()
+        }
+
+        /// Route the repository to a signable backend and enable presigned
+        /// redirects, without giving up the filesystem bytes the repair writes.
+        async fn presigned_state(&self) -> SharedState {
+            sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+                .bind(PRESIGN_BACKEND)
+                .bind(self.fx.repo_id)
+                .execute(&self.fx.pool)
+                .await
+                .expect("route repository to signing storage");
+            let backend: Arc<dyn StorageBackend> = Arc::new(SigningStorage {
+                inner: crate::storage::filesystem::FilesystemStorage::new(&self.fx.storage_dir),
+            });
+            let mut backends = std::collections::HashMap::new();
+            backends.insert(PRESIGN_BACKEND.to_string(), backend);
+            let mut app = (*self.state).clone();
+            app.config.presigned_downloads_enabled = true;
+            app.storage_registry = Arc::new(crate::storage::StorageRegistry::new(
+                backends,
+                PRESIGN_BACKEND.to_string(),
+            ));
+            Arc::new(app)
+        }
+
         fn upstream_path(&self) -> String {
             format!("/v2/myimage/blobs/{}", self.digest)
         }
@@ -21545,6 +23182,27 @@ mod remote_blob_repair_tests {
             self.pull_from("GET", &self.fx.repo_key, range).await
         }
 
+        async fn pull_with_state(&self, state: SharedState) -> axum::response::Response {
+            self.pull_key_with_state(state, &self.fx.repo_key).await
+        }
+
+        async fn pull_key_with_state(
+            &self,
+            state: SharedState,
+            repo_key: &str,
+        ) -> axum::response::Response {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/{repo_key}/myimage/blobs/{}", self.digest))
+                .header(AUTHORIZATION, format!("Bearer {ANONYMOUS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            tdh::router_anon(router(None), state)
+                .oneshot(req)
+                .await
+                .expect("oneshot")
+        }
+
         async fn assert_keeps_502(&self, what: &str) {
             let (status, body, _) = tdh::collect_response(self.pull(None).await).await;
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{what}");
@@ -21565,6 +23223,36 @@ mod remote_blob_repair_tests {
         ResponseTemplate::new(200)
             .insert_header("content-type", "application/octet-stream")
             .set_body_bytes(bytes.to_vec())
+    }
+
+    async fn wait_for_object(t: &Corrupt, expected: &[u8]) -> bool {
+        for _ in 0..1200 {
+            if t.stored().await.as_ref() == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    async fn wait_for_check_timestamp(t: &Corrupt) -> Option<chrono::DateTime<chrono::Utc>> {
+        for _ in 0..1200 {
+            if let Some(checked) = t.check_timestamp().await {
+                return Some(checked);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        None
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..1200 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
     }
 
     /// FAILS ON MAIN (502): the corrupt copy is the answer on every pull.
@@ -21726,6 +23414,300 @@ mod remote_blob_repair_tests {
         }
     }
 
+    /// FAILS ON MAIN: a presigned redirect handed out the corrupt object with
+    /// no check and no repair. A second redirect inside the interval starts no
+    /// new check, so the layer is not read on every pull (#5217).
+    #[tokio::test]
+    async fn presigned_remote_repairs_a_corrupt_blob_once_per_interval_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 1).await;
+        let state = t.presigned_state().await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_object(&t, GOOD).await,
+            "the background check must repair the object for the retry"
+        );
+        // The timestamp is written after the object, so poll for it too.
+        let first_checked = wait_for_check_timestamp(&t)
+            .await
+            .expect("the check was recorded");
+
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "a repaired blob is redirected again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(t.check_timestamp().await, Some(first_checked));
+        assert_eq!(
+            t.upstream_hits().await,
+            1,
+            "one upstream fetch per interval"
+        );
+        t.fx.teardown().await;
+    }
+
+    /// The DB timestamp gates the check, not only the in-process cache: a
+    /// replica (or a restarted process) that has never seen the blob skips a
+    /// blob checked within the interval and checks it again once the
+    /// interval has passed (#5217).
+    #[tokio::test]
+    async fn presigned_check_honours_the_db_interval_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 1).await;
+        let state = t.presigned_state().await;
+        let blob_id = t.blob_id().await;
+        t.set_check_age(0.0).await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the not-due answer is cached in-process"
+        );
+        assert_eq!(t.upstream_hits().await, 0, "checked within the interval");
+        assert_eq!(&t.stored().await[..], &t.corrupt[..]);
+
+        let interval = presigned_repair_check_interval(&state).as_secs_f64();
+        t.set_check_age(interval + 60.0).await;
+        let backdated = t.check_timestamp().await.expect("back-dated timestamp");
+        PRESIGNED_REPAIR_RECENTLY_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&blob_id);
+
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_object(&t, GOOD).await,
+            "an expired interval starts the check again"
+        );
+        let mut rechecked = None;
+        for _ in 0..1200 {
+            rechecked = t.check_timestamp().await.filter(|c| *c > backdated);
+            if rechecked.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(rechecked.is_some(), "the new check is recorded");
+        assert_eq!(t.upstream_hits().await, 1);
+        t.fx.teardown().await;
+    }
+
+    /// An intact blob is recorded as checked and never sent upstream (#5217).
+    #[tokio::test]
+    async fn presigned_intact_blob_records_the_check_without_an_upstream_call_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.storage()
+            .put(&t.key, Bytes::from(t.good.clone()))
+            .await
+            .expect("store the intact object");
+        t.upstream(body_of(GOOD), 0).await;
+        let state = t.presigned_state().await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_check_timestamp(&t).await.is_some(),
+            "an intact blob records its check"
+        );
+        assert_eq!(t.upstream_hits().await, 0);
+        assert!(!presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+        assert_eq!(&t.stored().await[..], GOOD);
+        t.fx.teardown().await;
+    }
+
+    /// A repair that fails is not retried on every pull: inside the
+    /// in-process window a second check is not started, so the upstream is
+    /// not fetched again, and the DB timestamp stays unwritten (#5217).
+    #[tokio::test]
+    async fn presigned_failed_repair_is_backed_off_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        // Same length, wrong bytes: the repair refuses them.
+        let wrong = vec![b'x'; GOOD.len()];
+        t.upstream(body_of(&wrong), 1).await;
+        let state = t.presigned_state().await;
+        let Ok(repo) = resolve_repo(&state.db, &format!("{}/myimage", t.fx.repo_key)).await else {
+            panic!("resolve repo");
+        };
+        let storage = state.storage_for_repo(&repo.location).expect("storage");
+        let blob_id = t.blob_id().await;
+        let schedule = || {
+            schedule_presigned_repair_check(
+                &state,
+                &repo,
+                storage.clone(),
+                blob_id,
+                &t.key,
+                &t.digest,
+                t.good.len() as i64,
+            )
+        };
+
+        schedule();
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the failed repair backs off in-process"
+        );
+        assert_eq!(t.upstream_hits().await, 1);
+
+        schedule();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(t.upstream_hits().await, 1, "no second upstream fetch");
+        assert!(
+            t.check_timestamp().await.is_none(),
+            "a failed repair must not record the check"
+        );
+        assert_eq!(&t.stored().await[..], &t.corrupt[..]);
+        t.fx.teardown().await;
+    }
+
+    /// A blob the background check found corrupt is not redirected to again
+    /// while its repair is pending: the GET takes the verified streaming
+    /// serve, which refuses the bad bytes. Once a repair succeeds the blob is
+    /// redirected again (#5217).
+    #[tokio::test]
+    async fn presigned_remote_skips_the_redirect_while_a_repair_is_pending_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        let wrong = vec![b'x'; GOOD.len()];
+        t.upstream(body_of(&wrong), 1..).await;
+        let state = t.presigned_state().await;
+        let blob_id = t.blob_id().await;
+
+        assert_eq!(
+            t.pull_with_state(state.clone()).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_until(|| presigned_repair_recently_checked(blob_id)).await,
+            "the background check and its failed repair finish"
+        );
+        assert!(presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+
+        let (status, body, _) = tdh::collect_response(t.pull_with_state(state.clone()).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "no redirect to bad bytes");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains(crate::storage::verify::STORED_OBJECT_INTEGRITY_CODE),
+            "the verified serve refused the object"
+        );
+
+        // The upstream recovers: the verified serve repairs, which clears the
+        // mark, and the next pull is offloaded again.
+        t.server.reset().await;
+        t.upstream(body_of(GOOD), 1).await;
+        let (status, body, _) = tdh::collect_response(t.pull_with_state(state.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], GOOD);
+        assert!(!presigned_blob_known_corrupt(
+            &state,
+            t.fx.repo_id,
+            &t.digest
+        ));
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        t.fx.teardown().await;
+    }
+
+    /// A Virtual over the presigned Remote schedules the same check for the
+    /// member's blob (#5217).
+    #[tokio::test]
+    async fn presigned_virtual_over_remote_repairs_the_members_blob_5217() {
+        let Some(t) = Corrupt::new("remote", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 1).await;
+        let state = t.presigned_state().await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&t.fx.pool, "virtual", "docker").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(virtual_id)
+            .execute(&t.fx.pool)
+            .await
+            .expect("make virtual public");
+        tdh::link_virtual_member(&t.fx.pool, virtual_id, t.fx.repo_id, 1).await;
+
+        assert_eq!(
+            t.pull_key_with_state(state, &virtual_key).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert!(
+            wait_for_object(&t, GOOD).await,
+            "the Virtual's redirect must schedule the member's check"
+        );
+        assert!(wait_for_check_timestamp(&t).await.is_some());
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virtual_id)
+            .execute(&t.fx.pool)
+            .await;
+        t.fx.teardown().await;
+    }
+
+    #[test]
+    fn presigned_repair_check_interval_is_clamped_5217() {
+        assert_eq!(clamp_presigned_repair_check_interval_secs(0), 1);
+        assert_eq!(clamp_presigned_repair_check_interval_secs(86_400), 86_400);
+        assert_eq!(
+            clamp_presigned_repair_check_interval_secs(u64::MAX),
+            365 * 24 * 60 * 60
+        );
+    }
+
+    /// A hosted repository has no upstream to repair from, so a presigned
+    /// redirect must not claim a background check for it (#5217).
+    #[tokio::test]
+    async fn presigned_hosted_blob_is_not_checked_or_repaired_5217() {
+        let Some(t) = Corrupt::new("local", GOOD.to_vec()).await else {
+            return;
+        };
+        t.upstream(body_of(GOOD), 0).await;
+        let state = t.presigned_state().await;
+
+        assert_eq!(
+            t.pull_with_state(state).await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(&t.stored().await[..], &t.corrupt[..]);
+        assert!(
+            t.check_timestamp().await.is_none(),
+            "hosted blobs must not be claimed"
+        );
+        t.fx.teardown().await;
+    }
+
     /// `bytes=0-` delivers every byte, so it is verified, repaired, and still
     /// answered as the range it asked for.
     ///
@@ -21876,7 +23858,7 @@ mod remote_blob_repair_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_blob_streaming_fallback_tests {
     use super::*;
@@ -22249,7 +24231,7 @@ mod remote_blob_streaming_fallback_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_blob_streaming_fallback_tests {
     use super::*;
@@ -22324,6 +24306,142 @@ mod virtual_blob_streaming_fallback_tests {
                 .execute(pool)
                 .await;
         }
+    }
+
+    /// A higher Remote member under a Package Age Policy hold and a lower
+    /// Remote member without one, both serving the same blob and manifest.
+    /// The hold is terminal in both virtual walks: the blob, the manifest by
+    /// tag and the manifest by digest answer the higher member's 409, also
+    /// once its download breaker is open, and the lower member is never
+    /// asked.
+    #[tokio::test]
+    async fn virtual_oci_walk_answers_a_held_higher_member() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let layer = b"held-higher-member-layer".to_vec();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{digest}\",\"size\":{}}},\
+             \"layers\":[]}}",
+            layer.len()
+        )
+        .into_bytes();
+        let mdigest = format!("sha256:{}", sha256_hex(&manifest));
+        let high = MockServer::start().await;
+        let low = MockServer::start().await;
+        for srv in [&high, &low] {
+            for m in ["GET", "HEAD"] {
+                Mock::given(method(m))
+                    .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", "application/octet-stream")
+                            .insert_header("docker-content-digest", digest.as_str())
+                            .set_body_bytes(layer.clone()),
+                    )
+                    .mount(srv)
+                    .await;
+                for r in ["1.0", mdigest.as_str()] {
+                    Mock::given(method(m))
+                        .and(wm_path(format!("/v2/myimage/manifests/{r}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .insert_header(
+                                    "content-type",
+                                    "application/vnd.oci.image.manifest.v1+json",
+                                )
+                                .insert_header("docker-content-digest", mdigest.as_str())
+                                .set_body_bytes(manifest.clone()),
+                        )
+                        .mount(srv)
+                        .await;
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("oci-vheld-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (hi_id, hi_key) = insert_remote_repo(&pool, &high.uri()).await;
+        let (lo_id, _) = insert_remote_repo(&pool, &low.uri()).await;
+        tdh::enable_proxy_quarantine(&pool, hi_id, 60 * 24).await;
+        let (virt_id, _) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, hi_id, 1).await;
+        link_member(&pool, virt_id, lo_id, 2).await;
+
+        let blob =
+            |what: Result<Option<(VirtualBlobResolution, Option<Uuid>)>, Response>| match what {
+                Err(resp) => Ok(resp.status()),
+                Ok(Some((VirtualBlobResolution::RemoteStream { .. }, _))) => {
+                    Err("a member's stream".to_string())
+                }
+                Ok(Some(_)) => Err("another resolution".to_string()),
+                Ok(None) => Err("a miss".to_string()),
+            };
+        let mut failures = Vec::new();
+        let mut expect_409 = |case: &str, got: Result<StatusCode, String>| {
+            if got != Ok(StatusCode::CONFLICT) {
+                failures.push(format!(
+                    "{case}: expected the held member's 409, got {got:?}"
+                ));
+            }
+        };
+
+        let first =
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+        expect_409("blob", blob(first));
+        for (case, reference) in [
+            ("manifest by tag", "1.0"),
+            ("manifest by digest", mdigest.as_str()),
+        ] {
+            let got = match super::try_resolve_virtual_manifest(
+                &state, None, virt_id, "myimage", reference, None,
+            )
+            .await
+            {
+                Err(resp) => Ok(resp.status()),
+                Ok(Some((_, _, _, member, _))) => Err(format!("served by {}", member.key)),
+                Ok(None) => Err("a miss".to_string()),
+            };
+            expect_409(case, got);
+        }
+
+        // The held entry is in the higher member's cache; its download
+        // breaker opens, so its upstream is not asked.
+        for _ in 0..200 {
+            let (held,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+            )
+            .bind(hi_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or((0,));
+            if held > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let breaker = state
+            .proxy_service
+            .as_ref()
+            .expect("proxy")
+            .member_breaker();
+        for _ in 0..16 {
+            breaker.record(hi_id, &hi_key, true);
+        }
+        let open = breaker.admit(hi_id).is_none();
+        let behind_open =
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+        expect_409("blob behind an open breaker", blob(behind_open));
+
+        let low_asked = low.received_requests().await.map_or(0, |r| r.len());
+        cleanup(&pool, &[virt_id, hi_id, lo_id]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(open, "the higher member's breaker is open");
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(low_asked, 0, "the lower member is never asked");
     }
 
     /// Render the resolver output through the real handler helper and collect
@@ -22984,7 +25102,7 @@ mod virtual_blob_streaming_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_lockout_regression_tests {
     use super::*;
@@ -23329,10 +25447,16 @@ mod token_lockout_regression_tests {
         assert!(
             matches!(password, Err(OciAuthError::Invalid)),
             "a TOTP account's password must be refused: {:?}",
-            password.map(|(c, _)| c.sub)
+            password.map(|(c, _, _)| c.sub)
         );
-        assert_eq!(token.expect("API token as the password").0.sub, user_id);
-        assert_eq!(plain.expect("password without TOTP").0.sub, plain_id);
+        let (token_claims, token_scopes, token_is_sa) = token.expect("API token as the password");
+        assert_eq!(token_claims.sub, user_id);
+        assert!(token_scopes.is_some());
+        assert!(!token_is_sa);
+        let (plain_claims, plain_scopes, plain_is_sa) = plain.expect("password without TOTP");
+        assert_eq!(plain_claims.sub, plain_id);
+        assert!(plain_scopes.is_none());
+        assert!(!plain_is_sa);
     }
 
     #[tokio::test]
@@ -23418,7 +25542,7 @@ mod token_lockout_regression_tests {
 // ---------------------------------------------------------------------------
 // Tests for the #1179 multi-arch index-manifest reference helpers.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_manifest_refs_tests {
     use super::*;
@@ -23853,7 +25977,7 @@ mod oci_manifest_refs_tests {
 // without a live database (mirrors verify_digest_or_fall_through tests).
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_fallback_tests {
     use super::*;
@@ -24156,7 +26280,7 @@ mod manifest_digest_fallback_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod manifest_digest_db_tests {
     use super::*;
@@ -25622,15 +27746,12 @@ mod manifest_digest_db_tests {
         .await
         .expect("count refs");
 
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&fx.pool)
-        .await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&fx.pool)
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &fx.pool,
+            "manifest_blob_refs",
+            &trigger_name,
+            &function_name,
+        )
         .await;
         cleanup(&fx).await;
 
@@ -26310,7 +28431,7 @@ mod manifest_digest_db_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_blob_upload_streaming_tests {
     use super::*;
@@ -26731,6 +28852,128 @@ mod oci_blob_upload_streaming_tests {
             normal_status,
             StatusCode::ACCEPTED,
             "delete on a normal (non-promotion_only) repo must be unaffected (202)"
+        );
+    }
+
+    /// GHSA-8jr5-m466-gr96: a repository-restricted admin credential is not a
+    /// release-approver. Pinned to the very `promotion_only` repository it
+    /// targets (so the token's repository ceiling passes) and holding a real
+    /// `delete` grant (so the write gate passes), it must still take the
+    /// promotion_only 403 and leave the released tag intact. Before the fold
+    /// the raw `claims.is_admin` let it through the retraction escape hatch.
+    /// An unrestricted admin token keeps that escape hatch.
+    #[tokio::test]
+    async fn repo_restricted_admin_token_cannot_delete_from_promotion_only_repo() {
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        tdh::grant_repo_actions(
+            &f.inner.pool,
+            f.inner.repo_id,
+            f.inner.user_id,
+            &["read", "write", "delete"],
+        )
+        .await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(f.inner.user_id)
+            .execute(&f.inner.pool)
+            .await
+            .expect("promote user to admin");
+        f.inner.set_promotion_only(true).await;
+        let digest = format!("sha256:{}", "d".repeat(64));
+        for tag in ["rel", "rel2"] {
+            sqlx::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+                 VALUES ($1, 'app', $2, $3, 'application/vnd.oci.image.manifest.v1+json')",
+            )
+            .bind(f.inner.repo_id)
+            .bind(tag)
+            .bind(&digest)
+            .execute(&f.inner.pool)
+            .await
+            .expect("seed tag");
+        }
+        let auth_service = AuthService::new(
+            f.inner.state.db.clone(),
+            Arc::new(f.inner.state.config.clone()),
+        );
+        let user = sqlx::query_as::<_, crate::models::user::User>(
+            r#"SELECT id, username, email, password_hash, display_name, auth_provider,
+                      external_id, is_admin, is_active, is_service_account, must_change_password,
+                      totp_secret, totp_enabled, totp_backup_codes, totp_verified_at,
+                      failed_login_attempts, locked_until, last_failed_login_at,
+                      password_changed_at, last_login_at, created_at, updated_at
+               FROM users WHERE id = $1"#,
+        )
+        .bind(f.inner.user_id)
+        .fetch_one(&f.inner.pool)
+        .await
+        .expect("fetch admin user");
+        let pinned_auth = format!(
+            "Bearer {}",
+            auth_service
+                .generate_tokens_with_repo_scope(&user, Some(vec![f.inner.repo_id]))
+                .expect("mint repository-restricted admin token")
+                .access_token
+        );
+        let unrestricted_auth = format!(
+            "Bearer {}",
+            auth_service
+                .generate_tokens(&user)
+                .expect("mint admin token")
+                .access_token
+        );
+
+        let (pinned_status, _ph, pinned_body) = send(
+            f.app(),
+            request(
+                Method::DELETE,
+                format!("/{}/app/manifests/rel", f.inner.repo_key),
+                &pinned_auth,
+                Bytes::new(),
+            ),
+        )
+        .await;
+        let surviving: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1 AND tag = 'rel'",
+        )
+        .bind(f.inner.repo_id)
+        .fetch_one(&f.inner.pool)
+        .await
+        .expect("count rel tag");
+        let (unrestricted_status, _uh, _ub) = send(
+            f.app(),
+            request(
+                Method::DELETE,
+                format!("/{}/app/manifests/rel2", f.inner.repo_key),
+                &unrestricted_auth,
+                Bytes::new(),
+            ),
+        )
+        .await;
+
+        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+            .bind(f.inner.user_id)
+            .execute(&f.inner.pool)
+            .await
+            .expect("demote user");
+        f.teardown().await;
+
+        assert_eq!(
+            pinned_status,
+            StatusCode::FORBIDDEN,
+            "a repository-restricted admin token must not use the promotion_only \
+             retraction escape hatch: {}",
+            String::from_utf8_lossy(&pinned_body)
+        );
+        assert_eq!(
+            surviving, 1,
+            "the refused delete must leave the released tag"
+        );
+        assert_eq!(
+            unrestricted_status,
+            StatusCode::ACCEPTED,
+            "an unrestricted admin token keeps the retraction escape hatch (202)"
         );
     }
 
@@ -27258,18 +29501,13 @@ mod oci_blob_upload_streaming_tests {
         }
 
         async fn drop(self, pool: &PgPool) {
-            let drop_trigger = format!(
-                "DROP TRIGGER IF EXISTS {} ON {}",
-                self.trigger_name, self.table
-            );
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_trigger))
-                .execute(pool)
-                .await;
-
-            let drop_function = format!("DROP FUNCTION IF EXISTS {}()", self.function_name);
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_function))
-                .execute(pool)
-                .await;
+            crate::api::handlers::test_db_helpers::drop_test_trigger(
+                pool,
+                self.table,
+                &self.trigger_name,
+                &self.function_name,
+            )
+            .await;
         }
 
         async fn create(pool: &PgPool, table: &'static str) -> Self {
@@ -27850,18 +30088,13 @@ mod oci_blob_upload_streaming_tests {
     }
 
     async fn drop_reject_blob_insert_trigger(pool: &PgPool, trigger_name: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON oci_blobs"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob trigger");
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trigger_name}_fn()"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob function");
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            pool,
+            "oci_blobs",
+            trigger_name,
+            &format!("{trigger_name}_fn"),
+        )
+        .await;
     }
 
     /// Storage backend whose `copy` succeeds (so the `oci-blobs/<digest>`
@@ -29681,20 +31914,7 @@ mod oci_blob_upload_streaming_tests {
 
         // Drop the injected trigger so it cannot affect other tests sharing the
         // `oci_blobs` table.
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trig} ON oci_blobs",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger");
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trig}_fn()",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger function");
+        drop_reject_blob_insert_trigger(&f.inner.pool, &storage.trigger_name).await;
 
         f.teardown().await;
     }
@@ -34755,7 +36975,7 @@ mod oci_blob_upload_streaming_tests {
 // values stay accepted for backward compatibility with curl-style clients.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_service_query_validation_tests {
     use super::*;
@@ -34855,7 +37075,7 @@ mod token_service_query_validation_tests {
 // `proxy-cache/...` backend that drove the #1278 doubled-prefix bug.
 // ---------------------------------------------------------------------------
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_manifest_artifact_indexing_tests {
     use super::*;
@@ -35568,15 +37788,12 @@ mod proxy_manifest_artifact_indexing_tests {
                 .expect("count refs");
 
         // Cleanup (trigger first, so the cascade delete on repositories works).
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&pool)
-        .await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&pool)
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &pool,
+            "manifest_blob_refs",
+            &trigger_name,
+            &function_name,
+        )
         .await;
         let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(repo_id)
@@ -36138,7 +38355,7 @@ mod proxy_manifest_artifact_indexing_tests {
 // `handle_complete_upload` would appear uncovered to the coverage gate.
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cross_repo_session_regression_tests {
     use super::*;
@@ -36875,6 +39092,87 @@ mod cross_repo_session_regression_tests {
         cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
     }
 
+    /// GHSA-cq62-w9h8-9q63: a mount reads the source repository, so from a
+    /// non-public source it needs the OCI pull scope, `read:artifacts`
+    /// (#3408). A `write:artifacts`-only token's mount degrades to a normal
+    /// upload session (202) and records nothing in the target; the same
+    /// owner's token that also carries `read:artifacts` mounts (201).
+    #[tokio::test]
+    async fn cross_repo_mount_from_a_non_public_source_needs_the_pull_scope_cq62() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "cq62src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "cq62dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let digest = push_blob(
+            &state,
+            &src_key,
+            &basic_auth(&username, &password),
+            b"cq62-internal-blob",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE repositories SET visibility = 'internal'::repository_visibility, \
+             is_public = false WHERE id = $1",
+        )
+        .bind(src_id)
+        .execute(&pool)
+        .await
+        .expect("source internal");
+        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        let mut answers = Vec::new();
+        for scopes in [
+            vec!["write:artifacts".to_string()],
+            vec!["write:artifacts".to_string(), "read:artifacts".to_string()],
+        ] {
+            let (token, _) = auth_service
+                .generate_api_token(user_id, "cq62-mount", scopes, None)
+                .await
+                .expect("mint");
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/{}/myimage/blobs/uploads/?mount={}&from={}",
+                    dst_key, digest, src_key
+                ))
+                .header("Authorization", basic_auth(&username, &token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(None)
+                .with_state(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(dst_id)
+            .bind(&digest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            answers.push((resp.status(), rows));
+        }
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            answers[0],
+            (StatusCode::ACCEPTED, 0),
+            "write-only: the mount must fall back to an upload session"
+        );
+        assert_eq!(
+            answers[1],
+            (StatusCode::CREATED, 1),
+            "with read:artifacts the mount is satisfied"
+        );
+    }
+
     /// #3109: a mount that cannot be satisfied must DEGRADE to a normal upload
     /// session (202), never error — that fallback is what the spec requires and
     /// is also what stops the mount parameters from becoming a cross-repo
@@ -37374,6 +39672,54 @@ mod cross_repo_session_regression_tests {
             .bind(repo_id)
             .execute(&pool)
             .await;
+        cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+    }
+
+    /// #5869: a manifest PUT whose reference is neither a digest nor a valid
+    /// tag is refused with 400 `TAG_INVALID` and stores nothing, instead of
+    /// answering 201 and advertising a name no conforming client can address.
+    #[tokio::test]
+    async fn manifest_put_with_an_invalid_tag_is_refused_5869() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) =
+            create_typed_oci_repo(&pool, "local", "tag5869").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+
+        let too_long = "x".repeat(129);
+        for bad in [
+            "bad%21tag",
+            "-lead",
+            ".lead",
+            "a%20b",
+            "Spatny%3ATag",
+            too_long.as_str(),
+        ] {
+            let manifest = br#"{"config":{"digest":"sha256:cfg"},"layers":[]}"#.to_vec();
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/{}/myimage/manifests/{}", repo_key, bad))
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(manifest))
+                .unwrap();
+            let (status, body) = tdh::send(router(None).with_state(state.clone()), req).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "tag {bad:?}: {body}");
+            assert!(body.contains("TAG_INVALID"), "tag {bad:?}: {body}");
+        }
+
+        let tag_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM oci_tags WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tag_rows, 0, "an invalid tag must not be stored");
+
         cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
     }
 
@@ -38319,7 +40665,7 @@ mod cross_repo_session_regression_tests {
 // Content-Length / Content-Range rejection, or the streaming cumulative cap),
 // never 400, so size rejections are distinguishable from malformed bodies.
 // ===========================================================================
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_write_authz_and_size_tests {
     use super::*;
@@ -38790,7 +41136,7 @@ mod oci_write_authz_and_size_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_refresh_grant_tests {
     use super::*;
@@ -39646,7 +41992,7 @@ mod token_refresh_grant_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -41032,6 +43378,7 @@ mod proxy_scan_block_tests {
             username: "_ak_scanner".to_string(),
             email: "scanner@artifact-keeper.internal".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 0,
             iat_ms: None,
@@ -45880,7 +48227,7 @@ mod proxy_scan_block_tests {
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test
 // assertions is not an artifact path (#1608).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_scan_gate_tests {
     use super::*;
@@ -46939,6 +49286,62 @@ mod virtual_scan_gate_tests {
 
     // Review: the manifest push-by-digest integrity guard (previously untested).
     #[test]
+    fn test_oci_tag_grammar_5869() {
+        for ok in [
+            "latest",
+            "v1.0.0",
+            "_private",
+            "0",
+            "a",
+            "UPPER",
+            "my-tag_1.2",
+            &"x".repeat(128),
+        ] {
+            assert!(is_valid_oci_tag(ok), "{ok} is a valid tag");
+        }
+        for bad in [
+            "",
+            "-lead",
+            ".lead",
+            "bad!tag",
+            "a b",
+            "a%20b",
+            "bad%21tag",
+            "Spatny%3ATag",
+            "a:b",
+            "a/b",
+            "tag+plus",
+            &"x".repeat(129),
+        ] {
+            assert!(!is_valid_oci_tag(bad), "{bad:?} is not a valid tag");
+        }
+    }
+
+    #[test]
+    fn test_manifest_put_reference_is_valid_5869() {
+        assert!(manifest_put_reference_is_valid("latest"));
+        assert!(manifest_put_reference_is_valid(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+        // A mismatching sha256 reference is refused later with DIGEST_INVALID,
+        // so it is not a TAG_INVALID here.
+        assert!(manifest_put_reference_is_valid("sha256:deadbeef"));
+        for bad in ["-lead", "bad!tag", "sha512:abc", "a:b", ""] {
+            assert!(!manifest_put_reference_is_valid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_replication_reference_still_accepts_its_digest_and_tags_5869() {
+        let d = "sha256:abc";
+        assert!(is_valid_replication_reference(d, d));
+        assert!(is_valid_replication_reference("v1", d));
+        assert!(!is_valid_replication_reference("-bad", d));
+        assert!(!is_valid_replication_reference("", d));
+    }
+
+    #[test]
     fn test_manifest_digest_reference_matches() {
         let d = "sha256:abcdef";
         assert!(
@@ -46967,7 +49370,7 @@ mod virtual_scan_gate_tests {
 /// discarding the coding, so a registry behind a coding intermediary handed
 /// Docker a layer it could not inflate — and whose digest therefore could not
 /// match `Docker-Content-Digest`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -47518,7 +49921,7 @@ mod content_encoding_forwarding_tests {
 ///   `cache_classifier::classify` fell back to the 5-minute mutable TTL and
 ///   every cached layer expired minutes after the pull (fixed for the
 ///   streaming blob arm by #2312; the buffered manifest arm is fixed here).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_pull_through_cache_tests {
     use super::*;
@@ -48425,7 +50828,7 @@ mod remote_pull_through_cache_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_read_authz_tests {
     use super::*;
@@ -50633,6 +53036,222 @@ mod oci_read_authz_tests {
         );
     }
 
+    /// #5792: `GET /v2/<virtual>/<image>/referrers/<digest>` answered an empty
+    /// index, because the Virtual itself owns no `oci_manifest_subjects`
+    /// rows and its members were never consulted, so `oras discover` listed
+    /// nothing and cosign v3 (new bundle format) found no signature through
+    /// the Virtual. It now merges the referrers of the members the caller may
+    /// read, in member order, each digest once, with the `artifactType` filter
+    /// and `OCI-Filters-Applied` applied to the merged list.
+    ///
+    /// Fixture: a PUBLIC Virtual over the PRIVATE fixture repo (priority 1)
+    /// and a PUBLIC hosted repo (priority 2). The same signature referrer is
+    /// pushed into both (dedupe), an SBOM only into the private member, and a
+    /// second SBOM only into the public member.
+    #[tokio::test]
+    async fn virtual_referrers_merge_readable_members_5792() {
+        const SIG_TYPE: &str = "application/vnd.example.sig";
+        const SBOM_TYPE: &str = "application/vnd.example.sbom";
+
+        fn referrer(artifact_type: &str, subject: &str, marker: &str) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "artifactType": artifact_type,
+                "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                           "digest": format!("sha256:{}", "6".repeat(64)), "size": 2},
+                "layers": [{"mediaType": "application/vnd.example.layer",
+                            "digest": format!("sha256:{}", "7".repeat(64)), "size": 2}],
+                "subject": {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": subject, "size": 100},
+                "annotations": {"org.example.marker": marker},
+            }))
+            .unwrap()
+        }
+
+        fn digests(body: &Bytes) -> Vec<String> {
+            let index: serde_json::Value = serde_json::from_slice(body).expect("index json");
+            index["manifests"]
+                .as_array()
+                .expect("manifests array")
+                .iter()
+                .map(|d| d["digest"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let (public_id, public_key, public_dir) =
+            tdh::create_repo(&f.pool, "local", "docker").await;
+        let (virt_id, virt_key, virt_dir) = tdh::create_repo(&f.pool, "virtual", "docker").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+            .bind(vec![public_id, virt_id])
+            .execute(&f.pool)
+            .await
+            .expect("publish member + virtual");
+        for (member, priority) in [(f.repo_id, 1i32), (public_id, 2i32)] {
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(virt_id)
+            .bind(member)
+            .bind(priority)
+            .execute(&f.pool)
+            .await
+            .expect("link virtual member");
+        }
+
+        let subject = format!("sha256:{}", "5".repeat(64));
+        let sig = referrer(SIG_TYPE, &subject, "shared-sig");
+        let private_sbom = referrer(SBOM_TYPE, &subject, "private-sbom");
+        let public_sbom = referrer(SBOM_TYPE, &subject, "public-sbom");
+        let (sig_d, private_sbom_d, public_sbom_d) = (
+            compute_sha256(&sig),
+            compute_sha256(&private_sbom),
+            compute_sha256(&public_sbom),
+        );
+
+        let admin = f.add_user(true).await;
+        let admin_bearer = f.bearer(admin).await;
+        for (key, body) in [
+            (&f.repo_key, &sig),
+            (&f.repo_key, &private_sbom),
+            (&public_key, &sig),
+            (&public_key, &public_sbom),
+        ] {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/{}/{}/manifests/{}",
+                    key,
+                    IMAGE,
+                    compute_sha256(body)
+                ))
+                .header(AUTHORIZATION, &admin_bearer)
+                .header(CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, resp_body) =
+                tdh::send(router(None).with_state(f.state.clone()), req).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "push referrer into {key}: {}",
+                String::from_utf8_lossy(&resp_body)
+            );
+        }
+
+        let path = format!("/{}/{}/referrers/{}", virt_key, IMAGE, subject);
+        let filtered_path = format!("{path}?artifactType=application%2Fvnd.example.sbom");
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let outsider = f.add_user(false).await;
+        let outsider_bearer = f.bearer(outsider).await;
+        let member_bearer = f.bearer(f.member_id).await;
+        // A grant without `read` on the private member (#3325).
+        let write_only = f.add_user(false).await;
+        tdh::grant_repo_actions(&f.pool, f.repo_id, write_only, &["write"]).await;
+        let write_only_bearer = f.bearer(write_only).await;
+
+        let (granted, granted_body, granted_headers) = f
+            .call_with_headers("GET", path.clone(), &member_bearer)
+            .await;
+        let (filtered, filtered_body, filtered_headers) = f
+            .call_with_headers("GET", filtered_path, &member_bearer)
+            .await;
+        let (anon_status, anon_body, _) = f.call_with_headers("GET", path.clone(), &anon).await;
+        let (outsider_status, outsider_body, _) = f
+            .call_with_headers("GET", path.clone(), &outsider_bearer)
+            .await;
+        let (write_only_status, write_only_body, _) = f
+            .call_with_headers("GET", path.clone(), &write_only_bearer)
+            .await;
+        let (direct, direct_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{}/{}/referrers/{}", public_key, IMAGE, subject),
+                &anon,
+            )
+            .await;
+
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virt_id)
+            .execute(&f.pool)
+            .await;
+        for repo in [f.repo_id, public_id] {
+            for table in ["oci_manifest_subjects", "manifest_blob_refs", "artifacts"] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                    "DELETE FROM {table} WHERE repository_id = $1"
+                )))
+                .bind(repo)
+                .execute(&f.pool)
+                .await;
+            }
+        }
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(public_id)
+            .execute(&f.pool)
+            .await;
+        for repo in [public_id, virt_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(repo)
+                .execute(&f.pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&public_dir);
+        let _ = std::fs::remove_dir_all(&virt_dir);
+        f.teardown().await;
+
+        assert_eq!(direct, StatusCode::OK);
+        assert_eq!(
+            digests(&direct_body),
+            vec![sig_d.clone(), public_sbom_d.clone()],
+            "control: the hosted member lists its referrers directly"
+        );
+
+        assert_eq!(granted, StatusCode::OK);
+        assert_eq!(
+            granted_headers.get(CONTENT_TYPE).unwrap(),
+            OCI_INDEX_MEDIA_TYPE
+        );
+        assert!(
+            granted_headers.get("OCI-Filters-Applied").is_none(),
+            "no artifactType param, no OCI-Filters-Applied header"
+        );
+        assert_eq!(
+            digests(&granted_body),
+            vec![sig_d.clone(), private_sbom_d.clone(), public_sbom_d.clone()],
+            "the Virtual must list its members' referrers in member order, the \
+             signature both members hold once (#5792)"
+        );
+
+        assert_eq!(filtered, StatusCode::OK);
+        assert_eq!(
+            filtered_headers.get("OCI-Filters-Applied").unwrap(),
+            "artifactType"
+        );
+        assert_eq!(
+            digests(&filtered_body),
+            vec![private_sbom_d.clone(), public_sbom_d.clone()],
+            "the artifactType filter applies to the merged list"
+        );
+
+        for (who, status, body) in [
+            ("anonymous", anon_status, &anon_body),
+            ("ungranted", outsider_status, &outsider_body),
+            ("write-only", write_only_status, &write_only_body),
+        ] {
+            assert_eq!(status, StatusCode::OK, "{who} lists the public Virtual");
+            assert_eq!(
+                digests(body),
+                vec![sig_d.clone(), public_sbom_d.clone()],
+                "a {who} caller sees only the public member's referrers, never \
+                 the private member's"
+            );
+        }
+    }
+
     /// #3325, driven end-to-end through the real `tags/list` route: a grant
     /// that does not carry `read` must not enumerate a private member's tags
     /// through a virtual parent.
@@ -50802,7 +53421,7 @@ mod oci_read_authz_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_error_envelope_db_tests {
     use super::*;
@@ -51116,7 +53735,7 @@ mod oci_error_envelope_db_tests {
 /// These are DB-backed: they no-op when no database is configured and PANIC
 /// under `AK_TESTS_REQUIRE_DB=1` if the pool is missing (revert-proof: a
 /// sub-second "pass" means the body never ran).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod direct_credential_repo_scope_regression_3316 {
     use super::*;
@@ -51188,7 +53807,7 @@ mod direct_credential_repo_scope_regression_3316 {
         let auth = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
-        let (claims, grant) =
+        let (claims, grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate scoped bearer token");
@@ -51251,7 +53870,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("mint unscoped API token");
 
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate unscoped token");
@@ -51285,7 +53904,7 @@ mod direct_credential_repo_scope_regression_3316 {
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
         // Username is deliberately NOT the token owner — it is ignored.
-        let (claims, grant) = authenticate_oci_with_scopes(
+        let (claims, grant, _) = authenticate_oci_with_scopes(
             &state.db,
             &state.config,
             &basic_headers("nobody", &token),
@@ -51339,7 +53958,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("set deny-all repo_selector");
 
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
                 .await
                 .expect("authenticate deny-all token");
@@ -51392,7 +54011,7 @@ mod direct_credential_repo_scope_regression_3316 {
             .access_token;
 
         // Present the JWT as the Basic password with a non-token-owner username.
-        let (claims, _grant) =
+        let (claims, _grant, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &basic_headers("nobody", &jwt))
                 .await
                 .expect("authenticate JWT-as-password");
@@ -51431,7 +54050,7 @@ mod direct_credential_repo_scope_regression_3316 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_catalog_read_scope_tests {
     use super::*;
@@ -51663,7 +54282,7 @@ mod oci_catalog_read_scope_tests {
         let bearer = f.bearer(f.member_id).await;
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, bearer.parse().expect("bearer header"));
-        let (mut claims, _scopes) =
+        let (mut claims, _scopes, _) =
             authenticate_oci_with_scopes(&f.state.db, &f.state.config, &headers)
                 .await
                 .expect("authenticate member bearer");
@@ -51791,7 +54410,7 @@ mod oci_catalog_read_scope_tests {
 //
 // Needs no database and runs in the offline lib suite.
 // ---------------------------------------------------------------------------
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod action_scope_structural_tests {
     /// Bytes after an `authenticate_oci_with_scopes(` call in which the
@@ -51938,7 +54557,7 @@ mod action_scope_structural_tests {
             .find("async fn authenticate_oci_read_with_scopes(")
             .expect("authenticate_oci_read_with_scopes must exist");
         let bypass = SRC
-            .find("if claims.is_admin || claims.scan_pull_repo.is_some()")
+            .find("if oci_effective_admin(claims) || claims.scan_pull_repo.is_some()")
             .expect("the oci_read_permitted admin bypass must exist");
         let body_end = gate + SRC[gate..].find("\n}\n").expect("body must terminate");
         let body = &SRC[gate..body_end];
@@ -51980,7 +54599,7 @@ mod action_scope_structural_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod read_scope_db_tests {
     use super::*;
@@ -52282,7 +54901,7 @@ mod read_scope_db_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod public_read_repo_scope_3704 {
     use super::*;
@@ -53145,7 +55764,7 @@ mod public_read_repo_scope_3704 {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_v2_resolution_db_error_leak_3761 {
     //! #3761: `/v2` repository resolution must not echo the driver's error
@@ -53453,7 +56072,7 @@ mod oci_v2_resolution_db_error_leak_3761 {
 /// DB-backed: they no-op when no database is configured (CI provisions
 /// Postgres before `cargo test --lib`).
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_expiry_cap_3460 {
     use super::*;
@@ -53604,7 +56223,7 @@ mod token_exchange_expiry_cap_3460 {
 }
 
 #[allow(clippy::disallowed_methods)] // test-only: bounded to_bytes on a tiny JSON body
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod token_exchange_bearer_api_token_4903 {
     use super::*;
@@ -53679,7 +56298,7 @@ mod token_exchange_bearer_api_token_4903 {
 
         // The minted bearer authenticates on the content surface and preserves
         // the API token's action ceiling (#2430).
-        let (claims, scopes) =
+        let (claims, scopes, _) =
             authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&minted))
                 .await
                 .expect("minted bearer validates");
@@ -53708,7 +56327,7 @@ mod token_exchange_bearer_api_token_4903 {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cleanup_journal_repository_scope_tests {
     //! #3851: the OCI upload cleanup journal is scoped per (repository, key).
@@ -54001,7 +56620,7 @@ mod cleanup_journal_repository_scope_tests {
 }
 
 /// #4365 item 5: an unreadable scan config is an OCI-shaped 503.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_config_unreadable_4365_tests {
     use super::*;
@@ -54018,7 +56637,7 @@ mod scan_config_unreadable_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod oci_push_replication_4790_tests {
     use super::*;
@@ -54352,6 +56971,79 @@ mod oci_push_replication_4790_tests {
         );
     }
 
+    /// #6637: a replicated blob is written to storage from the staged file in
+    /// bounded chunks, never read back into memory whole. The 4 MiB layer is
+    /// sixteen times the 256 KiB chunk. Storage must get every byte under the
+    /// blob's key through `put_stream`, with no whole-object `put`, and the
+    /// largest buffer written must stay at the chunk size. Before, the
+    /// receiver read the staged file with `tokio::fs::read` and called `put`.
+    #[tokio::test]
+    async fn oci_replicated_blob_is_stored_in_bounded_chunks_6637() {
+        const BLOB_BYTES: usize = 4 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 256 * 1024;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let layer: Vec<u8> = (0..BLOB_BYTES).map(|i| (i % 251) as u8).collect();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let storage_path: String =
+            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("repo storage");
+        let fs: Arc<dyn crate::storage::StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(&storage_path),
+        );
+        let recording = Arc::new(crate::storage::recording::RecordingStorage::new(fs.clone()));
+        sqlx::query("UPDATE repositories SET storage_backend = 'recording' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("route the repository to the recording backend");
+        let mut state = (*fx.state).clone();
+        state.storage_registry = Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::from([(
+                "recording".to_string(),
+                recording.clone() as Arc<dyn crate::storage::StorageBackend>,
+            )]),
+            "filesystem".to_string(),
+        ));
+        let status = replicate_oci_blob(
+            State(Arc::new(state)),
+            Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Path((fx.repo_key.clone(), digest.clone())),
+            replication_headers(&[]),
+            Body::from(layer.clone()),
+        )
+        .await
+        .status();
+        let stored = fs.get(&blob_storage_key(&digest)).await;
+        let size: Option<i64> = sqlx::query_scalar(
+            "SELECT size_bytes FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .fetch_optional(&fx.pool)
+        .await
+        .expect("blob row");
+        cleanup_oci_rows(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            stored.is_ok_and(|bytes| bytes == layer),
+            "storage holds the layer intact"
+        );
+        assert_eq!(size, Some(BLOB_BYTES as i64));
+        assert_eq!(recording.whole_object_calls(), 0, "no whole-object put");
+        assert!(
+            recording.largest_buffer() <= CHUNK_BYTES,
+            "largest buffer {} for a {BLOB_BYTES}-byte layer",
+            recording.largest_buffer()
+        );
+    }
+
     /// #5901: a replicated blob whose `oci_blobs` row cannot be written
     /// answers the sanitised 500, not the database's text, and records no row.
     #[tokio::test]
@@ -54540,7 +57232,7 @@ mod oci_push_replication_4790_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_manifest_strict_fallback_5810 {
     use super::*;
@@ -54886,5 +57578,173 @@ mod virtual_manifest_strict_fallback_5810 {
             assert!(!refusal(&token(status)), "{status}");
         }
         assert!(!refusal(&AppError::Storage("connection reset".into())));
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod virtual_limit_refusal_6589 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{self as tdh, RemoteLimit};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BLOB: &str = "sha256:6589000000000000000000000000000000000000000000000000000000000001";
+
+    /// An upstream answering every GET with `status` (a 4 KiB body on 200).
+    async fn upstream(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .set_body_bytes(vec![b'x'; 4096]),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        virt: Uuid,
+        repos: Vec<(Uuid, std::path::PathBuf)>,
+    }
+
+    impl Rig {
+        /// A docker virtual over Remotes `(upstream, limit)` in priority order.
+        async fn new(members: &[(&MockServer, RemoteLimit)]) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (virt, _, vdir) = tdh::create_repo(&pool, "virtual", "docker").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(virt)
+                .execute(&pool)
+                .await
+                .expect("public virtual");
+            let mut repos = vec![(virt, vdir.clone())];
+            for (priority, (server, limit)) in members.iter().enumerate() {
+                let (id, _, dir) =
+                    tdh::limited_remote(&pool, "docker", &server.uri(), *limit).await;
+                tdh::link_virtual_member(&pool, virt, id, priority as i32 + 1).await;
+                repos.push((id, dir));
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), vdir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), vdir.to_str().unwrap(), proxy);
+            Some(Self {
+                pool,
+                state,
+                virt,
+                repos,
+            })
+        }
+
+        async fn blob(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_blob(&self.state, None, self.virt, "myimage", BLOB, false)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the blob"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn manifest(&self) -> Response {
+            virtual_negative_cache_clear();
+            match try_resolve_virtual_manifest(&self.state, None, self.virt, "myimage", "v1", None)
+                .await
+            {
+                Err(resp) => resp,
+                Ok(Some(_)) => panic!("a member served the manifest"),
+                Ok(None) => panic!("the walk answered a miss"),
+            }
+        }
+
+        async fn teardown(self) {
+            for (id, dir) in self.repos.iter().rev() {
+                tdh::cleanup_member_repo(&self.pool, *id, dir).await;
+            }
+        }
+    }
+
+    async fn oci_code(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let code = json["errors"][0]["code"]
+            .as_str()
+            .or(json["code"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        (status, code)
+    }
+
+    /// #6589 review: a virtual over [a Remote refused by its own limits, a
+    /// Remote whose upstream answers 503] answers the 503 (the outage may end
+    /// in seconds), not the refusal's 429/502, in either priority order, for
+    /// the blob and the manifest walk.
+    #[tokio::test]
+    async fn a_limit_refusal_does_not_mask_another_members_outage_6589() {
+        let ok = upstream(200).await;
+        let down = upstream(503).await;
+        for members in [
+            [(&ok, RemoteLimit::TooLarge), (&down, RemoteLimit::None)],
+            [(&down, RemoteLimit::None), (&ok, RemoteLimit::BudgetSpent)],
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(
+                    got,
+                    (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".to_string()),
+                    "{what} walk over {:?}",
+                    members.map(|(_, l)| l)
+                );
+            }
+        }
+    }
+
+    /// #6589: when every unavailable member was refused by its limits, the
+    /// walk answers the refusal of the highest-priority member.
+    #[tokio::test]
+    async fn every_member_refused_answers_the_highest_priority_refusal_6589() {
+        let ok = upstream(200).await;
+        for (members, want) in [
+            (
+                [
+                    (&ok, RemoteLimit::TooLarge),
+                    (&ok, RemoteLimit::BudgetSpent),
+                ],
+                (StatusCode::BAD_GATEWAY, "UPSTREAM_OBJECT_TOO_LARGE"),
+            ),
+            (
+                [
+                    (&ok, RemoteLimit::BudgetSpent),
+                    (&ok, RemoteLimit::TooLarge),
+                ],
+                (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_BUDGET_EXCEEDED"),
+            ),
+        ] {
+            let Some(rig) = Rig::new(&members).await else {
+                return;
+            };
+            let blob = oci_code(rig.blob().await).await;
+            let manifest = oci_code(rig.manifest().await).await;
+            rig.teardown().await;
+            // The budget refusal is the standard body here; the quota
+            // envelope renders it as TOOMANYREQUESTS on /v2.
+            for (what, got) in [("blob", blob), ("manifest", manifest)] {
+                assert_eq!(got, (want.0, want.1.to_string()), "{what} walk");
+            }
+        }
     }
 }

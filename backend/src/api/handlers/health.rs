@@ -74,6 +74,14 @@ pub struct HealthResponse {
     /// unavailable, so a repository on one of them does not look routable.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_storage_backends: Vec<SkippedStorageBackend>,
+    /// The TLS key exchange each outbound TLS path offers, and whether that
+    /// includes hybrid post-quantum key exchange (#6733). One entry per
+    /// stack: `rustls` (the process-default provider), `native_tls` (the
+    /// linked OpenSSL on Linux) and `postgres`. Library versions are only
+    /// included with `EXPOSE_DETAILED_HEALTH`. Informational: it never
+    /// changes `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<crate::services::crypto_report::CryptoReport>,
 }
 
 /// One storage backend that was configured but skipped at startup (#4530).
@@ -474,7 +482,7 @@ async fn check_service_health(
     )
 )]
 pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
+    let db_check = match sqlx::query("SELECT 1").fetch_one(state.probe_db()).await {
         Ok(_) => CheckStatus {
             status: STATUS_HEALTHY.to_string(),
             message: None,
@@ -485,7 +493,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         },
     };
 
-    let storage_check = check_storage_health(&state.config, &state.storage).await;
+    let storage_check = storage_health(&state.config, &state.storage).await;
 
     // Every dependency sub-check below runs behind a short-TTL, single-flight
     // cache (#3127). `/health` is unauthenticated and, by design, not
@@ -538,7 +546,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         size: state.db.size(),
     };
 
-    let git_sha = env!("GIT_SHA");
+    let git_sha = crate::build_info::GIT_SHA;
     let is_prerelease = env!("CARGO_PKG_VERSION").contains('-');
     let (commit, dirty) = if git_sha != "unknown" {
         (Some(git_sha.to_string()), Some(is_prerelease))
@@ -570,6 +578,9 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         commit,
         dirty,
         skipped_storage_backends,
+        crypto: Some(
+            crate::services::crypto_report::report(state.config.expose_detailed_health).await,
+        ),
     };
 
     let status_code = if overall_status == STATUS_HEALTHY {
@@ -609,41 +620,28 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     )
 )]
 pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
-        Ok(_) => CheckStatus {
-            status: STATUS_HEALTHY.to_string(),
-            message: None,
-        },
-        Err(e) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some(format!("Database unreachable: {}", e)),
-        },
-    };
-
-    let migrations_check = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE success = true)",
-    )
-    .fetch_one(&state.db)
-    .await
-    {
-        Ok(true) => CheckStatus {
-            status: STATUS_HEALTHY.to_string(),
-            message: None,
-        },
-        Ok(false) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some("No successful migrations found".to_string()),
-        },
-        Err(e) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some(format!("Migration check failed: {}", e)),
-        },
-    };
+    // #5921: a replica draining for shutdown is not ready, whatever its
+    // dependencies say; answer at once without probing them.
+    if crate::services::shutdown_drain::is_draining() {
+        let setup_required = state
+            .setup_required
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (status_code, response) = draining_response(setup_required);
+        return (status_code, Json(response));
+    }
+    // The database probe and the dependency probes run concurrently, each
+    // under its own deadline, so a dead database answers within
+    // READYZ_DATABASE_TIMEOUT instead of after two sequential pool acquires
+    // plus the dependency probes (7-10 s before #5651, past the chart's 5 s
+    // probe timeout).
+    let ((db_check, migrations_check), dependencies) = tokio::join!(
+        probe_readyz_database(state.probe_db()),
+        probe_readyz_dependencies(&state)
+    );
 
     let setup_required = state
         .setup_required
         .load(std::sync::atomic::Ordering::Relaxed);
-    let dependencies = probe_readyz_dependencies(&state).await;
     let (status_code, response) =
         build_readyz_response(db_check, migrations_check, setup_required, dependencies);
     if !response.failing.is_empty() {
@@ -655,6 +653,56 @@ pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoRespo
     }
 
     (status_code, Json(response))
+}
+
+/// How long `/readyz` waits for the database (#5651): a pool acquire plus one
+/// query. A reachable database answers in milliseconds; past a second it is
+/// not serving this replica's requests either.
+const READYZ_DATABASE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The `/readyz` database and migrations checks in one round trip, bounded by
+/// [`READYZ_DATABASE_TIMEOUT`] (#5651).
+///
+/// The migrations query answering at all proves the database reachable, so
+/// the separate `SELECT 1` (a second pool acquire, each up to the probe
+/// pool's 2 s acquire timeout while the database is down) is gone. A missing
+/// `_sqlx_migrations` table (`42P01`) is a reachable database with no
+/// migrations.
+async fn probe_readyz_database(db: &sqlx::PgPool) -> (CheckStatus, CheckStatus) {
+    let query = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE success = true)",
+    )
+    .fetch_one(db);
+    let healthy = || CheckStatus {
+        status: STATUS_HEALTHY.to_string(),
+        message: None,
+    };
+    let unhealthy = |message: String| CheckStatus {
+        status: STATUS_UNHEALTHY.to_string(),
+        message: Some(message),
+    };
+    match tokio::time::timeout(READYZ_DATABASE_TIMEOUT, query).await {
+        Ok(Ok(true)) => (healthy(), healthy()),
+        Ok(Ok(false)) => (
+            healthy(),
+            unhealthy("No successful migrations found".to_string()),
+        ),
+        Ok(Err(sqlx::Error::Database(e))) if e.code().as_deref() == Some("42P01") => (
+            healthy(),
+            unhealthy(format!("Migration check failed: {}", e)),
+        ),
+        Ok(Err(e)) => (
+            unhealthy(format!("Database unreachable: {}", e)),
+            unhealthy("Migration check skipped: database unreachable".to_string()),
+        ),
+        Err(_) => (
+            unhealthy(format!(
+                "Database check timed out ({}s)",
+                READYZ_DATABASE_TIMEOUT.as_secs()
+            )),
+            unhealthy("Migration check skipped: database unreachable".to_string()),
+        ),
+    }
 }
 
 /// Pure response-builder for the readiness probe.
@@ -737,6 +785,59 @@ fn build_readyz_response(
     };
 
     (status_code, response)
+}
+
+/// Name of the `failing` entry a replica draining for shutdown reports.
+const SHUTTING_DOWN: &str = "shutting_down";
+
+/// Status of a check or dependency `/readyz` skipped because the process is
+/// draining for shutdown.
+const STATUS_NOT_CHECKED: &str = "not_checked";
+
+/// The `/readyz` answer while the process drains for shutdown (#5921): a
+/// stop was requested, so load balancers and the kubelet should take this
+/// replica out of rotation while it keeps serving what still reaches it.
+/// Nothing is probed: `failing` is exactly `["shutting_down"]` and every
+/// check and dependency reads `not_checked`. `/livez` and `/health` are not
+/// affected, so nothing restarts the process meanwhile.
+fn draining_response(setup_required: bool) -> (StatusCode, ReadyzResponse) {
+    let not_checked = || CheckStatus {
+        status: STATUS_NOT_CHECKED.to_string(),
+        message: None,
+    };
+    let dependency = || DependencyStatus {
+        status: STATUS_NOT_CHECKED.to_string(),
+        required: false,
+        message: None,
+    };
+    let setup_complete = CheckStatus {
+        status: if setup_required {
+            SETUP_INCOMPLETE
+        } else {
+            SETUP_COMPLETE
+        }
+        .to_string(),
+        message: None,
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        ReadyzResponse {
+            status: "not_ready".to_string(),
+            checks: ReadyzChecks {
+                database: not_checked(),
+                migrations: not_checked(),
+                setup_complete,
+            },
+            dependencies: ReadyzDependencies {
+                opensearch: dependency(),
+                storage: dependency(),
+                scanner: dependency(),
+                ldap: dependency(),
+            },
+            failing: vec![SHUTTING_DOWN.to_string()],
+            degraded: Vec::new(),
+        },
+    )
 }
 
 /// Compute whether the service should be reported as ready.
@@ -918,7 +1019,11 @@ fn skipped_storage_backends(skipped: &HashMap<String, String>) -> Vec<SkippedSto
 /// so the endpoint does not hammer the disk (filesystem) or the remote API
 /// (object stores) on every request. A genuinely-broken backend is still
 /// surfaced within the TTL once the cached entry expires.
-async fn check_storage_health(
+///
+/// The periodic health monitor records this same check (#5651), so it shares
+/// the cache with `/health` and adds no storage traffic while `/health` is
+/// polled.
+pub(crate) async fn storage_health(
     config: &crate::config::Config,
     storage: &Arc<dyn StorageBackend>,
 ) -> CheckStatus {
@@ -1321,6 +1426,137 @@ pub async fn heap_profile(
     }
 }
 
+const DEFAULT_CPU_PROFILE_DURATION_SECS: u64 = 10;
+const MAX_CPU_PROFILE_DURATION_SECS: u64 = 60;
+
+fn parse_cpu_profile_duration(params: &HashMap<String, String>) -> Result<u64, &'static str> {
+    let Some(raw) = params.get("duration") else {
+        return Ok(DEFAULT_CPU_PROFILE_DURATION_SECS);
+    };
+    let duration = raw
+        .parse::<u64>()
+        .map_err(|_| "duration must be an integer number of seconds")?;
+    if (1..=MAX_CPU_PROFILE_DURATION_SECS).contains(&duration) {
+        Ok(duration)
+    } else {
+        Err("duration must be between 1 and 60 seconds")
+    }
+}
+
+static CPU_PROFILE_LOCK: Mutex<()> = Mutex::const_new(());
+
+#[cfg(all(feature = "profiling", not(target_os = "windows")))]
+fn capture_cpu_profile(duration_secs: u64) -> Result<Vec<u8>, String> {
+    use pprof::protos::Message;
+
+    let guard = pprof::ProfilerGuardBuilder::default()
+        .frequency(99)
+        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+        .build()
+        .map_err(|e| format!("Failed to start CPU profiler: {e}"))?;
+
+    std::thread::sleep(Duration::from_secs(duration_secs));
+
+    let report = guard
+        .report()
+        .build()
+        .map_err(|e| format!("Failed to build CPU profile: {e}"))?;
+    let profile = report
+        .pprof()
+        .map_err(|e| format!("Failed to encode CPU profile: {e}"))?;
+    let mut bytes = Vec::new();
+    profile
+        .encode(&mut bytes)
+        .map_err(|e| format!("Failed to encode CPU profile: {e}"))?;
+    Ok(bytes)
+}
+
+#[cfg(not(all(feature = "profiling", not(target_os = "windows"))))]
+fn capture_cpu_profile(_duration_secs: u64) -> Result<Vec<u8>, String> {
+    Err("CPU profiling is not enabled in this build".to_string())
+}
+
+async fn cpu_profile_with_capture(
+    params: HashMap<String, String>,
+    capture: fn(u64) -> Result<Vec<u8>, String>,
+) -> axum::response::Response {
+    let duration_secs = match parse_cpu_profile_duration(&params) {
+        Ok(duration) => duration,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                message,
+            )
+                .into_response()
+        }
+    };
+
+    let permit = match CPU_PROFILE_LOCK.try_lock() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (
+                StatusCode::CONFLICT,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                "A CPU profile is already running",
+            )
+                .into_response()
+        }
+    };
+
+    // Keep the guard with the sampler, not with this future: if the client
+    // disconnects while the handler is awaiting the blocking task, dropping
+    // the JoinHandle must not let a second profile start before this one ends.
+    let bytes = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        capture(duration_secs)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(message)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                message,
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                format!("CPU profile task failed: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"cpu.pb\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Capture a CPU profile (only available with `--features profiling`).
+///
+/// The optional `duration` query parameter is the number of seconds to sample,
+/// from 1 to 60 (default 10). Only one profile can run at a time. The response
+/// is a pprof-compatible protobuf; analyze it with `go tool pprof cpu.pb`.
+pub async fn cpu_profile(
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    cpu_profile_with_capture(params, capture_cpu_profile).await
+}
+
 /// Memory statistics from jemalloc (available with `--features profiling`).
 ///
 /// Returns a JSON object with allocated, active, resident, mapped, and
@@ -1361,7 +1597,9 @@ pub async fn memory_stats() -> impl IntoResponse {
         ReadyzChecks,
         ReadyzDependencies,
         DependencyStatus,
-        SkippedStorageBackend
+        SkippedStorageBackend,
+        crate::services::crypto_report::CryptoReport,
+        crate::services::crypto_report::TlsPath
     ))
 )]
 pub struct HealthApiDoc;
@@ -1386,6 +1624,119 @@ mod tests {
     // rather than constructing a setup CheckStatus by hand, which avoids
     // the issue inside this module; the comment is here to warn anyone
     // adding new tests that bypass `build_readyz_response`.
+
+    /// Serialises the tests that contend for the process-wide CPU profile
+    /// lock. Taking that lock directly inside a test would make the tests
+    /// order-dependent under `--test-threads` > 1.
+    static CPU_PROFILE_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    #[test]
+    fn cpu_profile_duration_is_bounded() {
+        assert_eq!(
+            parse_cpu_profile_duration(&HashMap::new()),
+            Ok(DEFAULT_CPU_PROFILE_DURATION_SECS)
+        );
+        for (raw, expected) in [("1", 1), ("30", 30), ("60", MAX_CPU_PROFILE_DURATION_SECS)] {
+            let params = HashMap::from([("duration".to_string(), raw.to_string())]);
+            assert_eq!(parse_cpu_profile_duration(&params), Ok(expected));
+        }
+        for raw in ["0", "61", "-1", "abc", ""] {
+            let params = HashMap::from([("duration".to_string(), raw.to_string())]);
+            assert!(parse_cpu_profile_duration(&params).is_err(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cpu_profile_rejects_invalid_duration_before_starting() {
+        let params = HashMap::from([("duration".to_string(), "61".to_string())]);
+        let response = cpu_profile(axum::extract::Query(params))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cpu_profile_allows_one_capture_at_a_time() {
+        let _test_guard = CPU_PROFILE_TEST_LOCK.lock().await;
+        let _permit = CPU_PROFILE_LOCK.lock().await;
+        let response = cpu_profile(axum::extract::Query(HashMap::new()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[cfg(all(feature = "profiling", not(target_os = "windows")))]
+    #[tokio::test]
+    async fn cpu_profile_returns_pprof_data() {
+        let _test_guard = CPU_PROFILE_TEST_LOCK.lock().await;
+        let params = HashMap::from([("duration".to_string(), "1".to_string())]);
+        let response = cpu_profile(axum::extract::Query(params))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/octet-stream"
+        );
+    }
+
+    #[cfg(not(all(feature = "profiling", not(target_os = "windows"))))]
+    #[tokio::test]
+    async fn cpu_profile_reports_disabled_feature() {
+        let _test_guard = CPU_PROFILE_TEST_LOCK.lock().await;
+        let response = cpu_profile(axum::extract::Query(HashMap::new()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    fn successful_cpu_capture(_duration_secs: u64) -> Result<Vec<u8>, String> {
+        Ok(vec![1, 2, 3, 4])
+    }
+
+    fn panicking_cpu_capture(_duration_secs: u64) -> Result<Vec<u8>, String> {
+        panic!("simulated sampler panic")
+    }
+
+    #[tokio::test]
+    async fn cpu_profile_returns_captured_bytes() {
+        let _test_guard = CPU_PROFILE_TEST_LOCK.lock().await;
+        let response = cpu_profile_with_capture(HashMap::new(), successful_cpu_capture).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/octet-stream"
+        );
+        #[allow(clippy::disallowed_methods)]
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), &[1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn cpu_profile_reports_join_failure() {
+        let _test_guard = CPU_PROFILE_TEST_LOCK.lock().await;
+        let response = cpu_profile_with_capture(HashMap::new(), panicking_cpu_capture).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        #[allow(clippy::disallowed_methods)]
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("CPU profile task failed"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
 
     fn no_dependencies() -> ReadyzDependencies {
         ReadyzDependencies {
@@ -1596,6 +1947,7 @@ mod tests {
             commit,
             dirty,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"status\":\"healthy\""));
@@ -1626,6 +1978,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1659,6 +2012,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1682,6 +2036,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1725,6 +2080,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1792,6 +2148,30 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"not_ready\""));
         assert!(json.contains("No successful migrations found"));
+    }
+
+    /// #5921: a replica draining for shutdown answers 503 naming only the
+    /// reason, with nothing probed, and keeps reporting the setup state.
+    #[test]
+    fn draining_fails_readiness_and_names_only_the_reason() {
+        for setup_required in [false, true] {
+            let (code, response) = draining_response(setup_required);
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.status, "not_ready");
+            assert_eq!(response.failing, vec![SHUTTING_DOWN.to_string()]);
+            assert!(response.degraded.is_empty());
+            assert_eq!(response.checks.database.status, STATUS_NOT_CHECKED);
+            assert_eq!(response.checks.migrations.status, STATUS_NOT_CHECKED);
+            assert_eq!(response.dependencies.storage.status, STATUS_NOT_CHECKED);
+            assert_eq!(
+                response.checks.setup_complete.status,
+                if setup_required {
+                    SETUP_INCOMPLETE
+                } else {
+                    SETUP_COMPLETE
+                }
+            );
+        }
     }
 
     /// Regression for #889: when only `setup_required` is true, the readiness
@@ -2082,7 +2462,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_gcs_healthy() {
+    async fn test_storage_health_gcs_healthy() {
         let config = test_config("gcs");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(HealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2090,7 +2470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_gcs_unhealthy() {
+    async fn test_storage_health_gcs_unhealthy() {
         let config = test_config("gcs");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(UnhealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2102,7 +2482,7 @@ mod tests {
     /// transport. The unauthenticated health JSON must not name the endpoint
     /// host, the bucket or the probe object key.
     #[tokio::test]
-    async fn test_check_storage_health_gcs_transport_failure_omits_the_request_url() {
+    async fn test_storage_health_gcs_transport_failure_omits_the_request_url() {
         let bucket = "health-redaction-probe-bucket";
         let config = crate::config::Config {
             storage_backend: "gcs".to_string(),
@@ -2137,7 +2517,7 @@ mod tests {
 
     /// Whatever a backend's error says, the health message drops any URL.
     #[tokio::test]
-    async fn test_check_storage_health_strips_a_url_from_the_backend_error() {
+    async fn test_storage_health_strips_a_url_from_the_backend_error() {
         struct UrlEchoingBackend;
         #[async_trait]
         impl crate::storage::StorageBackend for UrlEchoingBackend {
@@ -2200,7 +2580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_s3_healthy() {
+    async fn test_storage_health_s3_healthy() {
         let config = test_config("s3");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(HealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2208,7 +2588,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_s3_unhealthy() {
+    async fn test_storage_health_s3_unhealthy() {
         let config = test_config("s3");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(UnhealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2217,7 +2597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_azure_healthy() {
+    async fn test_storage_health_azure_healthy() {
         let config = test_config("azure");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(HealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2225,7 +2605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_storage_health_unknown_backend() {
+    async fn test_storage_health_unknown_backend() {
         let config = test_config("ftp");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(HealthyMockBackend);
         let status = probe_storage_health(&config, &storage).await;
@@ -2259,6 +2639,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: entries,
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(
@@ -2301,6 +2682,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: entries,
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"skipped_storage_backends\""));
@@ -2335,6 +2717,7 @@ mod tests {
             commit: Some("abc1234def5678".to_string()),
             dirty: Some(true),
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2359,6 +2742,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2371,7 +2755,7 @@ mod tests {
     //
     // These exercise `probe_storage_health` (the uncached inner probe) so they
     // are deterministic regardless of execution order; the process-wide TTL
-    // cache is covered separately in `test_check_storage_health_ttl_cache`.
+    // cache is covered separately in `test_storage_health_ttl_cache`.
     // -----------------------------------------------------------------------
 
     fn fs_config(dir: &std::path::Path) -> crate::config::Config {
@@ -2506,14 +2890,14 @@ mod tests {
 
     /// The process-wide TTL cache returns a previously-cached result without
     /// re-probing, then refreshes after the entry expires. We seed the cache
-    /// with a known value via `check_storage_health`, then mutate the cache's
+    /// with a known value via `storage_health`, then mutate the cache's
     /// timestamp to simulate expiry and confirm a fresh probe runs.
     ///
     /// This test is `#[serial]`-free by construction: it owns the cache for the
     /// duration by clearing it first; other tests use `probe_storage_health`
     /// (uncached) so they cannot race this one through the shared cache.
     #[tokio::test]
-    async fn test_check_storage_health_ttl_cache() {
+    async fn test_storage_health_ttl_cache() {
         let dir = tempfile::tempdir().unwrap();
         let config = fs_config(dir.path());
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(HealthyMockBackend);
@@ -2522,7 +2906,7 @@ mod tests {
         *STORAGE_HEALTH_CACHE.lock().await = None;
 
         // First call populates the cache.
-        let first = check_storage_health(&config, &storage).await;
+        let first = storage_health(&config, &storage).await;
         assert_eq!(first.status, STATUS_HEALTHY);
         {
             let cache = STORAGE_HEALTH_CACHE.lock().await;
@@ -2544,7 +2928,7 @@ mod tests {
                 },
             ));
         }
-        let cached = check_storage_health(&config, &storage).await;
+        let cached = storage_health(&config, &storage).await;
         assert_eq!(
             cached.status, STATUS_UNHEALTHY,
             "fresh cache entry must be served without re-probing"
@@ -2562,7 +2946,7 @@ mod tests {
                 *at = stale_at;
             }
         }
-        let refreshed = check_storage_health(&config, &storage).await;
+        let refreshed = storage_health(&config, &storage).await;
         assert_eq!(
             refreshed.status, STATUS_HEALTHY,
             "expired cache entry must trigger a fresh probe"
@@ -3016,6 +3400,60 @@ mod tests {
         );
 
         reset_health_caches().await;
+    }
+
+    /// #6733: `/health` carries a `crypto` block with one entry per TLS
+    /// path, Postgres reported classical, and the linked library's version
+    /// only with `EXPOSE_DETAILED_HEALTH`. It never changes `status`.
+    #[tokio::test]
+    async fn test_health_reports_crypto_per_tls_path_6733() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let public = crate::api::handlers::test_db_helpers::build_state(pool.clone(), &path);
+        let detailed = crate::api::handlers::test_db_helpers::build_state_with(pool, &path, |c| {
+            c.expose_detailed_health = true
+        });
+
+        let (status, body) = call_health_json(&public).await;
+        // Informational only: the crypto block never changes the verdict.
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
+        let crypto = &body["crypto"];
+        for key in ["rustls", "native_tls", "postgres"] {
+            assert!(crypto[key].is_object(), "crypto.{key} missing: {crypto}");
+            assert!(crypto[key]["used_by"].is_array(), "{key}: {crypto}");
+        }
+        assert_eq!(crypto["postgres"]["library"], "ring");
+        assert_eq!(crypto["postgres"]["post_quantum"], false);
+        assert!(
+            crypto["native_tls"]["kx_groups"].is_array(),
+            "the native-tls groups are measured: {crypto}"
+        );
+        assert!(
+            crypto["native_tls"].get("version").is_none(),
+            "the library version is detailed-only: {crypto}"
+        );
+
+        let (status, body) = call_health_json(&detailed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
+        assert!(
+            body["crypto"]["native_tls"].get("error").is_none(),
+            "{}",
+            body["crypto"]
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                body["crypto"]["native_tls"]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("OpenSSL")),
+                "{}",
+                body["crypto"]
+            );
+        }
     }
 
     /// Positive control (ii): the cache must not pin a stale `healthy`
@@ -3586,5 +4024,38 @@ mod tests {
             assert!(failing.contains(&serde_json::json!("database")), "{body}");
             assert!(body["dependencies"].is_object(), "always present: {body}");
         }
+    }
+
+    /// #5651: a database that accepts the connection but never answers costs
+    /// `/readyz` READYZ_DATABASE_TIMEOUT, once, not two sequential pool
+    /// acquires; both checks report it.
+    #[tokio::test]
+    async fn readyz_database_probe_is_bounded_5651() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept and hold every connection without a byte of the protocol.
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/db"))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let (db, migrations) = probe_readyz_database(&pool).await;
+        let took = started.elapsed();
+
+        assert!(
+            took < READYZ_DATABASE_TIMEOUT + Duration::from_millis(500),
+            "took {took:?}"
+        );
+        assert_eq!(db.status, STATUS_UNHEALTHY);
+        assert_eq!(db.message.as_deref(), Some("Database check timed out (1s)"));
+        assert_eq!(migrations.status, STATUS_UNHEALTHY);
+        hold.abort();
     }
 }

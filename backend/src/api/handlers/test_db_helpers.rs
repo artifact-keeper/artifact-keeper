@@ -202,6 +202,24 @@ pub(crate) async fn scan_dedup_serial_lock() -> ScanDedupSerialGuard {
     }
 }
 
+/// Advisory-lock key for [`reindex_serial_lock`] (#6404)
+const REINDEX_TEST_LOCK_KEY: i64 = 0x5249_6404; // "RI" + issue #6404
+
+/// Cross-process serialization guard for the full-reindex lease tests (#6404).
+/// They contend for the one cluster-wide reindex lease, so under nextest's
+/// process-per-test runs they have to take turns on a database lock
+pub struct ReindexSerialGuard {
+    _conn: Option<sqlx::PgConnection>,
+}
+
+/// Acquire the reindex test lock, blocking until it is free. Inert without a
+/// database, like [`scan_dedup_serial_lock`]
+pub(crate) async fn reindex_serial_lock() -> ReindexSerialGuard {
+    ReindexSerialGuard {
+        _conn: serial_lock_session(REINDEX_TEST_LOCK_KEY).await,
+    }
+}
+
 /// Advisory-lock key for [`blob_gc_serial_lock`] (#1660).
 ///
 /// Distinct from [`SCAN_DEDUP_TEST_LOCK_KEY`] and from the application
@@ -621,6 +639,32 @@ pub(crate) async fn device_expiry_serial_lock() -> DeviceExpirySerialGuard {
     }
 }
 
+/// Advisory-lock key for [`sync_claim_recovery_serial_lock`] (#5671).
+const SYNC_CLAIM_RECOVERY_TEST_LOCK_KEY: i64 = 0x5343_5671; // "SC" + issue #5671
+
+/// Cross-process serialization guard for the tests that run the sync-task
+/// claim recovery sweep, or need an unclaimed `in_progress` row of theirs to
+/// survive one (#5671).
+///
+/// `recover_expired_sync_task_claims` resets every lapsed `in_progress` row in
+/// the database, not just the caller's. Run concurrently, one test's sweep
+/// resets a row another test has just seeded before that test's own sweep
+/// runs, or holds the row's lock while the other test claims it, so the
+/// claim's `SKIP LOCKED` passes over it. The `db-serial` nextest group keeps
+/// them apart in CI; this lock also does under a single-process
+/// `cargo test`. Tests take it for their whole body.
+pub struct SyncClaimRecoverySerialGuard {
+    _conn: Option<sqlx::PgConnection>,
+}
+
+/// Acquire the sync claim-recovery test lock, blocking until it is free.
+/// Inert when no database is configured, like [`try_pool`].
+pub(crate) async fn sync_claim_recovery_serial_lock() -> SyncClaimRecoverySerialGuard {
+    SyncClaimRecoverySerialGuard {
+        _conn: serial_lock_session(SYNC_CLAIM_RECOVERY_TEST_LOCK_KEY).await,
+    }
+}
+
 /// Refresh the materialized storage stats for a test, absorbing transient
 /// cross-suite interference.
 ///
@@ -731,6 +775,7 @@ fn cfg(storage_path: &str) -> Config {
         trivy_url: None,
         trivy_adapter_url: None,
         incus_scanner_enabled: true,
+        trivy_ignore_embedded_pom_declarations: false,
         openscap_url: None,
         openscap_profile: "standard".into(),
         opensearch_url: None,
@@ -788,6 +833,11 @@ fn cfg(storage_path: &str) -> Config {
         database_max_connections: 20,
         database_min_connections: 5,
         database_acquire_timeout_secs: 30,
+        database_request_acquire_wait_ms: None,
+        database_probe_connections: 1,
+        database_request_concurrency: None,
+        database_request_credentialed_reserve_percent: 25,
+        database_request_client_share_percent: 25,
         database_idle_timeout_secs: 600,
         database_max_lifetime_secs: 1800,
         database_tcp_keepalives: true,
@@ -803,6 +853,8 @@ fn cfg(storage_path: &str) -> Config {
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
         rate_limit_api_per_window: 5000,
+        rate_limit_registry_per_window: 100000,
+        rate_limit_registry_per_ip_per_window: 50000,
         rate_limit_search_per_window: 300,
         rate_limit_presign_per_window: 30,
 
@@ -837,6 +889,7 @@ fn cfg(storage_path: &str) -> Config {
         presigned_downloads_enabled: false,
         presigned_download_expiry_secs: 300,
         download_verify_checksums: true,
+        oci_presign_repair_check_interval_secs: 24 * 60 * 60,
         storage_scrub_interval_secs: 0,
         storage_scrub_max_objects: 500,
         storage_scrub_max_bytes: 2 << 30,
@@ -1248,10 +1301,34 @@ pub fn build_state_with_cloud_and_proxy(
     (Arc::new(state), mem)
 }
 
+/// A presigning cloud state (as [`build_state_with_presigning_cloud`]) with
+/// `proxy` as the proxy service and the test `Config` adjusted by `mutate`
+/// before the state, and so its transfer meter, is built (#6035).
+pub fn build_presigning_cloud_state_with_proxy(
+    pool: PgPool,
+    backend_name: &str,
+    proxy: Arc<crate::services::proxy_service::ProxyService>,
+    mutate: impl FnOnce(&mut Config),
+) -> (SharedState, Arc<MemStorage>) {
+    let (state, mem) = build_cloud_state_with(pool, backend_name, true, mutate);
+    let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| unreachable!("fresh state"));
+    state.set_proxy_service(proxy);
+    (Arc::new(state), mem)
+}
+
 fn build_cloud_state(
     pool: PgPool,
     backend_name: &str,
     presign: bool,
+) -> (SharedState, Arc<MemStorage>) {
+    build_cloud_state_with(pool, backend_name, presign, |_| {})
+}
+
+fn build_cloud_state_with(
+    pool: PgPool,
+    backend_name: &str,
+    presign: bool,
+    mutate: impl FnOnce(&mut Config),
 ) -> (SharedState, Arc<MemStorage>) {
     let mem = Arc::new(MemStorage {
         presign,
@@ -1267,6 +1344,7 @@ fn build_cloud_state(
     let storage: Arc<dyn crate::storage::StorageBackend> = mem.clone();
     let mut config = cfg("/tmp/ak-cloud-test-unused");
     config.presigned_downloads_enabled = presign;
+    mutate(&mut config);
     let state = Arc::new(AppState::new(config, pool, storage, registry));
     (state, mem)
 }
@@ -2306,6 +2384,57 @@ pub(crate) async fn cleanup_member_repo(pool: &PgPool, member_id: Uuid, dir: &st
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// How a Remote created by [`limited_remote`] refuses fetches by its own
+/// upstream limits (#6400, #6589).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteLimit {
+    /// No limit: the Remote answers whatever its upstream answers.
+    None,
+    /// `max_object_bytes` of 16: any real upstream body is refused with
+    /// `502 UPSTREAM_OBJECT_TOO_LARGE`.
+    TooLarge,
+    /// `bytes_per_day` of 1, already spent today: every fetch that would
+    /// contact the upstream is refused with `429 UPSTREAM_BUDGET_EXCEEDED`.
+    BudgetSpent,
+}
+
+/// A public Remote of `format` on `upstream_url` under `limit`, for the
+/// virtual-walk limit-refusal tests (#6589). Clean it up with
+/// [`cleanup_member_repo`].
+pub(crate) async fn limited_remote(
+    pool: &PgPool,
+    format: &str,
+    upstream_url: &str,
+    limit: RemoteLimit,
+) -> (Uuid, String, PathBuf) {
+    let (id, key, dir) = create_repo(pool, "remote", format).await;
+    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+        .bind(upstream_url)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("configure remote");
+    let limits = crate::services::upstream_limits::RemoteUpstreamLimits {
+        max_object_bytes: (limit == RemoteLimit::TooLarge).then_some(16),
+        bytes_per_day: (limit == RemoteLimit::BudgetSpent).then_some(1),
+    };
+    crate::services::upstream_limits::save_limits(pool, id, limits)
+        .await
+        .expect("save upstream limits");
+    if limit == RemoteLimit::BudgetSpent {
+        sqlx::query(
+            "INSERT INTO remote_upstream_usage (repository_id, day, bytes) \
+             VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, 4096) \
+             ON CONFLICT (repository_id) DO UPDATE SET bytes = 4096, day = EXCLUDED.day",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("spend the budget");
+    }
+    (id, key, dir)
+}
+
 /// Count `audit_log` rows for a given resource id + action string.
 ///
 /// Shared by the auth-event audit trail tests (#386 / #1617 Phase 1) across
@@ -2930,6 +3059,63 @@ pub(crate) async fn artifact_id_at(pool: &PgPool, repo_id: Uuid, path: &str) -> 
     .expect("read artifact id at path")
 }
 
+/// #5244: give `artifact_id` one completed scan with a high finding and score
+/// `repository_id`, so a test can watch a delete take the finding out
+pub(crate) async fn score_one_high_finding(pool: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
+    let scan_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
+         VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
+    )
+    .bind(artifact_id)
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert scan");
+    sqlx::query(
+        "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                    affected_component, affected_version) \
+         VALUES ($1, $2, 'high', 't', 'CVE-2031-5244', 'lib', '1')",
+    )
+    .bind(scan_id)
+    .bind(artifact_id)
+    .execute(pool)
+    .await
+    .expect("insert finding");
+    crate::services::scan_result_service::ScanResultService::new(pool.clone())
+        .recalculate_score(repository_id)
+        .await
+        .expect("recalculate_score");
+    assert_eq!(score_findings(pool, repository_id).await, (1, 1));
+}
+
+/// `(total_findings, high_count)` of `repository_id`'s security score row
+pub(crate) async fn score_findings(pool: &PgPool, repository_id: Uuid) -> (i32, i32) {
+    sqlx::query_as(
+        "SELECT total_findings, high_count FROM repo_security_scores WHERE repository_id = $1",
+    )
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("score row")
+}
+
+/// [`score_findings`] once it reaches `want`, or after 5 s, for a refresh a
+/// handler spawned off the request path
+pub(crate) async fn score_findings_settled(
+    pool: &PgPool,
+    repository_id: Uuid,
+    want: (i32, i32),
+) -> (i32, i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let got = score_findings(pool, repository_id).await;
+        if got == want || tokio::time::Instant::now() >= deadline {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 /// Bundles all the per-test scaffolding so each handler test body is a
 /// single helper call followed by assertions. Returned `None` indicates
 /// the test should skip (no `DATABASE_URL`).
@@ -3130,16 +3316,29 @@ impl Fixture {
 #[derive(Default)]
 pub struct PresignMemBackend {
     pub objects: std::sync::Mutex<std::collections::HashMap<String, Bytes>>,
+    /// Keys removed right after their first successful `get`, to model an
+    /// entry evicted (by another replica, or a lifecycle rule) between two
+    /// reads of the same request.
+    pub evict_after_read: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Successful `get`s per key, so a test can count the sidecar reads one
+    /// request costs (#6361).
+    pub reads: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl PresignMemBackend {
     /// Seed a fresh positive cache entry (body + `__cache_meta__.json` sidecar)
-    /// at the given keys, so `ProxyService::is_cache_fresh` returns true and the
-    /// redirect/epoch paths proceed to derive and act on the scoped key.
+    /// at the given keys, so `ProxyService::is_cache_fresh` returns true,
+    /// `ProxyService::fresh_cache_redirect` returns the recorded sidecar, and
+    /// the redirect/epoch paths proceed to derive and act on the scoped key.
     pub fn seed_fresh_entry(&self, content_key: &str, metadata_key: &str) {
         let mut g = self.objects.lock().unwrap();
         g.insert(content_key.to_string(), Bytes::from_static(b"cached-body"));
         g.insert(metadata_key.to_string(), fresh_cache_sidecar_bytes());
+    }
+
+    /// How many times `key` was read successfully.
+    pub fn read_count(&self, key: &str) -> usize {
+        self.reads.lock().unwrap().get(key).copied().unwrap_or(0)
     }
 }
 
@@ -3153,12 +3352,21 @@ impl crate::services::storage_service::StorageBackend for PresignMemBackend {
         Ok(())
     }
     async fn get(&self, key: &str) -> crate::error::Result<Bytes> {
-        self.objects
-            .lock()
-            .unwrap()
+        let mut objects = self.objects.lock().unwrap();
+        let found = objects
             .get(key)
             .cloned()
-            .ok_or_else(|| crate::error::AppError::NotFound(key.to_string()))
+            .ok_or_else(|| crate::error::AppError::NotFound(key.to_string()))?;
+        *self
+            .reads
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default() += 1;
+        if self.evict_after_read.lock().unwrap().contains(key) {
+            objects.remove(key);
+        }
+        Ok(found)
     }
     async fn exists(&self, key: &str) -> crate::error::Result<bool> {
         Ok(self.objects.lock().unwrap().contains_key(key))
@@ -3213,7 +3421,8 @@ impl crate::services::storage_service::StorageBackend for PresignMemBackend {
 }
 
 /// A fresh, non-expired positive proxy-cache sidecar (no pinned `storage_etag`,
-/// so `is_cache_fresh` falls back to an existence check of the body key).
+/// so `is_cache_fresh` and `fresh_cache_redirect` fall back to an
+/// existence check of the body key).
 pub fn fresh_cache_sidecar_bytes() -> Bytes {
     let meta = crate::services::proxy_service::CacheMetadata {
         cached_at: chrono::Utc::now(),
@@ -3230,6 +3439,114 @@ pub fn fresh_cache_sidecar_bytes() -> Bytes {
         checksum_sha256: String::new(),
     };
     Bytes::from(serde_json::to_vec(&meta).expect("serialize fresh sidecar"))
+}
+
+/// How the sidecar of a proxy-cache row seeded by [`CacheRowRig::row`] reads
+/// (#6433).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRowSidecar {
+    /// Fresh, outside any hold, recording the row's size.
+    Fresh,
+    /// Fresh, inside its Package Age Policy hold.
+    Held,
+    /// Expired.
+    Stale,
+    /// No sidecar at all.
+    Missing,
+    /// Fresh, but recording another size: the entry was refilled.
+    OtherSize,
+}
+
+/// A Remote whose proxy cache is a presign-capable in-memory backend, holding
+/// `artifacts` rows keyed on its cache entries the way releases before 1.2.0
+/// recorded a cached file (#6433).
+pub(crate) struct CacheRowRig {
+    pub(crate) fx: Fixture,
+    pub(crate) state: SharedState,
+    pub(crate) backend: Arc<PresignMemBackend>,
+    pub(crate) repo: crate::api::handlers::proxy_helpers::RepoInfo,
+}
+
+impl CacheRowRig {
+    pub(crate) async fn setup(format: &str) -> Option<Self> {
+        let fx = Fixture::setup("remote", format).await?;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let repo = fx.repo_info("remote", Some("http://127.0.0.1:1"));
+        let (proxy, backend) = build_scoped_presign_proxy(
+            fx.pool.clone(),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        );
+        let state = build_state_with_proxy(fx.pool.clone(), &storage_path, proxy);
+        Some(Self {
+            fx,
+            state,
+            backend,
+            repo,
+        })
+    }
+
+    /// Seed `artifact_path` as a proxy-cache row of the Remote: its body in
+    /// the cache and the repository's storage, its sidecar per `sidecar`, and
+    /// the row (`name`, `version`) keyed on the entry. Returns the body.
+    pub(crate) async fn row(
+        &self,
+        artifact_path: &str,
+        name: &str,
+        version: &str,
+        sidecar: CacheRowSidecar,
+    ) -> Bytes {
+        let prefix = format!("proxy-cache/{}/{artifact_path}", self.fx.repo_key);
+        let storage_key = format!("{prefix}/__content__");
+        let body = Bytes::from(format!("cached-row-{}", Uuid::new_v4()));
+        let now = chrono::Utc::now();
+        let hour = chrono::Duration::hours(1);
+        let meta = crate::services::proxy_service::CacheMetadata {
+            cached_at: now,
+            upstream_etag: None,
+            storage_etag: None,
+            last_modified: None,
+            negative_cached_until: None,
+            quarantine_until: (sidecar == CacheRowSidecar::Held).then(|| now + hour),
+            expires_at: if sidecar == CacheRowSidecar::Stale {
+                now - hour
+            } else {
+                now + hour
+            },
+            content_type: Some("application/octet-stream".to_string()),
+            content_encoding: None,
+            upstream_commit_sha: None,
+            size_bytes: body.len() as i64 + i64::from(sidecar == CacheRowSidecar::OtherSize),
+            checksum_sha256: String::new(),
+        };
+        {
+            let mut objects = self.backend.objects.lock().unwrap();
+            objects.insert(storage_key.clone(), body.clone());
+            if sidecar != CacheRowSidecar::Missing {
+                objects.insert(
+                    format!("{prefix}/__cache_meta__.json"),
+                    Bytes::from(serde_json::to_vec(&meta).expect("serialize sidecar")),
+                );
+            }
+        }
+        seed_artifact(
+            &self.state,
+            &self.fx.pool,
+            &self.repo,
+            &storage_key,
+            artifact_path,
+            name,
+            version,
+            "application/octet-stream",
+            body.clone(),
+            self.fx.user_id,
+        )
+        .await;
+        body
+    }
+
+    pub(crate) async fn teardown(self) {
+        self.fx.teardown().await;
+    }
 }
 
 /// A [`ProxyService`] whose proxy cache lives in a presign-capable in-memory
@@ -3813,6 +4130,26 @@ pub fn build_state_with_proxy_and_age_gate(
     use crate::services::age_gate_service::AgeGateService;
     use crate::services::event_bus::EventBus;
     let mut state = app_state_with(cfg(storage_path), pool.clone(), storage_path);
+    state.set_proxy_service(proxy);
+    state.set_age_gate_service(Arc::new(AgeGateService::new(
+        pool,
+        Arc::new(EventBus::new(4)),
+    )));
+    Arc::new(state)
+}
+
+/// [`build_state_with_proxy_and_age_gate`] with `presigned_downloads_enabled =
+/// true`, for the age gate's last-known-good redirect (#6418).
+pub fn build_state_with_proxy_age_gate_presigned(
+    pool: PgPool,
+    storage_path: &str,
+    proxy: Arc<crate::services::proxy_service::ProxyService>,
+) -> crate::api::SharedState {
+    use crate::services::age_gate_service::AgeGateService;
+    use crate::services::event_bus::EventBus;
+    let mut config = cfg(storage_path);
+    config.presigned_downloads_enabled = true;
+    let mut state = app_state_with(config, pool.clone(), storage_path);
     state.set_proxy_service(proxy);
     state.set_age_gate_service(Arc::new(AgeGateService::new(
         pool,
@@ -4875,6 +5212,29 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
     ]
 }
 
+/// Drop a trigger, and its function, that a test put on a shared table
+/// (#5647).
+///
+/// A bare `DROP TRIGGER` opens the table with `AccessShareLock` and only then
+/// asks for the `AccessExclusiveLock` it needs, so two tests dropping their
+/// triggers from the same table at once can each hold the weak lock the
+/// other's upgrade waits for, and Postgres aborts one of them with 40P01.
+/// Taking the exclusive lock first, in the same transaction, makes them queue.
+pub(crate) async fn drop_test_trigger(pool: &PgPool, table: &str, trigger: &str, function: &str) {
+    let mut tx = pool.begin().await.expect("begin test trigger drop");
+    for sql in [
+        format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"),
+        format!("DROP TRIGGER IF EXISTS {trigger} ON {table}"),
+        format!("DROP FUNCTION IF EXISTS {function}()"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .expect("drop test trigger");
+    }
+    tx.commit().await.expect("commit test trigger drop");
+}
+
 /// Install an `INSERT OR UPDATE` row trigger on `artifacts`, fired at
 /// `timing` (`"BEFORE"` or `"AFTER"`), that runs the PL/pgSQL `body` for the
 /// row whose SHA-256 is `checksum_sha256` (#4892, #5399). A test uses it to
@@ -4882,7 +5242,8 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
 /// per-key publish lock, without delaying any other artifact. An `AFTER`
 /// trigger parks it with its row already in the unique index, so a competing
 /// insert of the same path waits for it instead of committing first. Returns
-/// the SQL that removes it again.
+/// the trigger's name, which is also its function's: remove both with
+/// [`drop_test_trigger`] on `artifacts`.
 pub(crate) async fn install_artifact_row_fault(
     pool: &sqlx::PgPool,
     suffix: &str,
@@ -4909,7 +5270,7 @@ pub(crate) async fn install_artifact_row_fault(
     .execute(pool)
     .await
     .expect("create artifact fault trigger");
-    format!("DROP TRIGGER IF EXISTS {func} ON artifacts; DROP FUNCTION IF EXISTS {func}()")
+    func
 }
 
 // In a `#[cfg(test)]` module (this whole file is test-only anyway) so the
@@ -5071,5 +5432,181 @@ mod poll_tests {
         assert_eq!(row.user_id, None);
         assert_eq!(row.resource_type, "test");
         assert_eq!(row.details["late"], true);
+    }
+}
+
+tokio::task_local! {
+    /// The counter of the request a checkout belongs to, set by
+    /// [`AcquireCounter::scoped`] (#6318).
+    static ACQUIRE_SCOPE: AcquireCounter;
+}
+
+/// Pool checkouts counted by [`counting_pool`] (#6318), split by whether the
+/// checkout was made by the task running [`AcquireCounter::scoped`] (the
+/// request itself) or by a detached task it spawned.
+///
+/// sqlx runs `before_acquire` / `after_connect` inside the acquiring task's
+/// own `acquire()` future, so a task-local tells the two apart. Detached work
+/// (the fire-and-forget audit insert, `tokio::spawn`ed after the commit) races
+/// the end of the request: counting it made the request count 11 on one host
+/// and 12 on another. Those checkouts are kept apart in `detached`.
+#[derive(Clone, Default)]
+pub struct AcquireCounter {
+    scoped: Arc<std::sync::atomic::AtomicUsize>,
+    detached: Arc<std::sync::atomic::AtomicUsize>,
+    sites: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl AcquireCounter {
+    /// Run `fut` as the request whose checkouts are counted, and return its
+    /// output with the number of checkouts it made on its own task.
+    pub(crate) async fn scoped<F: std::future::Future>(&self, fut: F) -> (F::Output, usize) {
+        let before = self.scoped.load(std::sync::atomic::Ordering::SeqCst);
+        let out = ACQUIRE_SCOPE.scope(self.clone(), fut).await;
+        let after = self.scoped.load(std::sync::atomic::Ordering::SeqCst);
+        (out, after - before)
+    }
+
+    /// Checkouts made outside any [`Self::scoped`] request (detached tasks,
+    /// fixture setup).
+    pub fn detached(&self) -> usize {
+        self.detached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// With `AK_TEST_TRACE_ACQUIRES=1`, the backend frames of every checkout
+    /// so far, tagged `request` or `detached` (diagnostics only).
+    pub fn sites(&self) -> Vec<String> {
+        self.sites.lock().unwrap().clone()
+    }
+
+    fn record(&self) {
+        let in_scope = ACQUIRE_SCOPE
+            .try_with(|scope| Arc::ptr_eq(&scope.scoped, &self.scoped))
+            .unwrap_or(false);
+        let (counter, tag) = if in_scope {
+            (&self.scoped, "request")
+        } else {
+            (&self.detached, "detached")
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if std::env::var_os("AK_TEST_TRACE_ACQUIRES").is_some() {
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = trace
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    l.contains("artifact_keeper_backend::") && !l.contains("test_db_helpers")
+                })
+                .map(|l| l.split_once(": ").map_or(l, |(_, f)| f))
+                .take(4)
+                .collect();
+            self.sites
+                .lock()
+                .unwrap()
+                .push(format!("[{tag}] {}", frames.join(" <- ")));
+        }
+    }
+}
+
+/// A pool on the test database that counts every checkout (#6318): an idle
+/// connection handed out runs `before_acquire`, a new one `after_connect`, so
+/// each acquire increments the counter exactly once (in the acquiring task,
+/// which is what lets [`AcquireCounter::scoped`] attribute it). Used to pin how many
+/// times one upload goes back to the pool, the per-upload connection demand
+/// that sets the concurrency limit under a small pool.
+pub(crate) async fn counting_pool(max_connections: u32) -> Option<(PgPool, AcquireCounter)> {
+    // The shared probe (skip or fail on an unreachable database).
+    try_pool().await?;
+    let url = crate::testing::require_db_url()?;
+    let counter = AcquireCounter::default();
+    let on_acquire = counter.clone();
+    let on_connect = counter.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(30))
+        .before_acquire(move |_, _| {
+            on_acquire.record();
+            Box::pin(async { Ok(true) })
+        })
+        .after_connect(move |_, _| {
+            on_connect.record();
+            Box::pin(async { Ok(()) })
+        })
+        .connect(&url)
+        .await
+        .expect("counting pool");
+    Some((pool, counter))
+}
+
+impl Fixture {
+    /// [`Fixture::setup`] whose state runs on a [`counting_pool`] (#6318).
+    pub(crate) async fn setup_counting(
+        repo_type: &str,
+        format: &str,
+    ) -> Option<(Self, AcquireCounter)> {
+        let (pool, counter) = counting_pool(4).await?;
+        let (user_id, username) = create_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_repo(&pool, repo_type, format).await;
+        grant_repo_access(&pool, repo_id, user_id).await;
+        let state = build_state(pool.clone(), storage_dir.to_str().unwrap());
+        Some((
+            Self {
+                pool,
+                user_id,
+                username,
+                repo_id,
+                repo_key,
+                storage_dir,
+                state,
+            },
+            counter,
+        ))
+    }
+}
+
+/// A write fault on one table for rows that name `marker` (#6383): a
+/// `BEFORE INSERT OR UPDATE` trigger that raises when the row's `column`, as
+/// text, contains it. Rows of other tests never carry the marker, so the
+/// shared test database is unaffected. Call [`WriteFault::remove`] when done.
+pub(crate) struct WriteFault {
+    pool: PgPool,
+    table: &'static str,
+    name: String,
+}
+
+pub(crate) async fn install_write_fault(
+    pool: &PgPool,
+    table: &'static str,
+    column: &'static str,
+    marker: &str,
+) -> WriteFault {
+    let name = format!("ak_test_fault_{}", Uuid::new_v4().simple());
+    let function = format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+         IF NEW.{column}::text LIKE '%{marker}%' THEN \
+         RAISE EXCEPTION 'injected {table} write fault'; END IF; RETURN NEW; END $f$"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(function))
+        .execute(pool)
+        .await
+        .expect("create fault function");
+    let trigger = format!(
+        "CREATE TRIGGER {name} BEFORE INSERT OR UPDATE ON {table} \
+         FOR EACH ROW EXECUTE FUNCTION {name}()"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger))
+        .execute(pool)
+        .await
+        .expect("create fault trigger");
+    WriteFault {
+        pool: pool.clone(),
+        table,
+        name,
+    }
+}
+
+impl WriteFault {
+    pub(crate) async fn remove(self) {
+        drop_test_trigger(&self.pool, self.table, &self.name, &self.name).await;
     }
 }

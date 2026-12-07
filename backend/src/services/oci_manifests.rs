@@ -138,18 +138,22 @@ where
 // fails closed), and a tag move carries a hold on the rewritten row over to
 // the bytes it named instead of handing it to the new digest.
 
-/// The hold strength of the row aliased `$t`: rejected (4) over a permanent
-/// quarantine (3) over an explicit release (2) over a live timed quarantine
-/// (1) over anything else, an expired timed hold included (0). A release
-/// outranks a timed hold so an upload hold carried from another alias cannot
-/// undo an administrator's release; a permanent hold outranks it (fail
-/// closed).
+/// The hold strength of the row aliased `$t`: rejected or a status this build
+/// does not recognise (4) over a permanent quarantine (3) over an explicit
+/// release (2) over a live timed quarantine (1) over anything else, an expired
+/// timed hold included (0). A release outranks a timed hold so an upload hold
+/// carried from another alias cannot undo an administrator's release; a
+/// permanent hold outranks it (fail closed). An unrecognised status ranks with
+/// a rejection because the download gate refuses it the same way.
 macro_rules! hold_rank_sql {
     ($t:literal) => {
         concat!(
             "(CASE WHEN ",
             $t,
             ".quarantine_status = 'rejected' THEN 4 WHEN ",
+            $t,
+            ".quarantine_status NOT IN ('quarantined', 'released', 'clean', \
+             'unscanned', 'flagged') THEN 4 WHEN ",
             $t,
             ".quarantine_status = 'quarantined' AND ",
             $t,
@@ -204,7 +208,8 @@ macro_rules! stronger_hold_column_sql {
 /// a tag move cannot leave the bytes the tag named behind a clean alias.
 ///
 /// When the row at the upserted path is under a hold that still refuses (a
-/// rejection, a permanent quarantine, or a timed one that has not expired)
+/// rejection, a status this build does not recognise, a permanent quarantine,
+/// or a timed one that has not expired)
 /// and names other bytes than the upsert writes (the tag moved), the hold is
 /// carried to the old digest's digest-path row (`sha256:` plus the row's
 /// checksum, whatever its storage key). That row is created when missing (a
@@ -237,7 +242,9 @@ macro_rules! stronger_hold_column_sql {
 /// never locked or re-read, and the upsert (which does see the committed hold
 /// once it gets the lock) cleared it: the hold was lost on every alias.
 /// Locking by key first makes the carry decide from the row the upsert then
-/// rewrites.
+/// rewrites. The hold `moved` keeps is a `hold_rank_sql` of 1, 3 or 4: every
+/// hold the download gate refuses (a live timed or permanent quarantine, a
+/// rejection, a status this build does not recognise), not a release (2).
 /// Binds, shared with the upsert: `$1` repository, `$2` the upserted path,
 /// `$6` the new sha256 hex, `$11` the image name.
 macro_rules! carry_moved_hold_cte {
@@ -260,9 +267,9 @@ macro_rules! carry_moved_hold_cte {
                  FROM locked a \
                  WHERE a.is_deleted = false \
                    AND a.checksum_sha256 <> $6::bpchar \
-                   AND (a.quarantine_status = 'rejected' \
-                        OR (a.quarantine_status = 'quarantined' \
-                            AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW()))) \
+                   AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " IN (1, 3, 4) \
              ), carried AS ( \
                  INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key, uploaded_by, \
@@ -448,6 +455,19 @@ pub(crate) async fn hold_target(
     artifact_id: Uuid,
     seen: &str,
 ) -> Result<HoldTarget, sqlx::Error> {
+    hold_target_with(db, artifact_id, seen, true).await
+}
+
+/// [`hold_target`], creating the old digest's row only when `create`. A
+/// release (#5766) passes `false`: a digest with no live row carries no hold
+/// to release, and creating one would leave a new row behind a refused
+/// request.
+pub(crate) async fn hold_target_with(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: &str,
+    create: bool,
+) -> Result<HoldTarget, sqlx::Error> {
     let current: Option<(Uuid, String, String)> = sqlx::query_as(concat!(
         "SELECT a.repository_id, a.path, TRIM(a.checksum_sha256) FROM artifacts a \
          WHERE a.id = $1 AND a.is_deleted = false AND ",
@@ -480,7 +500,7 @@ pub(crate) async fn hold_target(
     .await?;
     let created = match (alias, image, digest_path.as_deref()) {
         (Some(id), _, _) => Some(id),
-        (None, Some(name), Some(digest_path)) => {
+        (None, Some(name), Some(digest_path)) if create => {
             sqlx::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key) \
@@ -619,6 +639,40 @@ pub(crate) async fn live_manifest_row_remains_in_tx(
         .bind(deleted_path)
         .fetch_one(conn)
         .await
+}
+
+/// Advisory-lock class of the per-(repository, digest) manifest lock
+/// ([`lock_digests_in_tx`]), in the two-int key space (`cluster_lock`).
+pub(crate) const MANIFEST_DIGEST_LOCK_CLASS: i32 = 0x6581;
+
+/// Take the per-(repository, digest) manifest lock on every digest in
+/// `digests` for the rest of the caller's transaction (#6581), in sorted
+/// order so two holders of overlapping sets cannot deadlock. A push takes it
+/// on its manifest (and an index's children) before its first index write,
+/// and a delete or a lifecycle unwind before it reads whether anything still
+/// holds the manifest. Unlike the `oci_manifests` row lock
+/// ([`lock_in_tx`]), it also serializes when the row does not exist yet: a
+/// re-push's uncommitted tag, edges and record are then either all visible
+/// to the unwind's check (it waited for the commit) or all written after the
+/// unwind committed. Must be taken before any other index row lock.
+pub(crate) async fn lock_digests_in_tx(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(), sqlx::Error> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2::text || ':' || s.d)) \
+         FROM (SELECT DISTINCT d FROM UNNEST($3::text[]) AS t(d) ORDER BY d OFFSET 0) s",
+    )
+    .bind(MANIFEST_DIGEST_LOCK_CLASS)
+    .bind(repo_id)
+    .bind(digests)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Lock a manifest's row (if any) for the rest of the caller's transaction,
@@ -1932,6 +1986,47 @@ mod tests {
                 path: fx.storage_dir.to_string_lossy().into_owned(),
             },
         }
+    }
+
+    /// #6819: a status this build does not recognise ranks with a rejection,
+    /// so a tag move carries it to the old digest like any refusing hold, and
+    /// NULL or an expired timed hold still ranks as no hold. Evaluated over
+    /// literal rows, so the column's CHECK constraint does not get in the way.
+    /// `carry_moved_hold_cte!`'s `moved` filter is a rank of 1, 3 or 4, so this
+    /// also pins which holds a tag move carries.
+    #[tokio::test]
+    async fn hold_rank_treats_an_unrecognised_status_as_refusing() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let ranks: Vec<(String, i32)> = sqlx::query_as(concat!(
+            "SELECT t.label, ",
+            hold_rank_sql!("t"),
+            " FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('rejected', 'rejected', NULL), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('wrong case', 'REJECTED', NULL), \
+               ('permanent', 'quarantined', NULL), \
+               ('released', 'released', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('clean', 'clean', NULL) \
+             ) AS t(label, quarantine_status, quarantine_until) ORDER BY t.label"
+        ))
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+        let rank = |label: &str| ranks.iter().find(|(l, _)| l == label).unwrap().1;
+        assert_eq!(rank("rejected"), 4);
+        assert_eq!(rank("unrecognised"), 4);
+        assert_eq!(rank("wrong case"), 4);
+        assert_eq!(rank("permanent"), 3);
+        assert_eq!(rank("released"), 2);
+        assert_eq!(rank("live timed"), 1);
+        assert_eq!(rank("expired timed"), 0);
+        assert_eq!(rank("clean"), 0);
+        assert_eq!(rank("null"), 0);
     }
 
     /// The dual write: committing a manifest through the shared writer records

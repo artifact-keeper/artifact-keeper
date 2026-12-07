@@ -853,8 +853,9 @@ async fn proxy_model_tree(
     let mut total_bytes = 0usize;
     for page in 0..MAX_TREE_PAGES {
         let upstream_path = tree_upstream_path(model_id, revision, query, cursor.as_deref());
-        // The real format reaches the cache classifier, which (with #5283)
-        // keeps a listing at a commit sha, page by page, as immutable.
+        // The real format reaches the cache classifier (#5283). A listing is
+        // revalidated after the TTL even at a commit sha: a hosted upstream
+        // lists an added file under the same sha (#6652).
         let (bytes, _content_type) = proxy_helpers::proxy_fetch_capped_with_format(
             proxy,
             repo.id,
@@ -1229,8 +1230,8 @@ async fn proxy_hf_metadata_json(
         return Ok(None);
     };
 
-    // The real format reaches the cache classifier (#5283): model info and
-    // a tree at a commit sha are immutable, branch and tag forms are not.
+    // The real format reaches the cache classifier (#5283): model info is
+    // revalidated after the TTL, at a commit sha too (#6652).
     let (bytes, _content_type) = proxy_helpers::proxy_fetch_capped_with_format(
         proxy,
         repo.id,
@@ -1312,7 +1313,12 @@ async fn fetch_upstream_commit_sha(
     );
 
     // Own deadline, not the shared client's: see `COMMIT_SHA_FALLBACK_TIMEOUT`.
-    let bytes = match tokio::time::timeout(COMMIT_SHA_FALLBACK_TIMEOUT, fetch).await {
+    let bytes = match crate::services::upstream_circuit::within_own_deadline(
+        COMMIT_SHA_FALLBACK_TIMEOUT,
+        fetch,
+    )
+    .await
+    {
         Ok(Ok((bytes, _content_type))) => bytes,
         Ok(Err(_response)) => {
             tracing::debug!(
@@ -1560,12 +1566,17 @@ async fn download_file_namespaced(
 /// runtime-query + `try_get` shape
 /// `proxy_helpers::find_artifact_by_name_lowercase` uses. The checksum feeds
 /// the resolve ETag (#2915).
+///
+/// #6433: a proxy-cache row its cache sidecar does not vouch for is no row,
+/// so a Remote resolves the file through its proxy path; a held or refused
+/// one is the gate's answer.
 async fn find_stored_file(
-    db: &PgPool,
+    state: &crate::api::AppState,
     repository_id: uuid::Uuid,
     artifact_path: &str,
 ) -> Result<Option<sqlx::postgres::PgRow>, Response> {
-    sqlx::query(
+    use sqlx::Row;
+    let row = sqlx::query(
         "SELECT id, storage_key, size_bytes, checksum_sha256 FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
@@ -1574,9 +1585,16 @@ async fn find_stored_file(
     )
     .bind(repository_id)
     .bind(artifact_path)
-    .fetch_optional(db)
+    .fetch_optional(&state.db)
     .await
-    .map_err(super::db_err)
+    .map_err(super::db_err)?;
+    proxy_helpers::vouched_row(state, repository_id, row, |r| {
+        proxy_helpers::ServedRowRef::new(
+            r.try_get::<&str, _>("storage_key").unwrap_or_default(),
+            r.try_get::<i64, _>("size_bytes").ok(),
+        )
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1602,7 +1620,7 @@ async fn download_file_impl(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     use sqlx::Row;
-    let mut artifact = find_stored_file(&state.db, repo.id, &artifact_path).await?;
+    let mut artifact = find_stored_file(&state, repo.id, &artifact_path).await?;
 
     // `snapshot_download` (and `hf_hub_download` once a ref is cached) asks for
     // every file at the commit model info reported, `/resolve/<sha>/<file>`.
@@ -1623,7 +1641,7 @@ async fn download_file_impl(
             .filter(|local| *local != revision)
         {
             let local_path = format!("{model_id}/{local}/{filename}");
-            artifact = find_stored_file(&state.db, repo.id, &local_path).await?;
+            artifact = find_stored_file(&state, repo.id, &local_path).await?;
             if artifact.is_some() {
                 revision = local;
                 artifact_path = local_path;
@@ -4091,6 +4109,95 @@ mod tests {
         server.verify().await;
     }
 
+    /// #6652: a hosted Artifact Keeper upstream keeps its synthetic `sha` when
+    /// a file is added to a revision, so a Remote over it has to revalidate
+    /// the tree listing at that sha after the TTL. Before, the listing at a
+    /// sha was cached as immutable and the added file never appeared, so
+    /// `snapshot_download` through the Remote silently missed it.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test-only body buffering for assertions (#1608).
+    async fn test_huggingface_tree_at_sha_sees_file_added_upstream_6652() {
+        use tower::ServiceExt;
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(f) = tdh::Fixture::setup("remote", "huggingface").await else {
+            return;
+        };
+        let sha = "6652a243c5cd318b8688b1e73b6ba0b9c7d6f6cf";
+        let model = "acme/demo";
+        let entry =
+            |path: &str| serde_json::json!({"type": "file", "path": path, "size": 1, "oid": path});
+        let server = MockServer::start().await;
+        // The upstream lists two files, then a third is uploaded to the same
+        // revision and the listing at the unchanged sha shows all three.
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/api/models/{model}/tree/{sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                entry("config.json"),
+                entry("weights.bin"),
+            ])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/api/models/{model}/tree/{sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                entry("config.json"),
+                entry("extra.txt"),
+                entry("weights.bin"),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Every mutable path expires the moment it is cached.
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '0')",
+        )
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .expect("set cache_ttl_secs");
+
+        let (state, _cache) = tdh::rewire_remote_proxy(&f, &server.uri()).await;
+        let app = tdh::router_anon(super::router(), state);
+        let mut listed = Vec::new();
+        for _ in 0..2 {
+            let req = axum::http::Request::builder()
+                .uri(format!(
+                    "/{}/api/models/{model}/tree/{sha}?recursive=true",
+                    f.repo_key
+                ))
+                .body(Body::empty())
+                .expect("build request");
+            let resp = app.clone().oneshot(req).await.expect("tree must respond");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("collect body");
+            let tree: serde_json::Value = serde_json::from_slice(&body).expect("tree is JSON");
+            let paths: Vec<String> = tree
+                .as_array()
+                .expect("tree is an array")
+                .iter()
+                .map(|e| e["path"].as_str().unwrap_or_default().to_string())
+                .collect();
+            listed.push(paths);
+        }
+        assert_eq!(listed[0], ["config.json", "weights.bin"]);
+        assert_eq!(
+            listed[1],
+            ["config.json", "extra.txt", "weights.bin"],
+            "the listing at a sha must be revalidated after the TTL"
+        );
+
+        f.teardown().await;
+        server.verify().await;
+    }
+
     /// `X-Repo-Commit` comes from the resolve response's OWN header when upstream
     /// sends one, and the model-info endpoint is not touched in that case.
     ///
@@ -5590,6 +5697,7 @@ mod catalog_registration_tests {
 /// #5145: the `resolve` route honours HTTP `Range` on every serving path, so an
 /// interrupted `hf download` can resume instead of appending the whole file to
 /// its `.incomplete` copy.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod range_tests {
     use crate::api::handlers::test_db_helpers as tdh;

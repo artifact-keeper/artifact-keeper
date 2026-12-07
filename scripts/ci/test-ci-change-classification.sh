@@ -267,6 +267,8 @@ expect "jscpd source prep (.py, coverage uses it)" "true false false true"   pul
 expect "CI-only file plus backend code"            "true true false true"    pull_request scripts/ci/test-foo.sh backend/src/main.rs
 expect "Cargo.lock"                                "true true true true"     pull_request Cargo.lock
 expect "nested Cargo.toml"                         "true true true true"     pull_request backend/Cargo.toml
+expect "cargo-audit ignore list"                   "true false true true"    pull_request .cargo/audit.toml
+expect "osv-scanner ignore list"                   "true false true true"    pull_request osv-scanner.toml
 expect "anything unrecognised is a Rust input"     "true false false true"   pull_request docker/Dockerfile.backend
 expect "a script in scripts/ but outside ci/"      "true false false true"   pull_request scripts/e2e-setup.sh
 FAKE_GH_FAIL=1 expect "file listing fails -> full CI" "true true true true"  pull_request whatever
@@ -506,6 +508,74 @@ if grep -qx RESULT_WINDOWS_CHECK "$WORK/results.txt"; then
   pass "CI Complete reads the Windows cross-check's result"
 else
   fail "CI Complete does not read RESULT_WINDOWS_CHECK"
+fi
+
+# The reason it was advisory (#6243) was its install step, not the check:
+# 20 of 66 runs on 2026-11-18/19 hit the 30-minute ceiling downloading the
+# 280 MB `mingw-w64` metapackage from a slow apt mirror (#6242). Required
+# again only while the install is the bounded x86_64-only one.
+win_job="$(awk '/^  windows-cross-check:$/{p=1; next} p && /^  [a-z][a-z0-9_-]*:$/{exit} p' "$WORKFLOW")"
+if grep -qE '(apt-get install|pkgs=\().* mingw-w64( |$|\))' <<< "$win_job"; then
+  fail "the Windows cross-check installs the whole mingw-w64 metapackage again (280 MB; #6242)"
+else
+  pass "the Windows cross-check does not install the mingw-w64 metapackage"
+fi
+if grep -qF 'gcc-mingw-w64-x86-64-posix' <<< "$win_job" && grep -qF 'sudo timeout 6m bash -c' <<< "$win_job" \
+   && grep -qF 'apt-get install --download-only' <<< "$win_job" \
+   && ! grep -qE 'timeout [0-9]+m apt-get install -y' <<< "$win_job"; then
+  pass "the Windows cross-check installs only x86_64 mingw; only the download is time-boxed, never the unpack"
+else
+  fail "the Windows cross-check's install is not the bounded x86_64-only one (#6242)"
+fi
+
+# Every protoc install, in every workflow, is bounded (#6272). An unbounded
+# `apt-get update && apt-get install protobuf-compiler` sat in Workflow
+# Contract Tests until its 45-minute ceiling (run 44478388591). Each step
+# that installs protoc (by name or by package) needs its own
+# `timeout-minutes`, and an apt one must go through
+# scripts/ci/apt-install-bounded.sh or cap its download itself.
+echo "workflows: every protoc install step is bounded (#6272)"
+protoc_report="$(python3 - "$ROOT/.github/workflows" <<'PY'
+import glob, os, re, sys, yaml
+found = 0
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.yml"))):
+    doc = yaml.safe_load(open(path)) or {}
+    for job_id, job in (doc.get("jobs") or {}).items():
+        for step in (job or {}).get("steps") or []:
+            name = str(step.get("name", ""))
+            run = str(step.get("run", ""))
+            uses = str(step.get("uses", ""))
+            if not (re.search(r"protoc", name, re.I)
+                    or re.search(r"protobuf-compiler|brew install protobuf\b", run)
+                    or "setup-protoc" in uses):
+                continue
+            found += 1
+            where = f"{os.path.basename(path)} {job_id}: {name or uses or run.splitlines()[0]}"
+            if "timeout-minutes" not in step:
+                print(f"NOTIMEOUT {where}")
+            if "protobuf-compiler" in run and "apt-install-bounded.sh" not in run \
+                    and not ("--download-only" in run and re.search(r"\btimeout \d+m\b", run)):
+                print(f"UNBOUNDED {where}")
+print(f"FOUND {found}")
+PY
+)"
+protoc_found="$(sed -n 's/^FOUND //p' <<< "$protoc_report")"
+if [ "${protoc_found:-0}" -ge 8 ]; then
+  pass "found ${protoc_found} protoc install steps across the workflows"
+else
+  fail "found only ${protoc_found:-0} protoc install steps; the scan no longer matches them"
+fi
+if grep -q '^NOTIMEOUT' <<< "$protoc_report"; then
+  fail "protoc install steps without a step timeout-minutes (#6272):"
+  sed -n 's/^NOTIMEOUT /        /p' <<< "$protoc_report" >&2
+else
+  pass "every protoc install step has its own timeout-minutes"
+fi
+if grep -q '^UNBOUNDED' <<< "$protoc_report"; then
+  fail "apt protoc installs with an uncapped download; use scripts/ci/apt-install-bounded.sh (#6272):"
+  sed -n 's/^UNBOUNDED /        /p' <<< "$protoc_report" >&2
+else
+  pass "every apt protoc install caps its download and retries on another mirror"
 fi
 
 echo "ci.yml CI Complete: the Workflow Contract Tests (#6115)"

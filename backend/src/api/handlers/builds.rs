@@ -2,6 +2,7 @@
 
 use axum::{
     extract::{Extension, Path, Query, State},
+    http::StatusCode,
     routing::{get, post},
     Router,
 };
@@ -10,7 +11,10 @@ use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
+use std::collections::{HashMap, HashSet};
+
 use crate::api::dto::Pagination;
+use crate::api::handlers::last_promotion::readable_repo_ids;
 // #3713: the crate's `Json` rather than `axum::Json`, so a body this module
 // refuses (a NUL in a bound field included) is the 400 VALIDATION_ERROR
 // envelope every other handler emits, not axum's 422 plain text (#1368).
@@ -18,9 +22,14 @@ use crate::api::extractors::Json;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::models::access_scope::AccessScope;
+use crate::models::repository::RepositoryVisibility;
+use crate::services::audit_service::{
+    audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
+};
 use crate::services::build_service::{
     Build, BuildArtifact as StoredBuildArtifact, BuildArtifactInput, BuildService,
-    CreateBuildInput, UpdateBuildStatusInput,
+    CreateBuildInput, DeletedBuild, UpdateBuildStatusInput,
 };
 
 /// Require that the request is authenticated, returning an error if not.
@@ -29,19 +38,23 @@ fn require_auth(auth: Option<AuthExtension>) -> Result<AuthExtension> {
 }
 
 /// Build records belong to the principal that created them: changing one
-/// (status, attached artifacts) needs the `write:artifacts` token scope and
-/// either administrator rights or being its creator. A build created before
-/// the creator was recorded is administrator-only (GHSA-mvmh-g8wm-r3cp).
+/// (status, attached artifacts) needs the `write:artifacts` token scope,
+/// deleting one `delete:artifacts`, and either administrator rights with an
+/// unrestricted credential ([`mutate_as_admin`]) or being its creator. A build
+/// created before the creator was recorded is administrator-only
+/// (GHSA-mvmh-g8wm-r3cp)
 async fn require_build_owner(
     state: &SharedState,
     auth: &AuthExtension,
     build_id: Uuid,
+    scope: &str,
+    is_admin: bool,
 ) -> Result<()> {
-    auth.require_scope("write:artifacts")?;
+    auth.require_scope(scope)?;
     let owner = BuildService::new(state.db.clone())
         .created_by(build_id)
         .await?;
-    if build_mutation_allowed(auth.is_admin, auth.user_id, owner) {
+    if build_mutation_allowed(is_admin, auth.user_id, owner) {
         Ok(())
     } else {
         Err(AppError::Authorization(
@@ -54,12 +67,300 @@ fn build_mutation_allowed(is_admin: bool, caller: Uuid, owner: Option<Uuid>) -> 
     is_admin || owner == Some(caller)
 }
 
+/// Whether `auth` may see a build's `metadata`, its VCS fields (`vcs_url`,
+/// `vcs_revision`, `vcs_branch`, `vcs_message`) and every attached artifact
+/// path (#6240). The same owner-or-admin rule `require_build_owner`
+/// applies to writes, minus the `write:artifacts` scope: a read-only token of
+/// the creator still sees its own build. Anyone else gets the build without
+/// those fields, and only the artifacts in repositories it can read.
+///
+/// The admin arm is [`mutate_as_admin`], as on the write path: a
+/// repository-restricted admin token is not an administrator here, so it sees
+/// another creator's build filtered to the artifacts its scope can read
+/// (token scope binds ahead of admin, #3901).
+fn build_details_visible(auth: &AuthExtension, owner: Option<Uuid>) -> bool {
+    build_mutation_allowed(mutate_as_admin(auth), auth.user_id, owner)
+}
+
+/// Most artifacts `GET /api/v1/builds/{id}` returns for one build (#6240).
+const MAX_ARTIFACTS_PER_BUILD: i64 = 1000;
+
+/// Most artifacts the list returns per build. With `per_page` capped at 100,
+/// one list call returns at most 5000 artifact rows (#6240).
+const MAX_ARTIFACTS_PER_LISTED_BUILD: i64 = 50;
+
+/// Which rule set [`strip_vcs_userinfo`] applies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UserinfoRules {
+    /// On write: cut only where the text cannot be a host (rules 1-4). The
+    /// stored value cannot be recovered, so an ambiguous URL is kept whole.
+    Write,
+    /// On read: rules 1-5. A value stored before this change, or one rule 5
+    /// would cut, is never echoed with what may be a credential. Reads of
+    /// `vcs_url` reach only the build's creator or an administrator.
+    Read,
+}
+
+/// `raw` without the userinfo (`user:password@`) of a `scheme://` URL
+/// (#6240). CI systems commonly set the clone URL to
+/// `https://x-access-token:<token>@host/org/repo`, and that token must not be
+/// stored or returned. This works on the text, not on a parsed URL: a
+/// password pasted without percent-encoding can contain `/`, `?` or `#`,
+/// which would end a parsed authority early and leave the rest of the secret
+/// in the "path".
+///
+/// `head` is the text between `://` and the first `/`, `?` or `#` (all of it
+/// without one):
+/// 1. `head` has a `:` before its first `@`: `user:password@`, the password
+///    possibly holding `@`, `/`, `?` or `#`, so cut at the LAST `@`.
+/// 2. Else `head` has an `@`: a password-less userinfo (`token@host`, or
+///    `git@host:22`), cut at the last `@` in `head`. An `@` after it is in
+///    the path (`https://token@host/repo@v1`).
+/// 3. Else no `@` after `head`, or `head` is an IPv6 literal (`[`...) or
+///    ends in `:<digits>` (a port): unchanged (`https://h:8443/r?ref=a@b`,
+///    `https://[::1]/r@v1`).
+/// 4. Else `head` has a `:`: a password with a `/` in it
+///    (`https://ci:pa/ss@host/r`), cut at the last `@`.
+/// 5. [`UserinfoRules::Read`] only. Else `head` is not a dotted host name
+///    (a character outside `[A-Za-z0-9.-]`, or no `.` and not `localhost`):
+///    possibly a password-less token with a `/` in it
+///    (`https://ab/cd==@host/r`), cut at the last `@`. This also cuts a
+///    single-label host with an `@` later (`https://gitlab/org/repo@v1`),
+///    which is why it never runs on write.
+/// 6. Else (`https://github.com/org/repo@v1`): unchanged.
+///
+/// A value without `://` (scp-style `git@host:org/repo`, a login name and
+/// never a password) is returned unchanged. Known gap: a password that looks
+/// like a port (`https://ci:1234/ss@host/r`) is kept by rule 3.
+fn strip_vcs_userinfo(raw: &str, rules: UserinfoRules) -> String {
+    let Some(scheme_end) = raw.find("://").map(|i| i + 3) else {
+        return raw.to_string();
+    };
+    let rest = &raw[scheme_end..];
+    let head = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let cut_at = |at: usize| format!("{}{}", &raw[..scheme_end], &rest[at + 1..]);
+    let Some(last_at) = rest.rfind('@') else {
+        return raw.to_string();
+    };
+    if let Some(first_at) = head.find('@') {
+        if head[..first_at].contains(':') {
+            return cut_at(last_at);
+        }
+        let in_head = head.rfind('@').unwrap_or(first_at);
+        return cut_at(in_head);
+    }
+    let is_port = head
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if head.starts_with('[') || is_port {
+        return raw.to_string();
+    }
+    if head.contains(':') {
+        return cut_at(last_at);
+    }
+    if rules == UserinfoRules::Write {
+        return raw.to_string();
+    }
+    let host_chars = head
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    let dotted_host = host_chars && (head.contains('.') || head.eq_ignore_ascii_case("localhost"));
+    if dotted_host {
+        raw.to_string()
+    } else {
+        cut_at(last_at)
+    }
+}
+
+/// The repository key and the path inside it that a build artifact's
+/// recorded `path` names: the `<repo-key>/<path>` form a build records for an
+/// artifact it published. `None` when either part is empty.
+fn split_artifact_path(path: &str) -> Option<(&str, &str)> {
+    let (key, rest) = path.trim_start_matches('/').split_once('/')?;
+    let rest = rest.trim_start_matches('/');
+    (!key.is_empty() && !rest.is_empty()).then_some((key, rest))
+}
+
+/// A build row with the creator, which decides who sees its details.
+#[derive(FromRow)]
+struct BuildReadRow {
+    #[sqlx(flatten)]
+    build: Build,
+    created_by: Option<Uuid>,
+}
+
+/// Drop the artifacts of builds whose details `auth` may not see unless the
+/// artifact resolves to a stored one that `auth` can read (#6240, #6281).
+///
+/// The recorded `path` is free text from the build's creator, so naming a
+/// readable repository is not enough: `dist/x.jar` would show to everyone
+/// whenever a public repository happens to be called `dist`. A non-owner sees
+/// a build artifact only when `<key>/<path>` is a non-deleted row of
+/// `artifacts` in repository `<key>`, and that repository passes the grant
+/// half plus the token-scope half (`readable_repo_ids`, the predicate the
+/// virtual-member and promotion listings use). Everything else is visible
+/// only to the creator or an administrator.
+async fn readable_artifacts(
+    state: &SharedState,
+    auth: &AuthExtension,
+    artifacts: Vec<StoredBuildArtifact>,
+    details_visible: &HashSet<Uuid>,
+) -> Result<Vec<StoredBuildArtifact>> {
+    let candidates: HashSet<(String, String)> = artifacts
+        .iter()
+        .filter(|a| !details_visible.contains(&a.build_id))
+        .filter_map(|a| split_artifact_path(&a.path))
+        .map(|(k, p)| (k.to_string(), p.to_string()))
+        .collect();
+    let resolved: HashSet<(String, String)> = if candidates.is_empty() {
+        HashSet::new()
+    } else {
+        let (keys, paths): (Vec<String>, Vec<String>) = candidates.into_iter().unzip();
+        // `artifacts.path` is stored without a leading `/`; the second form
+        // tolerates rows written with one. Both hit UNIQUE(repository_id, path).
+        let rows: Vec<(Uuid, RepositoryVisibility, String, String)> = sqlx::query_as(
+            r#"
+            SELECT r.id, r.visibility, c.key, c.path
+            FROM unnest($1::text[], $2::text[]) AS c(key, path)
+            JOIN repositories r ON r.key = c.key
+            WHERE EXISTS (
+                SELECT 1 FROM artifacts a
+                WHERE a.repository_id = r.id
+                  AND (a.path = c.path OR a.path = '/' || c.path)
+                  AND a.is_deleted = false
+            )
+            "#,
+        )
+        .bind(&keys)
+        .bind(&paths)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let readable = readable_repo_ids(
+            &state.db,
+            rows.iter().map(|(id, visibility, _, _)| (*id, *visibility)),
+            Some(auth),
+        )
+        .await;
+        rows.into_iter()
+            .filter(|(id, _, _, _)| readable.contains(id))
+            .map(|(_, _, key, path)| (key, path))
+            .collect()
+    };
+    Ok(artifacts
+        .into_iter()
+        .filter(|a| {
+            details_visible.contains(&a.build_id)
+                || split_artifact_path(&a.path)
+                    .is_some_and(|(k, p)| resolved.contains(&(k.to_string(), p.to_string())))
+        })
+        .collect())
+}
+
+/// The responses for `rows` as `auth` may see them: `metadata` and the VCS
+/// fields only on the builds it created (or to an administrator), and `modules`
+/// built from at most `per_build` of each build's readable artifacts. On a
+/// build it did not create, `artifact_count` is the number of artifacts shown.
+async fn build_responses(
+    state: &SharedState,
+    auth: &AuthExtension,
+    rows: Vec<BuildReadRow>,
+    per_build: i64,
+) -> Result<Vec<BuildResponse>> {
+    let details_visible: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| build_details_visible(auth, r.created_by))
+        .map(|r| r.build.id)
+        .collect();
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.build.id).collect();
+    let artifacts = BuildService::new(state.db.clone())
+        .list_artifacts(&ids, per_build)
+        .await?;
+    let artifacts = readable_artifacts(state, auth, artifacts, &details_visible).await?;
+
+    let mut by_build: HashMap<Uuid, Vec<StoredBuildArtifact>> = HashMap::new();
+    for a in artifacts {
+        by_build.entry(a.build_id).or_default().push(a);
+    }
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let visible = details_visible.contains(&row.build.id);
+            let artifacts = by_build.remove(&row.build.id).unwrap_or_default();
+            let mut response = BuildResponse::from(row.build);
+            if !visible {
+                response.metadata = None;
+                response.vcs_url = None;
+                response.vcs_revision = None;
+                response.vcs_branch = None;
+                response.vcs_message = None;
+                // #6281: the full count would tell a non-owner how many
+                // attached artifacts it cannot see. It gets the number it
+                // is shown (out of the per-read cap).
+                response.artifact_count = Some(i32::try_from(artifacts.len()).unwrap_or(i32::MAX));
+            }
+            response.modules = Some(group_into_modules(artifacts));
+            response
+        })
+        .collect())
+}
+
+/// Group a build's artifact rows by `module_name`, in first-seen order.
+/// Artifacts attached without a module go to a module with an empty name.
+/// A module has no row of its own: its id is the id of its first artifact.
+fn group_into_modules(artifacts: Vec<StoredBuildArtifact>) -> Vec<BuildModule> {
+    let mut modules: Vec<BuildModule> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for a in artifacts {
+        let name = a.module_name.unwrap_or_default();
+        let artifact = BuildArtifact {
+            name: a.name,
+            path: a.path,
+            checksum_sha256: a.checksum_sha256,
+            size_bytes: a.size_bytes,
+        };
+        match index.get(&name) {
+            Some(&i) => modules[i].artifacts.push(artifact),
+            None => {
+                index.insert(name.clone(), modules.len());
+                modules.push(BuildModule {
+                    id: a.id,
+                    name,
+                    artifacts: vec![artifact],
+                });
+            }
+        }
+    }
+    modules
+}
+
+/// `ORDER BY` for the build list. `sort_by` picks from a fixed set of
+/// columns, anything else keeps the build number order, so the value never
+/// reaches the SQL text (#6046).
+fn list_order_clause(sort_by: Option<&str>, desc: bool) -> String {
+    let column = match sort_by {
+        Some("created_at") => "created_at",
+        Some("started_at") => "started_at",
+        Some("finished_at") => "finished_at",
+        Some("duration") | Some("duration_ms") => "duration_ms",
+        Some("name") => "name",
+        Some("status") => "status",
+        _ => "build_number",
+    };
+    let direction = if desc { "DESC" } else { "ASC" };
+    format!("ORDER BY {column} {direction} NULLS LAST, id {direction}")
+}
+
 /// Create build routes
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/", get(list_builds).post(create_build))
         .route("/diff", get(get_build_diff))
-        .route("/:id", get(get_build).put(update_build))
+        .route("/delete", post(delete_builds))
+        .route(
+            "/:id",
+            get(get_build).put(update_build).delete(delete_build),
+        )
         .route("/:id/artifacts", post(add_build_artifacts))
 }
 
@@ -154,6 +455,8 @@ impl From<BuildRow> for BuildResponse {
     }
 }
 
+/// Every response carries `vcs_url` without its userinfo (#6240), including
+/// the rows stored before create started stripping it.
 impl From<Build> for BuildResponse {
     fn from(build: Build) -> Self {
         Self {
@@ -169,7 +472,10 @@ impl From<Build> for BuildResponse {
             updated_at: build.updated_at,
             artifact_count: build.artifact_count,
             modules: None,
-            vcs_url: build.vcs_url,
+            vcs_url: build
+                .vcs_url
+                .as_deref()
+                .map(|u| strip_vcs_userinfo(u, UserinfoRules::Read)),
             vcs_revision: build.vcs_revision,
             vcs_branch: build.vcs_branch,
             vcs_message: build.vcs_message,
@@ -202,7 +508,7 @@ pub async fn list_builds(
     Extension(auth): Extension<Option<AuthExtension>>,
     Query(query): Query<ListBuildsQuery>,
 ) -> Result<Json<BuildListResponse>> {
-    let _auth = require_auth(auth)?;
+    let auth = require_auth(auth)?;
 
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).min(100);
@@ -243,7 +549,7 @@ pub async fn list_builds(
         SELECT id, name, build_number, status, started_at, finished_at,
                duration_ms, agent, artifact_count,
                vcs_url, vcs_revision, vcs_branch, vcs_message, metadata,
-               created_at, updated_at
+               created_at, updated_at, created_by
         FROM builds
         WHERE ($1::text IS NULL OR status = $1)
           AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\')
@@ -254,7 +560,7 @@ pub async fn list_builds(
         order_clause
     );
 
-    let builds: Vec<Build> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let builds: Vec<BuildReadRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
         .bind(&query.status)
         .bind(&search_pattern)
         .bind(offset)
@@ -279,13 +585,10 @@ pub async fn list_builds(
 
     let total_pages = ((total as f64) / (per_page as f64)).ceil() as u32;
 
-    let ids: Vec<Uuid> = builds.iter().map(|b| b.id).collect();
-    let artifacts = BuildService::new(state.db.clone())
-        .list_artifacts(&ids)
-        .await?;
+    let items = build_responses(&state, &auth, builds, MAX_ARTIFACTS_PER_LISTED_BUILD).await?;
 
     Ok(Json(BuildListResponse {
-        items: with_modules(builds, artifacts),
+        items,
         pagination: Pagination {
             page,
             per_page,
@@ -316,7 +619,7 @@ pub async fn get_build(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<BuildResponse>> {
-    let _auth = require_auth(auth)?;
+    let auth = require_auth(auth)?;
 
     // Check if builds table exists first
     let table_exists: bool = sqlx::query_scalar(
@@ -330,12 +633,12 @@ pub async fn get_build(
         return Err(AppError::NotFound("Build not found".to_string()));
     }
 
-    let build: Build = sqlx::query_as(
+    let build: BuildReadRow = sqlx::query_as(
         r#"
         SELECT id, name, build_number, status, started_at, finished_at,
                duration_ms, agent, artifact_count,
                vcs_url, vcs_revision, vcs_branch, vcs_message, metadata,
-               created_at, updated_at
+               created_at, updated_at, created_by
         FROM builds
         WHERE id = $1
         "#,
@@ -346,70 +649,12 @@ pub async fn get_build(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Build not found".to_string()))?;
 
-    let artifacts = BuildService::new(state.db.clone())
-        .list_artifacts(&[id])
-        .await?;
-    let mut response = BuildResponse::from(build);
-    response.modules = Some(group_into_modules(artifacts));
+    let mut responses =
+        build_responses(&state, &auth, vec![build], MAX_ARTIFACTS_PER_BUILD).await?;
+    let response = responses
+        .pop()
+        .ok_or_else(|| AppError::NotFound("Build not found".to_string()))?;
     Ok(Json(response))
-}
-
-/// Responses for `builds`, each with its modules from `artifacts`
-fn with_modules(builds: Vec<Build>, artifacts: Vec<StoredBuildArtifact>) -> Vec<BuildResponse> {
-    let mut by_build: std::collections::HashMap<Uuid, Vec<StoredBuildArtifact>> =
-        std::collections::HashMap::new();
-    for a in artifacts {
-        by_build.entry(a.build_id).or_default().push(a);
-    }
-    builds
-        .into_iter()
-        .map(|build| {
-            let artifacts = by_build.remove(&build.id).unwrap_or_default();
-            let mut response = BuildResponse::from(build);
-            response.modules = Some(group_into_modules(artifacts));
-            response
-        })
-        .collect()
-}
-
-/// `ORDER BY` for the build list. `sort_by` picks from a fixed set of
-/// columns, anything else keeps the build number order, so the value never
-/// reaches the SQL text
-fn list_order_clause(sort_by: Option<&str>, desc: bool) -> String {
-    let column = match sort_by {
-        Some("created_at") => "created_at",
-        Some("started_at") => "started_at",
-        Some("duration") | Some("duration_ms") => "duration_ms",
-        Some("name") => "name",
-        _ => "build_number",
-    };
-    let direction = if desc { "DESC" } else { "ASC" };
-    format!("ORDER BY {column} {direction} NULLS LAST, id {direction}")
-}
-
-/// Group a build's artifact rows by `module_name`, in first-seen order.
-/// Artifacts attached without a module go to a module with an empty name.
-/// A module has no row of its own, its id is the id of its first artifact
-fn group_into_modules(artifacts: Vec<StoredBuildArtifact>) -> Vec<BuildModule> {
-    let mut modules: Vec<BuildModule> = Vec::new();
-    for a in artifacts {
-        let name = a.module_name.unwrap_or_default();
-        let artifact = BuildArtifact {
-            name: a.name,
-            path: a.path,
-            checksum_sha256: a.checksum_sha256,
-            size_bytes: a.size_bytes,
-        };
-        match modules.iter_mut().find(|m| m.name == name) {
-            Some(module) => module.artifacts.push(artifact),
-            None => modules.push(BuildModule {
-                id: a.id,
-                name,
-                artifacts: vec![artifact],
-            }),
-        }
-    }
-    modules
 }
 
 #[derive(Debug, Deserialize, IntoParams, ToSchema)]
@@ -539,7 +784,11 @@ pub async fn create_build(
             build_number: payload.build_number,
             agent: payload.agent,
             started_at: payload.started_at,
-            vcs_url: payload.vcs_url,
+            // #6240: a clone URL's credentials are never stored.
+            vcs_url: payload
+                .vcs_url
+                .as_deref()
+                .map(|u| strip_vcs_userinfo(u, UserinfoRules::Write)),
             vcs_revision: payload.vcs_revision,
             vcs_branch: payload.vcs_branch,
             vcs_message: payload.vcs_message,
@@ -570,7 +819,7 @@ pub struct UpdateBuildRequest {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Build updated successfully", body = BuildResponse),
-        (status = 403, description = "Caller is neither the build's creator nor an administrator, or the token lacks write:artifacts"),
+        (status = 403, description = "Caller is neither the build's creator nor an administrator with an unrestricted credential, or the token lacks write:artifacts"),
         (status = 401, description = "Authentication required"),
         (status = 404, description = "Build not found"),
     )
@@ -582,7 +831,7 @@ pub async fn update_build(
     Json(payload): Json<UpdateBuildRequest>,
 ) -> Result<Json<BuildResponse>> {
     let auth = require_auth(auth)?;
-    require_build_owner(&state, &auth, id).await?;
+    require_build_owner(&state, &auth, id, "write:artifacts", mutate_as_admin(&auth)).await?;
 
     let service = BuildService::new(state.db.clone());
     let build = service
@@ -652,7 +901,7 @@ pub struct AddBuildArtifactsResponse {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Artifacts added to build", body = AddBuildArtifactsResponse),
-        (status = 403, description = "Caller is neither the build's creator nor an administrator, or the token lacks write:artifacts"),
+        (status = 403, description = "Caller is neither the build's creator nor an administrator with an unrestricted credential, or the token lacks write:artifacts"),
         (status = 401, description = "Authentication required"),
         (status = 404, description = "Build not found"),
     )
@@ -664,7 +913,7 @@ pub async fn add_build_artifacts(
     Json(payload): Json<AddBuildArtifactsRequest>,
 ) -> Result<Json<AddBuildArtifactsResponse>> {
     let auth = require_auth(auth)?;
-    require_build_owner(&state, &auth, id).await?;
+    require_build_owner(&state, &auth, id, "write:artifacts", mutate_as_admin(&auth)).await?;
 
     let service = BuildService::new(state.db.clone());
     let inputs: Vec<BuildArtifactInput> = payload
@@ -700,6 +949,192 @@ pub async fn add_build_artifacts(
     }))
 }
 
+/// Most builds one `POST /api/v1/builds/delete` takes
+pub const MAX_BULK_DELETE: usize = 100;
+
+/// Whether `auth` may change or delete builds it did not create. A build can
+/// name artifacts in any repository, so a repository-scoped token, even an
+/// administrator's, updates, attaches to and deletes only its own builds
+fn mutate_as_admin(auth: &AuthExtension) -> bool {
+    auth.is_admin && !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_))
+}
+
+/// Delete a build record (DELETE /api/v1/builds/:id)
+///
+/// Only the record and its attached artifact list are deleted, the artifacts
+/// in repositories stay
+#[utoipa::path(
+    delete,
+    path = "/{id}",
+    context_path = "/api/v1/builds",
+    tag = "builds",
+    params(
+        ("id" = Uuid, Path, description = "Build ID"),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 204, description = "Build deleted"),
+        (status = 403, description = "Caller is neither the build's creator nor an administrator with an unrestricted credential, or the token lacks delete:artifacts"),
+        (status = 401, description = "Authentication required"),
+        (status = 404, description = "Build not found"),
+    )
+)]
+pub async fn delete_build(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let auth = require_auth(auth)?;
+    require_build_owner(
+        &state,
+        &auth,
+        id,
+        "delete:artifacts",
+        mutate_as_admin(&auth),
+    )
+    .await?;
+
+    let deleted = BuildService::new(state.db.clone()).delete(&[id]).await?;
+    if deleted.is_empty() {
+        return Err(AppError::NotFound(format!("Build {} not found", id)));
+    }
+    audit_builds_deleted(&state, &auth, &deleted, false).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DeleteBuildsRequest {
+    /// Build ids, 1 to 100 distinct ids. Duplicates are dropped before the
+    /// count, so repeating one id never fails the size check
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Serialize, ToSchema, PartialEq)]
+pub struct DeleteBuildFailure {
+    pub id: Uuid,
+    /// `not_found` or `forbidden`
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeleteBuildsResponse {
+    pub deleted: Vec<Uuid>,
+    pub failed: Vec<DeleteBuildFailure>,
+}
+
+/// Delete several build records (POST /api/v1/builds/delete)
+///
+/// Each id is deleted when the caller created it or is an administrator
+/// with an unrestricted credential, an unknown or foreign id is reported in `failed` and does not stop the
+/// others. Only the records go, the artifacts in repositories stay
+#[utoipa::path(
+    post,
+    path = "/delete",
+    context_path = "/api/v1/builds",
+    tag = "builds",
+    request_body = DeleteBuildsRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Per-id result", body = DeleteBuildsResponse),
+        (status = 400, description = "No ids, or more than 100 distinct ids, duplicates are dropped before the count"),
+        (status = 403, description = "The token lacks delete:artifacts"),
+        (status = 401, description = "Authentication required"),
+    )
+)]
+pub async fn delete_builds(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Json(payload): Json<DeleteBuildsRequest>,
+) -> Result<Json<DeleteBuildsResponse>> {
+    let auth = require_auth(auth)?;
+    auth.require_scope("delete:artifacts")?;
+
+    let mut ids = payload.ids;
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    if ids.is_empty() || ids.len() > MAX_BULK_DELETE {
+        return Err(AppError::Validation(format!(
+            "ids must hold between 1 and {MAX_BULK_DELETE} build ids"
+        )));
+    }
+
+    let service = BuildService::new(state.db.clone());
+    let owners = service.owners(&ids).await?;
+    let (allowed, mut failed) =
+        partition_bulk_delete(&ids, &owners, mutate_as_admin(&auth), auth.user_id);
+    let deleted = service.delete(&allowed).await?;
+
+    // A build deleted by someone else between the two queries is gone too
+    let gone: HashSet<Uuid> = deleted.iter().map(|b| b.id).collect();
+    failed.extend(
+        allowed
+            .iter()
+            .filter(|id| !gone.contains(id))
+            .map(|id| DeleteBuildFailure {
+                id: *id,
+                reason: "not_found".to_string(),
+            }),
+    );
+    audit_builds_deleted(&state, &auth, &deleted, true).await;
+
+    Ok(Json(DeleteBuildsResponse {
+        deleted: allowed.into_iter().filter(|id| gone.contains(id)).collect(),
+        failed,
+    }))
+}
+
+/// Split a bulk delete into the ids the caller may delete and the refused
+/// ones, keeping the request order
+fn partition_bulk_delete(
+    ids: &[Uuid],
+    owners: &HashMap<Uuid, Option<Uuid>>,
+    is_admin: bool,
+    caller: Uuid,
+) -> (Vec<Uuid>, Vec<DeleteBuildFailure>) {
+    let mut allowed = Vec::new();
+    let mut failed = Vec::new();
+    for id in ids {
+        let reason = match owners.get(id) {
+            None => "not_found",
+            Some(owner) if build_mutation_allowed(is_admin, caller, *owner) => {
+                allowed.push(*id);
+                continue;
+            }
+            Some(_) => "forbidden",
+        };
+        failed.push(DeleteBuildFailure {
+            id: *id,
+            reason: reason.to_string(),
+        });
+    }
+    (allowed, failed)
+}
+
+async fn audit_builds_deleted(
+    state: &SharedState,
+    auth: &AuthExtension,
+    deleted: &[DeletedBuild],
+    bulk: bool,
+) {
+    for build in deleted {
+        audit_fire_and_forget(
+            state.db.clone(),
+            AuditEntry::new(AuditAction::BuildDeleted, ResourceType::Build)
+                .user(auth.user_id)
+                .resource(build.id)
+                .actor_name(auth.username.clone())
+                .resource_name(format!("{} #{}", build.name, build.build_number))
+                .with_request_client_ip()
+                .details(serde_json::json!({
+                    "name": build.name,
+                    "build_number": build.build_number,
+                    "bulk": bulk,
+                })),
+        )
+        .await;
+    }
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -709,6 +1144,8 @@ pub async fn add_build_artifacts(
         create_build,
         update_build,
         add_build_artifacts,
+        delete_build,
+        delete_builds,
     ),
     components(schemas(
         ListBuildsQuery,
@@ -726,6 +1163,9 @@ pub async fn add_build_artifacts(
         BuildArtifactInputPayload,
         BuildArtifactResponse,
         AddBuildArtifactsResponse,
+        DeleteBuildsRequest,
+        DeleteBuildFailure,
+        DeleteBuildsResponse,
     ))
 )]
 pub struct BuildsApiDoc;
@@ -736,6 +1176,23 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+
+    /// A repository-restricted admin token is not an administrator for build
+    /// details: another creator's build is filtered to the artifacts its scope
+    /// can read, as on the write path (`mutate_as_admin`; #3901).
+    #[test]
+    fn scoped_admin_token_does_not_see_other_builds_details() {
+        let caller = Uuid::new_v4();
+        let mut auth = crate::api::handlers::test_db_helpers::admin_auth(caller, "a");
+        assert!(build_details_visible(&auth, None));
+        assert!(build_details_visible(&auth, Some(Uuid::new_v4())));
+        auth.is_api_token = true;
+        auth.scopes = Some(vec!["admin".to_string()]);
+        auth.allowed_repo_ids = AccessScope::Restricted(vec![Uuid::new_v4()]);
+        assert!(!build_details_visible(&auth, None));
+        assert!(!build_details_visible(&auth, Some(Uuid::new_v4())));
+        assert!(build_details_visible(&auth, Some(caller)), "its own build");
+    }
 
     // -----------------------------------------------------------------------
     // CreateBuildRequest — NUL in a bound text field (#3713)
@@ -1189,6 +1646,11 @@ mod tests {
                 "ORDER BY started_at ASC NULLS LAST, id ASC",
             ),
             (
+                Some("finished_at"),
+                false,
+                "ORDER BY finished_at ASC NULLS LAST, id ASC",
+            ),
+            (
                 Some("duration"),
                 true,
                 "ORDER BY duration_ms DESC NULLS LAST, id DESC",
@@ -1200,12 +1662,17 @@ mod tests {
             ),
             (Some("name"), false, "ORDER BY name ASC NULLS LAST, id ASC"),
             (
+                Some("status"),
+                true,
+                "ORDER BY status DESC NULLS LAST, id DESC",
+            ),
+            (
                 Some("name; DROP TABLE builds"),
                 true,
                 "ORDER BY build_number DESC NULLS LAST, id DESC",
             ),
             (
-                Some("agent"),
+                Some("metadata"),
                 false,
                 "ORDER BY build_number ASC NULLS LAST, id ASC",
             ),
@@ -1214,39 +1681,183 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_group_into_modules_keeps_every_artifact() {
-        let now = Utc::now();
-        let build_id = Uuid::new_v4();
-        let row = |module: Option<&str>, name: &str| StoredBuildArtifact {
+    fn stored_artifact(build_id: Uuid, module: Option<&str>, path: &str) -> StoredBuildArtifact {
+        StoredBuildArtifact {
             id: Uuid::new_v4(),
             build_id,
             module_name: module.map(str::to_string),
-            name: name.to_string(),
-            path: format!("dist/{name}"),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
             checksum_sha256: "0".repeat(64),
             size_bytes: 1,
-            created_at: now,
-        };
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn test_group_into_modules_keeps_every_artifact_in_first_seen_order() {
+        let build_id = Uuid::new_v4();
         let rows = vec![
-            row(Some("app"), "a.jar"),
-            row(None, "notes.txt"),
-            row(Some("app"), "b.jar"),
+            stored_artifact(build_id, Some("app"), "dist/a.jar"),
+            stored_artifact(build_id, None, "dist/notes.txt"),
+            stored_artifact(build_id, Some("app"), "dist/b.jar"),
+            stored_artifact(build_id, Some("lib"), "dist/c.jar"),
         ];
         let first_app_id = rows[0].id;
         let modules = group_into_modules(rows);
-        assert_eq!(modules.len(), 2);
-        assert_eq!(modules[0].name, "app");
+        let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["app", "", "lib"]);
         assert_eq!(modules[0].id, first_app_id);
-        let names: Vec<&str> = modules[0]
+        let app: Vec<&str> = modules[0]
             .artifacts
             .iter()
-            .map(|a| a.name.as_str())
+            .map(|a| a.path.as_str())
             .collect();
-        assert_eq!(names, ["a.jar", "b.jar"]);
-        assert_eq!(modules[1].name, "");
+        assert_eq!(app, ["dist/a.jar", "dist/b.jar"]);
         assert_eq!(modules[1].artifacts[0].path, "dist/notes.txt");
         assert!(group_into_modules(vec![]).is_empty());
+    }
+
+    /// #6240: one module per name however many artifacts share it, without
+    /// a scan of the module list per artifact.
+    #[test]
+    fn test_group_into_modules_many_artifacts() {
+        let build_id = Uuid::new_v4();
+        let rows: Vec<_> = (0..5000)
+            .map(|i| stored_artifact(build_id, Some(&format!("m{}", i % 500)), &format!("d/{i}")))
+            .collect();
+        let modules = group_into_modules(rows);
+        assert_eq!(modules.len(), 500);
+        assert!(modules.iter().all(|m| m.artifacts.len() == 10));
+    }
+
+    #[test]
+    fn test_strip_vcs_userinfo() {
+        use UserinfoRules::{Read, Write};
+        // (raw, on write, on read)
+        for (raw, write, read) in [
+            // Plain credentials, and a CI token as the password.
+            ("https://user:pass@host", "https://host", "https://host"),
+            (
+                "https://x-access-token:ghs_SECRET@github.com/org/private",
+                "https://github.com/org/private",
+                "https://github.com/org/private",
+            ),
+            // Percent-encoded userinfo.
+            (
+                "https://user:p%40ss%2Fword@git.example.test/r",
+                "https://git.example.test/r",
+                "https://git.example.test/r",
+            ),
+            // A password with an unencoded `/` and `@` still goes entirely.
+            (
+                "https://ci:pa/ss@word@git.example.test/r",
+                "https://git.example.test/r",
+                "https://git.example.test/r",
+            ),
+            // A password-less token, and one with an `@` in the path too.
+            (
+                "https://token@github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://ghp_TOKEN@github.com/org/repo@v1",
+                "https://github.com/org/repo@v1",
+                "https://github.com/org/repo@v1",
+            ),
+            // ssh with a login name and a port, `@` in the path kept.
+            (
+                "ssh://git@h:22/r@tag",
+                "ssh://h:22/r@tag",
+                "ssh://h:22/r@tag",
+            ),
+            (
+                "ssh://git:pw@host:2222/org/repo",
+                "ssh://host:2222/org/repo",
+                "ssh://host:2222/org/repo",
+            ),
+            // No userinfo: port plus `@` in the path or query, IPv6, plain.
+            (
+                "https://h:8443/r?ref=a@b",
+                "https://h:8443/r?ref=a@b",
+                "https://h:8443/r?ref=a@b",
+            ),
+            (
+                "https://[::1]/r@v1",
+                "https://[::1]/r@v1",
+                "https://[::1]/r@v1",
+            ),
+            ("https://u:p@[::1]/r", "https://[::1]/r", "https://[::1]/r"),
+            (
+                "https://github.com/org/repo@v1",
+                "https://github.com/org/repo@v1",
+                "https://github.com/org/repo@v1",
+            ),
+            (
+                "https://github.com/org/repo",
+                "https://github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://localhost/r@v1",
+                "https://localhost/r@v1",
+                "https://localhost/r@v1",
+            ),
+            // `head` ends at `?` and `#` too.
+            (
+                "https://git.example.test?x=a@b",
+                "https://git.example.test?x=a@b",
+                "https://git.example.test?x=a@b",
+            ),
+            (
+                "https://git.example.test#a@b",
+                "https://git.example.test#a@b",
+                "https://git.example.test#a@b",
+            ),
+            ("https://u:p?w@host/r", "https://host/r", "https://host/r"),
+            // Rule 5 is read-only: a single-label host or a password-less
+            // base64 token with `/` is stored whole and read back cut.
+            ("https://host?x=a@b", "https://host?x=a@b", "https://b"),
+            (
+                "https://gitlab/org/repo@v1",
+                "https://gitlab/org/repo@v1",
+                "https://v1",
+            ),
+            (
+                "https://ab/cd==@host/r",
+                "https://ab/cd==@host/r",
+                "https://host/r",
+            ),
+            // scp-style: a login name, never a password.
+            (
+                "git@github.com:org/repo.git",
+                "git@github.com:org/repo.git",
+                "git@github.com:org/repo.git",
+            ),
+            ("", "", ""),
+        ] {
+            assert_eq!(strip_vcs_userinfo(raw, Write), write, "write {raw}");
+            assert_eq!(strip_vcs_userinfo(raw, Read), read, "read {raw}");
+            // Reading what was written gives what reading the raw value gives.
+            assert_eq!(strip_vcs_userinfo(write, Read), read, "read(write) {raw}");
+        }
+    }
+
+    #[test]
+    fn test_split_artifact_path() {
+        assert_eq!(
+            split_artifact_path("libs-release/com/x.jar"),
+            Some(("libs-release", "com/x.jar"))
+        );
+        assert_eq!(
+            split_artifact_path("/libs-release//x.jar"),
+            Some(("libs-release", "x.jar"))
+        );
+        assert_eq!(split_artifact_path("x.jar"), None);
+        assert_eq!(split_artifact_path("dist/"), None);
+        assert_eq!(split_artifact_path("/x.jar"), None);
+        assert_eq!(split_artifact_path(""), None);
     }
 
     // -----------------------------------------------------------------------
@@ -1330,7 +1941,8 @@ mod tests {
             duration_ms: Some(60000),
             agent: Some("ci-runner".to_string()),
             artifact_count: Some(3),
-            vcs_url: Some("https://github.com/org/repo".to_string()),
+            // #6240: a stored URL with credentials reads back without them.
+            vcs_url: Some("https://user:secret@github.com/org/repo".to_string()),
             vcs_revision: Some("abc123".to_string()),
             vcs_branch: Some("main".to_string()),
             vcs_message: Some("fix: bug".to_string()),
@@ -1688,6 +2300,30 @@ mod tests {
             .await
             .expect("admin updates");
 
+        // A repository-scoped admin token changes only its own builds, the
+        // rule delete applies
+        let scoped_admin = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["write:artifacts".to_string()]),
+            allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+            ..admin.clone()
+        };
+        assert!(forbidden(
+            update(scoped_admin.clone(), build.id).await.err()
+        ));
+        assert!(forbidden(
+            attach(scoped_admin.clone(), build.id).await.err()
+        ));
+        let Json(own) = create(scoped_admin.clone())
+            .await
+            .expect("scoped admin creates");
+        update(scoped_admin.clone(), own.id)
+            .await
+            .expect("scoped admin updates its own build");
+        attach(scoped_admin, own.id)
+            .await
+            .expect("scoped admin attaches to its own build");
+
         // A build with no recorded creator (created before this change).
         let legacy: Uuid = sqlx::query_scalar(
             "INSERT INTO builds (name, build_number, status) \
@@ -1702,7 +2338,7 @@ mod tests {
             .expect("admin updates a legacy build");
 
         let _ = sqlx::query("DELETE FROM builds WHERE id = ANY($1)")
-            .bind(vec![build.id, legacy])
+            .bind(vec![build.id, legacy, own.id])
             .execute(&pool)
             .await;
         tdh::cleanup_user(&pool, owner_id).await;
@@ -1733,81 +2369,276 @@ mod tests {
         serde_json::from_slice(&bytes).expect("json body")
     }
 
-    /// web#618: the VCS fields, metadata and attached artifacts were stored
-    /// on create and attach but the reads answered without them, so the
-    /// Builds page had nothing to show
+    fn artifact_paths(build: &serde_json::Value) -> Vec<String> {
+        let mut paths: Vec<String> = build["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .flat_map(|m| m["artifacts"].as_array().expect("artifacts").iter())
+            .map(|a| a["path"].as_str().expect("path").to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// #6046 + #6240: the reads return the VCS fields, metadata and attached
+    /// artifacts the writes store, but `metadata` and the VCS fields only to
+    /// the build's creator or an administrator, `vcs_url` never with its
+    /// credentials (stripped on create, and on read for older rows), and the
+    /// artifact paths of another user's build only where they name a
+    /// repository the caller can read. #6048 returned all of it to any
+    /// signed-in caller, a `read:artifacts` token included. #6281: the path
+    /// must also resolve to a stored artifact (a readable or public key with
+    /// nothing at that path stays hidden), and `artifact_count` is the number
+    /// shown.
     #[tokio::test]
-    async fn build_reads_return_vcs_metadata_and_modules_db() {
+    async fn build_reads_are_owner_gated_db() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let state = tdh::build_state(pool.clone(), "/tmp/ph-618-builds");
-        let (user_id, username) = tdh::create_user(&pool).await;
-        let app = tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
-        let name = format!("ph-618-{}", Uuid::new_v4());
-        let metadata = json!({
-            "pipeline_url": "https://ci.example.test/p/1",
-            "runner": "linux-amd64",
-        });
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-6240-builds");
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (other_id, other_name) = tdh::create_user(&pool).await;
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (open_repo, open_key, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (hidden_repo, hidden_key, _) = tdh::create_repo(&pool, "local", "generic").await;
+        // #6281: a public repository every signed-in user reads, holding
+        // nothing at the paths the build records under its key.
+        let (public_repo, public_key, _) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+            .bind(public_repo)
+            .execute(&pool)
+            .await
+            .expect("public repo");
+        tdh::grant_repo_role(&pool, open_repo, other_id, "reader").await;
+        // Stored rows in the readable repository: `app.jar` as uploads store
+        // it, `slash.jar` with a leading `/` (shown), and `deleted.jar`
+        // soft-deleted (hidden from a non-owner).
+        for (path, deleted) in [
+            ("com/org/app.jar", false),
+            ("/com/org/slash.jar", false),
+            ("com/org/deleted.jar", true),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted) \
+                 VALUES ($1, $2, 'stored.jar', 10, $3, 'application/java-archive', $4, $5)",
+            )
+            .bind(open_repo)
+            .bind(path)
+            .bind("a".repeat(64))
+            .bind(format!("ph-6281/{}", Uuid::new_v4()))
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .expect("stored artifact");
+        }
 
+        let owner = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            tdh::make_auth(owner_id, &owner_name),
+        );
+        // A different, non-admin user holding only a `read:artifacts` token.
+        let other = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            AuthExtension {
+                is_api_token: true,
+                scopes: Some(vec!["read:artifacts".to_string()]),
+                ..tdh::make_auth(other_id, &other_name)
+            },
+        );
+        let admin = tdh::router_with_auth(
+            super::router(),
+            state.clone(),
+            tdh::admin_auth(admin_id, &admin_name),
+        );
+
+        let name = format!("ph-6240-{}", Uuid::new_v4());
+        let metadata = json!({ "env": { "NPM_TOKEN": "npm_SECRET6240" }, "runner": "linux" });
         let created = send_json(
-            app.clone(),
+            owner.clone(),
             post_json(
                 "/",
                 json!({
                     "name": name,
                     "build_number": 7,
-                    "vcs_url": "https://vcs.example.test/org/repo",
+                    "vcs_url": "https://x-access-token:ghs_SECRET6240@github.com/org/private",
                     "vcs_revision": "0123456789abcdef",
                     "vcs_branch": "main",
-                    "vcs_message": "ph-618 commit",
+                    "vcs_message": "ph-6240 commit",
                     "metadata": metadata,
                 }),
             ),
         )
         .await;
         let id = created["id"].as_str().expect("build id").to_string();
+        assert_eq!(created["vcs_url"], "https://github.com/org/private");
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("stored vcs_url");
+        assert_eq!(
+            stored.as_deref(),
+            Some("https://github.com/org/private"),
+            "credentials are stripped before the row is written"
+        );
+
+        let open_path = format!("{open_key}/com/org/app.jar");
+        let hidden_path = format!("{hidden_key}/com/org/secret.jar");
+        let unstored_path = format!("{open_key}/com/org/typed.jar");
+        let public_path = format!("{public_key}/never-stored.jar");
+        let slash_path = format!("{open_key}/com/org/slash.jar");
+        let deleted_path = format!("{open_key}/com/org/deleted.jar");
         send_json(
-            app.clone(),
+            owner.clone(),
             post_json(
                 &format!("/{id}/artifacts"),
                 json!({ "artifacts": [
-                    { "module_name": "app", "name": "app.jar", "path": "dist/app.jar",
+                    { "module_name": "app", "name": "app.jar", "path": open_path,
                       "checksum_sha256": "a".repeat(64), "size_bytes": 10 },
-                    { "module_name": "app", "name": "app.pom", "path": "dist/app.pom",
+                    { "module_name": "app", "name": "secret.jar", "path": hidden_path,
                       "checksum_sha256": "b".repeat(64), "size_bytes": 20 },
+                    { "name": "local.bin", "path": "dist/local.bin",
+                      "checksum_sha256": "c".repeat(64), "size_bytes": 30 },
+                    // #6281: names a readable repository, but nothing is
+                    // stored there at that path.
+                    { "name": "typed.jar", "path": unstored_path,
+                      "checksum_sha256": "d".repeat(64), "size_bytes": 40 },
+                    { "name": "public.jar", "path": public_path,
+                      "checksum_sha256": "e".repeat(64), "size_bytes": 50 },
+                    { "name": "slash.jar", "path": slash_path,
+                      "checksum_sha256": "f".repeat(64), "size_bytes": 60 },
+                    { "name": "deleted.jar", "path": deleted_path,
+                      "checksum_sha256": "1".repeat(64), "size_bytes": 70 },
                 ] }),
             ),
         )
         .await;
+        // A row stored before create stripped credentials reads back without them.
+        sqlx::query(
+            "UPDATE builds SET vcs_url = 'https://u:legacy_SECRET@github.com/org/private' \
+             WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("legacy vcs_url");
 
-        let got = send_json(app.clone(), tdh::get(format!("/{id}"))).await;
-        assert_eq!(got["vcs_url"], "https://vcs.example.test/org/repo");
-        assert_eq!(got["vcs_revision"], "0123456789abcdef");
-        assert_eq!(got["vcs_branch"], "main");
-        assert_eq!(got["vcs_message"], "ph-618 commit");
-        assert_eq!(got["metadata"], metadata);
-        assert_eq!(got["artifact_count"], 2);
-        let modules = got["modules"].as_array().expect("modules");
-        assert_eq!(modules.len(), 1, "{got}");
-        assert_eq!(modules[0]["name"], "app");
-        let artifacts = modules[0]["artifacts"].as_array().expect("artifacts");
-        assert_eq!(artifacts.len(), 2, "{got}");
-        assert_eq!(artifacts[0]["path"], "dist/app.jar");
-        assert_eq!(artifacts[1]["path"], "dist/app.pom");
-        assert_eq!(artifacts[1]["size_bytes"], 20);
+        let mut all = vec![
+            open_path.clone(),
+            hidden_path.clone(),
+            "dist/local.bin".to_string(),
+            unstored_path.clone(),
+            public_path.clone(),
+            slash_path.clone(),
+            deleted_path.clone(),
+        ];
+        all.sort();
 
-        let list = send_json(app, tdh::get(format!("/?search={name}"))).await;
+        // The creator and an administrator see everything, minus credentials.
+        for (who, app) in [("owner", &owner), ("admin", &admin)] {
+            let got = send_json(app.clone(), tdh::get(format!("/{id}"))).await;
+            assert_eq!(
+                got["vcs_url"], "https://github.com/org/private",
+                "{who}: {got}"
+            );
+            assert_eq!(got["vcs_revision"], "0123456789abcdef", "{who}");
+            assert_eq!(got["vcs_branch"], "main", "{who}");
+            assert_eq!(got["vcs_message"], "ph-6240 commit", "{who}");
+            assert_eq!(got["metadata"], metadata, "{who}");
+            assert_eq!(got["artifact_count"], 7, "{who}");
+            assert_eq!(artifact_paths(&got), all, "{who}");
+
+            let list = send_json(app.clone(), tdh::get(format!("/?search={name}"))).await;
+            let items = list["items"].as_array().expect("items");
+            assert_eq!(items.len(), 1, "{who}: {list}");
+            assert_eq!(items[0]["metadata"], metadata, "{who}");
+            assert_eq!(
+                items[0]["vcs_url"], "https://github.com/org/private",
+                "{who}"
+            );
+            assert_eq!(artifact_paths(&items[0]), all, "{who}");
+            assert_eq!(items[0]["artifact_count"], 7, "{who}");
+        }
+
+        // Anyone else: the build, without metadata or any VCS field, and
+        // only the artifact stored in a repository it can read.
+        let got = send_json(other.clone(), tdh::get(format!("/{id}"))).await;
+        let list = send_json(other.clone(), tdh::get(format!("/?search={name}"))).await;
         let items = list["items"].as_array().expect("items");
         assert_eq!(items.len(), 1, "{list}");
-        assert_eq!(items[0]["vcs_url"], "https://vcs.example.test/org/repo");
-        assert_eq!(items[0]["vcs_branch"], "main");
-        assert_eq!(items[0]["metadata"], metadata);
-        assert_eq!(
-            items[0]["modules"][0]["artifacts"].as_array().map(Vec::len),
-            Some(2)
-        );
+        for b in [&got, &items[0]] {
+            assert!(b.get("metadata").is_none(), "{b}");
+            for field in ["vcs_url", "vcs_revision", "vcs_branch", "vcs_message"] {
+                assert!(b.get(field).is_none(), "{field}: {b}");
+            }
+            let mut shown = vec![open_path.clone(), slash_path.clone()];
+            shown.sort();
+            assert_eq!(artifact_paths(b), shown, "{b}");
+            // #6281: the count is what it is shown, not how many exist.
+            assert_eq!(b["artifact_count"], 2, "{b}");
+            let text = b.to_string();
+            for secret in [
+                "SECRET6240",
+                "legacy_SECRET",
+                hidden_key.as_str(),
+                "dist/local.bin",
+                "typed.jar",
+                "deleted.jar",
+                public_key.as_str(),
+            ] {
+                assert!(!text.contains(secret), "{secret} leaked: {text}");
+            }
+        }
+
+        let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, open_repo, other_id).await;
+        tdh::cleanup(&pool, hidden_repo, owner_id).await;
+        tdh::cleanup(&pool, public_repo, admin_id).await;
+    }
+
+    /// #6240 review: the write keeps a URL whose userinfo is ambiguous (a
+    /// single-label host with an `@` in the path) whole, since a cut there is
+    /// unrecoverable, and the read applies the strict rules to it.
+    #[tokio::test]
+    async fn ambiguous_vcs_url_is_stored_whole_and_read_strict_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-6240-ambiguous");
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let app = tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
+        let name = format!("ph-6240-amb-{}", Uuid::new_v4());
+        let raw = "https://gitlab/org/repo@v1";
+        let created = send_json(
+            app.clone(),
+            post_json(
+                "/",
+                json!({ "name": name, "build_number": 1, "vcs_url": raw }),
+            ),
+        )
+        .await;
+        let id = created["id"].as_str().expect("build id").to_string();
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("stored vcs_url");
+        assert_eq!(stored.as_deref(), Some(raw), "nothing is lost in storage");
+        let read = strip_vcs_userinfo(raw, UserinfoRules::Read);
+        assert_eq!(created["vcs_url"], read.as_str());
+        let got = send_json(app, tdh::get(format!("/{id}"))).await;
+        assert_eq!(got["vcs_url"], read.as_str(), "{got}");
 
         let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
             .bind(&name)
@@ -1816,20 +2647,289 @@ mod tests {
         tdh::cleanup_user(&pool, user_id).await;
     }
 
-    /// web#618: the list parsed `sort_by` and always ordered by build number
+    /// #6240: the artifacts a read returns per build are capped.
+    #[tokio::test]
+    async fn build_reads_cap_artifacts_per_build_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let name = format!("ph-6240-cap-{}", Uuid::new_v4());
+        let build_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO builds (name, build_number, status, created_by) \
+             VALUES ($1, 1, 'running', $2) RETURNING id",
+        )
+        .bind(&name)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("build");
+        sqlx::query(
+            "INSERT INTO build_artifacts (build_id, name, path, checksum_sha256) \
+             SELECT $1, 'a' || g, 'dist/a' || g, repeat('0', 64) FROM generate_series(1, 60) g",
+        )
+        .bind(build_id)
+        .execute(&pool)
+        .await
+        .expect("artifacts");
+        let service = BuildService::new(pool.clone());
+        let rows = service
+            .list_artifacts(&[build_id], MAX_ARTIFACTS_PER_LISTED_BUILD)
+            .await
+            .expect("list");
+        assert_eq!(rows.len() as i64, MAX_ARTIFACTS_PER_LISTED_BUILD);
+        let rows = service
+            .list_artifacts(&[build_id], MAX_ARTIFACTS_PER_BUILD)
+            .await
+            .expect("list");
+        assert_eq!(rows.len(), 60);
+        assert!(rows
+            .windows(2)
+            .all(|w| (w[0].created_at, w[0].id) <= (w[1].created_at, w[1].id)));
+
+        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+            .bind(build_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, user_id).await;
+    }
+
+    #[test]
+    fn partition_bulk_delete_keeps_order_and_reports_each_refusal() {
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mine, theirs, legacy, unknown) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let owners = std::collections::HashMap::from([
+            (mine, Some(me)),
+            (theirs, Some(other)),
+            (legacy, None),
+        ]);
+        let ids = [unknown, mine, theirs, legacy];
+        let (allowed, failed) = partition_bulk_delete(&ids, &owners, false, me);
+        assert_eq!(allowed, [mine]);
+        let failure = |id, reason: &str| DeleteBuildFailure {
+            id,
+            reason: reason.to_string(),
+        };
+        assert_eq!(
+            failed,
+            [
+                failure(unknown, "not_found"),
+                failure(theirs, "forbidden"),
+                failure(legacy, "forbidden"),
+            ]
+        );
+        let (allowed, failed) = partition_bulk_delete(&ids, &owners, true, me);
+        assert_eq!(allowed, [mine, theirs, legacy]);
+        assert_eq!(failed, [failure(unknown, "not_found")]);
+    }
+
+    fn delete_req(uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    /// web#618: builds could not be deleted at all, no route answered
+    /// DELETE. A build goes with its artifact list, only its creator or an
+    /// administrator may delete it, a token needs `delete:artifacts`, and a
+    /// bulk delete reports foreign and unknown ids without stopping
+    #[tokio::test]
+    async fn build_delete_single_and_bulk_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-618-delete");
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (other_id, other_name) = tdh::create_user(&pool).await;
+        let owner = tdh::make_auth(owner_id, &owner_name);
+        let app = |auth: AuthExtension| tdh::router_with_auth(super::router(), state.clone(), auth);
+        let as_owner = app(owner.clone());
+        let as_other = app(tdh::make_auth(other_id, &other_name));
+        let as_admin = app(tdh::admin_auth(other_id, &other_name));
+        let write_token = app(AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["write:artifacts".to_string()]),
+            ..owner.clone()
+        });
+        let prefix = format!("ph-618-del-{}", Uuid::new_v4());
+
+        let create = |app: axum::Router, n: i32| {
+            let name = format!("{prefix}-{n}");
+            async move {
+                let b = send_json(
+                    app,
+                    post_json("/", json!({ "name": name, "build_number": n })),
+                )
+                .await;
+                Uuid::parse_str(b["id"].as_str().expect("id")).expect("uuid")
+            }
+        };
+        let exists = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM builds WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("exists")
+            }
+        };
+
+        let first = create(as_owner.clone(), 1).await;
+        let second = create(as_owner.clone(), 2).await;
+        let foreign = create(as_other.clone(), 3).await;
+        let third = create(as_owner.clone(), 4).await;
+        let own_scoped = create(as_other.clone(), 5).await;
+        send_json(
+            as_owner.clone(),
+            post_json(
+                &format!("/{first}/artifacts"),
+                json!({ "artifacts": [{ "name": "a.jar", "path": "dist/a.jar",
+                    "checksum_sha256": "a".repeat(64), "size_bytes": 1 }] }),
+            ),
+        )
+        .await;
+
+        // Another user and a token without delete:artifacts are refused
+        let (status, _) = tdh::send(as_other.clone(), delete_req(&format!("/{first}"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = tdh::send(write_token.clone(), delete_req(&format!("/{first}"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) =
+            tdh::send(write_token, post_json("/delete", json!({ "ids": [first] }))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(exists(first).await);
+
+        // The owner deletes it, its artifact list goes with it
+        let (status, body) = tdh::send(as_owner.clone(), delete_req(&format!("/{first}"))).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(!exists(first).await);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM build_artifacts WHERE build_id = $1")
+                .bind(first)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(rows, 0);
+        let (status, _) = tdh::send(as_owner.clone(), tdh::get(format!("/{first}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = tdh::send(as_owner.clone(), delete_req(&format!("/{first}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let audit = tdh::audit_row_eventually(&pool, first, "BUILD_DELETED").await;
+        assert_eq!(audit.user_id, Some(owner_id));
+        assert_eq!(audit.resource_type, "build");
+        assert_eq!(audit.details["build_number"], 1);
+        assert_eq!(audit.details["bulk"], false);
+
+        // Bulk: own, foreign, unknown and a duplicate in one call
+        let unknown = Uuid::new_v4();
+        let got = send_json(
+            as_owner.clone(),
+            post_json(
+                "/delete",
+                json!({ "ids": [second, foreign, unknown, second] }),
+            ),
+        )
+        .await;
+        assert_eq!(got["deleted"], json!([second]));
+        assert_eq!(
+            got["failed"],
+            json!([
+                { "id": foreign, "reason": "forbidden" },
+                { "id": unknown, "reason": "not_found" },
+            ])
+        );
+        assert!(!exists(second).await);
+        assert!(exists(foreign).await);
+        assert_eq!(
+            tdh::audit_row_eventually(&pool, second, "BUILD_DELETED")
+                .await
+                .details["bulk"],
+            true
+        );
+
+        // Empty and oversized requests are refused whole
+        let (status, _) =
+            tdh::send(as_owner.clone(), post_json("/delete", json!({ "ids": [] }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let too_many: Vec<Uuid> = (0..=MAX_BULK_DELETE).map(|_| Uuid::new_v4()).collect();
+        let (status, _) =
+            tdh::send(as_owner, post_json("/delete", json!({ "ids": too_many }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A repository-scoped admin token deletes only its own builds
+        let scoped_admin = app(AuthExtension {
+            is_api_token: true,
+            allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+            ..tdh::admin_auth(other_id, &other_name)
+        });
+        let (status, _) = tdh::send(scoped_admin.clone(), delete_req(&format!("/{third}"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let got = send_json(
+            scoped_admin.clone(),
+            post_json("/delete", json!({ "ids": [third, own_scoped] })),
+        )
+        .await;
+        assert_eq!(got["deleted"], json!([own_scoped]));
+        assert_eq!(
+            got["failed"],
+            json!([{ "id": third, "reason": "forbidden" }])
+        );
+        assert!(exists(third).await);
+
+        // An administrator deletes any build, one without a creator included
+        let legacy: Uuid = sqlx::query_scalar(
+            "INSERT INTO builds (name, build_number, status) VALUES ($1, 9, 'running') RETURNING id",
+        )
+        .bind(format!("{prefix}-legacy"))
+        .fetch_one(&pool)
+        .await
+        .expect("legacy build");
+        let got = send_json(
+            as_admin,
+            post_json("/delete", json!({ "ids": [foreign, legacy, third] })),
+        )
+        .await;
+        assert_eq!(got["deleted"], json!([foreign, legacy, third]));
+        assert_eq!(got["failed"], json!([]));
+
+        let _ = sqlx::query("DELETE FROM builds WHERE name LIKE $1")
+            .bind(format!("{prefix}-%"))
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, owner_id).await;
+        tdh::cleanup_user(&pool, other_id).await;
+    }
+
+    /// #6046: the list parsed `sort_by` and always ordered by build number.
     #[tokio::test]
     async fn list_builds_honours_sort_by_db() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let state = tdh::build_state(pool.clone(), "/tmp/ph-618-sort");
+        let state = tdh::build_state(pool.clone(), "/tmp/ph-6046-sort");
         let (user_id, username) = tdh::create_user(&pool).await;
         let app = tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
-        let prefix = format!("ph-618-sort-{}", Uuid::new_v4());
+        let prefix = format!("ph-6046-sort-{}", Uuid::new_v4());
 
         // Build 1 is `-c` created 1h ago, build 2 `-b` 3h ago, build 3 `-a`
-        // 2h ago, so number, name and creation order all differ
+        // 2h ago, so number, name and creation order all differ.
         for (number, suffix, hours) in [(1, "c", 1), (2, "b", 3), (3, "a", 2)] {
             let created = send_json(
                 app.clone(),

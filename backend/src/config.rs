@@ -160,6 +160,134 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// Default lifetime of a presigned download URL, in seconds.
+const DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS: u64 = 300;
+
+/// Lifetime of presigned download URLs (#6633). `PRESIGNED_DOWNLOAD_EXPIRY_SECS`
+/// wins; when it is unset, the deprecated `S3_PRESIGN_EXPIRY_SECS` is used, so
+/// an operator who only set the older name gets the TTL they asked for.
+fn presigned_download_expiry_from_env() -> u64 {
+    resolve_presigned_download_expiry(
+        parse_expiry_secs(env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref()),
+        parse_expiry_secs(env::var("S3_PRESIGN_EXPIRY_SECS").ok().as_deref()),
+    )
+}
+
+/// Parse a TTL variable; a value that is not a number of seconds counts as unset.
+fn parse_expiry_secs(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Precedence for the presigned TTL, on already-parsed values (#6633).
+fn resolve_presigned_download_expiry(current: Option<u64>, legacy: Option<u64>) -> u64 {
+    current
+        .or(legacy)
+        .unwrap_or(DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS)
+}
+
+/// Startup warning for the deprecated `S3_PRESIGN_EXPIRY_SECS` (#6633), or
+/// `None` when it is unset. `current` is the parsed
+/// `PRESIGNED_DOWNLOAD_EXPIRY_SECS`, `legacy_raw` the raw
+/// `S3_PRESIGN_EXPIRY_SECS`; the verdict follows
+/// [`resolve_presigned_download_expiry`] on the same parsed values.
+fn s3_presign_expiry_deprecation(current: Option<u64>, legacy_raw: Option<&str>) -> Option<String> {
+    let raw = legacy_raw?;
+    Some(match (parse_expiry_secs(Some(raw)), current) {
+        (None, _) => format!(
+            "S3_PRESIGN_EXPIRY_SECS={raw} is deprecated and is not a number of seconds, \
+             so it is ignored; set PRESIGNED_DOWNLOAD_EXPIRY_SECS instead (#6633)"
+        ),
+        (Some(_), Some(_)) => format!(
+            "S3_PRESIGN_EXPIRY_SECS={raw} is deprecated and ignored because \
+             PRESIGNED_DOWNLOAD_EXPIRY_SECS is set; remove it (#6633)"
+        ),
+        (Some(legacy), None) => format!(
+            "S3_PRESIGN_EXPIRY_SECS is deprecated; rename it to \
+             PRESIGNED_DOWNLOAD_EXPIRY_SECS={legacy} (#6633)"
+        ),
+    })
+}
+
+/// The one startup line that says whether downloads from the primary storage
+/// backend are redirected, and if not, why (#6633). A redirect needs both
+/// `PRESIGNED_DOWNLOADS_ENABLED=true` and a backend that signs URLs
+/// (`S3_REDIRECT_DOWNLOADS=true`, `GCS_REDIRECT_DOWNLOADS=true` with a key,
+/// `AZURE_REDIRECT_DOWNLOADS=true` with Shared Key auth). Returns whether the
+/// line is a warning (exactly one of the two halves is on) and its text.
+fn presigned_redirect_startup_message(
+    presigned_enabled: bool,
+    storage_backend: &str,
+    backend_signs: bool,
+    expiry_secs: u64,
+) -> (bool, String) {
+    let backend_setting = match storage_backend {
+        "s3" => "S3_REDIRECT_DOWNLOADS=true",
+        "gcs" => "GCS_REDIRECT_DOWNLOADS=true with a service account key",
+        "azure" => "AZURE_REDIRECT_DOWNLOADS=true with Shared Key auth",
+        _ => "a storage backend that signs URLs (S3, GCS or Azure)",
+    };
+    match (presigned_enabled, backend_signs) {
+        (true, true) => {
+            // S3 and GCS signers cap a URL at 7 days; log what they sign.
+            const SIGNER_MAX_SECS: u64 = 7 * 24 * 60 * 60;
+            let capped = matches!(storage_backend, "s3" | "gcs") && expiry_secs > SIGNER_MAX_SECS;
+            let (ttl, note) = if capped {
+                (SIGNER_MAX_SECS, ", capped at 7 days")
+            } else {
+                (expiry_secs, "")
+            };
+            (
+                false,
+                format!(
+                    "Presigned download redirects on: {storage_backend} downloads redirect to \
+                     URLs valid for {ttl}s (PRESIGNED_DOWNLOAD_EXPIRY_SECS{note})"
+                ),
+            )
+        }
+        (true, false) => (
+            true,
+            format!(
+                "Presigned download redirects off: PRESIGNED_DOWNLOADS_ENABLED=true, but \
+                 redirects also need {backend_setting}; downloads stream through the backend"
+            ),
+        ),
+        (false, true) => (
+            true,
+            format!(
+                "Presigned download redirects off: {backend_setting} is set, but redirects \
+                 also need PRESIGNED_DOWNLOADS_ENABLED=true; downloads stream through the backend"
+            ),
+        ),
+        (false, false) => (
+            false,
+            "Presigned download redirects off: PRESIGNED_DOWNLOADS_ENABLED is not set".to_string(),
+        ),
+    }
+}
+
+/// Log the effective presigned-redirect state and TTL once at startup, and
+/// warn about the deprecated `S3_PRESIGN_EXPIRY_SECS` (#6633).
+/// `backend_signs` is the primary storage backend's `supports_redirect()`.
+pub fn log_presigned_redirect_state(config: &Config, backend_signs: bool) {
+    if let Some(msg) = s3_presign_expiry_deprecation(
+        parse_expiry_secs(env::var("PRESIGNED_DOWNLOAD_EXPIRY_SECS").ok().as_deref()),
+        env::var("S3_PRESIGN_EXPIRY_SECS").ok().as_deref(),
+    ) {
+        tracing::warn!("{msg}");
+    }
+    let (warn, msg) = presigned_redirect_startup_message(
+        config.presigned_downloads_enabled,
+        &config.storage_backend,
+        backend_signs,
+        config.presigned_download_expiry_secs,
+    );
+    if warn {
+        tracing::warn!("{msg}");
+    } else {
+        tracing::info!("{msg}");
+    }
+}
+
 /// The `DATABASE_URL` value backend images up to 1.11.x baked into their
 /// environment (`ENV DATABASE_URL=set-database-url-at-runtime`). The
 /// Dockerfiles no longer set it (#4819); an environment copied from an older
@@ -399,35 +527,16 @@ fn parse_opt_out_flag(value: Option<&str>) -> bool {
     )
 }
 
-/// Default for `SCANNER_TIMEOUT_SECS` (#5942).
-pub const DEFAULT_SCANNER_TIMEOUT_SECS: u64 = 300;
-
-/// Ceiling for `SCANNER_TIMEOUT_SECS`, under the scan worker's 600 s job
-/// budget so a timed-out scanner is recorded as failed inside the job instead
-/// of the whole job being dropped with every other scanner's result.
-pub const MAX_SCANNER_TIMEOUT_SECS: u64 = 540;
-
-/// `SCANNER_TIMEOUT_SECS`: wall-clock limit for one scanner's run on an
-/// artifact scan (#5942). Read at call time, not a `Config` field.
-pub fn scanner_timeout() -> std::time::Duration {
-    std::time::Duration::from_secs(parse_scanner_timeout_secs(
-        env::var("SCANNER_TIMEOUT_SECS").ok().as_deref(),
-    ))
-}
-
-fn parse_scanner_timeout_secs(value: Option<&str>) -> u64 {
-    let Some(secs) = value.and_then(|v| v.trim().parse::<u64>().ok()) else {
-        return DEFAULT_SCANNER_TIMEOUT_SECS;
-    };
-    let clamped = secs.clamp(1, MAX_SCANNER_TIMEOUT_SECS);
-    if clamped != secs {
-        tracing::warn!(
-            value = secs,
-            clamped,
-            "SCANNER_TIMEOUT_SECS out of range; clamping"
-        );
-    }
-    clamped
+/// `DATABASE_TCP_KEEPALIVES` (#4549): on unless set to `false`, `0`, `no` or
+/// `off`. Read by [`Config::from_env`] and by `artifact-keeper db-migrate`,
+/// whose session holds the migration lock for as long as a migration runs.
+pub(crate) fn database_tcp_keepalives_from_env() -> bool {
+    !matches!(
+        env::var("DATABASE_TCP_KEEPALIVES")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("false" | "0" | "no" | "off")
+    )
 }
 
 /// Parse the `TOTP_POLICY` env pin (#2805).
@@ -657,9 +766,32 @@ pub struct ProxyUpstreamSettings {
     /// Most fills allowed to run detached from their request at once: buffered
     /// fills, and streamed fills whose client stopped reading after the first
     /// bytes (#5509), each within the fetch deadline plus a 60-second commit
-    /// allowance. Env: `PROXY_UPSTREAM_MAX_DETACHED_FILLS`, clamped to
+    /// allowance (for a streamed fill, counted from when its client went
+    /// away). Refusals are counted in `ak_proxy_detached_fills_total`
+    /// (#5617). Env: `PROXY_UPSTREAM_MAX_DETACHED_FILLS`, clamped to
     /// 0..=1024. Default 16. Zero keeps every fill in its request.
     pub max_detached_fills: usize,
+    /// Whether a fill whose client went away is still run to completion so
+    /// the object is cached (#6400). `true` (the default) keeps the #5220
+    /// detached buffered fills and the #5509 streaming drains. `false`
+    /// cancels them: a buffered fill stays in its request and ends with it,
+    /// and a streamed fill whose client stops reading stops reading upstream,
+    /// unless another request on this replica is following the same stream
+    /// (it is then finished, so the follower is served). Off also undoes the #5509 fix for ranged reads: a cold `GET` with a
+    /// `Range` that ends before the object does no longer fills the cache, so
+    /// every such request fetches from upstream again. Env:
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`; only `false` or `0` turns
+    /// it off.
+    pub finish_fill_on_disconnect: bool,
+    /// Overall deadline of one streamed upstream body, in seconds, counted
+    /// from the request to the upstream (#6400). The read timeout restarts on
+    /// every chunk, so without it an upstream that trickles bytes holds a
+    /// client-attached stream for as long as its socket stays open. A body
+    /// still streaming at the deadline is aborted, and the abort is logged
+    /// and counted. The body is read as fast as its client takes it, so a slow
+    /// client counts against the deadline too. Env: `PROXY_UPSTREAM_STREAM_DEADLINE_SECS`, clamped to
+    /// 0..=604800. Default 0, no deadline (the behaviour before #6400).
+    pub stream_deadline_secs: u64,
 }
 
 impl Default for ProxyUpstreamSettings {
@@ -669,6 +801,8 @@ impl Default for ProxyUpstreamSettings {
             read_secs: 60,
             fetch_deadline_secs: 600,
             max_detached_fills: 16,
+            finish_fill_on_disconnect: true,
+            stream_deadline_secs: 0,
         }
     }
 }
@@ -690,7 +824,24 @@ impl ProxyUpstreamSettings {
                 d.max_detached_fills,
             )
             .clamp(0, 1024),
+            finish_fill_on_disconnect: parse_opt_out_flag(
+                env::var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT")
+                    .ok()
+                    .as_deref(),
+            ),
+            stream_deadline_secs: env_parse(
+                "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
+                d.stream_deadline_secs,
+            )
+            .clamp(0, 604_800),
         }
+    }
+
+    /// The overall deadline of a streamed upstream body (#6400), or `None`
+    /// when none is configured.
+    pub fn stream_deadline(&self) -> Option<std::time::Duration> {
+        (self.stream_deadline_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.stream_deadline_secs))
     }
 
     /// The connect timeout as a [`std::time::Duration`].
@@ -728,6 +879,17 @@ impl ProxyUpstreamSettings {
 ///   the warning threshold.
 /// * `QUOTA_HELP_URL`: an optional `http(s)` link added to every quota
 ///   refusal and shown in the web UI.
+/// * `QUOTA_PRECHECK_BUDGET_MS` (default 500): how long the check before an
+///   upload body is read may wait on the database before it admits the
+///   request unchecked (#6316).
+/// * `STORAGE_DISK_WARN_PERCENT` (default 95) and
+///   `STORAGE_DISK_BLOCK_PERCENT` (default 0, off): thresholds on how full
+///   the filesystem under `STORAGE_PATH` (and `AK_UPLOAD_STAGING_DIR`) is
+///   (#5191). At the warning threshold the backend logs and sets
+///   `ak_storage_disk_state`; at the block threshold writes are refused with
+///   `403 DISK_THRESHOLD_EXCEEDED` while reads keep working. Measured every
+///   `STORAGE_DISK_CHECK_INTERVAL_SECS` (default 5); see
+///   [`crate::services::quota::disk`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuotaSettings {
     /// `STORAGE_QUOTA_BYTES`; `0` = off.
@@ -742,6 +904,14 @@ pub struct QuotaSettings {
     pub transfer_grace_percent: u32,
     /// `QUOTA_HELP_URL`, kept only when it is an `http://` or `https://` URL.
     pub help_url: Option<String>,
+    /// `QUOTA_PRECHECK_BUDGET_MS`. Default 500.
+    pub precheck_budget_ms: u64,
+    /// `STORAGE_DISK_WARN_PERCENT`, 0..=100; `0` = off. Default 95.
+    pub disk_warn_percent: u8,
+    /// `STORAGE_DISK_BLOCK_PERCENT`, 0..=100; `0` = off. Default 0.
+    pub disk_block_percent: u8,
+    /// `STORAGE_DISK_CHECK_INTERVAL_SECS`, at least 1. Default 5.
+    pub disk_check_interval_secs: u64,
 }
 
 impl Default for QuotaSettings {
@@ -753,6 +923,10 @@ impl Default for QuotaSettings {
             transfer_warn_percent: 80,
             transfer_grace_percent: 0,
             help_url: None,
+            precheck_budget_ms: 500,
+            disk_warn_percent: 95,
+            disk_block_percent: 0,
+            disk_check_interval_secs: 5,
         }
     }
 }
@@ -776,6 +950,15 @@ impl QuotaSettings {
             )
             .min(1000),
             help_url: Self::parse_help_url(env::var("QUOTA_HELP_URL").ok().as_deref()),
+            precheck_budget_ms: env_parse("QUOTA_PRECHECK_BUDGET_MS", d.precheck_budget_ms),
+            disk_warn_percent: env_parse("STORAGE_DISK_WARN_PERCENT", d.disk_warn_percent).min(100),
+            disk_block_percent: env_parse("STORAGE_DISK_BLOCK_PERCENT", d.disk_block_percent)
+                .min(100),
+            disk_check_interval_secs: env_parse(
+                "STORAGE_DISK_CHECK_INTERVAL_SECS",
+                d.disk_check_interval_secs,
+            )
+            .max(1),
         }
     }
 
@@ -944,6 +1127,21 @@ pub struct Config {
     /// Set to `false` or `0` when the deployment does not accept Incus images;
     /// the scanner is then never constructed or consulted.
     pub incus_scanner_enabled: bool,
+
+    /// Whether the Trivy filesystem scan ignores the dependencies a JAR's
+    /// embedded build POM (`META-INF/maven/<g>/<a>/pom.xml`) only declares
+    /// (#6233), as grype has since #5340.
+    ///
+    /// Env var: `TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS` (opt-in). Default:
+    /// `false`, unchanged behaviour: Trivy grades every embedded build POM's
+    /// declarations. `true` or `1` drops a build POM with a `pom.properties`
+    /// beside it from the Trivy workspace, unless the archive bundles nested
+    /// libraries, which removes false positives such as #6233's. Known gap
+    /// when enabled: any shaded library whose own `META-INF/maven/**` was not
+    /// carried into the jar is then flagged by neither engine (maven-shade
+    /// embeds the original build POM, e.g. jackson-core's shaded
+    /// fastdoubleparser).
+    pub trivy_ignore_embedded_pom_declarations: bool,
 
     /// Lifetime, in seconds, of the short-lived per-repository pull token the
     /// scanner mints for private-image scans (#2093). Env
@@ -1242,8 +1440,9 @@ pub struct Config {
     /// Env var: `SCAN_WORKER_ENABLED`. Default: true.
     pub scan_worker_enabled: bool,
 
-    /// Scan jobs this instance runs concurrently. `None` matches
-    /// `MAX_CONCURRENT_SCAN_EXTRACTIONS`. Raise both together on worker pods.
+    /// Scan jobs this instance runs concurrently. `None` is 4, or
+    /// `MAX_CONCURRENT_SCAN_EXTRACTIONS` if that is lower. Raise both together
+    /// on worker pods.
     /// Env var: `SCAN_WORKER_CONCURRENCY`. Default: unset.
     pub scan_worker_concurrency: Option<usize>,
 
@@ -1360,9 +1559,10 @@ pub struct Config {
     /// databases with restricted connection budgets (e.g., shared RDS).
     ///
     /// Size the whole fleet, not one replica (#4549):
-    /// `DATABASE_MAX_CONNECTIONS × replicas` + the single-flight lock/wait
-    /// connections held outside the pool (capped per replica by
-    /// `PROXY_SINGLEFLIGHT_MAX_LOCK_WAITERS`) + headroom for one
+    /// `(DATABASE_MAX_CONNECTIONS + DATABASE_PROBE_CONNECTIONS) × replicas`,
+    /// plus the single-flight lock/wait connections held outside the pool
+    /// (capped per replica by
+    /// `PROXY_SINGLEFLIGHT_LOCK_MAX_CONNECTIONS`) + headroom for one
     /// rolling-update surge replica must stay below Postgres
     /// `max_connections`. The defaults give 3 × 50 = 150 against a stock
     /// server's 100; see the Database section of `.env.example`.
@@ -1377,6 +1577,54 @@ pub struct Config {
     /// under sustained pool exhaustion instead of piling up; raise for batch
     /// workloads where waiting is preferable to retrying.
     pub database_acquire_timeout_secs: u64,
+
+    /// Longest a request queues at the database admission gate for a slot
+    /// (see `database_request_concurrency`) while every slot is held and the
+    /// pool is busy (#4182). A request whose predicted wait (requests queued
+    /// ahead x average slot hold time / slots) is longer is answered
+    /// `503 POOL_EXHAUSTED` at once with a predicted `Retry-After`; one that
+    /// queues and still gets no slot in time is answered the same. Env var:
+    /// `DATABASE_REQUEST_ACQUIRE_WAIT_MS`. `None` (unset): the pool's own
+    /// acquire timeout, `DATABASE_ACQUIRE_TIMEOUT_SECS x 1000`, so the gate
+    /// sheds only where a queued acquire would have timed out anyway; see
+    /// [`Config::database_request_wait_ms`]. `0` turns the gate off.
+    pub database_request_acquire_wait_ms: Option<u64>,
+
+    /// Connections in the separate pool that `/health` and `/readyz` read
+    /// the database through, so a request pool saturated by a burst does not
+    /// fail the readiness probe of a replica that is busy, not broken
+    /// (#4182). Counts toward the connection budget on top of
+    /// `database_max_connections`. Env var: `DATABASE_PROBE_CONNECTIONS`.
+    /// Default 1. `0` makes the probes share the request pool (the behaviour
+    /// before 1.13).
+    pub database_probe_connections: u32,
+
+    /// How many requests may be in their handler phase at once while the
+    /// request pool is busy (#4182): past it, a request waits for an
+    /// admission permit within `database_request_acquire_wait_ms` and is
+    /// otherwise shed. Bounds how many requests compete for the pool's
+    /// connections, so an admitted request's queries wait behind a bounded
+    /// crowd instead of the whole burst. Sheds nothing while the pool has
+    /// room. Env var: `DATABASE_REQUEST_CONCURRENCY`. Default four per pool
+    /// connection (`None`: `4 × database_max_connections`, see
+    /// [`Config::database_request_slots`]). `0` turns the gate off.
+    pub database_request_concurrency: Option<usize>,
+
+    /// Share of the admission slots (percent) that only requests presenting
+    /// a credential (`Authorization`, `X-API-Key`, the session cookie, a
+    /// `/t/<token>/` path) may take while the pool is busy (#6344), so an
+    /// anonymous flood cannot shed authenticated clients. Env var:
+    /// `DATABASE_REQUEST_CREDENTIALED_RESERVE_PERCENT`. Default 25; `0`
+    /// turns the reserve off.
+    pub database_request_credentialed_reserve_percent: u8,
+
+    /// Share of the admission slots (percent) one client (best-effort client
+    /// IP) may hold or wait for while another client is waiting (#6344);
+    /// past it the client's next request is shed at once. A client alone on
+    /// a busy pool is not limited. Env var:
+    /// `DATABASE_REQUEST_CLIENT_SHARE_PERCENT`. Default 25; `0` turns the
+    /// share off.
+    pub database_request_client_share_percent: u8,
 
     /// Maximum number of bcrypt-bound auth operations (login,
     /// password verification, API-token verification) allowed to run
@@ -1499,6 +1747,21 @@ pub struct Config {
     pub rate_limit_enabled: bool,
     pub rate_limit_auth_per_window: u32,
     pub rate_limit_api_per_window: u32,
+    /// Per-principal request cap for native package-format routes and the OCI
+    /// registry, keyed by the authenticated user or API token owner. Anonymous
+    /// callers are covered by [`Self::rate_limit_registry_per_ip_per_window`]
+    /// instead. Deliberately generous by default so build fleets and CI caches
+    /// keep working; tune it to bound one token's request rate. Env var:
+    /// `RATE_LIMIT_REGISTRY_PER_MIN`. Default: 100000.
+    pub rate_limit_registry_per_window: u32,
+    /// Per-client-IP request cap for native package-format routes and the OCI
+    /// registry. Anonymous callers are always charged against this bucket.
+    /// Authenticated callers are charged against it only when
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS` is configured, so a shared ingress or
+    /// NAT without trusted proxy attribution does not collapse every caller
+    /// into one IP bucket. Env var: `RATE_LIMIT_REGISTRY_PER_IP_PER_MIN`.
+    /// Default: 50000.
+    pub rate_limit_registry_per_ip_per_window: u32,
     pub rate_limit_search_per_window: u32,
     /// Per-IP requests-per-window cap on endpoints that mint presigned
     /// download URLs. Stricter than the API bucket because the presign
@@ -1690,6 +1953,8 @@ pub struct Config {
 
     /// Expiry in seconds for presigned download URLs. Only used when
     /// `presigned_downloads_enabled` is true. Default: 300 (5 minutes).
+    /// Read from `PRESIGNED_DOWNLOAD_EXPIRY_SECS`, else the deprecated
+    /// `S3_PRESIGN_EXPIRY_SECS` (#6633).
     pub presigned_download_expiry_secs: u64,
 
     /// Verify a stored artifact's bytes against its recorded SHA-256 while
@@ -1703,6 +1968,12 @@ pub struct Config {
     /// Default: true. Set `DOWNLOAD_VERIFY_CHECKSUMS=false` to skip the
     /// per-download hash (integrity is then the client's responsibility).
     pub download_verify_checksums: bool,
+
+    /// Interval between presigned OCI blob background integrity checks
+    /// (#5217), in seconds. A presigned redirect cannot verify bytes inline,
+    /// so a Remote blob is hashed in the background at most once per interval
+    /// and repaired from upstream on mismatch. Default: 86400 (24h).
+    pub oci_presign_repair_check_interval_secs: u64,
 
     /// Interval between scheduled storage scrub passes (#3910), in seconds.
     /// `0` (default) disables the scheduled scrub; the admin endpoint
@@ -1932,6 +2203,7 @@ redacted_debug!(Config {
     show scan_worker_trivy_adapter_url,
     show scan_rescan_max_per_day,
     show incus_scanner_enabled,
+    show trivy_ignore_embedded_pom_declarations,
     show scan_token_ttl_seconds,
     show openscap_url,
     show openscap_profile,
@@ -1990,6 +2262,11 @@ redacted_debug!(Config {
     show database_max_connections,
     show database_min_connections,
     show database_acquire_timeout_secs,
+    show database_request_acquire_wait_ms,
+    show database_probe_connections,
+    show database_request_concurrency,
+    show database_request_credentialed_reserve_percent,
+    show database_request_client_share_percent,
     show database_idle_timeout_secs,
     show database_max_lifetime_secs,
     show database_tcp_keepalives,
@@ -2007,6 +2284,8 @@ redacted_debug!(Config {
     show rate_limit_enabled,
     show rate_limit_auth_per_window,
     show rate_limit_api_per_window,
+    show rate_limit_registry_per_window,
+    show rate_limit_registry_per_ip_per_window,
     show rate_limit_search_per_window,
     show rate_limit_login_global_per_window,
     show rate_limit_login_per_window,
@@ -2036,6 +2315,7 @@ redacted_debug!(Config {
     show presigned_downloads_enabled,
     show presigned_download_expiry_secs,
     show download_verify_checksums,
+    show oci_presign_repair_check_interval_secs,
     show storage_scrub_interval_secs,
     show storage_scrub_max_objects,
     show storage_scrub_max_bytes,
@@ -2098,6 +2378,7 @@ impl Default for Config {
             trivy_url: None,
             trivy_adapter_url: None,
             incus_scanner_enabled: true,
+            trivy_ignore_embedded_pom_declarations: false,
             scan_token_ttl_seconds: 300,
             openscap_url: None,
             openscap_profile: crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into(),
@@ -2162,6 +2443,11 @@ impl Default for Config {
             database_max_connections: 50,
             database_min_connections: 5,
             database_acquire_timeout_secs: 5,
+            database_request_acquire_wait_ms: None,
+            database_probe_connections: 1,
+            database_request_concurrency: None,
+            database_request_credentialed_reserve_percent: 25,
+            database_request_client_share_percent: 25,
             database_idle_timeout_secs: 600,
             database_max_lifetime_secs: 1800,
             database_tcp_keepalives: true,
@@ -2177,6 +2463,8 @@ impl Default for Config {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 10000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
             rate_limit_login_global_per_window: 8192,
@@ -2210,6 +2498,7 @@ impl Default for Config {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -2250,6 +2539,23 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The database admission gate's wait budget in milliseconds (#4182):
+    /// `DATABASE_REQUEST_ACQUIRE_WAIT_MS` when set, otherwise the pool's own
+    /// acquire timeout, so the gate never sheds a request that would have got
+    /// a connection on the pool before it timed out. `0`: gate off.
+    pub fn database_request_wait_ms(&self) -> u64 {
+        self.database_request_acquire_wait_ms
+            .unwrap_or(self.database_acquire_timeout_secs.saturating_mul(1000))
+    }
+
+    /// Database admission slots (#4182): `DATABASE_REQUEST_CONCURRENCY` when
+    /// set, otherwise four per pool connection, so a smaller or larger pool
+    /// scales the gate with it.
+    pub fn database_request_slots(&self) -> usize {
+        self.database_request_concurrency
+            .unwrap_or(4 * self.database_max_connections as usize)
+    }
+
     /// The HTTP/1 header-read timeout to hand the server (#4665); `None`
     /// when `HTTP_HEADER_READ_TIMEOUT_SECS=0` turned it off.
     pub fn http_header_read_timeout(&self) -> Option<std::time::Duration> {
@@ -2329,6 +2635,11 @@ impl Config {
             trivy_adapter_url: env::var("TRIVY_ADAPTER_URL").ok().filter(|s| !s.is_empty()),
             incus_scanner_enabled: parse_opt_out_flag(
                 env::var("INCUS_SCANNER_ENABLED").ok().as_deref(),
+            ),
+            trivy_ignore_embedded_pom_declarations: parse_opt_in_flag(
+                env::var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS")
+                    .ok()
+                    .as_deref(),
             ),
             scan_token_ttl_seconds: env_parse("SCAN_TOKEN_TTL_SECONDS", 300),
             openscap_url: env::var("OPENSCAP_URL").ok(),
@@ -2566,14 +2877,26 @@ impl Config {
             database_max_connections: env_parse("DATABASE_MAX_CONNECTIONS", 50),
             database_min_connections: env_parse("DATABASE_MIN_CONNECTIONS", 5),
             database_acquire_timeout_secs: env_parse("DATABASE_ACQUIRE_TIMEOUT_SECS", 5),
+            database_request_acquire_wait_ms: env::var("DATABASE_REQUEST_ACQUIRE_WAIT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            database_probe_connections: env_parse("DATABASE_PROBE_CONNECTIONS", 1),
+            database_request_concurrency: env::var("DATABASE_REQUEST_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            database_request_credentialed_reserve_percent: env_parse::<u8>(
+                "DATABASE_REQUEST_CREDENTIALED_RESERVE_PERCENT",
+                25,
+            )
+            .min(100),
+            database_request_client_share_percent: env_parse::<u8>(
+                "DATABASE_REQUEST_CLIENT_SHARE_PERCENT",
+                25,
+            )
+            .min(100),
             database_idle_timeout_secs: env_parse("DATABASE_IDLE_TIMEOUT_SECS", 600),
             database_max_lifetime_secs: env_parse("DATABASE_MAX_LIFETIME_SECS", 1800),
-            database_tcp_keepalives: !matches!(
-                env::var("DATABASE_TCP_KEEPALIVES")
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .as_deref(),
-                Ok("false" | "0" | "no" | "off")
-            ),
+            database_tcp_keepalives: database_tcp_keepalives_from_env(),
             auth_max_concurrency: env_parse("AUTH_MAX_CONCURRENCY", default_auth_max_concurrency()),
             global_max_concurrency: env_parse("GLOBAL_MAX_CONCURRENCY", 512_usize),
             global_request_timeout_secs: env_parse("GLOBAL_REQUEST_TIMEOUT_SECS", 120_u64),
@@ -2592,6 +2915,11 @@ impl Config {
             rate_limit_enabled: parse_opt_out_flag(env::var("RATE_LIMIT_ENABLED").ok().as_deref()),
             rate_limit_auth_per_window: env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
             rate_limit_api_per_window: env_parse("RATE_LIMIT_API_PER_MIN", 10000),
+            rate_limit_registry_per_window: env_parse("RATE_LIMIT_REGISTRY_PER_MIN", 100000),
+            rate_limit_registry_per_ip_per_window: env_parse(
+                "RATE_LIMIT_REGISTRY_PER_IP_PER_MIN",
+                50000,
+            ),
             rate_limit_search_per_window: env_parse("RATE_LIMIT_SEARCH_PER_MIN", 300),
             rate_limit_presign_per_window: env_parse("RATE_LIMIT_PRESIGN_PER_MIN", 30),
             rate_limit_login_global_per_window: env_parse(
@@ -2687,10 +3015,14 @@ impl Config {
                 env::var("PRESIGNED_DOWNLOADS_ENABLED").as_deref(),
                 Ok("true" | "1")
             ),
-            presigned_download_expiry_secs: env_parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS", 300),
+            presigned_download_expiry_secs: presigned_download_expiry_from_env(),
             download_verify_checksums: !matches!(
                 env::var("DOWNLOAD_VERIFY_CHECKSUMS").as_deref(),
                 Ok("false" | "0")
+            ),
+            oci_presign_repair_check_interval_secs: env_parse(
+                "OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS",
+                24 * 60 * 60,
             ),
             proxy_singleflight_advisory_locks_enabled: matches!(
                 env::var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED").as_deref(),
@@ -3199,6 +3531,50 @@ fn secret_alphabet_size(chars: &[char]) -> usize {
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
+
+    /// #4182: the admission slots follow the pool unless pinned.
+    #[test]
+    fn request_slots_default_to_four_per_pool_connection_4182() {
+        let derived = Config {
+            database_max_connections: 20,
+            database_request_concurrency: None,
+            ..Config::default()
+        };
+        assert_eq!(derived.database_request_slots(), 80);
+        assert_eq!(Config::default().database_request_slots(), 200);
+        let pinned = Config {
+            database_request_concurrency: Some(7),
+            ..derived.clone()
+        };
+        assert_eq!(pinned.database_request_slots(), 7);
+        let off = Config {
+            database_request_concurrency: Some(0),
+            ..derived
+        };
+        assert_eq!(off.database_request_slots(), 0);
+    }
+
+    /// #4182: the gate's wait follows the pool's acquire timeout unless set.
+    #[test]
+    fn request_wait_defaults_to_the_acquire_timeout_4182() {
+        assert_eq!(Config::default().database_request_wait_ms(), 5_000);
+        let slower = Config {
+            database_acquire_timeout_secs: 12,
+            ..Config::default()
+        };
+        assert_eq!(slower.database_request_wait_ms(), 12_000);
+        let pinned = Config {
+            database_request_acquire_wait_ms: Some(500),
+            ..slower.clone()
+        };
+        assert_eq!(pinned.database_request_wait_ms(), 500);
+        let off = Config {
+            database_request_acquire_wait_ms: Some(0),
+            ..slower
+        };
+        assert_eq!(off.database_request_wait_ms(), 0);
+    }
+
     use super::*;
     use std::sync::Mutex;
 
@@ -3231,36 +3607,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // parse_opt_in_flag (pure; blob GC opt-in, #1408)
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn scanner_timeout_defaults_and_clamps_below_the_job_budget() {
-        assert_eq!(
-            parse_scanner_timeout_secs(None),
-            DEFAULT_SCANNER_TIMEOUT_SECS
-        );
-        assert_eq!(
-            parse_scanner_timeout_secs(Some("")),
-            DEFAULT_SCANNER_TIMEOUT_SECS
-        );
-        assert_eq!(
-            parse_scanner_timeout_secs(Some("soon")),
-            DEFAULT_SCANNER_TIMEOUT_SECS
-        );
-        assert_eq!(parse_scanner_timeout_secs(Some(" 120 ")), 120);
-        assert_eq!(parse_scanner_timeout_secs(Some("0")), 1);
-        assert_eq!(
-            parse_scanner_timeout_secs(Some("3600")),
-            MAX_SCANNER_TIMEOUT_SECS
-        );
-
-        env::set_var("SCANNER_TIMEOUT_SECS", "45");
-        assert_eq!(scanner_timeout(), std::time::Duration::from_secs(45));
-        env::remove_var("SCANNER_TIMEOUT_SECS");
-        assert_eq!(
-            scanner_timeout(),
-            std::time::Duration::from_secs(DEFAULT_SCANNER_TIMEOUT_SECS)
-        );
-    }
 
     #[test]
     fn parse_opt_in_flag_truth_table() {
@@ -3328,6 +3674,31 @@ mod tests {
             !disabled_config.incus_scanner_enabled,
             "INCUS_SCANNER_ENABLED=false must disable Incus scanner construction"
         );
+    }
+
+    /// #6233: `TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS` is opt-in: off by
+    /// default (today's behaviour), on only for an explicit `true`/`1`.
+    #[test]
+    fn test_config_trivy_ignore_embedded_pom_declarations_is_opt_in_6233() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_jwt = env::var("JWT_SECRET").ok();
+        let saved_flag = env::var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS").ok();
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+
+        env::remove_var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS");
+        let default_config = Config::from_env().expect("config should load");
+        env::set_var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS", "true");
+        let enabled_config = Config::from_env().expect("config should load");
+
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("JWT_SECRET", saved_jwt);
+        restore_env("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS", saved_flag);
+
+        assert!(!default_config.trivy_ignore_embedded_pom_declarations);
+        assert!(!Config::default().trivy_ignore_embedded_pom_declarations);
+        assert!(enabled_config.trivy_ignore_embedded_pom_declarations);
     }
 
     /// #5288: `UPSTREAM_JOBS_PAUSED` is opt-in; only `true`/`1` pauses the
@@ -3420,6 +3791,26 @@ mod tests {
             config.rate_limit_login_window_secs, 600,
             "RATE_LIMIT_LOGIN_WINDOW_SECS must override the login window length"
         );
+    }
+
+    #[test]
+    fn test_config_registry_rate_limit_env_override() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_jwt = env::var("JWT_SECRET").ok();
+        let saved_principal = env::var("RATE_LIMIT_REGISTRY_PER_MIN").ok();
+        let saved_ip = env::var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN").ok();
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+        env::set_var("RATE_LIMIT_REGISTRY_PER_MIN", "17");
+        env::set_var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", "5");
+        let config = Config::from_env().expect("config should load");
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("JWT_SECRET", saved_jwt);
+        restore_env("RATE_LIMIT_REGISTRY_PER_MIN", saved_principal);
+        restore_env("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", saved_ip);
+        assert_eq!(config.rate_limit_registry_per_window, 17);
+        assert_eq!(config.rate_limit_registry_per_ip_per_window, 5);
     }
 
     #[test]
@@ -4132,6 +4523,92 @@ mod tests {
                 workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
                 "{name} must set the aarch64 C compiler for the cross-built \
                  jemalloc (#5130)"
+            );
+        }
+    }
+
+    /// #6218: with `codegen-units = 1` the 1.12 backend does not fit the
+    /// 7 GiB macos-latest runner, which pages for most of the build and took
+    /// 145-167 min per macOS leg. Both release workflows must raise the unit
+    /// count on macOS only, with the same value. release-cli-caches.yml must
+    /// do it before `Cache Cargo` (rust-cache keys on CARGO_* variables);
+    /// release.yml restores no cache at all (#6178, see
+    /// `release_restores_no_build_cache_6178`). Linux and Windows keep the
+    /// profile's 1.
+    #[test]
+    fn release_macos_legs_raise_codegen_units_6218() {
+        let step = "      - name: Use 16 codegen units on the 7 GiB macOS runners\n        \
+                    if: runner.os == 'macOS'\n        \
+                    run: echo \"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16\" >> \"$GITHUB_ENV\"\n";
+        for (name, workflow) in [
+            (
+                "release.yml",
+                include_str!("../../.github/workflows/release.yml"),
+            ),
+            (
+                "release-cli-caches.yml",
+                include_str!("../../.github/workflows/release-cli-caches.yml"),
+            ),
+        ] {
+            let at = workflow.find(step).unwrap_or_else(|| {
+                panic!(
+                    "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
+                     macOS only, in the step named \"Use 16 codegen units on \
+                     the 7 GiB macOS runners\" (#6218)"
+                )
+            });
+            if name == "release-cli-caches.yml" {
+                let cache = workflow
+                    .find("      - name: Cache Cargo\n")
+                    .unwrap_or_else(|| panic!("{name} has no `Cache Cargo` step"));
+                assert!(
+                    at < cache,
+                    "{name} must set the codegen-units override before `Cache \
+                     Cargo`, or rust-cache keys it without the override (#6218)"
+                );
+            }
+            assert_eq!(
+                workflow
+                    .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
+                    .count(),
+                1,
+                "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
+                 once, in the macOS-only step (#6218)"
+            );
+        }
+    }
+
+    /// #6178: release.yml restores no build cache. It used to restore the
+    /// `cli-<target>` rust-cache that release-cli-caches.yml saves in main's
+    /// scope and link it into the binaries it signs, but any job on main, and
+    /// any build script it compiles, can write any key in that scope, and
+    /// keys are first-writer-wins. Every release build compiles from source.
+    #[test]
+    fn release_restores_no_build_cache_6178() {
+        let workflow = include_str!("../../.github/workflows/release.yml");
+        let code: Vec<&str> = workflow
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        for marker in [
+            "Swatinem/rust-cache",
+            "actions/cache",
+            "cache-from",
+            "cache-to",
+            "shared-key",
+        ] {
+            assert!(
+                !code.iter().any(|line| line.contains(marker)),
+                "release.yml must not restore a build cache ({marker}): a \
+                 cache in main's scope can be written by any job on main and \
+                 would be linked into the signed binaries (#6178)"
+            );
+        }
+        for line in &code {
+            let t = line.trim_start();
+            assert!(
+                !(t.starts_with("cache:") || t.starts_with("cache-dependency-path:")),
+                "release.yml must not turn on a setup action's cache: {line} (#6178)"
             );
         }
     }
@@ -5311,6 +5788,8 @@ mod tests {
             "PROXY_UPSTREAM_READ_TIMEOUT_SECS",
             "PROXY_UPSTREAM_FETCH_DEADLINE_SECS",
             "PROXY_UPSTREAM_MAX_DETACHED_FILLS",
+            "PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT",
+            "PROXY_UPSTREAM_STREAM_DEADLINE_SECS",
         ];
         let saved: Vec<Option<String>> = KEYS.iter().map(|k| env::var(k).ok()).collect();
 
@@ -5326,6 +5805,9 @@ mod tests {
             std::time::Duration::from_secs(600)
         );
         assert_eq!(defaults.max_detached_fills, 16);
+        // #6400: both opt-ins keep the earlier behaviour by default.
+        assert!(defaults.finish_fill_on_disconnect);
+        assert_eq!(defaults.stream_deadline(), None);
 
         env::set_var("PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS", "5");
         env::set_var("PROXY_UPSTREAM_READ_TIMEOUT_SECS", "30");
@@ -5341,6 +5823,20 @@ mod tests {
             ),
             (5, 30, 45, 0)
         );
+
+        env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "false");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "900");
+        let opted = ProxyUpstreamSettings::from_env();
+        assert!(!opted.finish_fill_on_disconnect);
+        assert_eq!(
+            opted.stream_deadline(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        env::set_var("PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT", "maybe");
+        env::set_var("PROXY_UPSTREAM_STREAM_DEADLINE_SECS", "99999999");
+        let odd = ProxyUpstreamSettings::from_env();
+        assert!(odd.finish_fill_on_disconnect, "only false/0 turns it off");
+        assert_eq!(odd.stream_deadline_secs, 604_800);
 
         // Zero would disable a timeout outright and a huge value would pin a
         // stalled connection; both are clamped. Garbage keeps the default.
@@ -6222,6 +6718,114 @@ mod tests {
         let expiry: u64 = env_parse("PRESIGNED_DOWNLOAD_EXPIRY_SECS", 300);
         assert_eq!(expiry, 600);
         env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+    }
+
+    /// #6633: `S3_PRESIGN_EXPIRY_SECS` was parsed and logged but never used;
+    /// every URL was signed for `PRESIGNED_DOWNLOAD_EXPIRY_SECS` (default 300).
+    #[test]
+    fn test_s3_presign_expiry_secs_sets_presigned_ttl_6633() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+        env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+        env::set_var("S3_PRESIGN_EXPIRY_SECS", "900");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 900);
+
+        // The current name wins over the deprecated one.
+        env::set_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS", "120");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 120);
+
+        env::remove_var("PRESIGNED_DOWNLOAD_EXPIRY_SECS");
+        env::remove_var("S3_PRESIGN_EXPIRY_SECS");
+        let config = Config::from_env().expect("config should load");
+        assert_eq!(config.presigned_download_expiry_secs, 300);
+    }
+
+    #[test]
+    fn test_s3_presign_expiry_deprecation_message_6633() {
+        assert_eq!(s3_presign_expiry_deprecation(None, None), None);
+        assert_eq!(s3_presign_expiry_deprecation(Some(60), None), None);
+        let renamed = s3_presign_expiry_deprecation(None, Some("900")).unwrap();
+        assert!(
+            renamed.contains("PRESIGNED_DOWNLOAD_EXPIRY_SECS=900"),
+            "{renamed}"
+        );
+        let ignored = s3_presign_expiry_deprecation(Some(60), Some("900")).unwrap();
+        assert!(ignored.contains("ignored because"), "{ignored}");
+        let bad = s3_presign_expiry_deprecation(None, Some("1h")).unwrap();
+        assert!(bad.contains("not a number"), "{bad}");
+        assert!(!bad.contains("PRESIGNED_DOWNLOAD_EXPIRY_SECS=1h"), "{bad}");
+    }
+
+    /// Review of #6653: the TTL and the warning must agree when a value does
+    /// not parse. An unparseable current name falls back to the legacy value,
+    /// and the warning then says to rename, not "ignored".
+    #[test]
+    fn test_presigned_expiry_precedence_matches_warning_6633() {
+        let cases: [(Option<&str>, Option<&str>, u64); 6] = [
+            (None, None, 300),
+            (Some("120"), None, 120),
+            (None, Some("900"), 900),
+            (Some("120"), Some("900"), 120),
+            (Some("5m"), Some("900"), 900),
+            (None, Some("1h"), 300),
+        ];
+        for (current_raw, legacy_raw, want) in cases {
+            let current = parse_expiry_secs(current_raw);
+            let ttl = resolve_presigned_download_expiry(current, parse_expiry_secs(legacy_raw));
+            assert_eq!(ttl, want, "{current_raw:?} {legacy_raw:?}");
+            if let Some(msg) = s3_presign_expiry_deprecation(current, legacy_raw) {
+                let legacy_used =
+                    ttl != DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS && current.is_none();
+                assert_eq!(
+                    msg.contains("rename it to"),
+                    legacy_used,
+                    "{current_raw:?} {legacy_raw:?}: {msg}"
+                );
+            }
+        }
+    }
+
+    /// #6633: setting only one of the two redirect switches leaves redirects
+    /// off, and the startup line has to say so and name the missing one.
+    #[test]
+    fn test_presigned_redirect_startup_message_6633() {
+        let (warn, msg) = presigned_redirect_startup_message(true, "s3", true, 900);
+        assert!(!warn);
+        assert!(
+            msg.contains("redirects on") && msg.contains("900s"),
+            "{msg}"
+        );
+
+        let (_, msg) = presigned_redirect_startup_message(true, "s3", true, 1_000_000);
+        assert!(
+            msg.contains("604800s") && msg.contains("capped at 7 days"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(false, "s3", true, 900);
+        assert!(warn);
+        assert!(
+            msg.contains("redirects off") && msg.contains("PRESIGNED_DOWNLOADS_ENABLED=true"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(true, "s3", false, 900);
+        assert!(warn);
+        assert!(
+            msg.contains("redirects off") && msg.contains("S3_REDIRECT_DOWNLOADS=true"),
+            "{msg}"
+        );
+
+        let (warn, msg) = presigned_redirect_startup_message(true, "azure", false, 300);
+        assert!(warn);
+        assert!(msg.contains("AZURE_REDIRECT_DOWNLOADS=true"), "{msg}");
+
+        let (warn, msg) = presigned_redirect_startup_message(false, "filesystem", false, 300);
+        assert!(!warn);
+        assert!(msg.contains("redirects off"), "{msg}");
     }
 
     // -----------------------------------------------------------------------
@@ -7187,6 +7791,32 @@ mod tests {
             "backend service must not use a shell entrypoint; the runtime image \
              has no shell (#2059/#2084). Offending block:\n{backend}"
         );
+    }
+
+    /// Regression guard for #6160: the shipped and local-dev compose files
+    /// list the backend environment explicitly, so an opt-in switch documented
+    /// in `.env.example` has to be forwarded by name. `LDAP_BASIC_AUTH_PASSTHROUGH`
+    /// was missing, which made setting it in `.env` a no-op for the container
+    /// and left Maven uploads with a directory password at 401.
+    #[test]
+    fn compose_backend_forwards_ldap_basic_auth_passthrough() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("backend crate has a parent directory (repo root)");
+
+        for file_name in ["docker-compose.yml", "docker-compose.local-dev.yml"] {
+            let compose = read_compose(repo_root, file_name);
+            let backend = compose_service_block(&compose, "backend");
+            assert!(
+                !backend.is_empty(),
+                "backend service not found in {file_name}"
+            );
+            assert!(
+                backend.contains("LDAP_BASIC_AUTH_PASSTHROUGH:"),
+                "{file_name}'s backend service must forward LDAP_BASIC_AUTH_PASSTHROUGH \
+                 from .env (#6160). Offending block:\n{backend}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

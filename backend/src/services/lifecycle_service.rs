@@ -73,6 +73,24 @@ use crate::services::scheduler_service::normalize_cron_expression;
 use crate::storage::keys::prefix_matches;
 
 mod assignments;
+mod derived_state;
+pub use derived_state::SweepDerivedState;
+
+/// Run the steps a format handler's bulk soft delete owed with
+/// [`owe_fanout_in_tx`] in its transaction (#6489), once it commits
+pub(crate) async fn finish_bulk_delete(
+    state: &crate::api::AppState,
+    repository_id: Uuid,
+    deleted_at: DateTime<Utc>,
+) {
+    derived_state::finish_swept_deletes(
+        &state.db,
+        &SweepDerivedState::from_state(state),
+        repository_id,
+        deleted_at,
+    )
+    .await;
+}
 
 /// SQL fragment implementing a policy's exclusion ("keep") list.
 ///
@@ -172,6 +190,151 @@ macro_rules! policy_filter_predicate {
     };
 }
 
+/// The `held` CTE: the by-digest manifest rows among the policy's
+/// candidates (the `cand` CTE) that a surviving image index still references
+/// (#6588), when every candidate is about to be trashed. Read-only; used
+/// through [`with_held_children`].
+///
+/// A multi-arch image is an index plus one child manifest per platform. The
+/// children are usually pushed by digest before the index, so they are older
+/// than it, and each is its own `artifacts` row that every policy judged on
+/// its own. A sweep therefore trashed a child of a fresh, tagged index; the
+/// hosted read then treats the child as deleted under the image (#4525) and
+/// `GET <image>@<child digest>` answered 404 while the index answered 200.
+///
+/// The rule is storage GC's index-child arm (migration 092), applied to the
+/// state the run would leave:
+///
+/// * only the by-digest row of a child is held (`path` is
+///   `v2/<image>/manifests/<digest>`, `version` the digest, the manifest
+///   storage key of that digest): it is the row that keeps the pull by digest
+///   working. A tag that names the same bytes (`app:1.0-amd64`) ages, ranks
+///   and goes like any other row;
+/// * the parent is an `oci_manifest_refs` edge to an index that an `oci_tags`
+///   row of the same image names (a tag, or the reference a by-digest push
+///   records), and that tag row's manifest row is neither in the trash nor a
+///   candidate, or is itself held. So an index the same run removes takes its
+///   children with it, and a nested index is followed one level per
+///   recursion step.
+///
+/// The base step starts from the candidates and reaches edges and tags
+/// through existing indexes (`idx_oci_manifest_refs_child`,
+/// `idx_oci_tags_digest`, the `artifacts` path key); the candidate test of a
+/// parent is a join against `cand`, which the planner can hash. A non-OCI
+/// candidate joins no edge.
+const HELD_CHILDREN_CTE: &str = r#"held AS (
+    SELECT c.id
+    FROM cand k
+    JOIN artifacts c ON c.id = k.id
+    JOIN oci_manifest_refs r ON r.repository_id = c.repository_id
+                            AND r.child_digest = c.version
+    JOIN oci_tags pt ON pt.repository_id = r.repository_id
+                    AND pt.manifest_digest = r.parent_digest
+                    AND c.path = 'v2/' || pt.name || '/manifests/' || c.version
+    LEFT JOIN artifacts pa ON pa.repository_id = pt.repository_id
+                          AND pa.path = 'v2/' || pt.name || '/manifests/' || pt.tag
+                          AND pa.version = pt.tag
+    LEFT JOIN cand kp ON kp.id = pa.id
+    WHERE c.storage_key = 'oci-manifests/' || c.version
+      AND (pa.id IS NULL OR (pa.is_deleted = false AND kp.id IS NULL))
+  UNION
+    SELECT c.id
+    FROM held h
+    JOIN artifacts pa ON pa.id = h.id
+    JOIN oci_tags pt ON pt.repository_id = pa.repository_id
+                    AND pa.path = 'v2/' || pt.name || '/manifests/' || pt.tag
+                    AND pa.version = pt.tag
+    JOIN oci_manifest_refs r ON r.repository_id = pt.repository_id
+                            AND r.parent_digest = pt.manifest_digest
+    JOIN artifacts c ON c.repository_id = r.repository_id
+                    AND c.path = 'v2/' || pt.name || '/manifests/' || r.child_digest
+                    AND c.version = r.child_digest
+                    AND c.storage_key = 'oci-manifests/' || r.child_digest
+    JOIN cand kc ON kc.id = c.id
+)"#;
+
+/// Wrap a policy's candidate query (any statement selecting `id` and
+/// `size_bytes`, its own `WITH` included) so that the server leaves out the
+/// held children ([`HELD_CHILDREN_CTE`]) and returns one row: `matched` and
+/// `bytes` of what is left and, on a live run, `removed`, the rows it
+/// soft-deleted. A preview runs the same CTEs without the UPDATE, so it
+/// counts what the run removes and writes nothing. Everything stays on the
+/// server: no candidate list reaches the process, whatever its size. `cand`
+/// is referenced several times, so it is materialized once and every step
+/// sees the same set. The candidate query's binds are unchanged.
+///
+/// Race: the hold is decided from the statement's snapshot. A tag that makes
+/// an index live again, committed after the snapshot and before the commit,
+/// does not hold a child this statement already chose; that child is trashed
+/// and answers 404 by digest until it is restored or re-pushed.
+fn with_held_children(candidate_sql: &str, dry_run: bool) -> String {
+    let tail = if dry_run {
+        "SELECT COUNT(*) AS matched, COALESCE(SUM(size_bytes), 0)::BIGINT AS bytes, \
+         0::BIGINT AS removed FROM chosen"
+    } else {
+        ", gone AS (\n    UPDATE artifacts a SET is_deleted = true, updated_at = NOW()\n    \
+         FROM chosen WHERE a.id = chosen.id AND a.is_deleted = false\n    RETURNING a.id\n)\n\
+         SELECT (SELECT COUNT(*) FROM chosen) AS matched,\n       \
+         (SELECT COALESCE(SUM(size_bytes), 0) FROM chosen)::BIGINT AS bytes,\n       \
+         (SELECT COUNT(*) FROM gone) AS removed"
+    };
+    format!(
+        "WITH RECURSIVE cand AS (\n{candidate_sql}\n),\n{HELD_CHILDREN_CTE},\n\
+         chosen AS (\n    SELECT id, size_bytes FROM cand\n    \
+         WHERE NOT EXISTS (SELECT 1 FROM held WHERE held.id = cand.id)\n)\n{tail}"
+    )
+}
+
+/// What [`with_held_children`] returns.
+#[derive(Debug, sqlx::FromRow)]
+struct HeldOutcome {
+    matched: i64,
+    bytes: i64,
+    removed: i64,
+}
+
+/// A size quota's hold test on one `artifacts` row `a` (#6588): the row is
+/// the by-digest row of a child that an index of the same image, named by a
+/// tag row whose manifest row is not in the trash, references. Unlike
+/// [`HELD_CHILDREN_CTE`] it reads the state as it stands (an index the same
+/// eviction pass removes releases its children to the next run), so one
+/// level is enough: a nested index's by-digest row is live and holds its
+/// own children.
+macro_rules! held_by_live_index {
+    () => {
+        r#"
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM oci_manifest_refs r
+                  JOIN oci_tags pt ON pt.repository_id = r.repository_id
+                                  AND pt.manifest_digest = r.parent_digest
+                  WHERE r.repository_id = a.repository_id
+                    AND r.child_digest = a.version
+                    AND a.path = 'v2/' || pt.name || '/manifests/' || a.version
+                    AND a.storage_key = 'oci-manifests/' || a.version
+                    AND NOT EXISTS (
+                        SELECT 1 FROM artifacts pa
+                        WHERE pa.repository_id = pt.repository_id
+                          AND pa.path = 'v2/' || pt.name || '/manifests/' || pt.tag
+                          AND pa.version = pt.tag
+                          AND pa.is_deleted
+                    )
+              )
+"#
+    };
+}
+
+/// Soft-delete a size quota's chosen evictions, each only while it is still
+/// the row the candidate query read: live, with the same `updated_at`. A row
+/// an upload revived or re-pushed in between keeps its new state.
+const SOFT_DELETE_CANDIDATES_SQL: &str = r#"
+UPDATE artifacts a SET is_deleted = true, updated_at = NOW()
+FROM unnest($1::uuid[], $2::timestamptz[]) AS chosen(id, seen)
+WHERE a.id = chosen.id
+  AND a.is_deleted = false
+  AND a.updated_at = chosen.seen
+"#;
+
 /// Bind a [`PolicyFilters`] to the four consecutive parameters a
 /// [`policy_filter_predicate!`] expansion expects. Works for both
 /// `sqlx::query` and `sqlx::query_as` builders.
@@ -211,28 +374,90 @@ macro_rules! max_age_expired {
     };
 }
 
+/// The retention-group columns of one candidate artifact, selected in the
+/// inner `grouped` CTE and consumed by [`retention_rank!`].
+///
+/// * `rank_repository` -- `a.repository_id`. It leads every partition so the
+///   rank is per repository even in the legacy global max-age variant; inside a
+///   single-repository query it is constant and changes nothing.
+/// * `rank_group` -- the package the artifact belongs to. For OCI formats the
+///   image (the tag stripped from `name`, see [`max_versions_ranked_cte!`]);
+///   for a Maven-layout file the coordinate directory
+///   (`com/example/alpha/core`, i.e. groupId + artifactId), because `name` is
+///   only the artifactId and is shared across groupIds (#5771); otherwise
+///   `name`.
+/// * `rank_version` -- non-NULL only for a Maven-layout file whose path sits
+///   in its version directory (`<group>/<artifact>/<version>/<file>`). Those
+///   are ranked per *version*: a version is one pom plus its jars, classifier
+///   jars and Gradle `.module`, and keeping or dropping only some of them
+///   leaves a broken version (#5771). Every other row (other formats, and a
+///   version-less Maven row such as a group-level plugin `maven-metadata.xml`)
+///   keeps NULL and is ranked per row as before.
+/// * `rank_at` -- the recency clock, `COALESCE(oci_tags.updated_at,
+///   created_at)`.
+///
+/// Requires `a` (`artifacts`), `r` (`repositories`) and `ot`
+/// ([`oci_tag_join!`]) in scope.
+macro_rules! retention_rank_columns {
+    () => {
+        r#"a.repository_id AS rank_repository,
+           CASE
+               WHEN r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                    AND a.name !~ ':[a-z0-9]+([+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+$'
+                    AND a.name !~ ':sha256-[A-Fa-f0-9]+\.(sig|att|sbom)$'
+                    AND a.name ~ ':[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
+               THEN regexp_replace(a.name, ':[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$', '')
+               WHEN r.format IN ('maven', 'gradle')
+                    AND a.version IS NOT NULL
+                    AND a.path ~ '[^/]/[^/]+/[^/]+$'
+                    AND regexp_replace(a.path, '^.*/([^/]+)/[^/]+$', '\1') = a.version
+               THEN regexp_replace(a.path, '/[^/]+/[^/]+$', '')
+               ELSE a.name
+           END AS rank_group,
+           CASE
+               WHEN r.format IN ('maven', 'gradle')
+                    AND a.version IS NOT NULL
+                    AND a.path ~ '[^/]/[^/]+/[^/]+$'
+                    AND regexp_replace(a.path, '^.*/([^/]+)/[^/]+$', '\1') = a.version
+               THEN a.version
+           END AS rank_version,
+           COALESCE(ot.updated_at, a.created_at) AS rank_at"#
+    };
+}
+
 /// Rank an artifact within its retention group, newest first.
 ///
-/// The grouping and recency rules are documented on
-/// [`max_versions_ranked_cte!`]. `a.repository_id` leads the partition so the
-/// rank is per repository even in the legacy global max-age variant; inside a
-/// single-repository query it is constant and changes nothing. Requires `a`
-/// (`artifacts`), `r` (`repositories`) and `ot` ([`oci_tag_join!`]) in scope.
+/// Evaluated over [`retention_rank_source!`]. A row without a `rank_version`
+/// is ranked by itself (`row_number`), exactly as every format was before
+/// #5771. A Maven-layout row takes the rank of its *version*: `dense_rank`
+/// over the version's newest upload (`rank_version_at`, the latest `rank_at`
+/// of any of its files), so every file of a version shares one rank and
+/// `rn > N` keeps or deletes the whole version. "Newest" stays upload time,
+/// not Maven version order; the version string only breaks exact ties.
+/// `rank_version IS NULL` is part of the partition so the two kinds of row
+/// never share a numbering. The grouping and recency rules are documented on
+/// [`max_versions_ranked_cte!`].
 macro_rules! retention_rank {
     () => {
-        r#"row_number() OVER (
-               PARTITION BY
-                   a.repository_id,
-                   CASE
-                       WHEN r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
-                            AND a.name !~ ':[a-z0-9]+([+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+$'
-                            AND a.name !~ ':sha256-[A-Fa-f0-9]+\.(sig|att|sbom)$'
-                            AND a.name ~ ':[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
-                       THEN regexp_replace(a.name, ':[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$', '')
-                       ELSE a.name
-                   END
-               ORDER BY COALESCE(ot.updated_at, a.created_at) DESC, a.id DESC
-           )"#
+        r#"CASE
+               WHEN rank_version IS NULL THEN row_number() OVER (
+                   PARTITION BY rank_repository, rank_group, rank_version IS NULL
+                   ORDER BY rank_at DESC, id DESC
+               )
+               ELSE dense_rank() OVER (
+                   PARTITION BY rank_repository, rank_group, rank_version IS NULL
+                   ORDER BY rank_version_at DESC, rank_version DESC
+               )
+           END"#
+    };
+}
+
+/// The `FROM` of the outer `ranked` CTE: the `grouped` candidates plus each
+/// one's version recency (`rank_version_at`). A separate level because a
+/// window function cannot be nested in another.
+macro_rules! retention_rank_source {
+    () => {
+        "FROM (\n    SELECT grouped.*,\n           max(rank_at) OVER (\n               PARTITION BY rank_repository, rank_group, rank_version\n           ) AS rank_version_at\n    FROM grouped\n) g\n"
     };
 }
 
@@ -264,6 +489,15 @@ macro_rules! retention_rank {
 /// #2998 open for podman, buildx, oras, wasm_oci and helm_oci. (`"oci"` is a
 /// parser alias, not a `repository_format` enum value, so it is not listed.)
 ///
+/// **Maven.** A Maven (or Gradle) row stores only the artifactId in `name`,
+/// and one version is several rows (pom, jar, `-sources.jar`, ...). Ranking
+/// rows by `name` kept the newest N *files* per artifactId across every
+/// groupId: deploying `com.example.beta:core` deleted every version of
+/// `com.example.alpha:core`, and a version could lose its pom (#5771). Maven
+/// rows are therefore grouped by their coordinate directory and ranked per
+/// version, so `keep = N` keeps the N most recently uploaded versions of each
+/// groupId:artifactId with all their files (see [`retention_rank_columns!`]).
+///
 /// **Recency.** Ordering is `COALESCE(oci_tags.updated_at, created_at)`, not
 /// `created_at`. A manifest PUT upserts the existing `artifacts` row and never
 /// touches `created_at`, so a rolling tag is always the OLDEST row of its image
@@ -281,12 +515,16 @@ macro_rules! retention_rank {
 macro_rules! max_versions_ranked_cte {
     () => {
         concat!(
-            "\nWITH ranked AS (\n    SELECT a.id,\n           a.size_bytes,\n           ",
-            retention_rank!(),
-            " AS rn\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
+            "\nWITH grouped AS (\n    SELECT a.id,\n           a.size_bytes,\n           a.updated_at,\n           ",
+            retention_rank_columns!(),
+            "\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
             oci_tag_join!(),
             "WHERE a.repository_id = $1\n    AND a.is_deleted = false\n",
             policy_filter_predicate!("a.", "$3", "$4", "$5", "$6"),
+            "),\nranked AS (\n    SELECT id,\n           size_bytes,\n           updated_at,\n           ",
+            retention_rank!(),
+            " AS rn\n",
+            retention_rank_source!(),
             ")\n"
         )
     };
@@ -297,7 +535,7 @@ macro_rules! max_versions_ranked_cte {
 ///
 /// The deletion condition is the trailing token list (`max_age_expired!(..)`
 /// for `max_age_days`, the AND of every configured condition for a
-/// `composite` policy). Each statement of a count/soft-delete pair expands the
+/// `composite` policy). The candidate query a preview and a run share expands the
 /// same condition through this macro, which is what keeps a preview and the
 /// live run on one definition.
 ///
@@ -371,29 +609,14 @@ macro_rules! filters_at {
     };
 }
 
-/// Count/size query over [`retention_from_where!`].
+/// Candidate query over [`retention_from_where!`]: the id, size and
+/// `updated_at` of every row the policy selects. A preview and a run read the
+/// same rows from it; [`with_held_children`] does the rest.
 macro_rules! retention_select_sql {
     ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
         concat!(
-            "SELECT COUNT(*) as count, COALESCE(SUM(a.size_bytes), 0)::BIGINT as bytes",
+            "SELECT a.id, a.size_bytes, a.updated_at",
             retention_from_where!($repository_predicate, $filter_params, $($condition)+)
-        )
-    };
-}
-
-/// Soft-delete query over [`retention_from_where!`].
-///
-/// `UPDATE` cannot carry a `LEFT JOIN`, so the shared `FROM`/`WHERE` is reused
-/// verbatim inside an `IN` subselect. Both statements therefore still derive
-/// from one definition -- the property that makes dry-run counts and the real
-/// run agree, and the reason the previous two hand-maintained copies were
-/// collapsed into a macro in the first place.
-macro_rules! retention_update_sql {
-    ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
-        concat!(
-            "UPDATE artifacts AS a SET is_deleted = true, updated_at = NOW()\nWHERE a.id IN (\n    SELECT a.id",
-            retention_from_where!($repository_predicate, $filter_params, $($condition)+),
-            ")\n"
         )
     };
 }
@@ -415,42 +638,33 @@ macro_rules! retention_update_sql {
 macro_rules! retention_ranked_cte {
     ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
         concat!(
-            "\nWITH ranked AS (\n    SELECT a.id,\n           a.size_bytes,\n           ",
+            "\nWITH grouped AS (\n    SELECT a.id,\n           a.size_bytes,\n           a.updated_at,\n           ",
             $($condition)+,
             " AS expired,\n           ",
-            retention_rank!(),
-            " AS rn\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
+            retention_rank_columns!(),
+            "\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
             oci_tag_join!(),
             "WHERE\n    ",
             $repository_predicate,
             "a.is_deleted = false\n",
             filters_at!($filter_params),
+            "),\nranked AS (\n    SELECT id,\n           size_bytes,\n           updated_at,\n           expired,\n           ",
+            retention_rank!(),
+            " AS rn\n",
+            retention_rank_source!(),
             ")\n"
         )
     };
 }
 
-/// Count/size query for a policy with `min_keep`.
+/// Candidate query for a policy with `min_keep`.
 macro_rules! retention_ranked_select_sql {
     ($repository_predicate:literal, $filter_params:tt, $keep_parameter:literal, $($condition:tt)+) => {
         concat!(
             retention_ranked_cte!($repository_predicate, $filter_params, $($condition)+),
-            "SELECT COUNT(*) as count, COALESCE(SUM(size_bytes), 0)::BIGINT as bytes\nFROM ranked\nWHERE expired AND rn > ",
+            "SELECT id, size_bytes, updated_at\nFROM ranked\nWHERE expired AND rn > ",
             $keep_parameter,
             "::BIGINT\n"
-        )
-    };
-}
-
-/// Soft-delete query for a policy with `min_keep`; same CTE and the same
-/// `expired AND rn > N` test as the count above.
-macro_rules! retention_ranked_update_sql {
-    ($repository_predicate:literal, $filter_params:tt, $keep_parameter:literal, $($condition:tt)+) => {
-        concat!(
-            retention_ranked_cte!($repository_predicate, $filter_params, $($condition)+),
-            "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\nWHERE id IN (SELECT id FROM ranked WHERE expired AND rn > ",
-            $keep_parameter,
-            "::BIGINT)\n"
         )
     };
 }
@@ -463,13 +677,6 @@ const MAX_AGE_SCOPED_SELECT_SQL: &str = retention_select_sql!(
 );
 const MAX_AGE_GLOBAL_SELECT_SQL: &str =
     retention_select_sql!("", ["$2", "$3", "$4", "$5"], max_age_expired!("$1"));
-const MAX_AGE_SCOPED_UPDATE_SQL: &str = retention_update_sql!(
-    "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
-    max_age_expired!("$2")
-);
-const MAX_AGE_GLOBAL_UPDATE_SQL: &str =
-    retention_update_sql!("", ["$2", "$3", "$4", "$5"], max_age_expired!("$1"));
 const MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
     ["$3", "$4", "$5", "$6"],
@@ -478,33 +685,17 @@ const MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL: &str = retention_ranked_select_sql!(
 );
 const MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL: &str =
     retention_ranked_select_sql!("", ["$2", "$3", "$4", "$5"], "$6", max_age_expired!("$1"));
-const MAX_AGE_MIN_KEEP_SCOPED_UPDATE_SQL: &str = retention_ranked_update_sql!(
-    "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
-    "$7",
-    max_age_expired!("$2")
-);
-const MAX_AGE_MIN_KEEP_GLOBAL_UPDATE_SQL: &str =
-    retention_ranked_update_sql!("", ["$2", "$3", "$4", "$5"], "$6", max_age_expired!("$1"));
 
-/// Pick the `(count, soft-delete)` statement pair for a max-age run.
-///
-/// Both halves always come from the same macro family, so a dry run and the
-/// live run it previews select the identical row set. `min_keep` selects the
-/// ranked variant; without it the plain filter query runs, which skips the
-/// window function entirely for every policy written before #2024.
-pub(crate) fn max_age_sql(scoped: bool, min_keep: bool) -> (&'static str, &'static str) {
+/// Pick the candidate query of a max-age run. A dry run and the live run it
+/// previews read the identical row set from it. `min_keep` selects the ranked
+/// variant; without it the plain filter query runs, which skips the window
+/// function entirely for every policy written before #2024.
+pub(crate) fn max_age_sql(scoped: bool, min_keep: bool) -> &'static str {
     match (scoped, min_keep) {
-        (true, false) => (MAX_AGE_SCOPED_SELECT_SQL, MAX_AGE_SCOPED_UPDATE_SQL),
-        (false, false) => (MAX_AGE_GLOBAL_SELECT_SQL, MAX_AGE_GLOBAL_UPDATE_SQL),
-        (true, true) => (
-            MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL,
-            MAX_AGE_MIN_KEEP_SCOPED_UPDATE_SQL,
-        ),
-        (false, true) => (
-            MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL,
-            MAX_AGE_MIN_KEEP_GLOBAL_UPDATE_SQL,
-        ),
+        (true, false) => MAX_AGE_SCOPED_SELECT_SQL,
+        (false, false) => MAX_AGE_GLOBAL_SELECT_SQL,
+        (true, true) => MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL,
+        (false, true) => MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL,
     }
 }
 /// A no-downloads condition: the artifact has no `download_statistics` row
@@ -560,17 +751,10 @@ macro_rules! no_downloads_where {
     };
 }
 
-/// Count/size query for a `no_downloads_days` policy.
+/// Candidate query for a `no_downloads_days` policy.
 const NO_DOWNLOADS_SELECT_SQL: &str = concat!(
-    "SELECT COUNT(*) as count, COALESCE(SUM(a.size_bytes), 0)::BIGINT as bytes\nFROM artifacts a\n",
+    "SELECT a.id, a.size_bytes, a.updated_at\nFROM artifacts a\n",
     no_downloads_where!("a.", "$3", "$4", "$5", "$6")
-);
-
-/// Soft-delete query for a `no_downloads_days` policy. Derives from the same
-/// `no_downloads_where!` definition as the count above.
-const NO_DOWNLOADS_UPDATE_SQL: &str = concat!(
-    "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\n",
-    no_downloads_where!("artifacts.", "$3", "$4", "$5", "$6")
 );
 
 /// Delete `oci_tags` rows whose matching manifest artifact is soft-deleted.
@@ -1300,11 +1484,14 @@ struct CountBytes {
     pub bytes: i64,
 }
 
-/// Candidate artifact for size quota eviction.
+/// A row a policy selects for removal.
 #[derive(Debug, sqlx::FromRow)]
-struct SizeCandidate {
+struct Candidate {
     pub id: Uuid,
     pub size_bytes: i64,
+    /// Re-checked by the soft-delete, so a row changed since it was read is
+    /// left alone.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Total usage for a repository.
@@ -1313,7 +1500,7 @@ struct UsageTotal {
     pub total: i64,
 }
 
-/// Bind values of a [`retention_from_where!`] statement pair, in `$N` order.
+/// Bind values of a [`retention_from_where!`] candidate query, in `$N` order.
 struct RetentionBinds<'a> {
     /// `$1` of a per-repository statement; `None` for the legacy global one.
     repository_id: Option<Uuid>,
@@ -1345,6 +1532,10 @@ pub struct LifecycleService {
     /// See [`LifecycleService::with_npm_packument_cache`].
     npm_packument_cache:
         Option<std::sync::Arc<crate::services::npm_packument_cache::NpmPackumentCache>>,
+    /// The services behind the rest of a delete's derived state: peers'
+    /// delete sync, audit, events, search, Maven metadata and the Cargo
+    /// index (#6469). See [`LifecycleService::with_derived_state`].
+    derived_state: SweepDerivedState,
 }
 
 impl LifecycleService {
@@ -1354,7 +1545,18 @@ impl LifecycleService {
             proxy_service: None,
             proxy_cache_page_size: proxy_cache::EVICTION_PAGE_SIZE,
             npm_packument_cache: None,
+            derived_state: SweepDerivedState::default(),
         }
+    }
+
+    /// The services a sweep updates the rest of each format's derived state
+    /// through (#6469), as the per-artifact delete does. Without them the
+    /// sweep still fans out peer delete sync and writes audit rows (those
+    /// need only the database), and skips events, search documents, Maven
+    /// stored metadata and the Cargo index cache.
+    pub fn with_derived_state(mut self, derived_state: SweepDerivedState) -> Self {
+        self.derived_state = derived_state;
+        self
     }
 
     /// The npm packument cache a sweep invalidates (#5779). Without it a
@@ -1600,6 +1802,14 @@ impl LifecycleService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         let result = Self::dispatch_execute(&mut tx, policy, false).await?;
+        if result.artifacts_removed > 0 {
+            // Step 4's work is owed from the moment the deletes commit: a
+            // restart before it finishes leaves this row for the next tick
+            // to resume (#6469).
+            derived_state::record_pending_fanout(&mut tx, repository_id, deleted_at)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1624,9 +1834,44 @@ impl LifecycleService {
         // policy that removed an npm package's tagged version left `latest`
         // naming it (ETARGET for clients) and the catalog's Latest on it.
         if result.artifacts_removed > 0 {
+            // The rest of the OCI index unwind a delete does once a
+            // manifest's last tag is gone (#6581): its ref, blob-ref and
+            // subject edges and its `oci_manifests` record. Best-effort: the
+            // reconcile retires whatever this leaves.
+            match crate::api::handlers::oci_v2::unwind_swept_manifests(
+                &self.db,
+                repository_id,
+                deleted_at,
+            )
+            .await
+            {
+                Ok(u) if u.manifests == 0 => {}
+                Ok(u) => tracing::info!(
+                    repository_id = %repository_id,
+                    manifests = u.manifests,
+                    records_removed = u.records_removed,
+                    records_kept = u.records_kept,
+                    "Lifecycle: unwound the OCI index rows of swept manifests"
+                ),
+                Err(e) => tracing::warn!(
+                    "Lifecycle: failed to list the swept manifests of repository {}: {}",
+                    repository_id,
+                    e
+                ),
+            }
             self.retract_swept_versions(repository_id, deleted_at).await;
             self.invalidate_swept_packuments(repository_id, deleted_at)
                 .await;
+            // Step 4 (#6469): the rest of the per-artifact delete's
+            // derived state, batched, and resumable from the row recorded
+            // above if this process stops part-way.
+            derived_state::finish_swept_deletes(
+                &self.db,
+                &self.derived_state,
+                repository_id,
+                deleted_at,
+            )
+            .await;
         }
 
         Ok(result)
@@ -1677,11 +1922,12 @@ impl LifecycleService {
         let swept: std::result::Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
             "SELECT DISTINCT r.key, a.path FROM artifacts a \
              JOIN repositories r ON r.id = a.repository_id \
-             WHERE a.repository_id = $1 AND r.format::text = 'npm' \
+             WHERE a.repository_id = $1 AND r.format::text = ANY($3) \
                AND a.is_deleted = true AND a.deleted_at >= $2",
         )
         .bind(repository_id)
         .bind(deleted_at)
+        .bind(crate::api::handlers::npm::NPM_FAMILY_FORMATS)
         .fetch_all(&self.db)
         .await;
         let swept = match swept {
@@ -1840,6 +2086,9 @@ impl LifecycleService {
         &self,
         abort: &CancellationToken,
     ) -> Result<Vec<PolicyExecutionResult>> {
+        // Finish what an earlier cycle's sweeps left owed (a restart, or a
+        // failed page) before sweeping again (#6469).
+        derived_state::resume_pending_sweep_fanouts(&self.db, &self.derived_state).await;
         let policies = self.load_enabled_policies().await?;
         self.execute_due_from(policies, abort).await
     }
@@ -1982,58 +2231,49 @@ impl LifecycleService {
         .await
     }
 
-    /// Shared body of the [`retention_from_where!`] family's executors: count
-    /// what the statement pair selects, then (live runs only, and only when
-    /// something matched) soft-delete with the twin statement under the
-    /// identical binds.
+    /// Shared body of the [`retention_from_where!`] family's executors: run
+    /// the candidate query under the binds through [`with_held_children`].
     async fn count_then_soft_delete(
         conn: &mut sqlx::PgConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
-        (select_sql, update_sql): (&'static str, &'static str),
+        select_sql: &'static str,
         binds: &RetentionBinds<'_>,
     ) -> Result<PolicyExecutionResult> {
+        let sql = with_held_children(select_sql, dry_run);
         // [repository], each condition window, the four filter parameters,
         // [min_keep]: positional, and lined up with the `$N` layout of the
-        // statement pair the caller picked for exactly this shape.
-        macro_rules! bind_retention {
-            ($query:expr) => {{
-                let mut query = $query;
-                if let Some(repository_id) = binds.repository_id {
-                    query = query.bind(repository_id);
-                }
-                for window in binds.windows {
-                    query = query.bind(*window);
-                }
-                query = bind_policy_filters!(query, binds.filters);
-                if let Some(keep) = binds.min_keep {
-                    query = query.bind(keep);
-                }
-                query
-            }};
+        // statement the caller picked for exactly this shape.
+        let mut query = sqlx::query_as::<_, HeldOutcome>(sqlx::AssertSqlSafe(&*sql));
+        if let Some(repository_id) = binds.repository_id {
+            query = query.bind(repository_id);
         }
-
-        let matched = bind_retention!(sqlx::query_as::<_, CountBytes>(select_sql))
+        for window in binds.windows {
+            query = query.bind(*window);
+        }
+        query = bind_policy_filters!(query, binds.filters);
+        if let Some(keep) = binds.min_keep {
+            query = query.bind(keep);
+        }
+        let outcome = query
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(Self::outcome_result(policy, dry_run, outcome))
+    }
 
-        let mut removed = 0i64;
-        if !dry_run && matched.count > 0 {
-            removed = bind_retention!(sqlx::query(update_sql))
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .rows_affected() as i64;
-        }
-
-        Ok(Self::build_execution_result(
+    fn outcome_result(
+        policy: &LifecyclePolicy,
+        dry_run: bool,
+        outcome: HeldOutcome,
+    ) -> PolicyExecutionResult {
+        Self::build_execution_result(
             policy,
             dry_run,
-            matched.count,
-            removed,
-            matched.bytes,
-        ))
+            outcome.matched,
+            outcome.removed,
+            outcome.bytes,
+        )
     }
 
     async fn execute_max_versions(
@@ -2066,38 +2306,21 @@ impl LifecycleService {
         // stored by digest without an `oci_tags` row. The tag regex excludes
         // `/`, so an untagged synthetic name with a registry port, such as
         // `registry:5000/team/image`, cannot collapse to just `registry`.
-        let matched = sqlx::query_as::<_, CountBytes>(concat!(
-            max_versions_ranked_cte!(),
-            "SELECT COUNT(*) as count, COALESCE(SUM(size_bytes), 0)::BIGINT as bytes\n\
-             FROM ranked\n\
-             WHERE rn > $2\n"
-        ));
-        let matched = bind_policy_filters!(matched.bind(repo_id).bind(keep), filters)
+        let sql = with_held_children(
+            concat!(
+                max_versions_ranked_cte!(),
+                "SELECT id, size_bytes, updated_at\n\
+                 FROM ranked\n\
+                 WHERE rn > $2\n"
+            ),
+            dry_run,
+        );
+        let outcome = sqlx::query_as::<_, HeldOutcome>(sqlx::AssertSqlSafe(&*sql));
+        let outcome = bind_policy_filters!(outcome.bind(repo_id).bind(keep), filters)
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let mut removed = 0i64;
-        if !dry_run && matched.count > 0 {
-            let update = sqlx::query(concat!(
-                max_versions_ranked_cte!(),
-                "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\n\
-                 WHERE id IN (SELECT id FROM ranked WHERE rn > $2)\n"
-            ));
-            let result = bind_policy_filters!(update.bind(repo_id).bind(keep), filters)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            removed = result.rows_affected() as i64;
-        }
-
-        Ok(Self::build_execution_result(
-            policy,
-            dry_run,
-            matched.count,
-            removed,
-            matched.bytes,
-        ))
+        Ok(Self::outcome_result(policy, dry_run, outcome))
     }
 
     async fn execute_no_downloads(
@@ -2110,29 +2333,13 @@ impl LifecycleService {
         let repo_filter = policy.repository_id;
         let filters = parse_policy_filters(&policy.config)?;
 
-        let matched = sqlx::query_as::<_, CountBytes>(NO_DOWNLOADS_SELECT_SQL);
-        let matched = bind_policy_filters!(matched.bind(repo_filter).bind(days), filters)
+        let sql = with_held_children(NO_DOWNLOADS_SELECT_SQL, dry_run);
+        let outcome = sqlx::query_as::<_, HeldOutcome>(sqlx::AssertSqlSafe(&*sql));
+        let outcome = bind_policy_filters!(outcome.bind(repo_filter).bind(days), filters)
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let mut removed = 0i64;
-        if !dry_run && matched.count > 0 {
-            let update = sqlx::query(NO_DOWNLOADS_UPDATE_SQL);
-            let result = bind_policy_filters!(update.bind(repo_filter).bind(days), filters)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            removed = result.rows_affected() as i64;
-        }
-
-        Ok(Self::build_execution_result(
-            policy,
-            dry_run,
-            matched.count,
-            removed,
-            matched.bytes,
-        ))
+        Ok(Self::outcome_result(policy, dry_run, outcome))
     }
 
     async fn execute_tag_pattern_keep(
@@ -2174,15 +2381,13 @@ impl LifecycleService {
     ) -> Result<PolicyExecutionResult> {
         let repo_filter = policy.repository_id;
         let filters = parse_policy_filters(&policy.config)?;
-        // One fragment per alias, both expanded from `policy_filter_predicate!`,
-        // so the preview and the soft-delete cannot disagree about which
-        // artifacts the exclusion list protects or the `match` scope selects.
+        // The same fragment every policy's candidate query carries, so the
+        // exclusion list and the `match` scope apply here too.
         let select_exclusion = policy_filter_predicate!("a.", "$3", "$4", "$5", "$6");
-        let update_exclusion = policy_filter_predicate!("artifacts.", "$3", "$4", "$5", "$6");
 
         let select_sql = format!(
             r#"
-            SELECT COUNT(*) as count, COALESCE(SUM(a.size_bytes), 0)::BIGINT as bytes
+            SELECT a.id, a.size_bytes, a.updated_at
             FROM artifacts a
             WHERE a.is_deleted = false
               AND ($1::UUID IS NULL OR a.repository_id = $1)
@@ -2190,38 +2395,13 @@ impl LifecycleService {
             {select_exclusion}
             "#
         );
-        let matched = sqlx::query_as::<_, CountBytes>(sqlx::AssertSqlSafe(&*select_sql));
-        let matched = bind_policy_filters!(matched.bind(repo_filter).bind(pattern), filters)
+        let sql = with_held_children(&select_sql, dry_run);
+        let outcome = sqlx::query_as::<_, HeldOutcome>(sqlx::AssertSqlSafe(&*sql));
+        let outcome = bind_policy_filters!(outcome.bind(repo_filter).bind(pattern), filters)
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let mut removed = 0i64;
-        if !dry_run && matched.count > 0 {
-            let update_sql = format!(
-                r#"
-                UPDATE artifacts SET is_deleted = true, updated_at = NOW()
-                WHERE is_deleted = false
-                  AND ($1::UUID IS NULL OR repository_id = $1)
-                  AND name {op} $2
-                {update_exclusion}
-                "#
-            );
-            let update = sqlx::query(sqlx::AssertSqlSafe(&*update_sql));
-            let result = bind_policy_filters!(update.bind(repo_filter).bind(pattern), filters)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            removed = result.rows_affected() as i64;
-        }
-
-        Ok(Self::build_execution_result(
-            policy,
-            dry_run,
-            matched.count,
-            removed,
-            matched.bytes,
-        ))
+        Ok(Self::outcome_result(policy, dry_run, outcome))
     }
 
     async fn execute_size_quota(
@@ -2267,9 +2447,9 @@ impl LifecycleService {
         // Find least-recently-used artifacts to evict first (LRU).
         // Never-downloaded artifacts are evicted before downloaded ones,
         // then by least-recent download, then by creation time as tiebreaker.
-        let candidates = sqlx::query_as::<_, SizeCandidate>(concat!(
+        let candidates = sqlx::query_as::<_, Candidate>(concat!(
             r#"
-            SELECT a.id, a.size_bytes
+            SELECT a.id, a.size_bytes, a.updated_at
             FROM artifacts a
             LEFT JOIN LATERAL (
                 SELECT MAX(ds.downloaded_at) AS last_downloaded_at
@@ -2279,12 +2459,17 @@ impl LifecycleService {
             WHERE a.repository_id = $1 AND a.is_deleted = false
             "#,
             policy_filter_predicate!("a.", "$2", "$3", "$4", "$5"),
+            held_by_live_index!(),
             "ORDER BY ds.last_downloaded_at ASC NULLS FIRST, a.created_at ASC\n"
         ));
         let candidates = bind_policy_filters!(candidates.bind(repo_id), filters)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // A child that a live index holds is not a candidate at all
+        // (`held_by_live_index!`, #6588), so newer evictable rows cover the
+        // excess and a held child can never pin the repository over its quota.
 
         // Greedy-LRU selection is pure and lives in
         // `select_size_quota_evictions` so it can be unit-tested without
@@ -2298,13 +2483,18 @@ impl LifecycleService {
         let mut removed = 0i64;
 
         if !dry_run && !to_remove.is_empty() {
-            let result = sqlx::query(
-                "UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)",
-            )
-            .bind(&to_remove)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+            let read_at: std::collections::HashMap<Uuid, DateTime<Utc>> =
+                candidates.iter().map(|c| (c.id, c.updated_at)).collect();
+            let seen: Vec<DateTime<Utc>> = to_remove
+                .iter()
+                .map(|id| read_at.get(id).copied().unwrap_or_default())
+                .collect();
+            let result = sqlx::query(SOFT_DELETE_CANDIDATES_SQL)
+                .bind(&to_remove)
+                .bind(&seen)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
             removed = result.rows_affected() as i64;
         }
 
@@ -2459,6 +2649,8 @@ mod conditions;
 mod regexes;
 pub use proxy_cache::ProxyCacheExecutionResult;
 pub use regexes::warn_invalid_lifecycle_regexes;
+// #6581: bulk soft deletes outside a sweep owe the same derived-state step.
+pub(crate) use derived_state::{finish_pending_fanouts_of, owe_fanout_in_tx};
 #[cfg(test)]
 pub(crate) use regexes::{
     compile_in_postgres, has_backspace_escape, invalid_regex_policies, postgres_regex_error,
@@ -2497,8 +2689,8 @@ mod tests {
         for sql in [
             MAX_AGE_SCOPED_SELECT_SQL,
             MAX_AGE_GLOBAL_SELECT_SQL,
-            MAX_AGE_SCOPED_UPDATE_SQL,
-            MAX_AGE_GLOBAL_UPDATE_SQL,
+            MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL,
+            MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL,
         ] {
             // Pin the join and the comparison as ONE exact substring, not as
             // independent `contains` fragments. Fragment assertions pass on any
@@ -2537,11 +2729,17 @@ mod tests {
 
     #[test]
     fn test_max_age_sql_keeps_scope_specific_bind_positions() {
-        for sql in [MAX_AGE_SCOPED_SELECT_SQL, MAX_AGE_SCOPED_UPDATE_SQL] {
+        for sql in [
+            MAX_AGE_SCOPED_SELECT_SQL,
+            MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL,
+        ] {
             assert!(sql.contains("a.repository_id = $1"));
             assert!(sql.contains("days => $2::INT"));
         }
-        for sql in [MAX_AGE_GLOBAL_SELECT_SQL, MAX_AGE_GLOBAL_UPDATE_SQL] {
+        for sql in [
+            MAX_AGE_GLOBAL_SELECT_SQL,
+            MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL,
+        ] {
             assert!(!sql.contains("a.repository_id = $1"));
             assert!(sql.contains("days => $1::INT"));
         }
@@ -2796,6 +2994,283 @@ mod tests {
         tx.rollback().await.expect("failed to roll back test data");
     }
 
+    /// #6588: a child manifest a surviving tagged index references is spared
+    /// by every policy, in the preview and the run, even past its window; the
+    /// child of an index that lost its tags is not; and an index the same run
+    /// removes takes its children with it.
+    #[tokio::test]
+    async fn test_policies_spare_children_of_a_surviving_index() {
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let repository_id = insert_max_age_test_repository(&mut tx).await;
+        let index = format!("sha256:{}", "1".repeat(64));
+        let held = format!("sha256:{}", "2".repeat(64));
+        let dropped_index = format!("sha256:{}", "3".repeat(64));
+        let released = format!("sha256:{}", "4".repeat(64));
+
+        // The live index: tagged today, pushed today.
+        let index_id = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/app/manifests/live",
+            "live",
+            &format!("oci-manifests/{index}"),
+            0,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "app", "live", &index, 0).await;
+        let mut children = Vec::new();
+        for (parent, child) in [(&index, &held), (&dropped_index, &released)] {
+            // Each child pushed by digest long ago; the second one's index has
+            // no `oci_tags` row any more.
+            let id = insert_max_age_test_artifact(
+                &mut tx,
+                repository_id,
+                &format!("v2/app/manifests/{child}"),
+                child,
+                &format!("oci-manifests/{child}"),
+                91,
+            )
+            .await;
+            insert_max_age_test_tag(&mut tx, repository_id, "app", child, child, 91).await;
+            sqlx::query(
+                "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(parent)
+            .bind(child)
+            .bind(repository_id)
+            .execute(&mut *tx)
+            .await
+            .expect("insert edge");
+            children.push(id);
+        }
+        async fn deleted(conn: &mut sqlx::PgConnection, id: Uuid) -> bool {
+            sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+                .bind(id)
+                .fetch_one(conn)
+                .await
+                .expect("read row")
+        }
+
+        let policy = max_age_test_policy(Some(repository_id), 90);
+        let preview = LifecycleService::dispatch_execute(&mut tx, &policy, true)
+            .await
+            .expect("max-age preview");
+        assert_eq!(
+            preview.artifacts_matched, 1,
+            "the preview spares the held child"
+        );
+        assert!(
+            !deleted(&mut tx, children[1]).await,
+            "the preview changes nothing"
+        );
+        let run = LifecycleService::dispatch_execute(&mut tx, &policy, false)
+            .await
+            .expect("max-age run");
+        assert_eq!(run.artifacts_matched, 1);
+        assert_eq!(run.artifacts_removed, 1, "only the released child goes");
+        assert_eq!(run.bytes_freed, 123);
+        assert!(!deleted(&mut tx, children[0]).await);
+        assert!(deleted(&mut tx, children[1]).await);
+
+        // A policy that removes the index removes the child it held in the
+        // same run.
+        let mut pattern = make_policy(Uuid::new_v4(), "everything", "tag_pattern_delete");
+        pattern.repository_id = Some(repository_id);
+        pattern.config = json!({"pattern": "^max-age-test-"});
+        let run = LifecycleService::dispatch_execute(&mut tx, &pattern, false)
+            .await
+            .expect("tag-pattern run");
+        assert_eq!(run.artifacts_removed, 2, "the index and its child");
+        assert!(deleted(&mut tx, index_id).await);
+        assert!(deleted(&mut tx, children[0]).await);
+
+        tx.rollback().await.expect("rollback");
+    }
+
+    /// #6588: a nested image (tagged index -> index by digest -> image by
+    /// digest) keeps both levels. Only the by-digest row is held: a tag on the
+    /// leaf's bytes (`app:1.0-amd64`) and a row of another image naming them
+    /// expire like any other row.
+    #[tokio::test]
+    async fn test_sweep_spares_a_nested_index_but_not_another_images_row() {
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let repository_id = insert_max_age_test_repository(&mut tx).await;
+        let top = format!("sha256:{}", "5".repeat(64));
+        let mid = format!("sha256:{}", "6".repeat(64));
+        let leaf = format!("sha256:{}", "7".repeat(64));
+        insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/app/manifests/top",
+            "top",
+            &format!("oci-manifests/{top}"),
+            0,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "app", "top", &top, 0).await;
+        let mut held = Vec::new();
+        for d in [&mid, &leaf] {
+            held.push(
+                insert_max_age_test_artifact(
+                    &mut tx,
+                    repository_id,
+                    &format!("v2/app/manifests/{d}"),
+                    d,
+                    &format!("oci-manifests/{d}"),
+                    91,
+                )
+                .await,
+            );
+            insert_max_age_test_tag(&mut tx, repository_id, "app", d, d, 91).await;
+        }
+        // A tag on the leaf's bytes in the same image is not the row a pull
+        // by digest needs.
+        let tagged = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/app/manifests/1.0-amd64",
+            "1.0-amd64",
+            &format!("oci-manifests/{leaf}"),
+            91,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "app", "1.0-amd64", &leaf, 91).await;
+        // Another image tags the leaf's bytes; it is not app's child.
+        let other = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/other/manifests/old",
+            "old",
+            &format!("oci-manifests/{leaf}"),
+            91,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "other", "old", &leaf, 91).await;
+        for (parent, child) in [(&top, &mid), (&mid, &leaf)] {
+            sqlx::query(
+                "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(parent)
+            .bind(child)
+            .bind(repository_id)
+            .execute(&mut *tx)
+            .await
+            .expect("insert edge");
+        }
+
+        let policy = max_age_test_policy(Some(repository_id), 90);
+        let run = LifecycleService::dispatch_execute(&mut tx, &policy, false)
+            .await
+            .expect("max-age run");
+        assert_eq!(run.artifacts_removed, 2, "app:1.0-amd64 and other:old go");
+        for id in held.into_iter().chain([tagged, other]) {
+            let gone: bool = sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read row");
+            assert_eq!(gone, id == other || id == tagged, "row {id}");
+        }
+        tx.rollback().await.expect("rollback");
+    }
+
+    /// #6588: a held child is not an eviction candidate of a size quota, so
+    /// newer evictable rows cover the excess. Restoring it after the greedy
+    /// pick instead would remove nothing and leave the repository over its
+    /// quota on every run.
+    #[tokio::test]
+    async fn test_size_quota_evicts_around_a_held_child() {
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let repository_id = insert_max_age_test_repository(&mut tx).await;
+        let index = format!("sha256:{}", "8".repeat(64));
+        let child = format!("sha256:{}", "9".repeat(64));
+        let spare = format!("sha256:{}", "a".repeat(64));
+        let index_id = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/app/manifests/live",
+            "live",
+            &format!("oci-manifests/{index}"),
+            0,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "app", "live", &index, 0).await;
+        let child_id = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            &format!("v2/app/manifests/{child}"),
+            &child,
+            &format!("oci-manifests/{child}"),
+            91,
+        )
+        .await;
+        insert_max_age_test_tag(&mut tx, repository_id, "app", &child, &child, 91).await;
+        let spare_id = insert_max_age_test_artifact(
+            &mut tx,
+            repository_id,
+            "v2/app/manifests/old",
+            "old",
+            &format!("oci-manifests/{spare}"),
+            50,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&index)
+        .bind(&child)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert edge");
+        // 100 + 1000 + 200 = 1300 against a quota of 1100: 200 too many. The
+        // held child is the least recently used row and alone covers it.
+        for (id, size) in [(index_id, 100i64), (child_id, 1000), (spare_id, 200)] {
+            sqlx::query("UPDATE artifacts SET size_bytes = $2 WHERE id = $1")
+                .bind(id)
+                .bind(size)
+                .execute(&mut *tx)
+                .await
+                .expect("size");
+        }
+        let mut policy = make_policy(Uuid::new_v4(), "quota", "size_quota_bytes");
+        policy.repository_id = Some(repository_id);
+        policy.config = json!({"quota_bytes": 1100});
+        let preview = LifecycleService::dispatch_execute(&mut tx, &policy, true)
+            .await
+            .expect("quota preview");
+        let run = LifecycleService::dispatch_execute(&mut tx, &policy, false)
+            .await
+            .expect("quota run");
+        assert_eq!(preview.artifacts_matched, 1);
+        assert_eq!(run.artifacts_removed, 1);
+        assert_eq!(run.bytes_freed, 200);
+        let deleted: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted")
+                .bind(repository_id)
+                .fetch_all(&mut *tx)
+                .await
+                .expect("read");
+        assert_eq!(
+            deleted,
+            vec![spare_id],
+            "the newer evictable row goes, not the held child"
+        );
+        tx.rollback().await.expect("rollback");
+    }
+
     #[tokio::test]
     async fn test_execute_max_age_global_uses_created_at_fallback() {
         const ISOLATED_MAX_AGE_DAYS: i32 = 1_000_000;
@@ -2834,6 +3309,97 @@ mod tests {
         );
 
         tx.rollback().await.expect("failed to roll back test data");
+    }
+
+    /// #5244: a lifecycle run that deletes a scanned artifact refreshes the
+    /// repository's security score, which kept the artifact's findings until
+    /// the next scan
+    #[tokio::test]
+    async fn test_execute_policy_refreshes_security_score_5244() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_result_service::ScanResultService;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut conn = pool.acquire().await.expect("acquire");
+        let repository_id = insert_max_age_test_repository(&mut conn).await;
+        let artifact_id =
+            insert_max_age_test_artifact(&mut conn, repository_id, "app/old", "1", "old", 30).await;
+        drop(conn);
+        let scan_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
+             VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
+        )
+        .bind(artifact_id)
+        .bind(repository_id)
+        .fetch_one(&pool)
+        .await
+        .expect("scan");
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                        affected_component, affected_version) \
+             VALUES ($1, $2, 'high', 't', 'CVE-2031-5244', 'lodash', '4')",
+        )
+        .bind(scan_id)
+        .bind(artifact_id)
+        .execute(&pool)
+        .await
+        .expect("finding");
+        let before = ScanResultService::new(pool.clone())
+            .recalculate_score(repository_id)
+            .await
+            .expect("recalculate_score");
+        assert_eq!((before.total_findings, before.high_count), (1, 1));
+
+        let service = LifecycleService::new(pool.clone());
+        let policy = service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(repository_id),
+                name: format!("max-age-score-{repository_id}"),
+                description: None,
+                policy_type: "max_age_days".to_string(),
+                config: json!({"days": 7}),
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create lifecycle policy");
+        let execution = service
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute lifecycle policy");
+        assert_eq!(execution.artifacts_removed, 1);
+
+        // The recalculation runs in the background once the fan-out completes
+        let mut after: (i32, i32, String) = (-1, -1, String::new());
+        for _ in 0..200 {
+            after = sqlx::query_as(
+                "SELECT total_findings, high_count, grade FROM repo_security_scores \
+                 WHERE repository_id = $1",
+            )
+            .bind(repository_id)
+            .fetch_one(&pool)
+            .await
+            .expect("score row");
+            if after.0 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            after,
+            (0, 0, "A".to_string()),
+            "the deleted artifact's finding must leave the repository score"
+        );
     }
 
     #[tokio::test]
@@ -3248,6 +3814,263 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup docker repository");
+    }
+
+    /// Seed a hosted Maven repository with `(groupId path, artifactId,
+    /// version, minutes ago)` releases, each deployed as pom + jar + sources
+    /// a few seconds apart, as `mvn deploy` with `maven-source-plugin` does.
+    /// Returns the repository id. Every row is named after the artifactId
+    /// only, exactly as the Maven upload handler stores it.
+    async fn seed_maven_releases_5771(
+        pool: &sqlx::PgPool,
+        releases: &[(&str, &str, &str, i64)],
+    ) -> Uuid {
+        let repository_id = Uuid::new_v4();
+        let key = format!("lifecycle-maven-{}", repository_id.simple());
+        sqlx::query(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
+             VALUES ($1, $2, $2, $3, 'local', 'maven'::repository_format)",
+        )
+        .bind(repository_id)
+        .bind(&key)
+        .bind(format!("/tmp/{key}"))
+        .execute(pool)
+        .await
+        .expect("insert maven repository");
+
+        for (group_path, artifact, version, minutes_ago) in releases {
+            for (offset_seconds, file) in [
+                (0, format!("{artifact}-{version}.pom")),
+                (1, format!("{artifact}-{version}.jar")),
+                (2, format!("{artifact}-{version}-sources.jar")),
+            ] {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key, created_at) \
+                     VALUES ($1, $2, $3, $4, $5, 100, $6, 'application/java-archive', $7, $8)",
+                )
+                .bind(id)
+                .bind(repository_id)
+                .bind(format!("{group_path}/{artifact}/{version}/{file}"))
+                .bind(artifact)
+                .bind(version)
+                .bind("0".repeat(64))
+                .bind(format!("maven/{id}"))
+                .bind(
+                    Utc::now() - chrono::Duration::minutes(*minutes_ago)
+                        + chrono::Duration::seconds(offset_seconds),
+                )
+                .execute(pool)
+                .await
+                .expect("insert maven artifact");
+            }
+        }
+        repository_id
+    }
+
+    /// The live `(version directory, file count)` of every coordinate left in
+    /// the repository, e.g. `com/example/alpha/core/2.1.0` -> 3.
+    async fn live_maven_versions_5771(
+        pool: &sqlx::PgPool,
+        repository_id: Uuid,
+    ) -> Vec<(String, i64)> {
+        sqlx::query_as(
+            "SELECT regexp_replace(path, '/[^/]+$', '') AS dir, COUNT(*) \
+             FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
+             GROUP BY 1 ORDER BY 1",
+        )
+        .bind(repository_id)
+        .fetch_all(pool)
+        .await
+        .expect("read live maven versions")
+    }
+
+    async fn create_repo_policy_5771(
+        service: &LifecycleService,
+        repository_id: Uuid,
+        policy_type: &str,
+        config: serde_json::Value,
+    ) -> LifecyclePolicy {
+        service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(repository_id),
+                name: format!("maven-5771-{}", Uuid::new_v4().simple()),
+                description: None,
+                policy_type: policy_type.to_string(),
+                config,
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create lifecycle policy")
+    }
+
+    /// #5771: `max_versions` on Maven ranked rows by `name` (the artifactId
+    /// alone) and per file, so it kept the newest N *files* per artifactId
+    /// across groupIds. The issue's reproduction: every version of
+    /// `com.example.alpha:core` was deleted because `com.example.beta:core`
+    /// was deployed later, and `beta:core:9.0.0` lost its pom. It must keep
+    /// the newest N *versions* of each groupId:artifactId, whole.
+    #[tokio::test]
+    async fn test_max_versions_maven_keeps_versions_per_coordinate_5771() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repository_id = seed_maven_releases_5771(
+            &pool,
+            &[
+                ("com/example/alpha", "core", "1.0.0", 60),
+                ("com/example/alpha", "core", "1.1.0", 50),
+                ("com/example/alpha", "core", "1.2.0", 40),
+                ("com/example/alpha", "core", "2.0.0", 30),
+                ("com/example/alpha", "core", "2.1.0", 20),
+                ("com/example/beta", "core", "9.0.0", 10),
+            ],
+        )
+        .await;
+        // A version-less Maven row (a group-level plugin `maven-metadata.xml`)
+        // is not a version and must not be swept with them.
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at) \
+             VALUES ($1, 'com/example/alpha/maven-metadata.xml', 'com.example.alpha', NULL, \
+                     10, $2, 'application/xml', 'maven/plugin-metadata', NOW() - INTERVAL '2 hours')",
+        )
+        .bind(repository_id)
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .expect("insert plugin group metadata");
+
+        let service = LifecycleService::new(pool.clone());
+        let policy =
+            create_repo_policy_5771(&service, repository_id, "max_versions", json!({"keep": 2}))
+                .await;
+
+        let preview = service
+            .execute_policy(policy.id, true)
+            .await
+            .expect("preview lifecycle policy");
+        let execution = service
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute lifecycle policy");
+        let live = live_maven_versions_5771(&pool, repository_id).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .execute(&pool)
+            .await;
+
+        // alpha:core 1.0.0, 1.1.0 and 1.2.0 go, with all three files each.
+        assert_eq!(preview.artifacts_matched, 9, "{live:?}");
+        assert_eq!(execution.artifacts_matched, 9, "{live:?}");
+        assert_eq!(execution.artifacts_removed, 9, "{live:?}");
+        assert_eq!(
+            live,
+            vec![
+                ("com/example/alpha".to_string(), 1),
+                ("com/example/alpha/core/2.0.0".to_string(), 3),
+                ("com/example/alpha/core/2.1.0".to_string(), 3),
+                ("com/example/beta/core/9.0.0".to_string(), 3),
+            ]
+        );
+    }
+
+    /// #5771: "newest" is the version's latest upload, and every file of a
+    /// version shares that rank, so versions uploaded out of order are kept
+    /// whole (the issue's second run kept `1.0.jar`, `1.1.jar` and
+    /// `1.1.pom`). The same version ranking backs `max_age_days` + `min_keep`.
+    #[tokio::test]
+    async fn test_maven_retention_ranks_whole_versions_by_upload_5771() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let releases: Vec<(&str, &str, &str, i64)> = [
+            ("1.2", 80),
+            ("1.9", 70),
+            ("1.10", 60),
+            ("1.11", 50),
+            ("2.0", 40),
+            ("1.3", 30),
+            ("1.0", 20),
+            ("1.1", 10),
+        ]
+        .into_iter()
+        .map(|(version, minutes_ago)| ("org/example", "lib", version, minutes_ago))
+        .collect();
+        let service = LifecycleService::new(pool.clone());
+
+        let max_versions_repo = seed_maven_releases_5771(&pool, &releases).await;
+        let policy = create_repo_policy_5771(
+            &service,
+            max_versions_repo,
+            "max_versions",
+            json!({"keep": 3}),
+        )
+        .await;
+        let execution = service
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute max_versions");
+        let max_versions_live = live_maven_versions_5771(&pool, max_versions_repo).await;
+
+        // Age every row past the 1-day window, so `min_keep` alone decides
+        // what survives.
+        let min_keep_repo = seed_maven_releases_5771(&pool, &releases).await;
+        sqlx::query(
+            "UPDATE artifacts SET created_at = created_at - INTERVAL '10 days' \
+             WHERE repository_id = $1",
+        )
+        .bind(min_keep_repo)
+        .execute(&pool)
+        .await
+        .expect("age maven rows");
+        let policy = create_repo_policy_5771(
+            &service,
+            min_keep_repo,
+            "max_age_days",
+            json!({"days": 1, "min_keep": 2}),
+        )
+        .await;
+        let min_keep_execution = service
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute max_age_days with min_keep");
+        let min_keep_live = live_maven_versions_5771(&pool, min_keep_repo).await;
+
+        for repository_id in [max_versions_repo, min_keep_repo] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .execute(&pool)
+                .await;
+        }
+
+        assert_eq!(execution.artifacts_removed, 15, "{max_versions_live:?}");
+        assert_eq!(
+            max_versions_live,
+            vec![
+                ("org/example/lib/1.0".to_string(), 3),
+                ("org/example/lib/1.1".to_string(), 3),
+                ("org/example/lib/1.3".to_string(), 3),
+            ]
+        );
+        assert_eq!(
+            min_keep_execution.artifacts_removed, 18,
+            "{min_keep_live:?}"
+        );
+        assert_eq!(
+            min_keep_live,
+            vec![
+                ("org/example/lib/1.0".to_string(), 3),
+                ("org/example/lib/1.1".to_string(), 3),
+            ]
+        );
     }
 
     /// #5368: a lifecycle policy never trashes an MCP server version (that
@@ -3778,6 +4601,329 @@ mod tests {
             vec![format!("oci-manifests/{temp_digest}")],
             "only the expired image is reclaimable; the tagged index's children stay protected"
         );
+    }
+
+    /// Push `body` as `image:reference` the way `handle_put_manifest` records
+    /// it (index rows, `oci_manifests`, the `artifacts` row), aged
+    /// `age_days`.
+    async fn push_oci_manifest_6581(
+        pool: &sqlx::PgPool,
+        repository_id: Uuid,
+        image: &str,
+        reference: &str,
+        body: &[u8],
+        age_days: i64,
+    ) -> String {
+        use crate::api::handlers::oci_v2::{classify_manifest, ManifestClass};
+        let digest = crate::api::handlers::oci_digest::compute_sha256(body);
+        let class = classify_manifest(body);
+        let content_type = match class {
+            ManifestClass::Index => "application/vnd.oci.image.index.v1+json",
+            _ => "application/vnd.oci.image.manifest.v1+json",
+        };
+        crate::api::handlers::oci_v2::persist_tag_and_refs(
+            pool,
+            repository_id,
+            image,
+            reference,
+            &digest,
+            content_type,
+            &class,
+            body,
+        )
+        .await
+        .expect("persist tag and refs");
+        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+            pool,
+            repository_id,
+            image,
+            reference,
+            &digest,
+            content_type,
+            &format!("oci-manifests/{digest}"),
+            i64::try_from(body.len()).unwrap(),
+            None,
+            None,
+        )
+        .await
+        .expect("upsert manifest artifact");
+        let then = Utc::now() - chrono::Duration::days(age_days);
+        for sql in [
+            "UPDATE artifacts SET created_at = $3 WHERE repository_id = $1 \
+             AND path = 'v2/' || $2",
+            "UPDATE oci_tags SET created_at = $3, updated_at = $3 WHERE repository_id = $1 \
+             AND name || '/manifests/' || tag = $2",
+            "UPDATE oci_manifests SET created_at = $3, last_referenced_at = $3 \
+             WHERE repository_id = $1 AND digest = (SELECT manifest_digest FROM oci_tags \
+             WHERE repository_id = $1 AND name || '/manifests/' || tag = $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(repository_id)
+                .bind(format!("{image}/manifests/{reference}"))
+                .bind(then)
+                .execute(pool)
+                .await
+                .expect("age the push");
+        }
+        digest
+    }
+
+    /// The OCI index rows a manifest still has in a repository: its
+    /// `oci_manifests` record, its `oci_manifest_refs` edges (as parent or
+    /// child), its `manifest_blob_refs` and its `oci_manifest_subjects` edge.
+    async fn oci_index_footprint_6581(
+        pool: &sqlx::PgPool,
+        repository_id: Uuid,
+        digest: &str,
+    ) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT \
+               (SELECT COUNT(*) FROM oci_manifests WHERE repository_id = $1 AND digest = $2), \
+               (SELECT COUNT(*) FROM oci_manifest_refs WHERE repository_id = $1 \
+                  AND (parent_digest = $2 OR child_digest = $2)), \
+               (SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 \
+                  AND manifest_digest = $2), \
+               (SELECT COUNT(*) FROM oci_manifest_subjects WHERE repository_id = $1 \
+                  AND manifest_digest = $2)",
+        )
+        .bind(repository_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .expect("read the OCI index footprint")
+    }
+
+    /// #6581 (from #6489): a sweep unwinds the OCI index of the manifests it
+    /// leaves untagged the way a delete does. An expired multi-arch index
+    /// (two children pushed by digest) and an expired signed image lose their
+    /// `oci_manifests` records and their ref, blob-ref and subject edges, so
+    /// storage GC lists every swept manifest at once. On main the records
+    /// kept all of them out of the orphan set until the reconcile ran. A
+    /// fresh image in the same repository, and a fresh index still holding an
+    /// expired child, keep everything.
+    #[tokio::test]
+    async fn test_sweep_unwinds_oci_index_of_untagged_manifests_6581() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::storage_gc_service::StorageGcService;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        let repo = fixture.repo_id;
+        let image_body = |label: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{c}","size":2}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{l}","size":3}}],"annotations":{{"t":"{label}"}}}}"#,
+                c = oci_test_digest(repo, &format!("c{}", label.len())),
+                l = oci_test_digest(repo, &format!("1{}", label.len())),
+            )
+            .into_bytes()
+        };
+        let index_body = |children: &[&str]| {
+            let entries: Vec<String> = children
+                .iter()
+                .map(|d| {
+                    format!(
+                        r#"{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{d}","size":10}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{}]}}"#,
+                entries.join(",")
+            )
+            .into_bytes()
+        };
+
+        // Expired: app:multi (an index of two children pushed by digest),
+        // app:solo and its signature (pushed by digest, subject app:solo).
+        let amd = image_body("amd64");
+        let arm = image_body("arm64v8");
+        let amd_d = crate::api::handlers::oci_digest::compute_sha256(&amd);
+        let arm_d = crate::api::handlers::oci_digest::compute_sha256(&arm);
+        for (body, d) in [(&amd, &amd_d), (&arm, &arm_d)] {
+            push_oci_manifest_6581(&pool, repo, "app", d, body, 30).await;
+        }
+        let multi_d = push_oci_manifest_6581(
+            &pool,
+            repo,
+            "app",
+            "multi",
+            &index_body(&[&amd_d, &arm_d]),
+            30,
+        )
+        .await;
+        let solo_d =
+            push_oci_manifest_6581(&pool, repo, "app", "solo", &image_body("solo"), 30).await;
+        let sig = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"application/vnd.example.sig","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"{c}","size":2}},"layers":[],"subject":{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{solo_d}","size":10}}}}"#,
+            c = oci_test_digest(repo, "e0"),
+        )
+        .into_bytes();
+        let sig_d = crate::api::handlers::oci_digest::compute_sha256(&sig);
+        push_oci_manifest_6581(&pool, repo, "app", &sig_d, &sig, 30).await;
+        // Fresh: app:keep, and app:live, an index over an expired child
+        // pushed by digest (the child stays pullable through it).
+        let keep_d =
+            push_oci_manifest_6581(&pool, repo, "app", "keep", &image_body("keeper"), 0).await;
+        let held = image_body("held-child");
+        let held_d = crate::api::handlers::oci_digest::compute_sha256(&held);
+        push_oci_manifest_6581(&pool, repo, "app", &held_d, &held, 30).await;
+        let live_d =
+            push_oci_manifest_6581(&pool, repo, "app", "live", &index_body(&[&held_d]), 0).await;
+
+        let lifecycle = LifecycleService::new(pool.clone());
+        let policy = max_age_policy(&lifecycle, repo).await;
+        let execution = lifecycle
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute lifecycle policy");
+
+        let mut swept = Vec::new();
+        for d in [&multi_d, &amd_d, &arm_d, &solo_d, &sig_d] {
+            swept.push((d.clone(), oci_index_footprint_6581(&pool, repo, d).await));
+        }
+        let keep = oci_index_footprint_6581(&pool, repo, &keep_d).await;
+        let live = oci_index_footprint_6581(&pool, repo, &live_d).await;
+        let held_after = oci_index_footprint_6581(&pool, repo, &held_d).await;
+        let gc = StorageGcService::new(pool.clone(), fixture.state.storage_registry.clone());
+        let candidates = storage_gc_candidate_keys(&gc, repo).await;
+
+        fixture.teardown().await;
+
+        assert_eq!(
+            execution.artifacts_removed, 5,
+            "multi, its two children, solo and its signature expire; the held child of \
+             the fresh index stays (#6588)"
+        );
+        for (d, footprint) in &swept {
+            assert_eq!(
+                *footprint,
+                (0, 0, 0, 0),
+                "the swept manifest {d} keeps OCI index rows (record, refs, blob refs, subject)"
+            );
+        }
+        let mut want: Vec<String> = [&multi_d, &amd_d, &arm_d, &solo_d, &sig_d]
+            .iter()
+            .map(|d| format!("oci-manifests/{d}"))
+            .collect();
+        want.sort();
+        assert_eq!(
+            candidates, want,
+            "storage GC lists every swept manifest except the child a live index holds"
+        );
+        assert_eq!(
+            keep,
+            (1, 0, 2, 0),
+            "the fresh image keeps its record and blob refs"
+        );
+        assert_eq!(
+            live,
+            (1, 1, 0, 0),
+            "the fresh index keeps its record and edge"
+        );
+        assert_eq!(
+            held_after,
+            (1, 1, 2, 0),
+            "the expired child of a live index keeps its record, edge and blob refs"
+        );
+    }
+
+    /// #6581 review: a re-push of a swept manifest that is in flight while
+    /// the sweep's unwind runs. The push writes its tag and blob refs
+    /// (`ON CONFLICT DO NOTHING`, so the existing refs are not locked) before
+    /// its `oci_manifests` record, and here the record is already gone, so
+    /// the record's row lock serializes nothing. Without the per-(repository,
+    /// digest) manifest lock the unwind does not see the uncommitted tag,
+    /// deletes the blob refs and commits first, leaving a tagged image with no
+    /// blob refs once the push commits. With it the unwind waits for the push,
+    /// sees its tag and leaves everything in place.
+    #[tokio::test]
+    async fn test_sweep_unwind_waits_for_an_in_flight_repush_6581() {
+        use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, ManifestClass};
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        let repo = fixture.repo_id;
+        let body = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{c}","size":2}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{l}","size":3}}]}}"#,
+            c = oci_test_digest(repo, "c9"),
+            l = oci_test_digest(repo, "19"),
+        )
+        .into_bytes();
+        let digest = push_oci_manifest_6581(&pool, repo, "app", "re", &body, 30).await;
+        // What a sweep of app:re leaves once its record is retired: the row
+        // in the trash, no tag, no record, the blob refs.
+        let deleted_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE artifacts SET is_deleted = true, deleted_at = NOW() \
+             WHERE repository_id = $1 AND path = 'v2/app/manifests/re' RETURNING deleted_at",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .expect("trash the manifest row");
+        for sql in [
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+            "DELETE FROM oci_manifests WHERE repository_id = $1 AND digest = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(repo)
+                .bind(&digest)
+                .execute(&pool)
+                .await
+                .expect("stage the swept state");
+        }
+
+        // The re-push, held open across the unwind.
+        let mut push = pool.begin().await.expect("begin the push");
+        persist_tag_and_refs_in_tx(
+            &mut push,
+            repo,
+            "app",
+            "re",
+            &digest,
+            "application/vnd.oci.image.manifest.v1+json",
+            &ManifestClass::Image,
+            &body,
+        )
+        .await
+        .expect("re-push");
+        let unwind = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                crate::api::handlers::oci_v2::unwind_swept_manifests(&pool, repo, deleted_at).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let unwound_before_the_push_committed = unwind.is_finished();
+        push.commit().await.expect("commit the push");
+        let unwind = unwind.await.expect("join the unwind").expect("unwind");
+        let footprint = oci_index_footprint_6581(&pool, repo, &digest).await;
+        let tagged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(repo)
+        .bind(&digest)
+        .fetch_one(&pool)
+        .await
+        .expect("count tags");
+
+        fixture.teardown().await;
+
+        assert!(
+            !unwound_before_the_push_committed,
+            "the unwind must wait for the in-flight push of the same digest"
+        );
+        assert_eq!(tagged, 1);
+        assert_eq!(
+            footprint,
+            (1, 0, 2, 0),
+            "the re-pushed image keeps its record and both blob refs"
+        );
+        assert_eq!(unwind.manifests, 0, "the re-pushed manifest is held");
     }
 
     /// A pre-#2457 migrated manifest keeps a live `artifacts` row at a
@@ -6451,11 +7597,10 @@ mod tests {
         // preview a protected artifact and then delete it.
         for sql in [
             MAX_AGE_SCOPED_SELECT_SQL,
-            MAX_AGE_SCOPED_UPDATE_SQL,
             MAX_AGE_GLOBAL_SELECT_SQL,
-            MAX_AGE_GLOBAL_UPDATE_SQL,
+            MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL,
+            MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL,
             NO_DOWNLOADS_SELECT_SQL,
-            NO_DOWNLOADS_UPDATE_SQL,
         ] {
             assert!(
                 sql.contains("version, '') = ANY(") && sql.contains("version, '') ~ ANY("),

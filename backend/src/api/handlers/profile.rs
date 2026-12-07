@@ -411,6 +411,39 @@ mod audit_db_tests {
     use axum::http::{Method, Request, StatusCode};
     use serde_json::json;
 
+    /// GHSA-cq62-w9h8-9q63: a token's scopes are its ceiling, so an explicit
+    /// empty list (a token that could do nothing past anonymous) is refused
+    /// with a 400 and nothing is stored.
+    #[tokio::test]
+    async fn profile_token_mint_refuses_an_empty_scope_list() {
+        let Some((pool, state, user_id, username)) = setup().await else {
+            return;
+        };
+        let auth = tdh::make_auth(user_id, &username);
+        let body = json!({ "name": "cq62-empty", "scopes": [] }).to_string();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/access-tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, body_bytes) = tdh::send(build_app(state.clone(), auth), req).await;
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        cleanup(&pool, user_id).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body_bytes)
+        );
+        assert!(String::from_utf8_lossy(&body_bytes).contains("at least one scope"));
+        assert_eq!(stored, 0, "no token row for a refused mint");
+    }
+
     /// `POST /profile/access-tokens` must emit `API_TOKEN_CREATED`, and the
     /// matching revoke must emit `API_TOKEN_REVOKED`.
     #[tokio::test]

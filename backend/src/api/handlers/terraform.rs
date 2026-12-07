@@ -1869,7 +1869,7 @@ async fn list_provider_versions(
           AND a.version IS NOT NULL
           AND (
             a.quarantine_status IS NULL
-            OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+            OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               a.quarantine_status = 'quarantined'
               AND a.quarantine_until IS NOT NULL
@@ -1954,7 +1954,14 @@ async fn download_provider(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -2965,7 +2972,7 @@ async fn local_provider_versions(
           AND version IS NOT NULL
           AND (
             quarantine_status IS NULL
-            OR quarantine_status NOT IN ('quarantined', 'rejected')
+            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               quarantine_status = 'quarantined'
               AND quarantine_until IS NOT NULL
@@ -3008,7 +3015,7 @@ async fn local_provider_packages(
           AND a.is_deleted = false
           AND (
             a.quarantine_status IS NULL
-            OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+            OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               a.quarantine_status = 'quarantined'
               AND a.quarantine_until IS NOT NULL

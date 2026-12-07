@@ -672,17 +672,24 @@ pub(crate) fn build_streams_index_json(products: &[String]) -> serde_json::Value
 /// staged file at `file`. Best-effort: #2561 permit-scoped decode, so a
 /// saturated server, an unparseable path or a tarball without
 /// `metadata.yaml` all yield the `{"file_type": "unknown"}` placeholder
-/// rather than failing an upload whose bytes are already staged.
+/// rather than failing an upload whose bytes are already staged. On
+/// saturation it waits briefly for a slot first (#6230): a fast-fail acquire
+/// always lost to queued uploads, so a burst left every image unlabelled.
 ///
 /// Shared by the monolithic and native chunked uploads and by the generic
 /// chunked completion (`/api/v1/uploads`, #1846), so all three record the
-/// same document for the same bytes. Synchronous (bounded decode); async
-/// callers that can afford it run it on the blocking pool.
-pub(crate) fn extract_image_metadata(artifact_path: &str, file: &Path) -> serde_json::Value {
-    crate::util::bounded_archive::with_ingest_extraction(|| {
-        IncusHandler::parse_metadata_from_file(artifact_path, file).ok()
+/// same document for the same bytes. The decode runs on the blocking pool
+/// with the permit held across the join.
+pub(crate) async fn extract_image_metadata(artifact_path: &str, file: &Path) -> serde_json::Value {
+    let (path, file) = (artifact_path.to_string(), file.to_path_buf());
+    crate::util::bounded_archive::with_ingest_extraction_async(|| {
+        tokio::task::spawn_blocking(move || {
+            IncusHandler::parse_metadata_from_file(&path, &file).ok()
+        })
     })
+    .await
     .ok()
+    .and_then(|joined| joined.ok())
     .flatten()
     .unwrap_or_else(|| serde_json::json!({"file_type": "unknown"}))
 }
@@ -1166,9 +1173,10 @@ async fn upload_image(
     let (size_bytes, checksum) = stream_body_to_file(body, &temp_path).await?;
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
-    // artifact is already staged, so a saturated server skips this best-effort
-    // extraction rather than shedding the upload.
-    let metadata = extract_image_metadata(&artifact_path, &temp_path);
+    // artifact is already staged, so a server still saturated after the brief
+    // wait (#6230) skips this best-effort extraction rather than shedding the
+    // upload.
+    let metadata = extract_image_metadata(&artifact_path, &temp_path).await;
 
     // Record an upload session in `finalizing` state, then push to the
     // StorageBackend on a background task and return 202. Doing the
@@ -1288,6 +1296,7 @@ async fn delete_image(
 
     let artifact_path = build_artifact_path(&product, &version, &filename);
 
+    let mut tx = state.db.begin().await.map_err(db_err)?;
     let result = sqlx::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
@@ -1296,13 +1305,21 @@ async fn delete_image(
     )
     .bind(repo.id)
     .bind(&artifact_path)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
 
     if result.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "Image file not found").into_response());
     }
+    // #6606: the peer, audit, event and search steps a per-artifact delete
+    // runs, owed in this transaction as the Helm and Conan deletes do
+    // (#6489). The fan-out also refreshes the security score (#5244).
+    let deleted_at = crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo.id)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -2261,8 +2278,9 @@ async fn complete_chunked_upload(
     }
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
-    // artifact is already staged, so a saturated server skips this best-effort
-    // extraction rather than shedding the upload.
+    // artifact is already staged, so a server still saturated after the brief
+    // wait (#6230) skips this best-effort extraction rather than shedding the
+    // upload.
     //
     // The artifact is split across two files, so read from whichever holds
     // its head: the sealed chunks when any were committed, else the
@@ -2273,7 +2291,7 @@ async fn complete_chunked_upload(
     } else {
         &final_path
     };
-    let metadata = extract_image_metadata(&session.artifact_path, metadata_source);
+    let metadata = extract_image_metadata(&session.artifact_path, metadata_source).await;
 
     // Finalize asynchronously: push to the StorageBackend on a background
     // task and return 202. The assembled multi-GiB push can outlive an L7
@@ -2882,7 +2900,7 @@ async fn finalize_upload(state: SharedState, repo: RepoInfo, params: FinalizePar
 // Tests
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4494,7 +4512,7 @@ mod tests {
 // `tdh::`-style suites).
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cross_repo_session_regression_tests {
     use super::*;
@@ -4599,6 +4617,93 @@ mod cross_repo_session_regression_tests {
 
         cleanup_second_repo(&f.pool, repo_b_id).await;
         f.teardown().await;
+    }
+
+    /// #5244: deleting a scanned image takes its findings out of the
+    /// repository's security score
+    #[tokio::test]
+    async fn delete_image_refreshes_security_score_5244() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let path = build_artifact_path("ubuntu", "24.04", "incus.tar.xz");
+        let artifact_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key) \
+             VALUES ($1, $2, 'incus.tar.xz', 1, repeat('0', 64), 'application/x-xz', $3) \
+             RETURNING id",
+        )
+        .bind(f.repo_id)
+        .bind(&path)
+        .bind(build_storage_key(&f.repo_id, &path))
+        .fetch_one(&f.pool)
+        .await
+        .expect("image row");
+        tdh::score_one_high_finding(&f.pool, f.repo_id, artifact_id).await;
+
+        let app = f.router_with_auth(router());
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/{}/images/{}", f.repo_key, path))
+            .body(Body::empty())
+            .expect("build DELETE request");
+        let (status, _) = tdh::send(app, req).await;
+        let score = tdh::score_findings_settled(&f.pool, f.repo_id, (0, 0)).await;
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(score, (0, 0));
+    }
+
+    /// #6606: the native delete runs the per-artifact delete's remaining
+    /// steps (peer, audit, event, search): one `ARTIFACT_DELETED` audit row,
+    /// and no pending fan-out left
+    #[tokio::test]
+    async fn delete_image_runs_the_delete_fanout_6606() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let path = build_artifact_path("ubuntu", "24.04", "incus.tar.xz");
+        let artifact_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key) \
+             VALUES ($1, $2, 'incus.tar.xz', 1, repeat('0', 64), 'application/x-xz', $3) \
+             RETURNING id",
+        )
+        .bind(f.repo_id)
+        .bind(&path)
+        .bind(build_storage_key(&f.repo_id, &path))
+        .fetch_one(&f.pool)
+        .await
+        .expect("image row");
+
+        let app = f.router_with_auth(router());
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/{}/images/{}", f.repo_key, path))
+            .body(Body::empty())
+            .expect("build DELETE request");
+        let (status, _) = tdh::send(app, req).await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("audit rows");
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("pending fan-outs");
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(audited, 1, "one ARTIFACT_DELETED row for the image");
+        assert_eq!(pending, 0, "the fan-out finished");
     }
 
     /// PUT complete under repo B must be 404; the legitimate session in
@@ -4752,7 +4857,7 @@ mod cross_repo_session_regression_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod streaming_pipeline_regression_tests {
     use super::*;

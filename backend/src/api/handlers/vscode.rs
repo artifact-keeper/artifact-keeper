@@ -3400,6 +3400,9 @@ fn hosted_extension_json(
         "extensionName": extension.name,
         "displayName": extension.display_name.as_deref().unwrap_or(&extension.name),
         "shortDescription": extension.description.as_deref().unwrap_or_default(),
+        // VS Code and VSCodium read `flags` as a string to tell preview
+        // extensions apart, a missing one fails the whole search (#6514)
+        "flags": "public",
         "versions": versions,
         "statistics": [],
         "tags": [],
@@ -3439,7 +3442,8 @@ fn hosted_gallery_page(
 /// `quarantine_service::check_download_allowed` in SQL, the predicate conda's
 /// repodata filters on (#4059): a quarantined version whose hold has not
 /// expired, or a rejected one, is not advertised, since installing it would
-/// fail; an expired hold, which the gate serves again, stays listed. It has
+/// fail; an expired hold, which the gate serves again, stays listed. Like the
+/// gate it fails closed: a status this build does not recognise is not listed. It has
 /// to be SQL, not a filter on fetched rows, so paging and `TotalCount` see it.
 /// A macro so both queries stay `&'static str` literals.
 macro_rules! hosted_gallery_listed {
@@ -3447,11 +3451,11 @@ macro_rules! hosted_gallery_listed {
         "a.repository_id = $1
               AND a.is_deleted = false
               AND COALESCE(a.version, '') <> ''
-              AND NOT COALESCE(
-                    a.quarantine_status = 'rejected'
-                    OR (a.quarantine_status = 'quarantined'
-                        AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())),
-                    false)"
+              AND (a.quarantine_status IS NULL
+                   OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
+                   OR (a.quarantine_status = 'quarantined'
+                       AND a.quarantine_until IS NOT NULL
+                       AND a.quarantine_until <= NOW()))"
     };
 }
 
@@ -4148,7 +4152,14 @@ async fn download_vsix(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Extension not found").into_response());
 
     let artifact = match artifact {
@@ -4338,15 +4349,19 @@ async fn publish_extension(
     // #4673: entry names that would escape a client's extraction directory
     // are refused before anything else, as a 400 VALIDATION_ERROR, whether or
     // not the archive carries a usable manifest.
-    bounded_archive::with_ingest_extraction(|| vscode_extensions::reject_unsafe_entry_names(&body))
-        .and_then(|checked| checked)
-        .map_err(|e| e.into_response())?;
+    bounded_archive::with_ingest_extraction_waiting(|| {
+        vscode_extensions::reject_unsafe_entry_names(&body)
+    })
+    .await
+    .and_then(|checked| checked)
+    .map_err(|e| e.into_response())?;
 
     // The archive is the source of truth (#3961); the `x-*` headers only assert.
-    let manifest = match bounded_archive::with_ingest_extraction(|| {
+    let manifest = match bounded_archive::with_ingest_extraction_waiting(|| {
         vscode_extensions::extract_vsix_metadata(&body)
             .map_err(|e| (e, vscode_extensions::has_extension_manifest(&body)))
     })
+    .await
     .map_err(|e| e.into_response())?
     {
         Ok(manifest) => {
@@ -9324,6 +9339,10 @@ mod hosted_gallery_tests {
         assert!(version["lastUpdated"].is_string());
         assert_eq!(json["displayName"], "Acme Demo");
         assert_eq!(json["shortDescription"], "Demonstrates things.");
+        assert_eq!(
+            json["flags"], "public",
+            "#6514: clients read `flags` as a string, null fails their search"
+        );
         assert_eq!(json["categories"], serde_json::json!(["Linters"]));
 
         // A platform-independent build omits `targetPlatform`.
@@ -9812,6 +9831,64 @@ mod hosted_gallery_db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::http::StatusCode;
 
+    /// A literal row's label, quarantine status and expiry, and whether the
+    /// gallery lists it.
+    type GateRow = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+    );
+
+    /// #6819: the gallery's quarantine clause lists a row exactly when
+    /// `check_download_allowed` would serve it, for NULL, every known status,
+    /// timed holds either side of their expiry, and unrecognised values.
+    /// Evaluated over literal rows, so the column's CHECK constraint does not
+    /// get in the way.
+    #[tokio::test]
+    async fn hosted_gallery_listed_matches_the_download_gate() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = uuid::Uuid::new_v4();
+        let rows: Vec<GateRow> = sqlx::query_as(concat!(
+            "SELECT a.label, a.quarantine_status, a.quarantine_until, (",
+            hosted_gallery_listed!(),
+            ") IS TRUE FROM (SELECT v.*, $1::uuid AS repository_id, false AS is_deleted, \
+                                    '1.0.0'::text AS version FROM (VALUES \
+               ('null', NULL::text, NULL::timestamptz), \
+               ('released', 'released', NULL), \
+               ('clean', 'clean', NULL), \
+               ('unscanned', 'unscanned', NULL), \
+               ('flagged', 'flagged', NULL), \
+               ('rejected', 'rejected', NULL), \
+               ('rejected expired', 'rejected', NOW() - INTERVAL '1 hour'), \
+               ('permanent', 'quarantined', NULL), \
+               ('live timed', 'quarantined', NOW() + INTERVAL '1 hour'), \
+               ('expired timed', 'quarantined', NOW() - INTERVAL '1 hour'), \
+               ('unrecognised', 'pending_review', NULL), \
+               ('unrecognised expired', 'pending_review', NOW() - INTERVAL '1 hour'), \
+               ('wrong case', 'CLEAN', NULL), \
+               ('empty', '', NULL) \
+             ) AS v(label, quarantine_status, quarantine_until)) a"
+        ))
+        .bind(repo)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 14);
+        let now = chrono::Utc::now();
+        for (label, status, until, listed) in &rows {
+            let served = crate::services::quarantine_service::check_download_allowed(
+                status.as_deref(),
+                *until,
+                now,
+            )
+            .is_ok();
+            assert_eq!(*listed, served, "{label}");
+        }
+    }
+
     /// One artifact plus the `artifact_metadata` row a publish writes.
     async fn seed_extension(
         fx: &tdh::Fixture,
@@ -10229,6 +10306,37 @@ mod catalog_registration_tests {
         let row = row.expect("a vscode publish must write a packages row (#3659)");
         assert_eq!(row.version, "3.1.4");
         assert_eq!(row.versions, vec!["3.1.4".to_string()]);
+    }
+
+    /// #6230: an extension publish whose repository's ingest bucket is full
+    /// waits for a permit instead of shedding 503 at once, and succeeds once
+    /// one frees.
+    #[tokio::test]
+    async fn extension_publish_waits_for_ingest_permit_6230() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{}/api/extensions", fx.repo_key))
+            .header("x-publisher", "acme")
+            .header("x-extension-name", "queued-tools")
+            .header("x-extension-version", "1.0.0")
+            .body(axum::body::Body::from("vsix-bytes"))
+            .unwrap();
+        let ((status, body), queued) =
+            crate::util::bounded_archive::test_support::run_queued_behind_full_tenant(
+                crate::util::bounded_archive::TenantKey::Repo(fx.repo_id),
+                tdh::send(fx.router_with_auth(super::router()), req),
+            )
+            .await;
+        fx.teardown().await;
+        assert!(queued, "the publish must have waited for a permit");
+        assert!(
+            status.is_success(),
+            "a queued extension publish must succeed once a permit frees: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
     }
 
     /// #4725: an extension publish to a hosted repository must queue a push

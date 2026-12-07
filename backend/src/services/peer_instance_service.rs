@@ -31,6 +31,9 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
         status = 'pending',
         priority = GREATEST(sync_tasks.priority, 0),
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
+        unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
         completed_at = NULL,
@@ -110,6 +113,9 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
     ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
         status = 'pending',
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
+        unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
         completed_at = NULL,
@@ -130,21 +136,43 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
     "#;
 
 /// Queue one pending sync task per artifact of repository `$2` for peer `$1`,
-/// skipping every artifact that already has a push task for that peer (the
-/// unique `(peer_instance_id, artifact_id, task_type)`), and return how many
-/// were queued. The work of a whole-repository pass: the run-now route and the
-/// scheduled `mirror` job (#5342) share it.
+/// and return how many were queued. The work of a whole-repository pass: the
+/// run-now route and the scheduled `mirror` job (#5342) share it.
+///
+/// An artifact that already has a push task for that peer (the unique
+/// `(peer_instance_id, artifact_id, task_type)`) keeps it, unless the task is
+/// `failed` for good (`retry_count >= max_retries`): that row is re-armed
+/// with a fresh retry budget and its scheduled re-drive cleared (#6638,
+/// #6457). Without this, a task that failed for good (its attempts spent, an
+/// item rejection, or `SYNC_TASK_UNREACHABLE_MAX_SECS`) was never delivered,
+/// even once the cause was fixed. A failed task with attempts left is the
+/// worker's to retry, and a pending, in-progress or completed task is left
+/// alone, so a second pass re-arms nothing new. An item the peer keeps
+/// refusing is tried again once per pass.
 const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
-    WITH inserted AS (
+    WITH queued AS (
         INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority)
         SELECT $1, a.id, 100
         FROM artifacts a
         WHERE a.repository_id = $2
           AND a.is_deleted = false
-        ON CONFLICT (peer_instance_id, artifact_id, task_type) DO NOTHING
+        ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
+            status = 'pending',
+            retry_count = 0,
+            unreachable_since = NULL,
+            error_message = NULL,
+            started_at = NULL,
+            completed_at = NULL,
+            claimed_by = NULL,
+            claim_token = NULL,
+            claim_expires_at = NULL,
+            redrive_after = NULL,
+            redrive_count = 0
+        WHERE sync_tasks.status = 'failed'
+          AND sync_tasks.retry_count >= sync_tasks.max_retries
         RETURNING id
     )
-    SELECT COUNT(*)::bigint FROM inserted
+    SELECT COUNT(*)::bigint FROM queued
     "#;
 
 /// Where a `mirror` subscription's `replication_schedule` stands at a given
@@ -232,6 +260,9 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
     UPDATE sync_tasks st
     SET status = 'pending',
         retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
+        unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
         completed_at = NULL,
@@ -1173,15 +1204,15 @@ impl PeerInstanceService {
 
     /// Mark stale nodes as offline
     pub async fn mark_stale_offline(&self, stale_threshold_minutes: i32) -> Result<u64> {
-        let result = sqlx::query!(
+        let result = sqlx::query(
             r#"
             UPDATE peer_instances
-            SET status = 'offline'
-            WHERE status = 'online'
+            SET status = 'offline', updated_at = NOW()
+            WHERE status IN ('online', 'syncing', 'degraded')
               AND last_heartbeat_at < NOW() - make_interval(mins => $1)
             "#,
-            stale_threshold_minutes
         )
+        .bind(stale_threshold_minutes)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1953,6 +1984,156 @@ mod tests {
         assert!(queued_push_peers(&pool, deleted).await.is_empty());
 
         cleanup_assign(&pool, peer_id, repo_id).await;
+    }
+
+    /// #6638: run-now (and the scheduled mirror pass, which runs the same
+    /// statement) re-arms a push task that failed for good, so the artifact
+    /// is delivered once the cause is fixed. Before, `ON CONFLICT DO NOTHING`
+    /// skipped the failed row and run-now answered `tasks_queued: 0`.
+    #[tokio::test]
+    async fn run_subscription_now_rearms_a_push_that_failed_for_good_6638() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let suffix = Uuid::new_v4();
+        let svc = PeerInstanceService::new(pool.clone());
+        let peer_id = register_test_peer(&svc, &suffix).await;
+        let repo_id = insert_test_repo(&pool, &suffix).await;
+        svc.assign_repository(
+            peer_id,
+            repo_id,
+            true,
+            Some(ReplicationMode::Mirror),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let failed = insert_test_artifact(&pool, repo_id, "f.txt").await;
+        let delivered = insert_test_artifact(&pool, repo_id, "done.txt").await;
+        let waiting = insert_test_artifact(&pool, repo_id, "waiting.txt").await;
+        let retrying = insert_test_artifact(&pool, repo_id, "retrying.txt").await;
+        for (artifact_id, status, retries) in [
+            (failed, "failed", 3),
+            (delivered, "completed", 0),
+            (waiting, "pending", 1),
+            // Failed with attempts left: the worker retries it, not a pass.
+            (retrying, "failed", 1),
+        ] {
+            let failed_row = status == "failed";
+            sqlx::query(
+                "INSERT INTO sync_tasks \
+                 (peer_instance_id, artifact_id, status, retry_count, error_message, \
+                  unreachable_since, completed_at) \
+                 VALUES ($1, $2, $3::text::sync_status, $4, $5, \
+                         CASE WHEN $6 THEN NOW() END, CASE WHEN $7 THEN NOW() END)",
+            )
+            .bind(peer_id)
+            .bind(artifact_id)
+            .bind(status)
+            .bind(retries)
+            .bind(failed_row.then_some("HTTP 404: Repository not found"))
+            .bind(failed_row)
+            .bind(status != "pending")
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // The exhausted task also has a re-drive scheduled (#6457).
+        sqlx::query(
+            "UPDATE sync_tasks SET redrive_count = 2, redrive_after = NOW() + INTERVAL '1 hour' \
+             WHERE peer_instance_id = $1 AND artifact_id = $2",
+        )
+        .bind(peer_id)
+        .bind(failed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let task = |artifact_id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, i32, Option<String>, bool, bool)>(
+                    "SELECT status::text, retry_count, error_message, \
+                            unreachable_since IS NOT NULL, completed_at IS NOT NULL \
+                     FROM sync_tasks WHERE peer_instance_id = $1 AND artifact_id = $2",
+                )
+                .bind(peer_id)
+                .bind(artifact_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        assert_eq!(
+            svc.run_subscription_now(peer_id, repo_id).await.unwrap(),
+            1,
+            "the failed task is re-armed and counted"
+        );
+        assert_eq!(
+            task(failed).await,
+            ("pending".to_string(), 0, None, false, false),
+            "a fresh retry budget"
+        );
+        assert_eq!(task(delivered).await.0, "completed");
+        assert_eq!(task(waiting).await.0, "pending");
+        assert_eq!(task(waiting).await.1, 1, "a pending task keeps its count");
+        let retrying_now = task(retrying).await;
+        assert_eq!(
+            (retrying_now.0.as_str(), retrying_now.1),
+            ("failed", 1),
+            "a failed task with attempts left is the worker's, not the pass's"
+        );
+        let redrive: (i32, bool) = sqlx::query_as(
+            "SELECT redrive_count, redrive_after IS NOT NULL FROM sync_tasks \
+             WHERE peer_instance_id = $1 AND artifact_id = $2",
+        )
+        .bind(peer_id)
+        .bind(failed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(redrive, (0, false), "a pass clears the scheduled re-drive");
+
+        // Idempotent: nothing is failed any more, so a second pass queues none.
+        assert_eq!(svc.run_subscription_now(peer_id, repo_id).await.unwrap(), 0);
+
+        sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await
+            .ok();
+        cleanup_assign(&pool, peer_id, repo_id).await;
+    }
+
+    /// #6723: every re-queue of a sync task resets its re-drive state, so a
+    /// re-queued delete is never treated as a re-drive (which the sync worker
+    /// checks against newer pushes) and a re-queued push starts a fresh wait.
+    #[test]
+    fn every_requeue_resets_the_redrive_state_6723() {
+        for (name, sql) in [
+            ("QUEUE_RESTORED_PUSH_SQL", QUEUE_RESTORED_PUSH_SQL),
+            (
+                "QUEUE_REMOVAL_DELETE_TASKS_SQL",
+                QUEUE_REMOVAL_DELETE_TASKS_SQL,
+            ),
+            ("REARM_SUPERSEDED_PUSH_SQL", REARM_SUPERSEDED_PUSH_SQL),
+            (
+                "QUEUE_REPOSITORY_SYNC_TASKS_SQL",
+                QUEUE_REPOSITORY_SYNC_TASKS_SQL,
+            ),
+            (
+                "ENQUEUE_DELETE_SYNC_TASKS_SQL",
+                crate::services::artifact_service::ENQUEUE_DELETE_SYNC_TASKS_SQL,
+            ),
+            (
+                "ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL",
+                crate::services::artifact_service::ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL,
+            ),
+        ] {
+            assert!(sql.contains("redrive_count = 0"), "{name}");
+            assert!(sql.contains("redrive_after = NULL"), "{name}");
+        }
     }
 
     #[tokio::test]

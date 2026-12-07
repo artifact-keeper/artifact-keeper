@@ -66,6 +66,14 @@ jobs:
     # a hung suite fails the step, and is reported, well before this ceiling.
     timeout-minutes: 20
     steps:
+      # Checkout first: the failure notification at the end requires
+      # scripts/ci/nightly-failure-issue.js, so when backend-image failed and
+      # the next step stopped the job before a checkout, the notification
+      # itself crashed with MODULE_NOT_FOUND and no issue was filed (runs
+      # 46715135679 through 47507426190).
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Require the backend image
         env:
           IMAGE_RESULT: ${{ needs.backend-image.result }}
@@ -74,9 +82,6 @@ jobs:
             echo "::error::backend-image finished '$IMAGE_RESULT'; there is no image to test (see that job's log)"
             exit 1
           fi
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Login to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -169,7 +174,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
+        with:
+          toolchain: 1.98.0
 
       - name: Check for outdated Rust dependencies
         run: |
@@ -193,16 +200,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
+        with:
+          toolchain: 1.98.0
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked || true
+        run: cargo install cargo-audit --locked --version 0.23.0 || true
 
       - name: Run Rust security audit
         run: cargo audit --json > rust-audit.json || true
 
       - name: Upload audit results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: security-audit-reports
           path: rust-audit.json
@@ -236,14 +245,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
+          toolchain: 1.98.0
           targets: x86_64-pc-windows-gnu
 
+      # Bounded (#6272): each download attempt is capped and retried on
+      # azure.archive.ubuntu.com (scripts/ci/apt-install-bounded.sh).
       - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler pkg-config libssl-dev mingw-w64
+        # Above 3 x 4-minute capped downloads plus the full mingw-w64 unpack, so
+        # the step timeout can never kill dpkg mid-unpack.
+        timeout-minutes: 20
+        run: APT_ATTEMPT_TIMEOUT=4m bash scripts/ci/apt-install-bounded.sh protobuf-compiler pkg-config libssl-dev mingw-w64
 
       # The 1.12 backend's release build fills the hosted VM's 15 GiB of RAM
       # and 2 GiB of swap. Over it, the runner stops answering instead of
@@ -270,7 +283,7 @@ jobs:
           SQLX_OFFLINE: true
           CARGO_TERM_COLOR: always
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-        run: cargo build --release --target x86_64-pc-windows-gnu --features vendored-openssl
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu --features vendored-openssl
 
       - name: Package binary
         run: |
@@ -282,7 +295,7 @@ jobs:
           echo "Built: $(ls -lh artifact-keeper-windows-amd64.exe | awk '{print $5}')"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: artifact-keeper-windows-amd64
           path: |
@@ -326,7 +339,7 @@ jobs:
       # Same Node major and jscpd major as the per-PR gate in ci.yml, so the
       # two measure with the same detector.
       - name: Setup Node.js for jscpd
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '20'
 
@@ -338,7 +351,7 @@ jobs:
 
       - name: Upload report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: jscpd-repo-report
           path: |
@@ -366,8 +379,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Same swap and buildkitd memory cap as ci.yml's build-backend-image
+      # (#6242): the `ci`-profile lib rustc needs about 17.2 GiB and this VM
+      # has 15.6 GiB, so without them rustc was killed ("rustc was terminated
+      # by a deadly signal", ResourceExhausted) on every nightly from
+      # 2026-12-01 (runs 46715135679 through 47507426190). Best effort: a
+      # failed swapfile is a ::warning::, never a red job.
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -389,7 +425,7 @@ jobs:
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: scheduled-backend-image
           path: /tmp/backend-image.tar.gz

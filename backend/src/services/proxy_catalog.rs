@@ -82,6 +82,38 @@ pub async fn upsert(
     .map(|_| ())
 }
 
+/// [`upsert_fill`]'s statement. `$11` turns off the commit's wait for the
+/// WAL flush for this statement's own transaction (#5635).
+const UPSERT_FILL_SQL: &str = r#"
+        WITH sync AS MATERIALIZED (
+            SELECT CASE WHEN $11 THEN set_config('synchronous_commit', 'off', true) END
+        )
+        INSERT INTO proxy_cache_artifacts
+            (repository_id, path, storage_key, metadata_key, size_bytes,
+             checksum_sha256, content_type, upstream_url, cached_at, last_accessed_at,
+             quarantine_until)
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, now(), now(), $9 FROM sync
+        ON CONFLICT (repository_id, path) DO UPDATE SET
+            storage_key      = EXCLUDED.storage_key,
+            metadata_key     = EXCLUDED.metadata_key,
+            size_bytes       = EXCLUDED.size_bytes,
+            checksum_sha256  = EXCLUDED.checksum_sha256,
+            content_type     = EXCLUDED.content_type,
+            upstream_url     = EXCLUDED.upstream_url,
+            cached_at        = now(),
+            last_accessed_at = now(),
+            -- A new cache write is a new upstream evaluation: any earlier
+            -- manual release applied to the previous bytes, not these. The
+            -- exception (#5223) is a release made during THIS fill ($10).
+            quarantine_until = CASE
+                WHEN $10 AND proxy_cache_artifacts.quarantine_released_at IS NOT NULL
+                THEN NULL ELSE EXCLUDED.quarantine_until END,
+            quarantine_released_at = CASE
+                WHEN $10 THEN proxy_cache_artifacts.quarantine_released_at
+                ELSE NULL END
+        RETURNING quarantine_released_at IS NOT NULL
+        "#;
+
 /// [`upsert`] for the commit of a fill that recorded its hold up front with
 /// [`mark_hold_fetching`] (#5223).
 ///
@@ -113,47 +145,63 @@ pub async fn upsert_fill(
     // bytes came from, so it never needs the credentials.
     let upstream_url =
         upstream_url.map(|u| crate::services::proxy_service::strip_url_userinfo(u).0);
-    sqlx::query_scalar::<_, bool>(
-        r#"
-        INSERT INTO proxy_cache_artifacts
-            (repository_id, path, storage_key, metadata_key, size_bytes,
-             checksum_sha256, content_type, upstream_url, cached_at, last_accessed_at,
-             quarantine_until)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now(), $9)
-        ON CONFLICT (repository_id, path) DO UPDATE SET
-            storage_key      = EXCLUDED.storage_key,
-            metadata_key     = EXCLUDED.metadata_key,
-            size_bytes       = EXCLUDED.size_bytes,
-            checksum_sha256  = EXCLUDED.checksum_sha256,
-            content_type     = EXCLUDED.content_type,
-            upstream_url     = EXCLUDED.upstream_url,
-            cached_at        = now(),
-            last_accessed_at = now(),
-            -- A new cache write is a new upstream evaluation: any earlier
-            -- manual release applied to the previous bytes, not these. The
-            -- exception (#5223) is a release made during THIS fill ($10).
-            quarantine_until = CASE
-                WHEN $10 AND proxy_cache_artifacts.quarantine_released_at IS NOT NULL
-                THEN NULL ELSE EXCLUDED.quarantine_until END,
-            quarantine_released_at = CASE
-                WHEN $10 THEN proxy_cache_artifacts.quarantine_released_at
-                ELSE NULL END
-        RETURNING quarantine_released_at IS NOT NULL
-        "#,
-    )
-    .bind(repository_id)
-    .bind(path)
-    .bind(storage_key)
-    .bind(metadata_key)
-    .bind(size_bytes)
-    .bind(checksum_sha256)
-    .bind(content_type)
-    .bind(upstream_url)
-    .bind(quarantine_until)
-    .bind(keep_release)
-    .fetch_one(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))
+    // #5635: this write charges the repository's `repository_usage_ledger`
+    // row (migration 182's trigger), and every fill into the same Remote
+    // charges the same row. Committed synchronously, each fill held that row
+    // lock through its own WAL flush, so concurrent fills queued one flush at
+    // a time: 64 concurrent cold fills took 200 ms per upsert on average and
+    // over 1 s at p99. The `sync` CTE turns off the commit's wait for the
+    // flush for this statement's own (implicit) transaction only
+    // (`set_config(..., true)`), so the lock is released as soon as the
+    // commit is recorded and the queue drains at memory speed; still one
+    // round trip. The ledger charge commits or is lost together with the
+    // row. The cost: a database crash, or a failover to a standby, can lose
+    // the rows of up to about 3 x `wal_writer_delay` of fills. A lost row
+    // comes back only if its file is read again (the sidecar backfill);
+    // until then its bytes are missing from quota, eviction and the periodic
+    // re-scan. `PROXY_CACHE_CATALOG_SYNC_COMMIT` selects the behaviour.
+    let released = sqlx::query_scalar::<_, bool>(UPSERT_FILL_SQL)
+        .bind(repository_id)
+        .bind(path)
+        .bind(storage_key)
+        .bind(metadata_key)
+        .bind(size_bytes)
+        .bind(checksum_sha256)
+        .bind(content_type)
+        .bind(upstream_url)
+        .bind(quarantine_until)
+        .bind(keep_release)
+        .bind(!catalog_sync_commit())
+        .fetch_one(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(released)
+}
+
+/// The default of `PROXY_CACHE_CATALOG_SYNC_COMMIT` when it is unset or not
+/// a recognised boolean (#5635). Flipping the default is this one line.
+pub const CATALOG_SYNC_COMMIT_DEFAULT: bool = false;
+
+/// Whether [`upsert_fill`] commits synchronously
+/// (`PROXY_CACHE_CATALOG_SYNC_COMMIT`, default [`CATALOG_SYNC_COMMIT_DEFAULT`];
+/// #5635). Read once.
+pub fn catalog_sync_commit() -> bool {
+    static SYNC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_catalog_sync_commit(
+            std::env::var("PROXY_CACHE_CATALOG_SYNC_COMMIT")
+                .ok()
+                .as_deref(),
+        )
+    });
+    *SYNC
+}
+
+fn parse_catalog_sync_commit(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("true" | "1" | "yes" | "on") => true,
+        Some("false" | "0" | "no" | "off") => false,
+        _ => CATALOG_SYNC_COMMIT_DEFAULT,
+    }
 }
 
 /// Record a held fill's catalog row BEFORE its `409` is answered (#5223).
@@ -233,6 +281,28 @@ pub fn is_placeholder_catalog_row(size_bytes: i64, checksum_sha256: Option<&str>
     size_bytes == 0 && checksum_sha256.is_none()
 }
 
+/// SQL twin of [`is_placeholder_catalog_row`], negated: true for a catalog row
+/// that names a cached object (#6580). A fill that never commits leaves its
+/// placeholder behind, and the row has to stay because download history links
+/// to it, so the storage figures and the listings of cached objects skip it
+/// with this one predicate. `not_placeholder_sql!()` reads the bare columns,
+/// `not_placeholder_sql!("p.")` those of alias `p`
+macro_rules! not_placeholder_sql {
+    () => {
+        "NOT (size_bytes = 0 AND checksum_sha256 IS NULL)"
+    };
+    ($prefix:literal) => {
+        concat!(
+            "NOT (",
+            $prefix,
+            "size_bytes = 0 AND ",
+            $prefix,
+            "checksum_sha256 IS NULL)"
+        )
+    };
+}
+pub(crate) use not_placeholder_sql;
+
 /// Lazy backfill for a pre-existing, un-cataloged cached object discovered on a
 /// cache HIT.
 ///
@@ -272,6 +342,45 @@ pub async fn backfill_from_sidecar(
     content_type: Option<&str>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
+    backfill_from_sidecar_returning(
+        db,
+        repository_id,
+        path,
+        storage_key,
+        metadata_key,
+        size_bytes,
+        checksum_sha256,
+        content_type,
+        quarantine_until,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The row [`backfill_from_sidecar_returning`] left in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfilledRow {
+    pub id: Uuid,
+    pub cached_at: chrono::DateTime<chrono::Utc>,
+    /// Whether this call inserted the row (rather than meeting one).
+    pub inserted: bool,
+}
+
+/// [`backfill_from_sidecar`] reporting the row it left in place, for the
+/// re-catalog sweep (#6429), which has to know whether it created the row so
+/// it can take it back if the entry is purged under it.
+#[allow(clippy::too_many_arguments)]
+pub async fn backfill_from_sidecar_returning(
+    db: &PgPool,
+    repository_id: Uuid,
+    path: &str,
+    storage_key: &str,
+    metadata_key: &str,
+    size_bytes: i64,
+    checksum_sha256: Option<&str>,
+    content_type: Option<&str>,
+    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<BackfilledRow> {
     // Runtime-checked (not `sqlx::query!`) so the offline `.sqlx` cache is
     // untouched; the DB-backed tests in this module exercise the statement.
     //
@@ -279,8 +388,9 @@ pub async fn backfill_from_sidecar(
     // fields (#3912): a placeholder gets the sidecar's hold, an authoritative
     // row keeps what the commit wrote, and a manual release
     // (`quarantine_released_at`) is never clobbered by a backfill.
-    sqlx::query(
-        r#"
+    let (id, cached_at, inserted) =
+        sqlx::query_as::<_, (Uuid, chrono::DateTime<chrono::Utc>, bool)>(
+            r#"
         INSERT INTO proxy_cache_artifacts
             (repository_id, path, storage_key, metadata_key, size_bytes,
              checksum_sha256, content_type, cached_at, last_accessed_at,
@@ -316,20 +426,38 @@ pub async fn backfill_from_sidecar(
                  AND proxy_cache_artifacts.checksum_sha256 IS NULL
                 THEN EXCLUDED.checksum_sha256 ELSE proxy_cache_artifacts.checksum_sha256 END,
             last_accessed_at = now()
+        RETURNING id, cached_at, (xmax = 0)
         "#,
-    )
-    .bind(repository_id)
-    .bind(path)
-    .bind(storage_key)
-    .bind(metadata_key)
-    .bind(size_bytes)
-    .bind(checksum_sha256)
-    .bind(content_type)
-    .bind(quarantine_until)
-    .execute(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(())
+        )
+        .bind(repository_id)
+        .bind(path)
+        .bind(storage_key)
+        .bind(metadata_key)
+        .bind(size_bytes)
+        .bind(checksum_sha256)
+        .bind(content_type)
+        .bind(quarantine_until)
+        .fetch_one(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(BackfilledRow {
+        id,
+        cached_at,
+        inserted,
+    })
+}
+
+/// Delete a row the re-catalog sweep inserted (#6429) when the entry it
+/// described was purged while it was being written. Guarded on `id` and
+/// `cached_at`, so a fill that has rewritten the row since keeps it.
+pub async fn delete_backfilled(db: &PgPool, row: &BackfilledRow) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE id = $1 AND cached_at = $2")
+        .bind(row.id)
+        .bind(row.cached_at)
+        .execute(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(res.rows_affected())
 }
 
 /// Delete the catalog row for a purged cache entry, keyed on the physical
@@ -540,7 +668,8 @@ pub async fn has_rows(db: &PgPool, repository_id: Uuid) -> Result<bool> {
 /// the npm family packuments, #4305) are excluded: they are cache entries,
 /// not artifacts, and listing them produced rows with an empty name (or, for
 /// a packument, a "package" that could not be deleted). They remain in the
-/// table and in storage accounting.
+/// table and in storage accounting. Placeholders are skipped as well
+/// ([`not_placeholder_sql!`], #6580): they name no cached object.
 #[allow(clippy::too_many_arguments)]
 pub async fn browse_page(
     db: &PgPool,
@@ -563,10 +692,12 @@ pub async fn browse_page(
           AND ($3::TEXT IS NULL OR path ILIKE $3 ESCAPE '\')
           AND ($4::TEXT IS NULL OR path > $4)
           AND {not_index}
+          AND {not_placeholder}
         ORDER BY path
         LIMIT $5 OFFSET $6
         "#,
         not_index = not_cached_metadata_sql(format, "path"),
+        not_placeholder = not_placeholder_sql!(),
     )))
     .bind(repository_id)
     .bind(prefix_like)
@@ -586,8 +717,8 @@ pub async fn browse_page(
 /// index-only scan of this repository's range of the `(repository_id,
 /// path)` unique index, O(rows in the repository).
 ///
-/// Excludes cached index responses on the same terms as [`browse_page`], so
-/// the count matches the rows the listing actually returns.
+/// Excludes cached index responses and placeholders on the same terms as
+/// [`browse_page`], so the count matches the rows the listing actually returns.
 pub async fn browse_count(
     db: &PgPool,
     repository_id: Uuid,
@@ -603,8 +734,10 @@ pub async fn browse_count(
           AND ($2::TEXT IS NULL OR path LIKE $2 ESCAPE '\')
           AND ($3::TEXT IS NULL OR path ILIKE $3 ESCAPE '\')
           AND {not_index}
+          AND {not_placeholder}
         "#,
         not_index = not_cached_metadata_sql(format, "path"),
+        not_placeholder = not_placeholder_sql!(),
     )))
     .bind(repository_id)
     .bind(prefix_like)
@@ -626,7 +759,7 @@ pub async fn browse_count(
 /// prefix in Rust, so an artifactId containing a `LIKE` wildcard (`_` is
 /// legal in Maven coordinates) can only over-fetch, never mis-attribute; the
 /// patterns are wrapped in [`crate::api::handlers::like_any_overmatch_accepted`]
-/// to say so in code (#3557).
+/// to say so in code (#3557). Placeholders are skipped (#6580).
 pub async fn paths_under_prefixes(
     db: &PgPool,
     repository_id: Uuid,
@@ -643,16 +776,12 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT path
-        FROM proxy_cache_artifacts
-        WHERE repository_id = $1
-          AND path LIKE ANY($2)
-        ORDER BY path
-        LIMIT $3
-        "#,
-    )
+    let paths: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT path FROM proxy_cache_artifacts \
+         WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
+        not_placeholder_sql!(),
+        " ORDER BY path LIMIT $3",
+    ))
     .bind(repository_id)
     .bind(&patterns[..])
     .bind(limit)
@@ -1064,6 +1193,107 @@ mod tests {
         .await
         .expect("insert repo");
         id
+    }
+
+    /// #5635: the default lives in one constant; explicit values win.
+    #[test]
+    fn catalog_sync_commit_parse_5635() {
+        assert_eq!(parse_catalog_sync_commit(None), CATALOG_SYNC_COMMIT_DEFAULT);
+        assert_eq!(
+            parse_catalog_sync_commit(Some("bogus")),
+            CATALOG_SYNC_COMMIT_DEFAULT
+        );
+        assert!(parse_catalog_sync_commit(Some(" TRUE ")));
+        assert!(!parse_catalog_sync_commit(Some("off")));
+    }
+
+    /// #5635: `upsert_fill`'s asynchronous commit is a real commit: another
+    /// connection sees the row and the ledger charge as soon as it returns,
+    /// and the setting, local to the statement's own transaction, does not
+    /// leak onto the pooled connection.
+    #[tokio::test]
+    async fn catalog_fill_async_commit_is_visible_and_scoped_5635() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let pool1 = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .expect("single-connection pool");
+        let before: String = sqlx::query_scalar("SHOW synchronous_commit")
+            .fetch_one(&pool1)
+            .await
+            .unwrap();
+        // Inside the statement's transaction the setting really is off: run
+        // the exact statement in an explicit transaction and read it back, so
+        // a set_config that never ran (or a no-op) fails here.
+        let mut tx = pool1.begin().await.unwrap();
+        let _: bool = sqlx::query_scalar(UPSERT_FILL_SQL)
+            .bind(repo)
+            .bind("a/in-tx.whl")
+            .bind("k")
+            .bind("m")
+            .bind(1i64)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<chrono::DateTime<chrono::Utc>>)
+            .bind(false)
+            .bind(true)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let inside: String = sqlx::query_scalar("SELECT current_setting('synchronous_commit')")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(inside, "off", "the upsert turns synchronous_commit off");
+        tx.rollback().await.unwrap();
+        let reset: String = sqlx::query_scalar("SELECT current_setting('synchronous_commit')")
+            .fetch_one(&pool1)
+            .await
+            .unwrap();
+        assert_eq!(reset, before, "and only for its own transaction");
+        upsert_fill(
+            &pool1, repo, "a/b.whl", "k", "m", 1234, None, None, None, None, false,
+        )
+        .await
+        .expect("upsert_fill");
+        let after: String = sqlx::query_scalar("SHOW synchronous_commit")
+            .fetch_one(&pool1)
+            .await
+            .unwrap();
+        assert_eq!(
+            after, before,
+            "the setting ends with the upsert's transaction"
+        );
+        let (rows, ledger): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1), \
+                    COALESCE((SELECT proxy_bytes FROM repository_usage_ledger \
+                              WHERE repository_id = $1), 0)::BIGINT",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rows, ledger), (1, 1234));
+        // The conflict arm takes the same path and charges only the delta.
+        upsert_fill(
+            &pool1, repo, "a/b.whl", "k", "m", 1000, None, None, None, None, false,
+        )
+        .await
+        .expect("upsert_fill refresh");
+        let ledger: i64 = sqlx::query_scalar(
+            "SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ledger, 1000);
+        cleanup_repo(&pool, repo).await;
     }
 
     /// Remove the repo (and, via `ON DELETE CASCADE`, its catalog +
@@ -2102,8 +2332,8 @@ mod tests {
             .expect("evict");
         assert_eq!(
             history_rows(&pool, repo).await,
-            vec![(true, repo, path.to_string()); 2],
-            "eviction detaches the history from the catalog row, never deletes it"
+            vec![(false, repo, path.to_string()); 2],
+            "eviction leaves the history rows as they were and never deletes them (#6504)"
         );
         assert_eq!(download_count_by_repo(&pool, repo).await.unwrap(), 2);
 
@@ -2421,6 +2651,104 @@ mod tests {
                 "{held:?} {released:?}"
             );
         }
+        cleanup_repo(&pool, repo).await;
+    }
+
+    // --- #6580: placeholders are no cached object ---------------------------
+
+    /// The SQL predicate and [`is_placeholder_catalog_row`] agree on every
+    /// combination, so the walkers and the Rust helper cannot drift apart.
+    #[tokio::test]
+    async fn not_placeholder_sql_mirrors_the_rust_predicate_6580() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        for (size, checksum) in [
+            (0i64, None),
+            (4096, None),
+            (0, Some("abc")),
+            (4096, Some("abc")),
+        ] {
+            let real: bool = sqlx::query_scalar(concat!(
+                "SELECT ",
+                not_placeholder_sql!("t."),
+                " FROM (SELECT $1::BIGINT AS size_bytes, $2::TEXT AS checksum_sha256) t"
+            ))
+            .bind(size)
+            .bind(checksum)
+            .fetch_one(&pool)
+            .await
+            .expect("evaluate predicate");
+            assert_eq!(
+                real,
+                !is_placeholder_catalog_row(size, checksum),
+                "size {size}, checksum {checksum:?}"
+            );
+        }
+    }
+
+    /// A fill that never committed leaves the serve's placeholder behind
+    /// (#6580). The catalog walkers must not list it as a cached object, while
+    /// the row itself stays for the download history linked to it.
+    #[tokio::test]
+    async fn catalog_walkers_skip_an_unfilled_placeholder_6580() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let cached = "pkg/a/a-1.0.tar.gz";
+        let unfilled = "pkg/a/a-2.0.tar.gz";
+        upsert(
+            &pool,
+            repo,
+            cached,
+            "k1",
+            "m1",
+            10,
+            Some("c1"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("authoritative row");
+        record_proxy_download(&pool, repo, unfilled, "k2", "m2", None, None, None)
+            .await
+            .expect("serve records its placeholder");
+
+        let listed: Vec<String> = browse_page(
+            &pool,
+            repo,
+            &RepositoryFormat::Generic,
+            None,
+            None,
+            None,
+            0,
+            50,
+        )
+        .await
+        .expect("browse")
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+        assert_eq!(listed, vec![cached.to_string()]);
+        assert_eq!(
+            browse_count(&pool, repo, &RepositoryFormat::Generic, None, None)
+                .await
+                .expect("count"),
+            1
+        );
+        assert_eq!(
+            paths_under_prefixes(&pool, repo, &["pkg/a/".to_string()], 50)
+                .await
+                .expect("prefix walk"),
+            vec![cached.to_string()]
+        );
+        assert_eq!(
+            download_count_by_repo(&pool, repo).await.expect("history"),
+            1,
+            "the placeholder's serve keeps counting"
+        );
         cleanup_repo(&pool, repo).await;
     }
 }

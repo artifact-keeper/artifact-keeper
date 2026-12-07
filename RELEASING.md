@@ -305,6 +305,14 @@ names the same commit.
    PR merged failed on "Docker Publish for HEAD is still 'pending'" (run
    36862392025, v1.10.2).
 
+   Main pushes coalesce in Docker Publish (#6242): if another PR merges
+   while the prep commit's run is still waiting, GitHub replaces that run
+   (cancelled, no jobs) and only the newest commit builds. You need not
+   freeze main for this. The candidate sees the cancelled run, re-runs it
+   (`gh run rerun`: the same push run, so the same signing identity), and
+   waits for it; a re-run is never replaced. To get the images without a
+   candidate, `gh run rerun <id>` does the same by hand.
+
    ```bash
    gh workflow run release-candidate.yml --repo artifact-keeper/artifact-keeper \
      --ref main                       # -f sha=<40-hex> to pick a commit that is not the tip
@@ -531,6 +539,26 @@ names the same commit.
    and the job then asserts that both tags, on both registries, resolve to
    the digest the gate tested.
 
+   **The `publish/vX.Y.Z` branch (#6338).** `GITHUB_TOKEN` is refused
+   (`403 Resource not accessible by integration`) on Create Release when the
+   release commit is not the tip of any branch, which it stops being as soon
+   as anything merges to the line after certification (1.12.3). So the
+   promote creates `publish/vX.Y.Z` at the commit just before the tag,
+   `release.yml` re-creates it before Create Release if it is missing, and
+   removes it once the Release exists. A failed Create Release keeps the
+   branch for the re-run. If Create Release still gets a 403 (both pin
+   attempts warned), create the branch by hand and re-run the failed jobs:
+
+   ```bash
+   gh api -X POST repos/artifact-keeper/artifact-keeper/git/refs \
+     -f ref=refs/heads/publish/vX.Y.Z -f sha=<the release commit>
+   gh run rerun <release.yml run id> --failed
+   ```
+
+   Then delete the branch after the Release is published. A release from a
+   line whose `release.yml` predates #6338 (`release/1.11.x` until it is
+   backported) does not remove the branch: delete it by hand.
+
    Until the GitHub Release exists, `:latest` and `:X.Y` still point at the
    PREVIOUS release, and that is correct. A failure in a post-gate job
    (signing, the Release object, the floating promotion) is a genuine
@@ -637,6 +665,27 @@ names the same commit.
    `SECURITY.md` carries the same commands written out for a user who does
    not have the repository checked out; keep the two in step.
 
+   **TLS provider canary (1.13.0 and later, #6728).** Before and after the
+   canary soak on Rocky (a full release gate plus 48 hours on the rc), assert
+   that the canary instance runs the provider and group list the release
+   ships. The password is read from the environment and sent on stdin, never
+   on the command line:
+
+   ```bash
+   ADMIN_USER=admin ADMIN_PASS="$(cat /path/to/canary-admin-password)" \
+     scripts/ci/assert-tls-crypto-provider.sh https://<canary-host> aws-lc-rs on \
+     X25519MLKEM768,X25519,secp256r1,secp384r1
+   ```
+
+   Exit 0 is a match, 1 a mismatch or a missing metric, 2 a usage or fetch
+   error (including an unset `ADMIN_PASS`). A 1 after the soak means the
+   instance was rolled back (`AK_TLS_PQ=off` or `AK_TLS_PROVIDER=ring`) or
+   restarted on another image: find out which before tagging.
+
+   The Windows TLS Smoke workflow (`windows-tls-smoke.yml`) is dispatched by
+   `release.yml` for every tag once the Release exists. It is advisory: the
+   release does not wait for it. Check its run in the Actions tab.
+
 ## Cut from a nightly-green commit
 
 A Release Candidate runs the full gate (1.5–3 hours). It used to be the first
@@ -644,8 +693,12 @@ time a commit met that gate, so drift merged since the last cut (stale tests,
 timing races in tiers, runner tooling gaps) showed up one red candidate at a
 time: 8 of 10 candidates went red on 2026-11-15/16 (#6081). The **Nightly
 Release Gate** (`.github/workflows/nightly-release-gate.yml`, #6073) runs the
-same gate every night at 08:00 UTC on `main` and on every `release/X.Y.x`
-with a commit in the last 30 days, against the newest Docker Publish image
+same gate once a night on `main` and on every `release/X.Y.x` with a commit
+in the last 30 days (#6155: three scheduled triggers, 23:17, 03:17 and
+07:17 UTC, the first to arrive runs the gate and the others are backstops;
+GitHub has been starting them 7-9 hours late, so the gate usually starts
+around 07:00-08:40 UTC; a whole night took 52-71 minutes on 2026-11-17..21
+and a slow one runs about 4 hours), against the newest Docker Publish image
 of each, with the tests ref a candidate would use (`switch-tests-ref.sh`:
 the tests' `release/X.Y.x` when it exists, else the tests' `main`). Each red
 tier has one open issue (label `release-gate`, title `Nightly gate [<line>]:
@@ -692,7 +745,9 @@ either as one. Only the candidate's signed attestation certifies.
 - *No result.* Either the commit is newer than the last nightly run (cut
   from the commit check 8 names, or wait a night), or the nightly was
   pre-empted that night. The nightly gives way to any Release Candidate in
-  flight and records nothing for a night it did not finish.
+  flight and records nothing for a trigger it did not finish; the night's
+  next trigger, if any is left, tries again. Each scheduled run's `resolve`
+  job summary says how late GitHub started it.
 - To get a result sooner, dispatch the nightly by hand once no candidate is
   in flight: `gh workflow run nightly-release-gate.yml -f lines=<main|X.Y.x>
   -f track_issues=true`. It writes the status only for `test_suite=all`.
@@ -753,12 +808,12 @@ test-branch creation is retried and how an older line gets one.
 ### Why the push is refused, and why that is not a bug
 
 Ruleset 20038606 ("Release branch protection") governs
-`refs/heads/release/[0-9]*.[0-9]*.x` with `pull_request`,
-`required_status_checks` — `✅ CI Complete` and `Verify commits trace back to
-main`, both pinned to app 15368, with `do_not_enforce_on_create: false` —
-`non_fast_forward`, `deletion`, and **no bypass actors**. A required status
-check cannot exist on a ref that does not exist yet, so the very push that
-would create the line is rejected:
+`refs/heads/release/[0-9]*.[0-9]*.x` with `pull_request` — currently requiring
+zero approvals, which #6216 proposes to raise — `required_status_checks` —
+`✅ CI Complete` and `Verify commits trace back to main`, both pinned to app
+15368, with `do_not_enforce_on_create: false` — `non_fast_forward`, `deletion`,
+and **no bypass actors**. A required status check cannot exist on a ref that
+does not exist yet, so the very push that would create the line is rejected:
 
 ```
 remote: error: GH013: Repository rule violations found for refs/heads/release/1.10.x.
@@ -789,7 +844,8 @@ same toggle every time, rather than a hand-typed improvisation during a cut.
 1. Refuses unless `gh` is authenticated as an **admin** of the repository and
    `git fetch origin` succeeds — every ancestry answer below is read from
    local refs, so a stale `origin/main` would make them lies rather than
-   checks.
+   checks — and warns, without stopping, when ruleset 20038606 has no second
+   approver (#6216). Raising that requirement is a maintainer decision.
 2. Derives the branch name as `release/<X.Y>.x` and refuses any other shape
    (see the next subsection), and refuses if it already exists.
 3. Resolves the root commit: by default the commit tagged `v<X.Y>.0`, and if
@@ -819,10 +875,11 @@ same toggle every time, rather than a hand-typed improvisation during a cut.
    seconds the ruleset spent in `evaluate`, and the test branch.
 
 `scripts/ci/test-create-release-line.sh` (in the `shell-tests` job) pins the
-refusals, the "`--dry-run` issues no PUT/POST" property, the restore-on-
-failure trap and the test-branch cases (created at the run's gate commit,
-left alone when it exists, created alone for an existing line), because none
-of them is exercised by a normal CI run.
+refusals, the warning for a ruleset with zero required approvals, the
+"`--dry-run` issues no PUT/POST" property, the restore-on-failure trap and the
+test-branch cases (created at the run's gate commit, left alone when it exists,
+created alone for an existing line), because none of them is exercised by a
+normal CI run.
 
 ### `release/1.9.1-prep` is not a release line
 
@@ -1034,12 +1091,12 @@ certification depends on it:
 
 | write path | `main` | `refs/heads/release/X.Y.x` |
 |---|---|---|
-| direct push | **refused** — a pull request is required (`required_pull_request_reviews`, 0 approvals) | **refused** — a pull request is required |
+| direct push | **refused** — a pull request is required (`required_pull_request_reviews`, 0 approvals) | **refused** — a pull request is required (`pull_request`, currently 0 approvals; #6216 proposes 1) |
 | force push / rewrite | blocked (`allow_force_pushes: false`) | blocked (`non_fast_forward`) |
 | deletion | blocked (`allow_deletions: false`) | blocked (`deletion`) |
 | ref creation | n/a (it exists) | **refused** — by the required-status-check rule (`do_not_enforce_on_create: false`, no bypass actor); there is no separate `creation` rule. Use `scripts/release/create-release-line.sh` ("Creating a release line") |
 | required checks | 3 | 2, incl. `Verify commits trace back to main` |
-| required approvals | none configured | none configured |
+| required approvals | none configured | none configured today; #6216 proposes 1, dismissed on push, by someone other than the pusher |
 | admin bypass | **no** — `enforce_admins: true` | **no** — `bypass_actors: []` |
 
 Every required context on both branches is pinned to the GitHub Actions app
@@ -1048,13 +1105,16 @@ and `🦀 Check Rust` on `main`, `✅ CI Complete` and `Verify commits trace bac
 to main` on `release/*` — so a same-named status posted by any other app or by
 a token does not satisfy them.
 
-One thing to fix, and it is bigger than the release flow: on **both**
-branches, a pull request's required checks are defined by workflows the pull
-request itself can edit, and neither branch requires an approval. The real
-floor under a release is therefore *write access*, not review. Raising
-`required_approving_review_count` above 0 on ruleset 20038606, and requiring
-code-owner review on the gate files themselves, would raise it; both are
-deferred to #4071.
+A pull request's required checks are still defined by workflows the pull
+request itself can edit, and neither branch requires an approval today: a
+single writer can land a change to `release.yml`, `scripts/ci/**` or
+`release-candidate.yml` on a maintenance line. #6216 proposes one approving
+review on `release/*`, with stale approvals dismissed and the last push
+approved by someone else; enabling it is a maintainer decision and needs a
+second active maintainer or a bypass actor, since the ruleset has none today.
+Code-owner review on the gate files remains #4071. `create-release-line.sh`
+warns when that protection is missing but does not block a cut, so
+`release/1.13.x` can still be created.
 
 ## Supply chain: what the release job signs, and what it refuses
 

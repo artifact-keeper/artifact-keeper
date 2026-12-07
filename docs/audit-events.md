@@ -117,7 +117,7 @@ the remaining actions is an incremental follow-up.
 
 | Actions | `details` shape |
 | --- | --- |
-| `REPOSITORY_CREATED` / `_UPDATED` / `_DELETED` | `RepositoryDetails` (`actor_id`, `key`, `is_public`, structured format/policy fields; `upstream_change` / `upstream_auth_change` on credential changes, secrets never carried; on `_UPDATED`, `project_change` `{previous_project_id, project_id}` when the project assignment changed, `project_id: null` for a cleared assignment, #4026; an age-gate policy change adds `age_gate_change`: the replaced policy, `actor_tier`, and `relaxed`; a `PUT .../upstream-mode` adds `upstream_mode_change` `{previous_upstream_mode, upstream_mode}`, #5282) |
+| `REPOSITORY_CREATED` / `_UPDATED` / `_DELETED` | `RepositoryDetails` (`actor_id`, `key`, `is_public`, structured format/policy fields; `upstream_change` / `upstream_auth_change` on credential changes, secrets never carried; on `_UPDATED`, `project_change` `{previous_project_id, project_id}` when the project assignment changed, `project_id: null` for a cleared assignment, #4026; an age-gate policy change adds `age_gate_change`: the replaced policy, `actor_tier`, and `relaxed`; a `PUT .../upstream-mode` adds `upstream_mode_change` `{previous_upstream_mode, upstream_mode}`, #5282; a `PUT .../upstream-limits` adds `upstream_limits_change` `{previous_max_object_bytes, max_object_bytes, previous_bytes_per_day, bytes_per_day}`, `null` for no limit, #6400) |
 | `AGE_GATE_LOCK_SET` / `AGE_GATE_LOCK_RELEASED` | `lock` (`policy` / `review`), `actor_tier`, `repository_key`, and the policy (`age_gate_*`) or review (`review_id`, `package`, `version`, `status`) at that moment. A release is always a relaxation. |
 | `ROLE_ASSIGNED` / `_REVOKED`, `REPOSITORY_PERMISSION_CHANGED` | `PermissionDetails` (`actor_id`, `role_id`, `grantee_id`, `repository_id?`) |
 | `API_TOKEN_CREATED` / `_REVOKED` | `TokenDetails` (`token_id`, `token_name?`, `surface`, `expires_at?`, `policy_applied?`) |
@@ -309,6 +309,12 @@ Not yet recorded: upstream requests made outside the proxy service (the
 feed and the npm `/-/` and audit passthroughs, the Go sumdb pass-through of
 a Hosted repository, the AWS token exchange). A Go Remote's checksum database
 fetches go through the proxy service and are recorded (#5344).
+
+## Build records
+
+| Action | Resource | Fires when | `details` |
+| --- | --- | --- | --- |
+| `BUILD_DELETED` | `build` | `DELETE /api/v1/builds/{id}` or `POST /api/v1/builds/delete` removes a build record, one row per build. Outcome `success`. Only the record and its attached artifact list go, the artifacts in repositories stay | `name`, `build_number`, `bulk` |
 
 ## Compatibility policy
 

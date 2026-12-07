@@ -603,6 +603,10 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (335, "idx_mcp_introspection_jobs_snapshot"),
     (336, "idx_mcp_version_tombstones_name_ci"),
     (341, "idx_sync_tasks_artifact_id"),
+    (417, "idx_webhook_deliveries_pending_by_webhook"),
+    (428, "idx_artifacts_index_pending"),
+    (447, "idx_builds_name_owner_created"),
+    (457, "idx_sso_sessions_expires_at"),
 ];
 
 /// The index names from `table` whose migration version is not in
@@ -891,12 +895,28 @@ async fn migrate_locked(
     conn: &mut sqlx::PgConnection,
     migrator: &sqlx::migrate::Migrator,
 ) -> Result<()> {
+    if is_fresh_database(conn).await? {
+        // #5656: on an empty database the migrations' `DROP ... IF EXISTS`
+        // statements each send a `... does not exist, skipping` NOTICE and
+        // the data repairs report "0 rows", which sqlx logged at INFO: about
+        // 50 lines of every fresh install's log that say nothing. Warnings
+        // and errors still come through. Upgrades keep their notices (what a
+        // repair changed). The session is closed after migrating
+        // (`db::with_migration_session`), so the setting never reaches a
+        // pooled connection.
+        sqlx::query("SET client_min_messages = warning")
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
     repair_invalid_concurrent_indexes(conn).await?;
     // The same migration set without sqlx's own (blocking) lock: this
     // session already holds it.
     let unlocked = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(migrator.migrations.to_vec()),
-        ignore_missing: migrator.ignore_missing,
+        // MIGRATIONS_IGNORE_MISSING (#5920), decided under the lock.
+        ignore_missing: migrator.ignore_missing
+            || crate::migration_compat::ignore_missing_for(conn, migrator).await?,
         locking: false,
         no_tx: migrator.no_tx,
         table_name: migrator.table_name.clone(),
@@ -904,6 +924,52 @@ async fn migrate_locked(
     };
     unlocked.run_direct(None, conn, false).await?;
     Ok(())
+}
+
+/// No migration has ever been recorded: a fresh install (#5656).
+async fn is_fresh_database(conn: &mut sqlx::PgConnection) -> Result<bool> {
+    let has_ledger: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if !has_ledger {
+        return Ok(true);
+    }
+    let any_applied: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations)")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    Ok(!any_applied)
+}
+
+/// The `_sqlx_migrations` ledger repairs. They run on every start, with
+/// `SKIP_MIGRATIONS=true` too, so migrations applied out of band still find
+/// a ledger they can move on from (#2686). Each is a no-op on a healthy or
+/// fresh database.
+pub async fn repair_migration_ledger(db: &PgPool) -> Result<()> {
+    repair_legacy_073_checksum(db).await?;
+    repair_release_1_1_9_divergence(db).await?;
+    repair_release_1_5_x_divergence(db).await?;
+    Ok(())
+}
+
+/// Repair the ledger, then apply every pending migration in
+/// [`crate::MIGRATOR`] under the migration lock ([`run_startup_migrations`],
+/// so `MIGRATIONS_IGNORE_MISSING` is decided the same way). Used by server
+/// startup and by `artifact-keeper db-migrate`.
+///
+/// Some migrations (a `CREATE INDEX` on a populated `artifacts` table, a
+/// backfill `UPDATE`) outlast the per-query `statement_timeout` operators
+/// often set as an app-query safeguard (10 s on many AWS RDS tunings).
+/// [`crate::db::with_migration_session`] raises the timeouts on a connection
+/// that is closed afterwards instead of going back to the pool, so they never
+/// reach normal app queries (#6319).
+pub async fn apply_schema_migrations(db: &PgPool) -> Result<()> {
+    repair_migration_ledger(db).await?;
+    crate::db::with_migration_session(db, |conn| {
+        Box::pin(async move { run_startup_migrations(conn, &crate::MIGRATOR).await })
+    })
+    .await
 }
 
 #[cfg(ak_test_shard = "services-2")]
@@ -2273,6 +2339,62 @@ mod tests {
                 .await
                 .expect("ledger");
         assert_eq!(pending, 0);
+        drop_scratch_database(&admin_url, pool, &db).await;
+    }
+
+    /// `(count, max version)` of the successful rows in `_sqlx_migrations`.
+    async fn ledger_summary(pool: &PgPool) -> (i64, Option<i64>) {
+        sqlx::query_as("SELECT count(*), max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(pool)
+            .await
+            .expect("ledger")
+    }
+
+    /// #6194: `db-migrate` brings a fresh database to the latest migration,
+    /// and the server path run afterwards finds nothing left to apply.
+    #[tokio::test]
+    async fn db_migrate_reaches_latest_and_startup_is_a_no_op_after_it() {
+        let Some((admin_url, db, pool)) = setup_scratch_database("issue6194_db_migrate").await
+        else {
+            return;
+        };
+        let up: Vec<i64> = crate::MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .map(|m| m.version)
+            .collect();
+        let latest = (up.len() as i64, up.iter().copied().max());
+
+        crate::cli::db_migrate::run(&with_database(&admin_url, &db))
+            .await
+            .expect("db-migrate");
+        assert_eq!(ledger_summary(&pool).await, latest);
+        let applied_at = installed_on(&pool, latest.1.expect("migrations")).await;
+
+        apply_schema_migrations(&pool).await.expect("second run");
+        assert_eq!(ledger_summary(&pool).await, latest);
+        assert_eq!(
+            installed_on(&pool, latest.1.expect("migrations")).await,
+            applied_at,
+            "the second run must not re-apply anything"
+        );
+        assert!(invalid_indexes(&pool).await.is_empty());
+        drop_scratch_database(&admin_url, pool, &db).await;
+    }
+
+    /// The `SKIP_MIGRATIONS=true` path: the ledger repairs run and no-op on a
+    /// fresh database, and nothing is migrated.
+    #[tokio::test]
+    async fn repair_migration_ledger_alone_migrates_nothing() {
+        let Some((admin_url, db, pool)) = setup_scratch_database("issue6194_skip").await else {
+            return;
+        };
+        repair_migration_ledger(&pool).await.expect("repairs");
+        let ledger: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("ledger");
+        assert!(!ledger, "repairs must not create the ledger");
         drop_scratch_database(&admin_url, pool, &db).await;
     }
 }

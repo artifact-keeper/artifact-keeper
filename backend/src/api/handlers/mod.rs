@@ -566,6 +566,7 @@ pub mod metadata_epoch;
 #[cfg(test)]
 pub(crate) mod test_db_helpers;
 
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 pub(crate) mod mcp_shadow_fixtures;
 
@@ -585,6 +586,19 @@ mod virtual_members_notice_tests;
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod repo_read_existence_tests;
+
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod read_scope_ceiling_tests;
+
+/// Router-level tests that stored HTML, SVG, XML and JavaScript are sandboxed
+/// and never rendered or loaded as active content in the instance origin.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod active_content_headers_tests;
 
 /// #4570: router-level tests that a Git LFS batch download action can be
 /// followed on a private repository.
@@ -623,8 +637,10 @@ pub mod ci_auth;
 pub mod ci_auth_admin;
 pub mod cocoapods;
 pub mod composer;
+pub mod composer_upstream_search;
 pub mod conan;
 pub mod conda;
+pub mod conda_warm;
 pub mod cran;
 pub mod curation;
 pub mod debian;
@@ -635,6 +651,7 @@ pub mod email_subscriptions;
 pub mod environments;
 pub mod events;
 pub mod general;
+pub mod generic_query_forwarding;
 pub mod gitlfs;
 pub mod goproxy;
 pub mod groups;
@@ -726,7 +743,7 @@ pub mod webhooks;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,7 +1596,7 @@ mod tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod like_pattern_escape_class_tests {
     // ---------------------------------------------------------------------------
@@ -2623,7 +2640,7 @@ mod like_pattern_escape_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod raw_error_body_class_tests {
     // ---------------------------------------------------------------------------
@@ -2811,6 +2828,21 @@ mod raw_error_body_class_tests {
             "operator config",
         ),
         ("health.rs", "Failed to dump profile", "operator config"),
+        (
+            "health.rs",
+            "Failed to encode CPU profile",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to start CPU profiler",
+            "operator config",
+        ),
+        (
+            "health.rs",
+            "Failed to build CPU profile",
+            "operator config",
+        ),
         ("health.rs", "Failed to read profile", "operator config"),
         ("migration.rs", "Failed to create client", "operator config"),
         (
@@ -3289,7 +3321,7 @@ mod raw_error_body_class_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod replication_peer_identity_gate_5455 {
     // -----------------------------------------------------------------------
@@ -3468,3 +3500,11 @@ mod replication_peer_identity_gate_5455 {
         );
     }
 }
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod csrf_router_tests;
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod basic_csrf_router_tests;

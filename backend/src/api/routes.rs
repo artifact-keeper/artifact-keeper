@@ -16,16 +16,18 @@ use crate::error::AppError;
 
 use super::handlers;
 use super::middleware::auth::{
-    admin_middleware, auth_middleware, csrf_middleware, optional_auth_middleware,
-    repo_visibility_middleware, repository_download_auth_middleware, RepoVisibilityState,
+    admin_middleware, auth_middleware, basic_csrf_middleware, csrf_middleware,
+    optional_auth_middleware, repo_visibility_middleware, repository_download_auth_middleware,
+    RepoVisibilityState,
 };
 use super::middleware::client_ip::{self, client_ip_context_middleware};
 use super::middleware::demo::demo_guard;
 use super::middleware::guest_access::{guest_access_guard, GuestAccessState};
 use super::middleware::nul_path::nul_path_guard;
 use super::middleware::rate_limit::{
-    login_rate_limit_middleware, rate_limit_by_ip_middleware, rate_limit_middleware, CidrRange,
-    LoginRateLimitAudit, LoginRateLimitState, RateLimitExemptions, RateLimitState, RateLimiter,
+    login_rate_limit_middleware, rate_limit_by_ip_middleware, rate_limit_middleware,
+    registry_rate_limit_middleware, CidrRange, LoginRateLimitAudit, LoginRateLimitState,
+    RateLimitExemptions, RateLimitState, RateLimiter, RegistryRateLimitState,
 };
 use super::middleware::setup::setup_guard;
 use super::middleware::tracing::correlation_id_with_proxies_middleware;
@@ -34,6 +36,39 @@ use super::middleware::upload_guard::{
 };
 use super::SharedState;
 use crate::services::auth_service::AuthService;
+
+/// Periodically drop expired keys from a limiter's in-memory map.
+fn spawn_rate_limiter_cleanup(limiters: Vec<Arc<RateLimiter>>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            for limiter in &limiters {
+                limiter.cleanup_expired().await;
+            }
+        }
+    });
+}
+
+/// Warn at startup when the registry per-IP bucket is on without trusted
+/// proxy CIDRs (#6401). Behind an ingress or load balancer every request then
+/// carries the proxy's address, so ALL anonymous registry traffic shares one
+/// IP bucket deployment-wide and one anonymous client can exhaust it for
+/// everyone else's anonymous pulls. Authenticated callers are not charged to
+/// the IP bucket in that setup, only to their own principal bucket.
+fn warn_if_registry_ip_bucket_is_shared(config: &crate::config::Config) {
+    if config.rate_limit_enabled && config.rate_limit_trusted_proxy_cidrs.is_empty() {
+        tracing::warn!(
+            per_ip_per_window = config.rate_limit_registry_per_ip_per_window,
+            window_secs = config.rate_limit_window_secs,
+            "Registry rate limiting is enabled but RATE_LIMIT_TRUSTED_PROXY_CIDRS is empty: \
+             behind a reverse proxy or load balancer every anonymous package/OCI request \
+             is charged to one shared per-IP bucket (RATE_LIMIT_REGISTRY_PER_IP_PER_MIN). \
+             Set RATE_LIMIT_TRUSTED_PROXY_CIDRS to your proxy ranges so clients are \
+             attributed by X-Forwarded-For."
+        );
+    }
+}
 
 /// Create the main API router
 pub fn create_router(state: SharedState) -> Router {
@@ -76,6 +111,79 @@ pub fn create_router(state: SharedState) -> Router {
     // surface below (GHSA-9f9r-c4w8-rjv9).
     let upload_admission = UploadAdmission::new(state.config.upload_max_in_flight_per_principal);
 
+    // Rate-limit policy pieces are built before the format router so its
+    // limiter can share the exemption set and trusted-proxy policy with the
+    // management API and `/v2/token` (#6401). The OCI content limiter reuses
+    // the same policy from the router assembly below.
+    let rate_limit_exemptions = Arc::new(RateLimitExemptions::with_cidrs(
+        state.config.rate_limit_exempt_usernames.clone(),
+        state.config.rate_limit_exempt_service_accounts,
+        state.config.rate_limit_trusted_cidrs.clone(),
+    ));
+    let rate_limit_trusted_proxies = Arc::new(state.config.rate_limit_trusted_proxy_cidrs.clone());
+    let client_ip_config = Arc::new(client_ip::ClientIpConfig {
+        trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
+        xff_trusted_for_authz: state.config.xff_trusted_for_authz,
+    });
+    let mut login_rate_limit_state = build_login_rate_limit_state(
+        &state.config,
+        &rate_limit_exemptions,
+        &rate_limit_trusted_proxies,
+    );
+    // #4677: a refused login leaves a `LOGIN_RATE_LIMITED` audit row (once
+    // per source IP per window) instead of no trace at all.
+    login_rate_limit_state.audit = Some(Arc::new(LoginRateLimitAudit::new(state.db.clone())));
+
+    // The `/v2/token` state has the larger per-(username, IP) bucket package
+    // clients need, and shares the login limiter's global backstop. LDAP
+    // Basic-auth passthrough (#3830) draws from THIS state: a directory bind
+    // must spend the same budget as the OCI credential exchange, and the
+    // format routes had no login budget before the passthrough.
+    let token_exchange_rate_limit_state =
+        build_token_exchange_rate_limit_state(&login_rate_limit_state, &state.config);
+    crate::services::ldap_basic_auth::install_rate_limit(token_exchange_rate_limit_state.clone());
+    // HTTP Basic `username:password` on the format routes and the management
+    // API (#5485): failed verifications are budgeted per (username, IP), and
+    // the timing pad draws on the login endpoint's per-IP failure budget.
+    crate::api::middleware::rate_limit::install_basic_password_budget(
+        build_basic_password_rate_limit_state(&login_rate_limit_state, &state.config),
+    );
+
+    // Dedicated request-rate buckets for native package routes and OCI (#6401).
+    // They are separate from the `/api/v1` bucket so a package-client burst
+    // cannot spend the management API budget, and from each other's limiter
+    // names so refusals remain attributable in the rejection metric.
+    let registry_principal_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_registry_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("registry_principal"),
+    );
+    let registry_ip_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_registry_per_ip_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("registry_ip"),
+    );
+    let registry_rate_limit_state = RegistryRateLimitState {
+        principal: Arc::clone(&registry_principal_limiter),
+        ip: Arc::clone(&registry_ip_limiter),
+        exemptions: Arc::clone(&rate_limit_exemptions),
+        enabled: state.config.rate_limit_enabled,
+        trusted_proxies: Arc::clone(&rate_limit_trusted_proxies),
+    };
+    let oci_registry_rate_limit_state = handlers::oci_v2::OciRegistryRateLimitState {
+        registry: registry_rate_limit_state.clone(),
+        shared: state.clone(),
+    };
+    warn_if_registry_ip_bucket_is_shared(&state.config);
+    spawn_rate_limiter_cleanup(vec![
+        Arc::clone(&registry_principal_limiter),
+        Arc::clone(&registry_ip_limiter),
+    ]);
+
     let format_routes = Router::new()
         .nest("/general", handlers::general::router())
         .nest("/npm", handlers::npm::router())
@@ -108,6 +216,7 @@ pub fn create_router(state: SharedState) -> Router {
         .nest("/conan", handlers::conan::router())
         .nest("/alpine", handlers::alpine::router())
         .nest("/pacman", handlers::pacman::router())
+        // Keep Conda upload routes in sync with is_byte_transfer_request below.
         .nest("/conda", handlers::conda::router())
         .nest("/conda/t", handlers::conda::token_router())
         // rattler (pixi `auth login --conda-token`) puts the token in FRONT of
@@ -160,6 +269,13 @@ pub fn create_router(state: SharedState) -> Router {
             upload_admission.clone(),
             per_principal_upload_admission,
         ))
+        // Registry request-rate limiter (#6401). Applied INSIDE the visibility
+        // layer (which is last/outermost) so the auth extension it populates is
+        // already present and authenticated callers key by principal.
+        .layer(middleware::from_fn_with_state(
+            registry_rate_limit_state.clone(),
+            registry_rate_limit_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             vis_state,
             repo_visibility_middleware,
@@ -202,45 +318,6 @@ pub fn create_router(state: SharedState) -> Router {
         router = router.merge(SwaggerUi::new("/swagger-ui").url("/api/v1/openapi.json", openapi));
     }
 
-    // Rate-limit policy pieces hoisted above the route assembly so the login
-    // limiter state can be shared with the OCI `/v2/token` credential
-    // exchange (#4020), which is mounted outside `api_v1_routes`: both
-    // surfaces verify user passwords, so they draw from the SAME limiter
-    // instances — a guess against one endpoint spends the other's budget too.
-    let rate_limit_exemptions = Arc::new(RateLimitExemptions::with_cidrs(
-        state.config.rate_limit_exempt_usernames.clone(),
-        state.config.rate_limit_exempt_service_accounts,
-        state.config.rate_limit_trusted_cidrs.clone(),
-    ));
-    let rate_limit_trusted_proxies = Arc::new(state.config.rate_limit_trusted_proxy_cidrs.clone());
-    let client_ip_config = Arc::new(client_ip::ClientIpConfig {
-        trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
-        xff_trusted_for_authz: state.config.xff_trusted_for_authz,
-    });
-    let mut login_rate_limit_state = build_login_rate_limit_state(
-        &state.config,
-        &rate_limit_exemptions,
-        &rate_limit_trusted_proxies,
-    );
-    // #4677: a refused login leaves a `LOGIN_RATE_LIMITED` audit row (once
-    // per source IP per window) instead of no trace at all.
-    login_rate_limit_state.audit = Some(Arc::new(LoginRateLimitAudit::new(state.db.clone())));
-
-    // The `/v2/token` state has the larger per-(username, IP) bucket package
-    // clients need, and shares the login limiter's global backstop. LDAP
-    // Basic-auth passthrough (#3830) draws from THIS state: a directory bind
-    // must spend the same budget as the OCI credential exchange, and the
-    // format routes had no login budget before the passthrough.
-    let token_exchange_rate_limit_state =
-        build_token_exchange_rate_limit_state(&login_rate_limit_state, &state.config);
-    crate::services::ldap_basic_auth::install_rate_limit(token_exchange_rate_limit_state.clone());
-    // HTTP Basic `username:password` on the format routes and the management
-    // API (#5485): failed verifications are budgeted per (username, IP), and
-    // the timing pad draws on the login endpoint's per-IP failure budget.
-    crate::api::middleware::rate_limit::install_basic_password_budget(
-        build_basic_password_rate_limit_state(&login_rate_limit_state, &state.config),
-    );
-
     let mut router = router
         // API v1 routes
         .nest(
@@ -262,6 +339,8 @@ pub fn create_router(state: SharedState) -> Router {
             )),
         )
         // Docker Registry V2 API (OCI Distribution Spec)
+        // The version ping is not behind the content limiter (#6401): see
+        // `oci_rate_limit_bypassed`.
         .route("/v2/", handlers::oci_v2::version_check_handler())
         // `/v2/token` shares the login limiter's global backstop and failed-
         // verify pad budget (#4020) but has its own, larger per-(username, IP)
@@ -271,6 +350,13 @@ pub fn create_router(state: SharedState) -> Router {
         .nest(
             "/v2",
             handlers::oci_v2::router(Some(token_exchange_rate_limit_state))
+                // Inner rate-limit layer so the quota pre-check's verified OCI
+                // credential can be reused instead of verifying a Basic
+                // password twice (#6401, #5485).
+                .layer(middleware::from_fn_with_state(
+                    oci_registry_rate_limit_state,
+                    handlers::oci_v2::oci_registry_rate_limit_middleware,
+                ))
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
                     crate::services::quota::http::upload_admission,
@@ -278,7 +364,12 @@ pub fn create_router(state: SharedState) -> Router {
                 .layer(middleware::from_fn_with_state(
                     state.transfer_meter.clone(),
                     crate::services::quota::http::transfer_meter,
-                )),
+                ))
+                // Outermost: a cross-site mutation riding the `Basic`
+                // credential a browser cached is refused before any quota or
+                // rate-limit work (GHSA-755g-4f83-vxj7). `/v2` sits outside
+                // both CSRF layers and reads `Basic` itself.
+                .layer(middleware::from_fn(basic_csrf_middleware)),
         )
         // #5253: the MCP registry's credential exchange (`/mcp/{repo}/v0/auth/*`);
         // the OIDC assertion in the body is the credential, so it sits outside
@@ -351,6 +442,29 @@ pub fn create_router(state: SharedState) -> Router {
     // covers every surface at once.
     router = router.layer(middleware::from_fn(nul_path_guard));
 
+    // #5941: replay a bodiless GET/HEAD once when it answered 5xx after
+    // losing its database connection (a switchover or failover). Outside the
+    // setup, guest-access and auth layers, so a credential lookup that lost
+    // its connection is replayed too; inside correlation-id and client-IP, so
+    // the replay keeps the request's id and address. DATABASE_READ_RETRY=false
+    // leaves it out.
+    //
+    // It is inside the database admission gate (#4182), so a replayed request
+    // keeps its admission slot through the 250-500 ms pause and the replay.
+    // Deliberately: it bounds a request to one slot for at most one replay,
+    // and the gate's permit is held by the outer layer's future, so handing
+    // it back would mean moving the admission gate inside correlation-id and
+    // client-IP, which changes what a shed request has done. Re-acquiring
+    // after the pause would also put the replay behind the burst of new
+    // requests a failover causes, where it would most likely be shed with
+    // 503 POOL_EXHAUSTED. The slot sits idle for the pause only during a
+    // failover, when the pool itself is reconnecting.
+    if crate::api::middleware::db_read_retry::enabled_from_env() {
+        router = router.layer(middleware::from_fn(
+            crate::api::middleware::db_read_retry::db_read_retry,
+        ));
+    }
+
     // Correlation ID middleware (runs first on every request after the global
     // backstop below). Extracts or generates a correlation ID and sets the
     // X-Correlation-ID response header. A gateway's `x-request-id` becomes the
@@ -375,6 +489,33 @@ pub fn create_router(state: SharedState) -> Router {
         client_ip_config,
         client_ip_context_middleware,
     ));
+
+    // Database admission gate (#4182). At most DATABASE_REQUEST_CONCURRENCY
+    // requests run their handler phase while the pool is busy; past it a
+    // request waits at most DATABASE_REQUEST_ACQUIRE_WAIT_MS for a permit
+    // and is otherwise answered 503 POOL_EXHAUSTED + Retry-After at once,
+    // instead of queueing on the pool with the whole burst. Outside every
+    // middleware that reads the database (setup, guest access, visibility,
+    // auth), so a shed request has done no work; probes are never gated.
+    // Fairness (#6344): a share of the slots is kept for requests presenting
+    // a credential, and a client at its share yields to a waiting one.
+    if let Some(gate) = crate::api::middleware::db_admission::DbAdmission::new(
+        state.db.clone(),
+        state.config.database_request_wait_ms(),
+        state.config.database_request_slots(),
+        crate::api::middleware::db_admission::Fairness {
+            credentialed_reserve_percent: state
+                .config
+                .database_request_credentialed_reserve_percent,
+            client_share_percent: state.config.database_request_client_share_percent,
+            trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
+        },
+    ) {
+        router = router.layer(middleware::from_fn_with_state(
+            gate,
+            crate::api::middleware::db_admission::db_admission_gate,
+        ));
+    }
 
     // Defense-in-depth backstop (outermost layer). A router-wide load-shed +
     // concurrency limit (+ optional request timeout) so that NO request path —
@@ -426,7 +567,7 @@ fn overloaded_response() -> Response {
 /// global concurrency backstop (GHSA-9f9r-c4w8-rjv9).
 const PROBE_PATHS: &[&str] = &["/health", "/healthz", "/ready", "/readyz", "/livez"];
 
-fn is_probe_path(path: &str) -> bool {
+pub(crate) fn is_probe_path(path: &str) -> bool {
     PROBE_PATHS.contains(&path)
 }
 
@@ -447,14 +588,27 @@ async fn global_concurrency_backstop(
     }
     match permits.try_acquire_owned() {
         Ok(_permit) => next.run(req).await,
-        Err(_) => overloaded_response(),
+        Err(_) => {
+            record_backstop_shed("global_concurrency");
+            overloaded_response()
+        }
     }
+}
+
+/// Counter of requests the router-wide backstop answered `503` itself, by
+/// `reason` (`global_concurrency`, `request_timeout`). Before #4182 these
+/// sheds were the one kind of 503 no metric counted, so a fleet shed by
+/// `GLOBAL_MAX_CONCURRENCY` looked like an unexplained 5xx rate.
+pub(crate) const BACKSTOP_SHED_METRIC: &str = "ak_http_requests_shed_total";
+
+fn record_backstop_shed(reason: &'static str) {
+    metrics::counter!(BACKSTOP_SHED_METRIC, "reason" => reason).increment(1);
 }
 
 /// Native-protocol path prefixes whose own routers already declare that they
 /// carry artifact-sized bodies (`DefaultBodyLimit::disable()` for incus/lxc,
 /// streamed object uploads bounded by `MAX_UPLOAD_SIZE` for Git LFS). See
-/// [`is_byte_transfer_path`].
+/// [`is_byte_transfer_request`].
 const BYTE_TRANSFER_PREFIXES: &[&str] = &["/incus/", "/lxc/", "/lfs/"];
 
 /// Whether `path` is an artifact **byte transfer** — a request whose duration is
@@ -528,6 +682,52 @@ pub(crate) fn is_byte_transfer_path(path: &str) -> bool {
     false
 }
 
+/// Classify artifact transfers for the global timeout and upload guards.
+/// Conda exemptions match package PUT and POST requests on all three mounts.
+pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+
+    if is_byte_transfer_path(path) {
+        return true;
+    }
+
+    // Conda package uploads can take longer than the request deadline (#6568).
+    // Strip the upload suffix first so a plain channel named `t` also works.
+    let channel = match *method {
+        Method::PUT => {
+            let Some((subdir_path, filename)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let Some((channel, subdir)) = subdir_path.rsplit_once('/') else {
+                return false;
+            };
+            if subdir.is_empty() || !handlers::conda::is_conda_package(filename) {
+                return false;
+            }
+            channel
+        }
+        Method::POST => {
+            let Some(channel) = path.strip_suffix("/upload") else {
+                return false;
+            };
+            channel
+        }
+        _ => return false,
+    };
+    let Some((prefix, repo)) = channel.rsplit_once('/') else {
+        return false;
+    };
+    if repo.is_empty() {
+        return false;
+    }
+
+    prefix == "/conda"
+        || prefix
+            .strip_prefix("/conda/t/")
+            .or_else(|| prefix.strip_prefix("/t/")?.strip_suffix("/conda"))
+            .is_some_and(|token| !token.is_empty() && !token.contains('/'))
+}
+
 /// The exact 503 body the timeout backstop has always produced. Kept as a
 /// helper so the hand-rolled timeout below is byte-for-byte compatible with
 /// the `HandleErrorLayer` mapping of `tower`'s `Elapsed` error.
@@ -541,13 +741,13 @@ fn request_timed_out_response() -> Response {
 /// Replaces the previous `tower::timeout::TimeoutLayer`: `Timeout` cannot be
 /// made conditional on the request, and applying it to upload/download routes
 /// silently converts the duration cap into a size cap (see
-/// [`is_byte_transfer_path`]).
+/// [`is_byte_transfer_request`]).
 async fn conditional_request_timeout(
     State(timeout): State<Duration>,
     req: Request,
     next: Next,
 ) -> Response {
-    if is_byte_transfer_path(req.uri().path()) {
+    if is_byte_transfer_request(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     // A scan gate has to answer inside what is left of this clock (#5231).
@@ -558,7 +758,10 @@ async fn conditional_request_timeout(
         .scope(answer_by, next.run(req));
     match tokio::time::timeout(timeout, request).await {
         Ok(response) => response,
-        Err(_) => request_timed_out_response(),
+        Err(_) => {
+            record_backstop_shed("request_timeout");
+            request_timed_out_response()
+        }
     }
 }
 
@@ -570,7 +773,7 @@ async fn conditional_request_timeout(
 /// happen before any work), and health and readiness probes bypass it
 /// (GHSA-9f9r-c4w8-rjv9). The request timeout is applied just inside it as an
 /// axum middleware rather than a `TimeoutLayer` so it can skip artifact byte
-/// transfers — see [`is_byte_transfer_path`] and #3263.
+/// transfers — see [`is_byte_transfer_request`] and #3263.
 fn apply_global_backstop(
     router: Router,
     max_concurrency: usize,
@@ -1487,6 +1690,8 @@ fn api_v1_routes(
                 let admin = admin
                     .route("/memory-stats", get(handlers::health::memory_stats))
                     .route("/heap-profile", get(handlers::health::heap_profile));
+                #[cfg(all(feature = "profiling", not(target_os = "windows")))]
+                let admin = admin.route("/cpu-profile", get(handlers::health::cpu_profile));
                 admin
             }
             .nest("/analytics", handlers::analytics::router())
@@ -1572,6 +1777,16 @@ fn api_v1_routes(
         .nest(
             "/sbom",
             handlers::sbom::router().layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                auth_middleware,
+            )),
+        )
+        // Warm a conda Remote's proxy cache from a stored environment
+        // (#4184): POST/GET /conda/{repo}/warm, GET/DELETE
+        // /conda/{repo}/warm/{id}. Repository write (or admin) on {repo}.
+        .nest(
+            "/conda",
+            handlers::conda_warm::router().layer(middleware::from_fn_with_state(
                 auth_service.clone(),
                 auth_middleware,
             )),
@@ -1768,6 +1983,7 @@ fn api_v1_routes(
                     auth_middleware,
                 )),
         )
+        .fallback(api_v1_not_found)
         // Web-UI CSRF contract (#3065): a state-changing request authenticated
         // by the session cookie must carry the `X-Requested-With` header the
         // web UI sends. Applied to the whole nest so it also covers the
@@ -1780,6 +1996,12 @@ fn api_v1_routes(
             api_rate_limit_state,
             rate_limit_middleware,
         ))
+}
+
+/// Unknown `/api/v1` paths. Without it they fell through to the format
+/// routes and answered `Repository not found` (#5656)
+async fn api_v1_not_found() -> AppError {
+    AppError::NotFound("Not found".to_string())
 }
 
 #[cfg(ak_test_shard = "router")]
@@ -1868,6 +2090,8 @@ mod tests {
         for name in [
             "auth",
             "api",
+            "registry_principal",
+            "registry_ip",
             "search",
             "presign",
             "password_change",
@@ -1883,6 +2107,155 @@ mod tests {
     }
 
     const ROUTES_RS_SRC: &str = include_str!("routes.rs");
+
+    /// The source text following the first occurrence of `marker`, which
+    /// must occur exactly once so the ordering checks below cannot anchor on
+    /// an import, a doc comment or a different route.
+    fn after_unique_marker<'a>(src: &'a str, marker: &str) -> &'a str {
+        let first = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("`{marker}` not found in routes.rs"));
+        assert!(
+            src[first + marker.len()..].find(marker).is_none(),
+            "`{marker}` must occur exactly once in routes.rs"
+        );
+        &src[first + marker.len()..]
+    }
+
+    /// The call named by the `.layer(` that follows `src`'s start, i.e. the
+    /// next layer applied outside the one just matched.
+    fn next_layer_call(src: &str) -> &str {
+        let next = src
+            .find(".layer(")
+            .expect("another .layer( must follow the limiter");
+        let rest = &src[next..];
+        &rest[..rest.find("\n        ))").unwrap_or(rest.len())]
+    }
+
+    /// The registry limiter must sit inside the visibility/auth layer:
+    /// Tower applies the last `.layer()` first, so a source-order regression
+    /// would key package routes by IP and collapse all users behind one egress
+    /// address (#6401). Anchored on the layer call itself; the next `.layer(`
+    /// in source order is the one that wraps it.
+    #[test]
+    fn registry_limiter_runs_after_visibility_auth() {
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "            registry_rate_limit_state.clone(),\n",
+                "            registry_rate_limit_middleware,\n",
+                "        ))",
+            ),
+        );
+        let wrapper = next_layer_call(after);
+        assert!(
+            wrapper.contains("repo_visibility_middleware"),
+            "the layer right outside the registry limiter must be the visibility \
+             middleware, found: {wrapper}"
+        );
+    }
+
+    /// The OCI limiter must sit inside the quota pre-check so the credential
+    /// the pre-check verified can be reused by both limiter and handler (#6401).
+    #[test]
+    fn oci_registry_limiter_runs_inside_quota_precheck() {
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "                    oci_registry_rate_limit_state,\n",
+                "                    handlers::oci_v2::oci_registry_rate_limit_middleware,\n",
+                "                ))",
+            ),
+        );
+        let next = after
+            .find(".layer(")
+            .expect("another .layer( must follow the OCI limiter");
+        let rest = &after[next..];
+        let wrapper = &rest[..rest.find("\n                ))").unwrap_or(rest.len())];
+        assert!(
+            wrapper.contains("crate::services::quota::http::upload_admission"),
+            "the layer right outside the OCI limiter must be the quota pre-check, \
+             found: {wrapper}"
+        );
+    }
+
+    /// The registry limiters through the production router (#6401): with a
+    /// 1/min budget the second anonymous request to a native format route and
+    /// to an OCI blob is refused, while the `/v2/` ping stays unlimited so a
+    /// spent shared IP bucket cannot fail `docker login`. Fails if either
+    /// limiter layer is dropped from `create_router`.
+    #[tokio::test]
+    async fn registry_limiters_refuse_through_the_production_router_6401() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let limited = |pool: sqlx::PgPool| {
+            tdh::build_state_with(pool, "/tmp/registry-rate-limit-6401", |c| {
+                c.rate_limit_enabled = true;
+                c.rate_limit_registry_per_window = 1;
+                c.rate_limit_registry_per_ip_per_window = 1;
+                c.rate_limit_trusted_proxy_cidrs = Vec::new();
+                c.rate_limit_trusted_cidrs = Vec::new();
+            })
+        };
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.61")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Native format route: a public PyPI repository, so the visibility
+        // layer lets the anonymous caller through to the limiter.
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "pypi").await;
+        tdh::publish_repo(&pool, repo_id).await;
+        let app = super::create_router(limited(pool.clone()));
+        let pypi = format!("/pypi/{key}/simple/");
+        let (first, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let (second, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first PyPI request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second PyPI request must be refused by the registry limiter"
+        );
+
+        // OCI content route. The handler's own answer (401 challenge, 404)
+        // does not matter; only the limiter in front of it does.
+        let app = super::create_router(limited(pool.clone()));
+        let blob = "/v2/ratelimit-6401/blobs/sha256:\
+                    0000000000000000000000000000000000000000000000000000000000000000";
+        let (first, _) = tdh::send(app.clone(), anon(blob)).await;
+        let (second, body) = tdh::send(app.clone(), anon(blob)).await;
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first blob request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second blob request must be refused by the OCI limiter"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("OCI error body");
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+
+        // The IP bucket is spent; the version ping must still answer.
+        for _ in 0..3 {
+            let (status, _) = tdh::send(app.clone(), anon("/v2/")).await;
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "the /v2/ ping must not be charged to the content limiter"
+            );
+        }
+    }
 
     fn plugin_test_state(plugins_enabled: bool) -> SharedState {
         let pool = PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
@@ -2416,6 +2789,145 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conda_package_puts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/linux-64/package.conda",
+            "/conda/t/linux-64/package.conda",
+            "/conda/t/example/local/noarch/package.tar.bz2",
+            "/t/example/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::DELETE, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/linux-64/repodata.json",
+            "/conda/local/linux-64/package.conda/attestation",
+            "/conda/local/linux-64/package.conda/extra",
+            "/api/v1/conda/local/linux-64/package.conda",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn conda_package_posts_are_byte_transfers() {
+        use axum::http::Method;
+
+        for path in [
+            "/conda/local/upload",
+            "/conda/t/upload",
+            "/conda/t/example/local/upload",
+            "/t/example/conda/local/upload",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::GET, path),
+                "{path}"
+            );
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/conda/local/warm",
+            "/conda/local/notices.json",
+            "/conda/local/upload/extra",
+            "/conda/local/noarch/upload",
+            "/conda//upload",
+            "/conda/t//local/upload",
+            "/t/example/other/local/upload",
+            "/api/v1/conda/local/upload",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::POST, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conda_uploads_bypass_the_global_request_timeout() {
+        use axum::http::{Method, StatusCode};
+        use axum::routing::{post, put};
+        use tower::ServiceExt;
+
+        async fn delayed_response() -> StatusCode {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            StatusCode::OK
+        }
+
+        let rattler = axum::Router::new()
+            .route(
+                "/:token/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/:token/conda/:repo/upload", post(delayed_response));
+        let router = axum::Router::new()
+            .route(
+                "/conda/:repo/:subdir/:file",
+                put(delayed_response).get(delayed_response),
+            )
+            .route("/conda/:repo/upload", post(delayed_response))
+            .nest("/t", rattler);
+        let app = super::apply_global_backstop(router, 0, 1);
+        for (method, path, expected) in [
+            (
+                Method::PUT,
+                "/conda/local/linux-64/package.conda",
+                StatusCode::OK,
+            ),
+            (Method::POST, "/conda/local/upload", StatusCode::OK),
+            (
+                Method::GET,
+                "/conda/local/linux-64/repodata.json",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::PUT,
+                "/t/example/conda/local/noarch/package.tar.bz2",
+                StatusCode::OK,
+            ),
+            (
+                Method::POST,
+                "/t/example/conda/local/upload",
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/t/example/conda/local/noarch/package.tar.bz2",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
+    }
+
     /// The exemption is a scalpel, not a switch: everything that is *not* an
     /// artifact byte transfer keeps the defense-in-depth timeout, so a handler
     /// running unbounded server-side work (bcrypt, decompression, a wedged
@@ -2518,6 +3030,88 @@ mod tests {
         assert_eq!(held.status(), StatusCode::OK);
         let after = app.oneshot(get_req("/other")).await.unwrap();
         assert_eq!(after.status(), StatusCode::OK, "the permit is released");
+    }
+
+    /// #4182: every 503 the backstop answers itself is counted by reason, so
+    /// a fleet shed by `GLOBAL_MAX_CONCURRENCY` (or cut by the request
+    /// timeout) shows up in metrics instead of as an unexplained 5xx rate.
+    #[tokio::test]
+    async fn backstop_sheds_are_counted_by_reason() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use tower::ServiceExt;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (hold, held) = (release.clone(), entered.clone());
+        let router = axum::Router::new()
+            .route("/other", get(|| async { "other" }))
+            .route(
+                "/slow",
+                get(move || {
+                    let (hold, held) = (hold.clone(), held.clone());
+                    async move {
+                        held.notify_one();
+                        hold.notified().await;
+                        "slow"
+                    }
+                }),
+            )
+            .route(
+                "/stuck",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    "late"
+                }),
+            );
+        let get_req = |p: &str| {
+            axum::http::Request::builder()
+                .uri(p)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // One permit, held: the next two requests are shed.
+        let app = super::apply_global_backstop(router.clone(), 1, 120);
+        let holder = tokio::spawn(app.clone().oneshot(get_req("/slow")));
+        entered.notified().await;
+        for _ in 0..2 {
+            let shed = app.clone().oneshot(get_req("/other")).await.unwrap();
+            assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        release.notify_one();
+        assert_eq!(holder.await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // A one-second request timeout cuts the five-second handler.
+        let timed = super::apply_global_backstop(router, 0, 1);
+        let cut = timed.oneshot(get_req("/stuck")).await.unwrap();
+        assert_eq!(cut.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // A snapshot drains every counter, so take exactly one.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted = |reason: &str| {
+            snapshot
+                .iter()
+                .find(|(key, ..)| {
+                    key.key().name() == super::BACKSTOP_SHED_METRIC
+                        && key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == reason)
+                })
+                .map(|(.., value)| match value {
+                    DebugValue::Counter(n) => *n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(counted("global_concurrency"), 2);
+        assert_eq!(counted("request_timeout"), 1);
     }
 
     /// GHSA-9f9r-c4w8-rjv9 end to end, through the production router and a
@@ -2694,7 +3288,7 @@ mod tests {
             // Split so this needle does not match its own source line.
             !ROUTES_RS_SRC.contains(concat!("Timeout", "Layer::new")),
             "the router-wide timeout must stay conditional \
-             (see is_byte_transfer_path / #3263); a blanket TimeoutLayer \
+             (see is_byte_transfer_request / #3263); a blanket TimeoutLayer \
              re-imposes a wall-clock cap on artifact uploads and downloads"
         );
         assert!(
@@ -2959,5 +3553,40 @@ mod tests {
         );
         let (list_status, _) = tdh::send(app, tdh::get("/api/v1/webhooks".to_string())).await;
         assert_eq!(list_status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// #5656: an unknown `/api/v1` path answers a plain `Not found`, not the
+    /// format routes' `Repository not found`, for a signed-in caller and an
+    /// anonymous one
+    #[tokio::test]
+    async fn unknown_api_v1_path_is_not_found_without_repository_5656() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/api-not-found-5656");
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let bearer = tdh::bearer_for(&state, user_id).await;
+        let app = super::create_router(state);
+
+        let mut signed_in = tdh::get("/api/v1/nonexistent".to_string());
+        signed_in.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            bearer.parse().expect("header value"),
+        );
+        let anonymous = tdh::get("/api/v1/nonexistent".to_string());
+        for (who, request) in [("signed in", signed_in), ("anonymous", anonymous)] {
+            let (status, body) = tdh::send(app.clone(), request).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{who}: {body}");
+            assert!(!body.contains("Repository"), "{who}: {body}");
+            assert!(body.contains("Not found"), "{who}: {body}");
+        }
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("delete user");
     }
 }

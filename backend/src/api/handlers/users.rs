@@ -1037,15 +1037,26 @@ pub async fn revoke_role(
     Ok(())
 }
 
-/// Unknown fields are refused (400) rather than dropped (#4226): this endpoint
-/// takes no repository restriction, and a client sending one must learn that
-/// instead of receiving a broader token than it asked for.
+/// Unknown fields are refused (400) rather than dropped (#4226), so a client
+/// that misspells a restriction learns that instead of receiving a broader
+/// token than it asked for.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserApiTokenRequest {
     pub name: String,
     pub scopes: Vec<String>,
     pub expires_in_days: Option<i64>,
+    /// Restrict the token to the repositories this selector matches, as on
+    /// `POST /api/v1/auth/tokens` (#5643, #4219): the same shape and storage
+    /// as a service-account token's `repo_selector`, resolved when the token
+    /// authenticates. It only narrows the owner's own repository permissions,
+    /// never widens them. Omit it for a token with the owner's full access; a
+    /// selector with no criteria is refused. A repository created later that
+    /// matches is picked up once the token's cached authentication expires
+    /// (up to 5 minutes).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub repo_selector: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1151,7 +1162,9 @@ async fn list_user_tokens_inner(
     request_body = CreateUserApiTokenRequest,
     responses(
         (status = 200, description = "API token created successfully", body = ApiTokenCreatedResponse),
-        (status = 403, description = "Cannot create tokens for other users"),
+        (status = 400, description = "Unknown field, invalid scope, or a repo_selector that does not restrict", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Cannot create tokens for other users, or a scope or repo_selector exceeds what the presenting credential may delegate", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1191,19 +1204,28 @@ async fn create_api_token_inner(
     // are unaffected.
     auth.enforce_mint_ceiling(&payload.scopes)?;
 
+    if let Some(selector) = &payload.repo_selector {
+        crate::services::repo_selector_service::validate_token_repo_selector(selector)?;
+    }
+
     // Repository ceiling (#4225): a repository-restricted credential passes
-    // its restriction on to the token it mints.
-    let inherited = auth.mint_repo_ceiling(false)?;
+    // its restriction on to the token it mints, and may not name a different
+    // one. Otherwise the request's selector (if any) is kept as is (#5643),
+    // exactly as `POST /api/v1/auth/tokens` does.
+    let selector = match auth.mint_repo_ceiling(payload.repo_selector.is_some())? {
+        Some(ids) => Some(crate::services::repo_selector_service::inherited_token_selector(&ids)),
+        None => payload.repo_selector.clone(),
+    };
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     let minted = auth_service
         .generate_api_token_with_policy(id, &payload.name, payload.scopes, payload.expires_in_days)
         .await?;
-    if let Some(ids) = inherited {
+    // If this write fails the plaintext is never returned, so the
+    // unrestricted row is unusable.
+    if let Some(selector) = &selector {
         crate::services::repo_selector_service::store_token_selector(
-            &state.db,
-            minted.id,
-            &crate::services::repo_selector_service::inherited_token_selector(&ids),
+            &state.db, minted.id, selector,
         )
         .await?;
     }
@@ -1323,7 +1345,8 @@ pub async fn change_password(
 
 /// Shared password-change for both `POST /users/:id/password` (self-or-admin)
 /// and `POST /users/me/password` (self only). Ownership is enforced by the
-/// caller; the current-password check (`auth.user_id == id && !auth.is_admin`)
+/// caller; the current-password check (own password, unless an admin in an
+/// interactive session)
 /// and the configurable password policy are enforced HERE so both routes keep
 /// the #1315/#1026 invariants. Both routes ride the password-change rate-limit
 /// layer (they are registered in `self_password_router`).
@@ -1351,8 +1374,17 @@ async fn change_password_inner(
         .0
         .ok_or_else(|| AppError::Validation("Cannot change password for SSO users".to_string()))?;
 
-    // For non-admins changing their own password, verify current password
-    if auth.user_id == id && !auth.is_admin {
+    // Changing one's own password needs the current one, except for an admin
+    // in an interactive session. A credential minted from a token (an API
+    // token, or a JWT exchanged from one: `scopes` is `Some`) or restricted to
+    // repositories always needs it, admin or not, so a leaked token cannot
+    // take over its owner's account (GHSA-8jr5-m466-gr96).
+    let token_credential = auth.scopes.is_some()
+        || matches!(
+            auth.access_scope(),
+            crate::models::access_scope::AccessScope::Restricted(_)
+        );
+    if auth.user_id == id && (!auth.is_admin || token_credential) {
         let current_password = payload
             .current_password
             .ok_or_else(|| AppError::Validation("Current password required".to_string()))?;
@@ -1858,7 +1890,9 @@ pub async fn list_current_user_tokens(
     request_body = CreateUserApiTokenRequest,
     responses(
         (status = 200, description = "API token created successfully", body = ApiTokenCreatedResponse),
-        (status = 403, description = "Requested scopes require administrator privileges"),
+        (status = 400, description = "Unknown field, invalid scope, or a repo_selector that does not restrict", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Requested scopes require administrator privileges, or a scope or repo_selector exceeds what the presenting credential may delegate", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2613,6 +2647,22 @@ mod tests {
         assert_eq!(req.name, "CI token");
         assert_eq!(req.scopes, vec!["read", "deploy"]);
         assert_eq!(req.expires_in_days, Some(90));
+    }
+
+    #[test]
+    fn test_create_api_token_request_accepts_repo_selector_5643() {
+        let json = r#"{"name":"n","scopes":[],"repo_selector":{"match_formats":["npm"]}}"#;
+        let req: CreateUserApiTokenRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req.repo_selector,
+            Some(serde_json::json!({"match_formats": ["npm"]}))
+        );
+        // A misspelled field is still refused, never dropped (#4226).
+        let err = serde_json::from_str::<CreateUserApiTokenRequest>(
+            r#"{"name":"n","scopes":[],"repo_selektor":{}}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("repo_selektor"), "{err}");
     }
 
     #[test]
@@ -3452,6 +3502,47 @@ mod router_split_tests {
 
         delete_user_row(&pool, caller_id).await;
         delete_user_row(&pool, target_id).await;
+    }
+
+    /// #5608: deleting a user removes the fine-grained permission rules that
+    /// name it. Pre-fix the rows survived the DELETE (no FK on the polymorphic
+    /// principal pair) and showed up as `principal_name: null`.
+    #[tokio::test]
+    async fn delete_user_removes_its_permission_rules_5608() {
+        let Some((pool, state, admin_id, admin_name)) = setup().await else {
+            return;
+        };
+        let (target_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _repo_name, storage_dir) = tdh::create_repo(&pool, "local", "npm").await;
+        tdh::grant_permission(&pool, "user", target_id, "repository", repo_id, &["read"]).await;
+        let app = build_admin_app(state, tdh::admin_auth(admin_id, &admin_name));
+
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/{}", target_id))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = tdh::send(app, req).await;
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
+                .bind(target_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count the deleted user's rules");
+
+        tdh::cleanup(&pool, repo_id, admin_id).await;
+        let _ = std::fs::remove_dir_all(storage_dir);
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "delete_user failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            remaining, 0,
+            "deleting a user must remove its permission rules (#5608)"
+        );
     }
 
     // ── password_router: change_password reachable for self ───────────
@@ -4447,6 +4538,232 @@ mod password_audit_tests {
         assert_eq!(
             changed, 0,
             "force_password_change must NOT emit PASSWORD_CHANGED (no password changed)"
+        );
+    }
+
+    /// #6730: a self password change verifies a current password stored as
+    /// PBKDF2, and the password-history check matches PBKDF2 rows (current
+    /// hash and history table) the same way it matches bcrypt ones.
+    #[tokio::test]
+    async fn pbkdf2_current_and_history_hashes_are_verified_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let current = "OldPass!2026";
+        let older = "OlderPass!2025";
+        let current_hash = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[8u8; 16], current);
+        let older_hash = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[9u8; 16], older);
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&current_hash)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed password hash");
+        sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(&older_hash)
+            .execute(&pool)
+            .await
+            .expect("seed password history");
+
+        let reuse_history =
+            check_password_history(&pool, user_id, older, 5, Some(&current_hash)).await;
+        let reuse_current =
+            check_password_history(&pool, user_id, current, 5, Some(&current_hash)).await;
+        let fresh =
+            check_password_history(&pool, user_id, "FreshPass!2027", 5, Some(&current_hash)).await;
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let change = |current_password: &str| {
+            change_password(
+                State(state.clone()),
+                Extension(tdh::make_auth(user_id, &username)),
+                Path(user_id),
+                Json(ChangePasswordRequest {
+                    current_password: Some(current_password.to_string()),
+                    new_password: "NewPass!2027x".to_string(),
+                }),
+            )
+        };
+        let wrong_current = change("NotMyPass!2026").await;
+        let changed = change(current).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        for (label, res) in [
+            ("history row", reuse_history),
+            ("current hash", reuse_current),
+        ] {
+            assert!(
+                matches!(&res, Err(AppError::Validation(m)) if m.contains("used recently")),
+                "{label}: PBKDF2 reuse not detected: {res:?}"
+            );
+        }
+        assert!(fresh.is_ok(), "a fresh password was refused: {fresh:?}");
+        assert!(
+            wrong_current.is_err(),
+            "a wrong current password was accepted"
+        );
+        assert!(
+            changed.is_ok(),
+            "change_password with a PBKDF2 current hash failed: {:?}",
+            changed.err()
+        );
+    }
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod scoped_admin_token_escalation_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: String,
+        bearer: &str,
+        body: serde_json::Value,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::from(Bytes::from(body.to_string())))
+            .expect("request");
+        tdh::send(crate::api::routes::create_router(state.clone()), req)
+            .await
+            .0
+    }
+
+    /// GHSA-8jr5-m466-gr96, through the real router and auth middleware. An
+    /// admin's API token carrying the `admin` scope but restricted to one
+    /// repository is not an administrator: it cannot create an admin user,
+    /// promote a user, or change its owner's password without the current
+    /// one. An unrestricted admin token can still create users, and also needs
+    /// the current password to change its own.
+    #[tokio::test]
+    async fn repo_restricted_admin_token_cannot_escalate() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .expect("promote admin");
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let (open_token, _) = auth_service
+            .generate_api_token(admin_id, "esc-open", vec!["admin".into()], None)
+            .await
+            .expect("mint unrestricted admin token");
+        let (pinned_token, pinned_id) = auth_service
+            .generate_api_token(admin_id, "esc-pinned", vec!["admin".into()], None)
+            .await
+            .expect("mint restricted admin token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(pinned_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token to the fixture repository");
+
+        let new_user = |tag: &str| {
+            let name = format!("esc-{tag}-{}", uuid::Uuid::new_v4().simple());
+            serde_json::json!({
+                "username": name,
+                "email": format!("{name}@test.local"),
+                "password": "Escalation-Test-Passw0rd!",
+                "is_admin": true,
+            })
+        };
+        let pinned_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &pinned_token,
+            new_user("pinned"),
+        )
+        .await;
+        let pinned_promote = call(
+            &fx.state,
+            "PATCH",
+            format!("/api/v1/users/{}", fx.user_id),
+            &pinned_token,
+            serde_json::json!({"is_admin": true}),
+        )
+        .await;
+        let pinned_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &pinned_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &open_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &open_token,
+            new_user("open"),
+        )
+        .await;
+        let promoted: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+            .bind(fx.user_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read fixture user");
+
+        let _ = sqlx::query(
+            "DELETE FROM users WHERE username LIKE 'esc-%' AND email LIKE '%@test.local'",
+        )
+        .execute(&fx.pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            pinned_create,
+            StatusCode::FORBIDDEN,
+            "restricted token creates an admin user"
+        );
+        assert_eq!(
+            pinned_promote,
+            StatusCode::FORBIDDEN,
+            "restricted token promotes a user"
+        );
+        assert!(!promoted, "the fixture user stayed a non-admin");
+        assert!(
+            pinned_password.is_client_error(),
+            "restricted token changes the password without the current one: {pinned_password}"
+        );
+        assert!(
+            open_password.is_client_error(),
+            "an API token changes its owner's password without the current one: {open_password}"
+        );
+        assert!(
+            open_create.is_success(),
+            "unrestricted admin token creates a user: {open_create}"
         );
     }
 }

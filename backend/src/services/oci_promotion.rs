@@ -178,7 +178,6 @@ pub(crate) async fn prepare(
         .fetch_optional(db)
         .await?;
 
-        copy_object_if_missing(source, target, &key, Some(body.clone())).await?;
         manifests.push(WalkedManifest {
             digest,
             content_type,
@@ -186,6 +185,28 @@ pub(crate) async fn prepare(
             body,
             source_row,
         });
+    }
+
+    // A hold on any alias (tag or digest path) of any manifest the copy
+    // carries holds the image: the root under another tag, or a child an
+    // index names, would otherwise reach the target with no hold (#5457).
+    // Checked before the first object is written.
+    let digests: Vec<&str> = manifests.iter().map(|m| m.digest.as_str()).collect();
+    let aliases = crate::services::oci_manifests::alias_rows(db, source_repo_id, &digests).await?;
+    let gate: Vec<_> = aliases
+        .iter()
+        .map(crate::services::oci_manifests::AliasRow::gate_row)
+        .collect();
+    crate::services::quarantine_service::enforce_hold_gate_rows(db, &gate).await?;
+
+    for m in &manifests {
+        copy_object_if_missing(
+            source,
+            target,
+            &manifest_storage_key(&m.digest),
+            Some(m.body.clone()),
+        )
+        .await?;
     }
 
     let rows: Vec<(String, i64, String)> = sqlx::query_as(
@@ -235,6 +256,11 @@ async fn copy_object_if_missing(
     if target.exists(key).await? {
         return Ok(());
     }
+    // A promotion that writes bytes is refused at the disk block threshold
+    // (#5191); one whose objects the target already holds is not.
+    if let Some(refusal) = crate::services::quota::disk::refusal(None) {
+        return Err(AppError::QuotaRefused(Box::new(refusal)));
+    }
     let copied = match body {
         Some(body) => target.put(key, body).await,
         None => match source.get_stream(key).await {
@@ -246,6 +272,32 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Every object key this image wrote (or found) in the target storage:
+    /// each manifest and each blob. What a promotion that fails after
+    /// [`prepare`] journals for storage GC.
+    pub(crate) fn storage_keys(&self) -> Vec<String> {
+        self.manifests
+            .iter()
+            .map(|m| manifest_storage_key(&m.digest))
+            .chain(self.blobs.iter().map(|b| b.storage_key.clone()))
+            .collect()
+    }
+
+    /// Every digest [`Self::register_in_tx`] takes the manifest lock on: each
+    /// manifest, and each child an index among them names. Pure.
+    pub(crate) fn manifest_lock_digests(&self) -> Vec<String> {
+        let mut digests: Vec<String> = Vec::new();
+        for m in &self.manifests {
+            digests.push(m.digest.clone());
+            if matches!(m.class, ManifestClass::Index) {
+                digests.extend(extract_child_digests(&m.body));
+            }
+        }
+        digests.sort();
+        digests.dedup();
+        digests
+    }
+
     /// Record the image for `target_repo_id` inside the caller's transaction:
     /// the `oci_blobs` rows, then every manifest through
     /// [`persist_tag_and_refs_in_tx`] (the same tag, reference and
@@ -275,6 +327,18 @@ impl PreparedOciImage {
             .execute(&mut **tx)
             .await?;
         }
+
+        // #6581: the per-(repository, digest) manifest lock on every manifest
+        // of the image (and every child an index names) in ONE sorted call,
+        // before the first is registered, so this transaction never holds one
+        // manifest's lock while waiting for another's: a lifecycle unwind of
+        // the same digests in the target takes them in the same order.
+        crate::services::oci_manifests::lock_digests_in_tx(
+            tx,
+            target_repo_id,
+            &self.manifest_lock_digests(),
+        )
+        .await?;
 
         // Children before the root, so every reference the root records
         // already resolves when its tag lands.
@@ -321,6 +385,41 @@ impl PreparedOciImage {
 #[cfg(test)]
 mod tests {
     use super::parse_manifest_artifact_path;
+
+    /// #6581: `register_in_tx` locks every manifest of the image, and every
+    /// child an index names, in one sorted, de-duplicated call.
+    #[test]
+    fn manifest_lock_digests_are_every_manifest_and_child_sorted_once() {
+        use super::{PreparedOciImage, WalkedManifest};
+        use crate::api::handlers::oci_v2::ManifestClass;
+        let (a, b, c) = (
+            format!("sha256:{}", "a".repeat(64)),
+            format!("sha256:{}", "b".repeat(64)),
+            format!("sha256:{}", "c".repeat(64)),
+        );
+        let index = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{c}","size":1}},{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{a}","size":1}}]}}"#
+        );
+        let walked = |digest: &str, class: ManifestClass, body: &str| WalkedManifest {
+            digest: digest.to_string(),
+            content_type: String::new(),
+            class,
+            body: bytes::Bytes::from(body.to_string()),
+            source_row: None,
+        };
+        // Root index `b` first, then its children in walk order (c, a).
+        let image = PreparedOciImage {
+            image: "app".into(),
+            reference: "v1".into(),
+            manifests: vec![
+                walked(&b, ManifestClass::Index, &index),
+                walked(&c, ManifestClass::Image, "{}"),
+                walked(&a, ManifestClass::Image, "{}"),
+            ],
+            blobs: Vec::new(),
+        };
+        assert_eq!(image.manifest_lock_digests(), vec![a, b, c]);
+    }
 
     #[test]
     fn parses_tag_and_digest_manifest_paths() {

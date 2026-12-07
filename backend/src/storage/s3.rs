@@ -36,18 +36,32 @@
 //!   CopyObject (default: 1800). Control-plane calls (head/list/delete/exists)
 //!   keep a short [`S3_CONTROL_TIMEOUT`] so a wedged endpoint still fails fast.
 //!   Set to 0 to disable the bulk timeout entirely.
+//! - S3_READ_TIMEOUT_SECS: How long an object read (get, range, stream) may
+//!   receive nothing before it is retried on a new connection (default: 10).
+//!   Restarts on every byte, so it never caps a long download. Set to 0 to
+//!   disable it (#5230).
 //! - S3_MAX_SINGLE_COPY_BYTES: Largest object copied with one server-side
 //!   CopyObject (default: 5 GiB, AWS's cap). Larger sources are copied via
 //!   multipart UploadPartCopy in slices of this size. Clamped into
 //!   [5 MiB, 5 GiB]. Lever for S3-compatible stores with lower copy limits.
 //!
 //! For redirect downloads (302 to presigned URLs):
-//! - S3_REDIRECT_DOWNLOADS: Enable 302 redirects (default: false)
-//! - S3_PRESIGN_EXPIRY_SECS: URL expiry in seconds (default: 3600)
+//! - S3_REDIRECT_DOWNLOADS: Let this backend sign redirect URLs (default:
+//!   false). Downloads redirect only when PRESIGNED_DOWNLOADS_ENABLED=true is
+//!   set as well; the URL lifetime is PRESIGNED_DOWNLOAD_EXPIRY_SECS (#6633).
+//! - S3_PRESIGN_EXPIRY_SECS: Deprecated alias for PRESIGNED_DOWNLOAD_EXPIRY_SECS,
+//!   read by `Config` only when that is unset (#6633).
 //! - S3_PUBLIC_ENDPOINT: Origin (`scheme://host[:port]`) that clients use to
 //!   reach the object store, when it differs from S3_ENDPOINT (e.g. an
 //!   in-cluster MinIO service name). Presigned URLs are signed for and point
 //!   at this host; the backend's own S3 calls keep S3_ENDPOINT (#4417).
+//! - S3_VIRTUAL_HOSTED_STYLE: Address the bucket in the hostname
+//!   (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) instead of the path
+//!   (default: false, except for an `*.aliyuncs.com` endpoint where it is
+//!   true because Alibaba Cloud OSS rejects path-style requests, #6644). Lets
+//!   a TLS-inspecting proxy exempt one bucket by host. With
+//!   S3_ENDPOINT/S3_PUBLIC_ENDPOINT set, the endpoint must include the bucket;
+//!   a regional `*.aliyuncs.com` endpoint gets `<bucket>.` prepended.
 //!
 //! For CloudFront CDN:
 //! - CLOUDFRONT_DISTRIBUTION_URL: CloudFront distribution URL (optional)
@@ -111,6 +125,13 @@ const S3_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// impossible. 30 minutes matches the ceiling the GCS backend already uses for
 /// its streaming client (`gcs.rs`), keeping a cliff without capping transfers.
 const S3_DEFAULT_BULK_TIMEOUT_SECS: u64 = 1800;
+/// Default read-inactivity timeout, in seconds, of the client that reads
+/// objects (#5230). It restarts on every byte received, so it never caps a
+/// long download: it ends a request that has received nothing for this long,
+/// a pooled connection the far side dropped without a reset, which used to
+/// wait out the operating system's own timeout (30 to 50 s) on a cache hit.
+/// `object_store` retries the timed-out read on a fresh connection
+const S3_DEFAULT_READ_TIMEOUT_SECS: u64 = 10;
 /// S3 caps a multipart upload at 10,000 parts. Default and upper clamp of the
 /// configurable part budget ([`S3Config::max_parts`]); some S3-compatible
 /// providers cap an upload lower.
@@ -541,6 +562,97 @@ fn endpoint_is_aliyun_oss(endpoint: &str) -> bool {
     })
 }
 
+/// True when `endpoint`'s host does not start with `<bucket>.`. Under
+/// virtual-hosted style a custom endpoint is used as is, so it must already
+/// name the bucket (#6288).
+fn endpoint_host_lacks_bucket(endpoint: &str, bucket: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return true;
+    };
+    !url.host_str()
+        .is_some_and(|host| host.starts_with(&format!("{}.", bucket)))
+}
+
+/// Whether to address the bucket in the hostname. An explicit
+/// `S3_VIRTUAL_HOSTED_STYLE` wins in both directions; unset (or empty) it is
+/// on for an Alibaba Cloud OSS endpoint (`*.aliyuncs.com`), which rejects
+/// every path-style object and bucket request with `403
+/// SecondLevelDomainForbidden` (#6644), and off for everything else.
+///
+/// Keyed on the endpoint host rather than [`S3Provider`]: `S3_PROVIDER=oss`
+/// also selects the OSS dialect for gateways on other hostnames, which may
+/// well be path-style, and `S3_PROVIDER=aws` on a real OSS endpoint does not
+/// make OSS accept path-style requests.
+fn resolve_virtual_hosted_style(explicit: Option<&str>, endpoint: Option<&str>) -> bool {
+    match explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.eq_ignore_ascii_case("true") || v == "1",
+        None => endpoint.is_some_and(endpoint_is_aliyun_oss),
+    }
+}
+
+/// True when `endpoint` is a regional Alibaba Cloud OSS endpoint
+/// (`oss-<region>[-internal].aliyuncs.com`, `oss-accelerate.aliyuncs.com`):
+/// exactly `oss-*` plus the `aliyuncs.com` suffix, with no bucket label in
+/// front. A bucket host (`<bucket>.oss-<region>.aliyuncs.com`) has four labels
+/// and is not regional, whatever the bucket is called.
+fn endpoint_is_regional_oss(endpoint: &str) -> bool {
+    if !endpoint_is_aliyun_oss(endpoint) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let labels: Vec<&str> = host.split('.').collect();
+        labels.len() == 3 && labels[0].starts_with("oss-")
+    })
+}
+
+/// The endpoint handed to `object_store`.
+///
+/// Under virtual-hosted style `object_store` uses a custom endpoint as is, so
+/// it must already name the bucket. A regional Alibaba Cloud OSS endpoint
+/// (`https://oss-<region>[-internal].aliyuncs.com`) is turned into the
+/// bucket's own host (`https://<bucket>.oss-<region>[-internal].aliyuncs.com`),
+/// the form OSS documents for every bucket, so the endpoint operators copy
+/// from the OSS console works unchanged (#6644). Per bucket, so a
+/// `BACKUP_S3_BUCKET` on a regional endpoint gets its own host. Every other
+/// endpoint is returned unchanged: a non-OSS host has no fixed bucket-host
+/// rule, and an OSS custom domain or bucket host already names a bucket (a
+/// different one than `bucket` is left alone rather than nested under it).
+fn request_endpoint(endpoint: &str, bucket: &str, virtual_hosted_style: bool) -> String {
+    if !virtual_hosted_style || !endpoint_is_regional_oss(endpoint) {
+        return endpoint.to_string();
+    }
+    let Ok(mut url) = url::Url::parse(endpoint) else {
+        return endpoint.to_string();
+    };
+    let Some(bucket_host) = url.host_str().map(|host| format!("{bucket}.{host}")) else {
+        return endpoint.to_string();
+    };
+    if url.set_host(Some(&bucket_host)).is_err() {
+        return endpoint.to_string();
+    }
+    url.as_str().trim_end_matches('/').to_string()
+}
+
+/// True when startup should warn that the OSS default changed under an
+/// existing deployment (#6644): `S3_VIRTUAL_HOSTED_STYLE` unset, the default
+/// turned virtual-hosted style on, and `S3_ENDPOINT` is already an OSS bucket
+/// host. That is the pre-#6644 workaround, whose path-style requests stored
+/// every object under a `<bucket>/` key prefix that virtual-hosted style no
+/// longer reads. A regional endpoint never worked, so it has nothing to migrate.
+fn oss_bucket_host_default_needs_warning(
+    explicit_set: bool,
+    virtual_hosted_style: bool,
+    endpoint: Option<&str>,
+) -> bool {
+    !explicit_set
+        && virtual_hosted_style
+        && endpoint.is_some_and(|e| endpoint_is_aliyun_oss(e) && !endpoint_is_regional_oss(e))
+}
+
 /// Resolve the provider dialect from the explicit `S3_PROVIDER` setting,
 /// falling back to inferring it from the endpoint host.
 ///
@@ -819,7 +931,8 @@ pub struct S3Config {
     pub prefix: Option<String>,
     /// Enable redirect downloads via presigned URLs
     pub redirect_downloads: bool,
-    /// Presigned URL expiry duration
+    /// Value of the deprecated `S3_PRESIGN_EXPIRY_SECS`. Not used for signing:
+    /// callers pass the TTL (`PRESIGNED_DOWNLOAD_EXPIRY_SECS`, #6633).
     pub presign_expiry: Duration,
     /// CloudFront configuration (optional)
     pub cloudfront: Option<CloudFrontConfig>,
@@ -856,6 +969,11 @@ pub struct S3Config {
     /// `0` disables the bulk timeout. Default:
     /// [`S3_DEFAULT_BULK_TIMEOUT_SECS`] (#3180).
     pub bulk_timeout_secs: u64,
+    /// Read-inactivity timeout, in seconds, of object reads: get, get_range
+    /// and get_stream. Writes and server-side copies keep the bulk client,
+    /// where a store may send nothing until a long copy is done. `0` disables
+    /// it. Default: [`S3_DEFAULT_READ_TIMEOUT_SECS`] (#5230).
+    pub read_timeout_secs: u64,
     /// Overall HTTP request timeout, in seconds, for control-plane calls:
     /// head/exists/list/delete/multipart-create. Small fixed-cost round trips,
     /// so this stays short to fail fast on a wedged endpoint. `0` disables it.
@@ -881,6 +999,12 @@ pub struct S3Config {
     /// #5649). Without them each operation against a gone endpoint retried
     /// 5s connection attempts for up to three minutes.
     pub timeouts: crate::storage::StorageTimeouts,
+    /// Virtual-hosted-style addressing (`S3_VIRTUAL_HOSTED_STYLE`): bucket in
+    /// the hostname rather than the path, for the backend's own requests and
+    /// presigned URLs alike. Default: true for an `*.aliyuncs.com` endpoint,
+    /// since OSS rejects path-style requests (#6644), false (path-style)
+    /// otherwise.
+    pub virtual_hosted_style: bool,
 }
 
 /// CloudFront CDN configuration for signed URLs
@@ -952,6 +1076,25 @@ impl S3Config {
             std::env::var("S3_PROVIDER").ok().as_deref(),
             endpoint.as_deref(),
         );
+        let explicit_virtual_hosted = std::env::var("S3_VIRTUAL_HOSTED_STYLE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let virtual_hosted_style =
+            resolve_virtual_hosted_style(explicit_virtual_hosted.as_deref(), endpoint.as_deref());
+        if oss_bucket_host_default_needs_warning(
+            explicit_virtual_hosted.is_some(),
+            virtual_hosted_style,
+            endpoint.as_deref(),
+        ) {
+            tracing::warn!(
+                bucket = %bucket,
+                "Alibaba Cloud OSS now defaults to virtual-hosted-style requests (#6644). \
+                 If this deployment previously ran with S3_ENDPOINT set to the bucket host, \
+                 its objects were stored under a '<bucket>/' key prefix and are no longer \
+                 found: move them to the bucket root, or set S3_VIRTUAL_HOSTED_STYLE=false to \
+                 keep the old layout. Set S3_VIRTUAL_HOSTED_STYLE=true to silence this warning."
+            );
+        }
         let pool_max_idle_per_host: usize = std::env::var("S3_POOL_MAX_IDLE_PER_HOST")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -964,6 +1107,10 @@ impl S3Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(S3_DEFAULT_BULK_TIMEOUT_SECS);
+        let read_timeout_secs: u64 = std::env::var("S3_READ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(S3_DEFAULT_READ_TIMEOUT_SECS);
         let control_timeout_secs: u64 = std::env::var("S3_CONTROL_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -996,10 +1143,12 @@ impl S3Config {
             pool_max_idle_per_host,
             pool_idle_timeout_secs,
             bulk_timeout_secs,
+            read_timeout_secs,
             control_timeout_secs,
             max_single_copy_bytes,
             max_parts,
             timeouts: crate::storage::StorageTimeouts::from_env(),
+            virtual_hosted_style,
         })
     }
 
@@ -1048,6 +1197,7 @@ impl S3Config {
         prefix: Option<String>,
     ) -> Self {
         let provider = detect_s3_provider(None, endpoint.as_deref());
+        let virtual_hosted_style = resolve_virtual_hosted_style(None, endpoint.as_deref());
         Self {
             bucket,
             region,
@@ -1067,11 +1217,19 @@ impl S3Config {
             pool_max_idle_per_host: 256,
             pool_idle_timeout_secs: 90,
             bulk_timeout_secs: S3_DEFAULT_BULK_TIMEOUT_SECS,
+            read_timeout_secs: S3_DEFAULT_READ_TIMEOUT_SECS,
             control_timeout_secs: S3_CONTROL_TIMEOUT.as_secs(),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
             timeouts: crate::storage::StorageTimeouts::default(),
+            virtual_hosted_style,
         }
+    }
+
+    /// Use virtual-hosted-style addressing (`S3_VIRTUAL_HOSTED_STYLE`).
+    pub fn with_virtual_hosted_style(mut self, enabled: bool) -> Self {
+        self.virtual_hosted_style = enabled;
+        self
     }
 
     /// Set storage path format (for Artifactory compatibility)
@@ -1139,6 +1297,12 @@ impl S3Config {
     /// Override the bulk-transfer request timeout (seconds). `0` disables it.
     pub fn with_bulk_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.bulk_timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Override the object-read inactivity timeout (seconds). `0` disables it.
+    pub fn with_read_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.read_timeout_secs = timeout_secs;
         self
     }
 
@@ -1643,9 +1807,12 @@ pub struct S3Backend {
     store: AmazonS3,
     /// Bulk-transfer client (#3180). Same credentials and endpoint as
     /// [`Self::store`], but with a request timeout sized for multi-GB object
-    /// payloads instead of the control-plane cliff. Used only by `get`/`put`,
-    /// `get_stream`/`put_stream`, and `copy`.
+    /// payloads instead of the control-plane cliff. Used by `put`,
+    /// `put_stream` and `copy`.
     bulk_store: AmazonS3,
+    /// [`Self::bulk_store`] with a read-inactivity timeout, for `get`,
+    /// `get_range` and `get_stream` (#5230).
+    read_store: AmazonS3,
     /// Bucket name, kept for the `x-amz-copy-source` header of hand-rolled
     /// `UploadPartCopy` requests (#3164).
     bucket: String,
@@ -1725,7 +1892,14 @@ impl S3Backend {
     ) -> Result<AmazonS3> {
         let timeout = (config.control_timeout_secs > 0)
             .then(|| Duration::from_secs(config.control_timeout_secs));
-        Self::build_store_with_timeout(config, access_key, secret_key, timeout, S3Plane::Control)
+        Self::build_store_with_timeout(
+            config,
+            access_key,
+            secret_key,
+            timeout,
+            None,
+            S3Plane::Control,
+        )
     }
 
     /// Build the bulk-transfer store used for object payload movement:
@@ -1742,7 +1916,29 @@ impl S3Backend {
     ) -> Result<AmazonS3> {
         let timeout =
             (config.bulk_timeout_secs > 0).then(|| Duration::from_secs(config.bulk_timeout_secs));
-        Self::build_store_with_timeout(config, access_key, secret_key, timeout, S3Plane::Bulk)
+        Self::build_store_with_timeout(config, access_key, secret_key, timeout, None, S3Plane::Bulk)
+    }
+
+    /// [`Self::build_bulk_store`] for object reads only, with the
+    /// read-inactivity timeout of [`S3Config::read_timeout_secs`] (#5230).
+    /// Its own connection pool, so a write or copy never waits on it
+    fn build_read_store(
+        config: &S3Config,
+        access_key: Option<&str>,
+        secret_key: Option<&str>,
+    ) -> Result<AmazonS3> {
+        let timeout =
+            (config.bulk_timeout_secs > 0).then(|| Duration::from_secs(config.bulk_timeout_secs));
+        let read_timeout =
+            (config.read_timeout_secs > 0).then(|| Duration::from_secs(config.read_timeout_secs));
+        Self::build_store_with_timeout(
+            config,
+            access_key,
+            secret_key,
+            timeout,
+            read_timeout,
+            S3Plane::Bulk,
+        )
     }
 
     /// Clamp the configured single-copy ceiling into what the S3 API can
@@ -1796,6 +1992,7 @@ impl S3Backend {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         timeout: Option<Duration>,
+        read_timeout: Option<Duration>,
         plane: S3Plane,
     ) -> Result<AmazonS3> {
         let mut client_opts = object_store::ClientOptions::new()
@@ -1816,6 +2013,9 @@ impl S3Backend {
             Some(t) => client_opts.with_timeout(t),
             None => client_opts.with_timeout_disabled(),
         };
+        if let Some(t) = read_timeout {
+            client_opts = client_opts.with_read_timeout(t);
+        }
 
         if config
             .endpoint
@@ -1854,7 +2054,14 @@ impl S3Backend {
             .with_retry(s3_retry_config(&config.timeouts, plane));
 
         if let Some(endpoint) = &config.endpoint {
-            builder = builder.with_endpoint(endpoint);
+            builder = builder.with_endpoint(request_endpoint(
+                endpoint,
+                &config.bucket,
+                config.virtual_hosted_style,
+            ));
+        }
+        if config.virtual_hosted_style {
+            builder = builder.with_virtual_hosted_style_request(true);
         }
 
         // ECS Fargate task role credentials
@@ -2127,17 +2334,47 @@ impl S3Backend {
 
         let store = Self::build_store(&config, None, None)?;
         let bulk_store = Self::build_bulk_store(&config, None, None)?;
+        let read_store = Self::build_read_store(&config, None, None)?;
 
         let signing_store = Self::build_signing_store(&config)?;
+
+        if config.virtual_hosted_style {
+            for (var, endpoint) in [
+                ("S3_ENDPOINT", &config.endpoint),
+                ("S3_PUBLIC_ENDPOINT", &config.public_endpoint),
+            ] {
+                if let Some(e) = endpoint {
+                    let effective = request_endpoint(e, &config.bucket, true);
+                    if endpoint_host_lacks_bucket(&effective, &config.bucket) {
+                        tracing::warn!(
+                            bucket = %config.bucket,
+                            endpoint = %e,
+                            "S3_VIRTUAL_HOSTED_STYLE is on but {} does not start with \
+                             '<bucket>.', requests go to that host as is (#6288)",
+                            var
+                        );
+                    } else if effective != *e {
+                        tracing::info!(
+                            bucket = %config.bucket,
+                            endpoint = %e,
+                            bucket_endpoint = %effective,
+                            "{} is a regional Alibaba Cloud OSS endpoint; addressing the \
+                             bucket's own host (#6644)",
+                            var
+                        );
+                    }
+                }
+            }
+        }
 
         if config.redirect_downloads {
             tracing::info!(
                 bucket = %config.bucket,
                 cloudfront = config.cloudfront.is_some(),
-                expiry_secs = config.presign_expiry.as_secs(),
                 dedicated_signing_creds = config.presign_access_key.is_some()
                     && config.presign_secret_key.is_some(),
                 public_endpoint = config.public_endpoint.as_deref().unwrap_or("-"),
+                virtual_hosted_style = config.virtual_hosted_style,
                 "S3 redirect downloads enabled"
             );
             if config.endpoint.is_some()
@@ -2177,6 +2414,7 @@ impl S3Backend {
         Ok(Self {
             store,
             bulk_store,
+            read_store,
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -2275,7 +2513,7 @@ impl S3Backend {
         );
 
         let path: ObjectPath = fallback_full_key.into();
-        match self.bulk_store.get(&path).await {
+        match self.read_store.get(&path).await {
             Ok(result) => {
                 // STREAMING-EXEMPT: storage-internal object_store GetResult::bytes() full-body read — same exempt category as the S3/Azure/GCS get() fallbacks that back the streaming get impl; not one of the 3 clippy-gated shapes but tracked under #1608
                 let bytes = result.bytes().await.map_err(|e| {
@@ -2325,7 +2563,7 @@ impl S3Backend {
         );
 
         let path: ObjectPath = fallback_full_key.into();
-        match self.bulk_store.get_range(&path, range).await {
+        match self.read_store.get_range(&path, range).await {
             Ok(bytes) => {
                 tracing::info!(
                     key = %key,
@@ -2440,7 +2678,7 @@ impl super::StorageBackend for S3Backend {
         let full_key = self.full_key(key);
         let path: ObjectPath = full_key.into();
 
-        match self.bulk_store.get(&path).await {
+        match self.read_store.get(&path).await {
             Ok(result) => {
                 // STREAMING-EXEMPT: storage-internal object_store GetResult::bytes() full-body read — same exempt category as the S3/Azure/GCS get() fallbacks that back the streaming get impl; not one of the 3 clippy-gated shapes but tracked under #1608
                 let bytes = result.bytes().await.map_err(|e| {
@@ -2604,54 +2842,18 @@ impl super::StorageBackend for S3Backend {
         key: &str,
         expires_in: Duration,
     ) -> Result<Option<PresignedUrl>> {
-        if !self.redirect_downloads {
-            return Ok(None);
-        }
+        self.presign_get(key, expires_in, None).await
+    }
 
-        let full_key = self.full_key(key);
-
-        if let Some(cf) = &self.cloudfront {
-            let url = self.generate_cloudfront_signed_url(cf, &full_key, expires_in)?;
-            tracing::debug!(
-                key = %key, expires_in_secs = expires_in.as_secs(), source = "cloudfront",
-                "Generated CloudFront signed URL"
-            );
-            return Ok(Some(PresignedUrl {
-                url,
-                expires_in,
-                source: PresignedUrlSource::CloudFront,
-            }));
-        }
-
-        use object_store::signer::Signer;
-
-        let path: ObjectPath = full_key.into();
-        let signer = self.signing_store.as_ref().unwrap_or(&self.store);
-
-        // S3 enforces a maximum presigned URL expiry of 7 days
-        let clamped_expiry = Duration::from_secs(expires_in.as_secs().min(604800));
-
-        let presigned_url = signer
-            .signed_url(http::Method::GET, &path, clamped_expiry)
+    #[tracing::instrument(err(Display, level = "info"), skip(self), fields(otel.kind = "client", storage.system = "s3", storage.operation = "get_presigned_download_url"))]
+    async fn get_presigned_download_url(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: &str,
+    ) -> Result<Option<PresignedUrl>> {
+        self.presign_get(key, expires_in, Some(content_disposition))
             .await
-            .map_err(|e| {
-                s3_storage_error(
-                    format!("Failed to generate presigned URL for '{}'", key),
-                    &e,
-                )
-            })?;
-
-        tracing::debug!(
-            key = %key, expires_in_secs = clamped_expiry.as_secs(), source = "s3",
-            dedicated_signer = self.signing_store.is_some(),
-            "Generated S3 presigned URL"
-        );
-
-        Ok(Some(PresignedUrl {
-            url: presigned_url.to_string(),
-            expires_in: clamped_expiry,
-            source: PresignedUrlSource::S3,
-        }))
     }
 
     async fn list_keys(&self, prefix: &str) -> Result<Option<Vec<super::ListedKey>>> {
@@ -2676,7 +2878,7 @@ impl super::StorageBackend for S3Backend {
         let path: ObjectPath = full_key.into();
         let key_owned = key.to_string();
 
-        let result = match self.bulk_store.get(&path).await {
+        let result = match self.read_store.get(&path).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
                 // #2927: mirror `get()` / `get_range()` (and the GCS/Azure
@@ -2731,7 +2933,7 @@ impl super::StorageBackend for S3Backend {
         let full_key = self.full_key(key);
         let path: ObjectPath = full_key.into();
 
-        match self.bulk_store.get_range(&path, range.clone()).await {
+        match self.read_store.get_range(&path, range.clone()).await {
             Ok(bytes) => {
                 tracing::debug!(
                     key = %key,
@@ -2953,6 +3155,71 @@ impl super::StorageBackend for S3Backend {
 
 /// Extended S3 backend operations (for StorageService compatibility)
 impl S3Backend {
+    /// A presigned GET for `key`, answering `content_disposition` when set.
+    /// CloudFront URLs leave it out: the distribution decides which query
+    /// parameters reach the bucket
+    async fn presign_get(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: Option<&str>,
+    ) -> Result<Option<PresignedUrl>> {
+        if !self.redirect_downloads {
+            return Ok(None);
+        }
+
+        let full_key = self.full_key(key);
+
+        if let Some(cf) = &self.cloudfront {
+            let url = self.generate_cloudfront_signed_url(cf, &full_key, expires_in)?;
+            tracing::debug!(
+                key = %key, expires_in_secs = expires_in.as_secs(), source = "cloudfront",
+                "Generated CloudFront signed URL"
+            );
+            return Ok(Some(PresignedUrl {
+                url,
+                expires_in,
+                source: PresignedUrlSource::CloudFront,
+            }));
+        }
+
+        use object_store::signer::Signer;
+
+        let path: ObjectPath = full_key.into();
+        let signer = self.signing_store.as_ref().unwrap_or(&self.store);
+
+        // S3 enforces a maximum presigned URL expiry of 7 days
+        let clamped_expiry = Duration::from_secs(expires_in.as_secs().min(604800));
+
+        // CloudFront answered above, so only the S3 signer carries the override
+        let options = match content_disposition {
+            Some(value) => object_store::signer::SignedUrlOptions::new()
+                .with_query([("response-content-disposition", value)]),
+            None => object_store::signer::SignedUrlOptions::new(),
+        };
+        let presigned_url = signer
+            .signed_url_opts(http::Method::GET, &path, clamped_expiry, &options)
+            .await
+            .map_err(|e| {
+                s3_storage_error(
+                    format!("Failed to generate presigned URL for '{}'", key),
+                    &e,
+                )
+            })?;
+
+        tracing::debug!(
+            key = %key, expires_in_secs = clamped_expiry.as_secs(), source = "s3",
+            dedicated_signer = self.signing_store.is_some(),
+            "Generated S3 presigned URL"
+        );
+
+        Ok(Some(PresignedUrl {
+            url: presigned_url.to_string(),
+            expires_in: clamped_expiry,
+            source: PresignedUrlSource::S3,
+        }))
+    }
+
     /// List keys with optional prefix
     pub async fn list(&self, prefix: Option<&str>) -> Result<Vec<String>> {
         Ok(self
@@ -2961,6 +3228,89 @@ impl S3Backend {
             .into_iter()
             .map(|l| l.key)
             .collect())
+    }
+
+    /// The full listing prefix for a caller's `prefix`: composed through
+    /// `make_full_key` so a listing resolves the same physical location a
+    /// `get`/`put` of a key under it would (#3368).
+    fn search_prefix(&self, prefix: Option<&str>) -> String {
+        match (&self.prefix, prefix) {
+            (Some(_), Some(p)) => make_full_key(self.prefix.as_deref(), p),
+            (Some(base), None) => format!("{}/", base.trim_end_matches('/')),
+            (None, Some(p)) => p.to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// One bounded page of [`Self::list`] (#6429): `ListObjectsV2` with
+    /// `start-after` set to the cursor, read only until the page is full, so a
+    /// page is one listing request. The cursor is the last key returned, in
+    /// the form `get`/`put` accept (prefix stripped, decoded), so it means the
+    /// same thing behind the #3593 REST fallback, which lists the whole prefix
+    /// and slices it. A full page always carries a cursor; the page after the
+    /// last full one may be empty.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::services::storage_service::KeyPage> {
+        use crate::services::storage_service::KeyPage;
+        let limit = limit.max(1);
+        if !self.list_fallback_latched.load(Ordering::Relaxed) {
+            let list_path: ObjectPath = self.search_prefix(Some(prefix)).into();
+            let mut stream = match cursor {
+                Some(c) => self
+                    .store
+                    .list_with_offset(Some(&list_path), &self.offset_path(c)),
+                None => self.store.list(Some(&list_path)),
+            };
+            let (mut keys, mut taken) = (Vec::new(), 0usize);
+            let mut last_stored: Option<String> = None;
+            let mut failed = None;
+            while taken < limit {
+                match stream.next().await {
+                    Some(Ok(meta)) => {
+                        taken += 1;
+                        let stored = meta.location.as_ref().to_owned();
+                        if let Some(listed) = self.listed_key(&stored, None) {
+                            keys.push(listed.key);
+                        }
+                        last_stored = Some(stored);
+                    }
+                    Some(Err(e)) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            match failed {
+                None => {
+                    // A key no `get` can read is skipped, but the walk still
+                    // moves past it.
+                    let next = (taken == limit).then(|| {
+                        keys.last().cloned().unwrap_or_else(|| {
+                            self.strip_prefix(last_stored.as_deref().unwrap_or_default())
+                        })
+                    });
+                    return Ok(KeyPage { keys, next });
+                }
+                Some(e) if list_response_is_unparsable(&e.to_string()) => {
+                    self.list_fallback_latched.store(true, Ordering::Relaxed);
+                }
+                Some(e) => return Err(s3_storage_error("Failed to list objects", &e)),
+            }
+        }
+        let mut keys = self.list(Some(prefix)).await?;
+        keys.sort_unstable();
+        Ok(KeyPage::from_sorted(keys, cursor, limit))
+    }
+
+    /// The `start-after` object path for a [`Self::list_page`] cursor: the
+    /// stored form of the cursor's full key.
+    fn offset_path(&self, cursor: &str) -> ObjectPath {
+        ObjectPath::from(make_full_key(self.prefix.as_deref(), cursor))
     }
 
     /// [`Self::list`] that also carries each object's last-modified time
@@ -2979,12 +3329,7 @@ impl S3Backend {
         // this arm with a reserved key today. It is kept so that the FIRST one
         // that does resolves the same object `get`/`put` would, rather than
         // silently listing an empty prefix.
-        let search_prefix = match (&self.prefix, prefix) {
-            (Some(_), Some(p)) => make_full_key(self.prefix.as_deref(), p),
-            (Some(base), None) => format!("{}/", base.trim_end_matches('/')),
-            (None, Some(p)) => p.to_string(),
-            (None, None) => String::new(),
-        };
+        let search_prefix = self.search_prefix(prefix);
 
         // Alibaba Cloud OSS returns a ListObjectsV2 body that object_store
         // 0.13's deserialiser rejects with "Got invalid list response:
@@ -5003,6 +5348,93 @@ mod tests {
         );
     }
 
+    /// #6495: a browser download signs `response-content-disposition`, so the
+    /// bucket answers with the file name instead of the digest key
+    #[tokio::test]
+    async fn test_presigned_download_url_signs_the_content_disposition_6495() {
+        use crate::storage::StorageBackend as StorageBackendTrait;
+        let _env = AnonymousS3TestEnv::enter();
+        let mut config = S3Config::new(
+            "artifacts".into(),
+            "us-east-1".into(),
+            Some("http://storage-minio:9000".into()),
+            None,
+        );
+        config.redirect_downloads = true;
+        config.presign_access_key = Some(PUBLIC_TEST_AK.to_string());
+        config.presign_secret_key = Some(PUBLIC_TEST_SK.to_string());
+        let backend = S3Backend::new(config).await.expect("backend builds");
+        let disposition = "attachment; filename=\"example.tar.gz\"";
+        let presigned = StorageBackendTrait::get_presigned_download_url(
+            &backend,
+            "generic/ab/abcd",
+            Duration::from_secs(300),
+            disposition,
+        )
+        .await
+        .expect("presign ok")
+        .expect("redirects enabled");
+        let url = url::Url::parse(&presigned.url).expect("presigned URL parses");
+        let signed = url
+            .query_pairs()
+            .find(|(k, _)| k == "response-content-disposition")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(signed.as_deref(), Some(disposition));
+        assert!(
+            presigned_signature_valid_for_host(&url, "storage-minio:9000", PUBLIC_TEST_SK),
+            "the override is part of the signature, S3 refuses an unsigned one"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_virtual_hosted_style_puts_bucket_in_host() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "artifacts".into(),
+            "us-east-1".into(),
+            None,
+            Some("artifact-keeper".into()),
+        )
+        .with_virtual_hosted_style(true);
+        let url = presign_with(config, "maven/a.jar").await;
+        let host = "artifacts.s3.us-east-1.amazonaws.com";
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some(host));
+        // Bucket in the host only, never repeated in the path.
+        assert_eq!(url.path(), "/artifact-keeper/maven/a.jar");
+        assert!(presigned_signature_valid_for_host(
+            &url,
+            host,
+            PUBLIC_TEST_SK
+        ));
+    }
+
+    #[test]
+    fn test_endpoint_host_lacks_bucket_6288() {
+        assert!(!endpoint_host_lacks_bucket(
+            "https://artifacts.s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket(
+            "https://s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket(
+            "https://artifacts-old.s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket("not a url", "artifacts"));
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_default_is_path_style() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new("artifacts".into(), "us-east-1".into(), None, None);
+        let url = presign_with(config, "maven/a.jar").await;
+        assert_eq!(url.host_str(), Some("s3.us-east-1.amazonaws.com"));
+        assert_eq!(url.path(), "/artifacts/maven/a.jar");
+    }
+
     #[tokio::test]
     async fn test_presigned_url_without_public_endpoint_keeps_internal_host_4417() {
         let _env = AnonymousS3TestEnv::enter();
@@ -5210,6 +5642,44 @@ mod tests {
         .with_path_format(StoragePathFormat::Migration);
         let backend = S3Backend::new(config).await;
         assert!(backend.is_ok());
+    }
+
+    /// #6429: a `list_page` cursor is a key in the form `get`/`put` accept,
+    /// whether it came from a native page or the #3593 REST fallback, so its
+    /// `start-after` path is that key's stored full form: under `S3_PREFIX`
+    /// for artifact keys, at the bucket root for proxy-cache keys, percent-
+    /// encoded like a write. Listing that path back gives the cursor again.
+    #[tokio::test]
+    async fn test_list_page_cursor_is_the_logical_key_under_a_prefix_6429() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "test-bucket".to_string(),
+            "us-east-1".to_string(),
+            Some("http://localhost:9999".to_string()),
+            Some("tenant".to_string()),
+        );
+        let backend = S3Backend::new(config).await.unwrap();
+        for (cursor, stored) in [
+            ("maven/a/a-1.0.jar", "tenant/maven/a/a-1.0.jar"),
+            ("proxy-cache/r/x/__content__", "proxy-cache/r/x/__content__"),
+            ("generic/uni-café.jar", "tenant/generic/uni-caf%C3%A9.jar"),
+        ] {
+            let offset = backend.offset_path(cursor);
+            assert_eq!(offset.as_ref(), stored, "{cursor}");
+            let listed = backend.listed_key(offset.as_ref(), None).expect("decodes");
+            assert_eq!(listed.key, cursor);
+        }
+        // The fallback slices logical keys with the same cursor.
+        let page = crate::services::storage_service::KeyPage::from_sorted(
+            vec![
+                "generic/a".into(),
+                "generic/uni-café.jar".into(),
+                "generic/z".into(),
+            ],
+            Some("generic/uni-café.jar"),
+            10,
+        );
+        assert_eq!(page.keys, vec!["generic/z".to_string()]);
     }
 
     #[tokio::test]
@@ -6092,9 +6562,13 @@ mod tests {
         let bulk_store =
             S3Backend::build_bulk_store(&config, Some("AKIAIOSFODNN7EXAMPLE"), Some("secret"))
                 .expect("build mock bulk store");
+        let read_store =
+            S3Backend::build_read_store(&config, Some("AKIAIOSFODNN7EXAMPLE"), Some("secret"))
+                .expect("build mock read store");
         S3Backend {
             store,
             bulk_store,
+            read_store,
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: Some(Duration::from_secs(S3_DEFAULT_BULK_TIMEOUT_SECS)),
@@ -6125,6 +6599,7 @@ mod tests {
         S3Backend {
             store: S3Backend::build_store(config, creds.0, creds.1).expect("store"),
             bulk_store: S3Backend::build_bulk_store(config, creds.0, creds.1).expect("bulk store"),
+            read_store: S3Backend::build_read_store(config, creds.0, creds.1).expect("read store"),
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: Some(Duration::from_secs(S3_DEFAULT_BULK_TIMEOUT_SECS)),
@@ -6143,6 +6618,67 @@ mod tests {
             copy_length_fallback_latched: AtomicBool::new(false),
             disable_multi_delete: false,
         }
+    }
+
+    /// #5230: a cache hit whose pooled connection the far side dropped without
+    /// a reset waited out the operating system's timeout, 30 to 50 s. The
+    /// stand-in store accepts the first connection and never answers it, and
+    /// serves the object on the next one. The read store gives up on the
+    /// silent connection after its read timeout and the retry gets the bytes
+    #[tokio::test]
+    async fn test_get_retries_a_silent_connection_after_the_read_timeout_5230() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake s3");
+        let addr = listener.local_addr().expect("fake s3 addr");
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    held.push(stream);
+                    continue;
+                }
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"e5230\"\r\n\
+                      Last-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\n\
+                      Content-Type: application/octet-stream\r\n\r\nhello",
+                );
+                let _ = stream.flush();
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+
+        // The read timeout is short, the retry budget is not, as in production
+        // (`STORAGE_BULK_RETRY_TIMEOUT_SECS` defaults to 180 s)
+        let config = outage_config(&format!("http://{addr}"))
+            .with_storage_timeouts(crate::storage::StorageTimeouts {
+                connect: Duration::from_secs(1),
+                operation: Duration::from_secs(1),
+                bulk_retry: Duration::from_secs(10),
+            })
+            .with_read_timeout_secs(1);
+        let backend = outage_backend(&config);
+        let read = tokio::time::timeout(
+            Duration::from_secs(15),
+            crate::storage::StorageBackend::get(&backend, "cache/k"),
+        )
+        .await;
+
+        let bytes = read
+            .expect("the read must not wait out the silent connection")
+            .expect("the retry on a fresh connection serves the object");
+        assert_eq!(&bytes[..], b"hello");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the first connection stayed silent, the second served"
+        );
     }
 
     fn outage_config(endpoint: &str) -> S3Config {
@@ -6838,6 +7374,8 @@ mod tests {
                 store: S3Backend::build_store(&config, Some("AKIA"), Some("secret")).unwrap(),
                 bulk_store: S3Backend::build_bulk_store(&config, Some("AKIA"), Some("secret"))
                     .unwrap(),
+                read_store: S3Backend::build_read_store(&config, Some("AKIA"), Some("secret"))
+                    .unwrap(),
                 bucket: config.bucket.clone(),
                 region: config.region.clone(),
                 bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -6923,6 +7461,7 @@ mod tests {
         let backend = S3Backend {
             store: S3Backend::build_store(&config, Some("AKIA"), Some("secret")).unwrap(),
             bulk_store: S3Backend::build_bulk_store(&config, Some("AKIA"), Some("secret")).unwrap(),
+            read_store: S3Backend::build_read_store(&config, Some("AKIA"), Some("secret")).unwrap(),
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -8442,6 +8981,247 @@ mod tests {
             S3Provider::Generic,
             "with_provider must override detection"
         );
+    }
+
+    #[test]
+    fn test_resolve_virtual_hosted_style_defaults_on_for_oss_6644() {
+        let oss = Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com");
+        // Unset: on for an OSS endpoint only. A gateway on another host
+        // (S3_PROVIDER=oss) keeps path-style, as before.
+        assert!(resolve_virtual_hosted_style(None, oss));
+        assert!(resolve_virtual_hosted_style(Some(" "), oss));
+        assert!(!resolve_virtual_hosted_style(
+            None,
+            Some("https://gateway.internal")
+        ));
+        assert!(!resolve_virtual_hosted_style(None, None));
+        // Explicit wins both ways.
+        for off in ["false", "FALSE", "0", "no"] {
+            assert!(
+                !resolve_virtual_hosted_style(Some(off), oss),
+                "S3_VIRTUAL_HOSTED_STYLE={off} must turn it off on OSS"
+            );
+        }
+        for on in ["true", "True", "1"] {
+            assert!(
+                resolve_virtual_hosted_style(Some(on), None),
+                "S3_VIRTUAL_HOSTED_STYLE={on} must turn it on"
+            );
+        }
+    }
+
+    #[test]
+    fn test_request_endpoint_derives_the_oss_bucket_host_6644() {
+        for (regional, bucket_host) in [
+            (
+                "https://oss-cn-zhangjiakou-internal.aliyuncs.com",
+                "https://ak.oss-cn-zhangjiakou-internal.aliyuncs.com",
+            ),
+            (
+                "https://oss-cn-hangzhou.aliyuncs.com/",
+                "https://ak.oss-cn-hangzhou.aliyuncs.com",
+            ),
+            (
+                "http://oss-cn-hangzhou.aliyuncs.com:8080",
+                "http://ak.oss-cn-hangzhou.aliyuncs.com:8080",
+            ),
+        ] {
+            assert_eq!(request_endpoint(regional, "ak", true), bucket_host);
+        }
+        // BACKUP_S3_BUCKET on a regional endpoint gets its own bucket host.
+        assert_eq!(
+            request_endpoint("https://oss-cn-hangzhou.aliyuncs.com", "ak-backups", true),
+            "https://ak-backups.oss-cn-hangzhou.aliyuncs.com"
+        );
+        // A bucket host naming another bucket is never nested under this one
+        // (BACKUP_S3_BUCKET with a bucket-host S3_ENDPOINT).
+        assert_eq!(
+            request_endpoint(
+                "https://ak.oss-cn-hangzhou.aliyuncs.com",
+                "ak-backups",
+                true
+            ),
+            "https://ak.oss-cn-hangzhou.aliyuncs.com"
+        );
+        // A bucket whose own name starts with `oss-` is still a bucket host.
+        assert_eq!(
+            request_endpoint("https://oss-ak.oss-cn-hangzhou.aliyuncs.com", "x", true),
+            "https://oss-ak.oss-cn-hangzhou.aliyuncs.com"
+        );
+        // Already the bucket host, a non-OSS host, or path-style: unchanged.
+        for (endpoint, vhost) in [
+            ("https://ak.oss-cn-hangzhou.aliyuncs.com", true),
+            ("https://s3.example.com", true),
+            ("https://dl.example.com", true),
+            ("https://oss-cn-hangzhou.aliyuncs.com", false),
+        ] {
+            assert_eq!(request_endpoint(endpoint, "ak", vhost), endpoint);
+        }
+    }
+
+    #[test]
+    fn test_endpoint_is_regional_oss_6644() {
+        for regional in [
+            "https://oss-cn-hangzhou.aliyuncs.com",
+            "https://oss-cn-zhangjiakou-internal.aliyuncs.com/",
+            "http://OSS-CN-HANGZHOU.ALIYUNCS.COM:8080",
+            "https://oss-accelerate.aliyuncs.com",
+        ] {
+            assert!(endpoint_is_regional_oss(regional), "{regional}");
+        }
+        for other in [
+            "https://ak.oss-cn-hangzhou.aliyuncs.com",
+            "https://oss-ak.oss-cn-hangzhou.aliyuncs.com",
+            "https://oss-cn-hangzhou.example.com",
+            "https://aliyuncs.com",
+            "not a url",
+        ] {
+            assert!(!endpoint_is_regional_oss(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn test_oss_bucket_host_default_needs_warning_6644() {
+        let bucket_host = Some("https://ak.oss-cn-hangzhou.aliyuncs.com");
+        let regional = Some("https://oss-cn-hangzhou.aliyuncs.com");
+        // The pre-#6644 workaround under the new default: warn.
+        assert!(oss_bucket_host_default_needs_warning(
+            false,
+            true,
+            bucket_host
+        ));
+        // An explicit setting, either way, means the operator chose.
+        assert!(!oss_bucket_host_default_needs_warning(
+            true,
+            true,
+            bucket_host
+        ));
+        assert!(!oss_bucket_host_default_needs_warning(
+            true,
+            false,
+            bucket_host
+        ));
+        // A regional endpoint never worked, so nothing to migrate.
+        assert!(!oss_bucket_host_default_needs_warning(
+            false, true, regional
+        ));
+        // Non-OSS endpoints and no endpoint are untouched.
+        assert!(!oss_bucket_host_default_needs_warning(
+            false,
+            true,
+            Some("https://ak.s3.example.com")
+        ));
+        assert!(!oss_bucket_host_default_needs_warning(false, false, None));
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_oss_regional_public_endpoint_uses_bucket_host_6644() {
+        let _env = AnonymousS3TestEnv::enter();
+        // Backend on the internal endpoint, clients on the public one.
+        let config = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com".into()),
+            None,
+        )
+        .with_public_endpoint("https://oss-cn-zhangjiakou.aliyuncs.com");
+        let url = presign_with(config, "maven/a.jar").await;
+        let host = "ak.oss-cn-zhangjiakou.aliyuncs.com";
+        assert_eq!(url.host_str(), Some(host));
+        assert_eq!(url.path(), "/maven/a.jar");
+        assert!(presigned_signature_valid_for_host(
+            &url,
+            host,
+            PUBLIC_TEST_SK
+        ));
+    }
+
+    #[test]
+    fn test_s3_config_new_oss_endpoint_defaults_to_virtual_hosted_6644() {
+        let oss = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com".into()),
+            None,
+        );
+        assert!(oss.virtual_hosted_style);
+        let minio = S3Config::new(
+            "ak".into(),
+            "us-east-1".into(),
+            Some("http://localhost:9000".into()),
+            None,
+        );
+        assert!(!minio.virtual_hosted_style);
+    }
+
+    #[test]
+    fn test_s3_config_from_env_reads_explicit_virtual_hosted_style_6644() {
+        // Explicit values only: S3_ENDPOINT is shared with unlocked tests, and
+        // the endpoint-based default is covered by the resolver test above.
+        let _env = CredEnvTestEnv::enter();
+        /// Restores the touched variables on drop, so a panic cannot leak them.
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(
+            ["S3_BUCKET", "S3_VIRTUAL_HOSTED_STYLE"]
+                .into_iter()
+                .map(|k| (k, std::env::var(k).ok()))
+                .collect(),
+        );
+        std::env::set_var("S3_BUCKET", "ak");
+        std::env::set_var("S3_VIRTUAL_HOSTED_STYLE", "1");
+        let on = S3Config::from_env().expect("config");
+        std::env::set_var("S3_VIRTUAL_HOSTED_STYLE", "false");
+        let off = S3Config::from_env().expect("config");
+        assert!(on.virtual_hosted_style);
+        assert!(!off.virtual_hosted_style);
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_oss_regional_endpoint_uses_bucket_host_6644() {
+        let _env = AnonymousS3TestEnv::enter();
+        // The endpoint as copied from the OSS console, nothing else set.
+        let config = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou-internal.aliyuncs.com".into()),
+            None,
+        );
+        let url = presign_with(config, "maven/a.jar").await;
+        let host = "ak.oss-cn-zhangjiakou-internal.aliyuncs.com";
+        assert_eq!(url.host_str(), Some(host));
+        // Path-style would be `/ak/maven/a.jar`, which OSS rejects with
+        // 403 SecondLevelDomainForbidden.
+        assert_eq!(url.path(), "/maven/a.jar");
+        assert!(presigned_signature_valid_for_host(
+            &url,
+            host,
+            PUBLIC_TEST_SK
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_oss_explicit_path_style_wins_6644() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "ak".into(),
+            "cn-zhangjiakou".into(),
+            Some("https://oss-cn-zhangjiakou.aliyuncs.com".into()),
+            None,
+        )
+        .with_virtual_hosted_style(false);
+        let url = presign_with(config, "maven/a.jar").await;
+        assert_eq!(url.host_str(), Some("oss-cn-zhangjiakou.aliyuncs.com"));
+        assert_eq!(url.path(), "/ak/maven/a.jar");
     }
 
     #[test]

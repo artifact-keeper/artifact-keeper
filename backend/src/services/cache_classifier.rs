@@ -298,6 +298,16 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // packages are version-pinned — both immutable.
         RepositoryFormat::Rpm => classify_rpm(&lower),
 
+        // -- NuGet family ---------------------------------------------------
+        // nuget.org never accepts a second push of an id + version, even
+        // after a delete, so the files of one version (the flat-container `.nupkg`
+        // and `.nuspec`, the V2 package download) are immutable. The service
+        // index, version lists, registrations, search and OData queries
+        // change with every publish.
+        RepositoryFormat::Nuget | RepositoryFormat::Chocolatey | RepositoryFormat::Powershell => {
+            classify_nuget(&lower)
+        }
+
         // The VS Code gateway owns this version- and target-platform-qualified
         // cache layout. It is the only Vscode cache path safe to retain
         // forever; hosted and future metadata paths stay mutable by default.
@@ -336,11 +346,13 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // documents and `{name}/index.json` gain versions over time.
         RepositoryFormat::AgentPlugins => classify_agent_plugins(&lower),
 
-        // Hugging Face Hub (#5283): a file or metadata document addressed by
-        // a 40-hex commit sha (`{id}/resolve/<sha>/...`, the shape
-        // `snapshot_download` fetches every file with) can never change;
-        // branch, tag and `refs/pr/N` paths and plain model info are
-        // pointers the Hub moves.
+        // Hugging Face Hub (#5283): a file addressed by a 40-hex commit sha
+        // (`{id}/resolve/<sha>/...`, the shape `snapshot_download` fetches
+        // every file with) can never change; branch, tag and `refs/pr/N`
+        // paths and model info are pointers the Hub moves. A listing or model
+        // info at a sha is revalidated too (#6652): a hosted Artifact Keeper
+        // upstream keeps its synthetic sha when a file is added, so a listing
+        // cached forever would hide the file from `snapshot_download`.
         RepositoryFormat::Huggingface => match classify_huggingface(&lower) {
             HfPath::CommitPinned => Mutability::Immutable,
             HfPath::Pointer | HfPath::Unknown => Mutability::mutable_default(),
@@ -845,6 +857,50 @@ fn classify_rpm(lower: &str) -> Mutability {
     Mutability::mutable_default()
 }
 
+/// NuGet: only the proxy-cache keys of one exact package version are
+/// immutable.
+///
+/// - `v3/flatcontainer/{id}/{version}/{id}.{version}.nupkg` and
+///   `v3/flatcontainer/{id}/{version}/{id}.nuspec`, the PackageBaseAddress
+///   files, whose segments the protocol defines as lowercase. The `.nuspec`
+///   is the manifest inside that `.nupkg`. A private feed that lets a
+///   version be overwritten breaks that rule; `cache/invalidate` evicts such
+///   an entry.
+/// - `v2/package/{id}/{version}/package.nupkg`, the key a V2 upstream's
+///   `package/{id}/{version}` download is cached under.
+///
+/// Everything else stays mutable: `v3/index.json`,
+/// `v3/flatcontainer/{id}/index.json` (the version list),
+/// `v3/registration/...`, search, autocomplete and the V2 OData queries. So
+/// does any other file under a version directory, such as a symbols package.
+/// The hosted artifact path (`{id}/{version}/{file}`) does not match either
+/// shape: `classify` also drives the hosted delete guard, which this leaves
+/// unchanged.
+fn classify_nuget(lower: &str) -> Mutability {
+    let package_file = if let Some(rest) = lower.strip_prefix("v3/flatcontainer/") {
+        match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [id, version, file] => {
+                !id.is_empty()
+                    && !version.is_empty()
+                    && (*file == format!("{id}.{version}.nupkg") || *file == format!("{id}.nuspec"))
+            }
+            _ => false,
+        }
+    } else if let Some(rest) = lower.strip_prefix("v2/package/") {
+        matches!(
+            rest.split('/').collect::<Vec<_>>().as_slice(),
+            [id, version, "package.nupkg"] if !id.is_empty() && !version.is_empty()
+        )
+    } else {
+        false
+    };
+    if package_file {
+        Mutability::Immutable
+    } else {
+        Mutability::mutable_default()
+    }
+}
+
 /// Open VSX gallery assets are immutable only for the two exact AK-owned
 /// cache-key shapes. Every other VS Code path remains mutable conservatively.
 fn classify_vscode_gallery_asset(lower: &str) -> Mutability {
@@ -969,10 +1025,11 @@ fn classify_agent_plugins(lower: &str) -> Mutability {
 /// What a Hugging Face Hub path addresses (#5283).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HfPath {
-    /// Content pinned by a 40-hex commit sha.
+    /// A file pinned by a 40-hex commit sha.
     CommitPinned,
-    /// A recognised Hub path the Hub rewrites in place: a branch, tag or
-    /// `refs/pr/N` revision, or model info without a revision.
+    /// A recognised Hub path that can change in place: a branch, tag or
+    /// `refs/pr/N` revision, model info, or a listing or model info at a
+    /// commit sha (#6652).
     Pointer,
     /// Not a Hub API path shape.
     Unknown,
@@ -998,11 +1055,16 @@ fn is_hf_commit_sha(segment: &str) -> bool {
 /// considered and the path is commit-pinned only when all of them are: the
 /// safe direction, since a mutable path cached as immutable would be served
 /// stale forever.
+///
+/// Only a file at a sha is commit-pinned. Model info and tree listings are
+/// pointers even at a sha (#6652): a hosted Artifact Keeper repository, the
+/// upstream of a Remote in a hub-and-edge setup, derives its `sha` from the
+/// model and revision alone, so adding a file to the revision lists it under
+/// the same `sha`. Revalidating those small documents after the TTL lets the
+/// Remote see the new file; the file bytes at a sha stay immutable.
 fn classify_huggingface(lower: &str) -> HfPath {
     // A tree listing carries its query (`?recursive=true&cursor=...`, #5321).
-    // The listing at a commit is as fixed as the commit, page by page, so the
-    // query does not change the verdict; it only must not be read as part of
-    // the revision segment.
+    // It must not be read as part of the revision segment.
     let lower = lower.split_once('?').map_or(lower, |(path, _)| path);
     let segments: Vec<&str> = lower.split('/').collect();
     if segments.iter().any(|s| s.is_empty()) {
@@ -1016,8 +1078,7 @@ fn classify_huggingface(lower: &str) -> HfPath {
             }
             match &rest[id_len..] {
                 [] => verdicts.push(HfPath::Pointer),
-                ["revision", rev] => verdicts.push(hf_revision_verdict(rev)),
-                ["tree", rev, ..] => verdicts.push(hf_revision_verdict(rev)),
+                ["revision", _] | ["tree", _, ..] => verdicts.push(HfPath::Pointer),
                 _ => {}
             }
         }
@@ -1043,6 +1104,77 @@ fn hf_revision_verdict(rev: &str) -> HfPath {
         HfPath::CommitPinned
     } else {
         HfPath::Pointer
+    }
+}
+
+/// Whether `path` is a package's version listing: an npm packument, a PyPI
+/// simple page, a `maven-metadata.xml` (or one of its checksums) or a Cargo
+/// sparse index file (#5933). Upstream rewrites these on every publish, so the
+/// Package Age Policy holds the files they point at, never the listing.
+/// Narrower than "not immutable": a mutable payload (a SNAPSHOT jar, a Cargo
+/// `download` redirect) is still held.
+pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
+    let lower = path.trim_start_matches('/').to_ascii_lowercase();
+    match format {
+        RepositoryFormat::Npm | RepositoryFormat::Yarn | RepositoryFormat::Pnpm => {
+            is_npm_packument_path(&lower)
+        }
+        RepositoryFormat::Pypi | RepositoryFormat::Poetry | RepositoryFormat::Jupyter => {
+            is_pypi_simple_page_path(&lower)
+        }
+        RepositoryFormat::Maven | RepositoryFormat::Gradle | RepositoryFormat::Sbt => {
+            leaf(&lower).starts_with("maven-metadata.xml")
+        }
+        RepositoryFormat::Cargo => {
+            is_cargo_sparse_index_path(lower.strip_prefix("index/").unwrap_or(&lower))
+        }
+        _ => false,
+    }
+}
+
+/// A packument key: `<name>`, `@scope/<name>` or `@scope%2f<name>`, with no
+/// `-` segment. Positive on purpose (#5933): a tarball (`<name>/-/<file>`),
+/// a registry endpoint (`-/...`) or any other shape stays under the hold.
+fn is_npm_packument_path(lower: &str) -> bool {
+    let valid_name = |name: &str| !name.is_empty() && name != "-" && !name.ends_with(".tgz");
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        [name] => valid_name(name) && !name.starts_with('-'),
+        [scope, name] => scope.len() > 1 && scope.starts_with('@') && valid_name(name),
+        _ => false,
+    }
+}
+
+/// A PEP 503 simple page or its PEP 691 JSON sibling: `simple`, `simple/`,
+/// `simple/<project>`, `simple/<project>/`, and `simple/index.v1+json` or
+/// `simple/<project>/index.v1+json`. Positive on purpose (#5933): any other
+/// file under `simple/<project>/`, whatever its extension, stays under the
+/// hold.
+fn is_pypi_simple_page_path(lower: &str) -> bool {
+    const JSON: &str = "index.v1+json";
+    let project = |p: &str| !p.is_empty() && p != JSON && !is_pypi_package_file(p, true);
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["simple"] | ["simple", ""] | ["simple", "index.v1+json"] => true,
+        ["simple", p] | ["simple", p, ""] => project(p),
+        ["simple", p, leaf] => project(p) && *leaf == JSON,
+        _ => false,
+    }
+}
+
+/// `config.json` or `1/<n>`, `2/<n>`, `3/<n0>/<n>`, `<n0n1>/<n2n3>/<n>`.
+fn is_cargo_sparse_index_path(lower: &str) -> bool {
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["config.json"] => true,
+        ["1", name] => name.len() == 1,
+        ["2", name] => name.len() == 2,
+        ["3", first, name] => name.len() == 3 && name.starts_with(first) && first.len() == 1,
+        [a, b, name] => {
+            a.len() == 2
+                && b.len() == 2
+                && name.len() >= 4
+                && name.get(..2) == Some(*a)
+                && name.get(2..4) == Some(*b)
+        }
+        _ => false,
     }
 }
 
@@ -1140,6 +1272,94 @@ fn is_pypi_package_file(leaf: &str, pep658: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_listings_are_the_metadata_files_only() {
+        let listing = [
+            (RepositoryFormat::Npm, "@babel%2fcore"),
+            (RepositoryFormat::Npm, "@babel/core"),
+            (RepositoryFormat::Npm, "lodash"),
+            (RepositoryFormat::Yarn, "left-pad"),
+            (RepositoryFormat::Pypi, "simple/requests/"),
+            (RepositoryFormat::Pypi, "simple/"),
+            (RepositoryFormat::Poetry, "/simple/flask/"),
+            (RepositoryFormat::Pypi, "simple"),
+            (RepositoryFormat::Pypi, "simple/requests"),
+            (RepositoryFormat::Pypi, "simple/index.v1+json"),
+            (RepositoryFormat::Pypi, "simple/requests/index.v1+json"),
+            (RepositoryFormat::Npm, "@types/node"),
+            (
+                RepositoryFormat::Maven,
+                "org/example/app/maven-metadata.xml",
+            ),
+            (
+                RepositoryFormat::Gradle,
+                "org/example/app/maven-metadata.xml.sha1",
+            ),
+            (RepositoryFormat::Cargo, "config.json"),
+            (RepositoryFormat::Cargo, "1/a"),
+            (RepositoryFormat::Cargo, "2/io"),
+            (RepositoryFormat::Cargo, "3/s/syn"),
+            (RepositoryFormat::Cargo, "se/rd/serde"),
+            (RepositoryFormat::Cargo, "index/to/ki/tokio"),
+        ];
+        for (format, path) in listing {
+            assert!(is_version_listing(&format, path), "{format:?} {path}");
+        }
+        let payload = [
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tgz"),
+            (RepositoryFormat::Npm, "@babel/core/-/core-8.0.0.tgz"),
+            (RepositoryFormat::Npm, ""),
+            // Positive rules (#5933): these used to fail open.
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tar.gz"),
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21"),
+            (RepositoryFormat::Npm, "@scope/pkg/-/pkg-1.0.0.bin"),
+            (RepositoryFormat::Npm, "-/npm/v1/security/advisories/bulk"),
+            (RepositoryFormat::Npm, "-/v1/search"),
+            (RepositoryFormat::Npm, "pkg/download/pkg-1.0.0"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.tar.xz"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.exe"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.msi"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0-1.noarch.rpm"),
+            (RepositoryFormat::Pypi, "simple/foo/sub/foo-1.0.tar.gz"),
+            (RepositoryFormat::Pypi, "simple//"),
+            (RepositoryFormat::Poetry, "simple/foo/foo-1.0.tar.xz"),
+            (
+                RepositoryFormat::Pypi,
+                "packages/ab/cd/requests-2.32.0.tar.gz",
+            ),
+            (
+                RepositoryFormat::Pypi,
+                "simple/requests/requests-2.32.0-py3-none-any.whl",
+            ),
+            (
+                RepositoryFormat::Pypi,
+                "simple/requests/requests-2.32.0-py3-none-any.whl.metadata",
+            ),
+            (RepositoryFormat::Maven, "org/example/app/1.0/app-1.0.jar"),
+            (RepositoryFormat::Maven, "org/example/app/1.0/app-1.0.pom"),
+            (
+                RepositoryFormat::Maven,
+                "org/example/app/1.0-SNAPSHOT/app-1.0-SNAPSHOT.jar",
+            ),
+            (
+                RepositoryFormat::Cargo,
+                "api/v1/crates/serde/1.0.0/download",
+            ),
+            (RepositoryFormat::Cargo, "crates/serde/serde-1.0.0.crate"),
+            (RepositoryFormat::Cargo, "se/rd/tokio"),
+            (RepositoryFormat::Cargo, "3/t/syn"),
+            (RepositoryFormat::Bower, "jquery"),
+            (RepositoryFormat::Generic, "pkg/listing"),
+            (
+                RepositoryFormat::Docker,
+                "v2/library/alpine/manifests/latest",
+            ),
+        ];
+        for (format, path) in payload {
+            assert!(!is_version_listing(&format, path), "{format:?} {path}");
+        }
+    }
     use chrono::Duration;
 
     // ----- is_explicitly_mutable_index(): release-immutability oracle ------
@@ -1538,6 +1758,71 @@ mod tests {
             (Debian, "amd64/kubectl_1.34.0-1.1_amd64.deb", true),
             (Debian, "foo_1.0_all.deb", true),
             (Debian, "by-hash/SHA256/abc123def456", true),
+            // NuGet: the files of one package version are immutable; the
+            // service index, version lists, registrations and queries are not.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.nuspec",
+                true,
+            ),
+            (
+                Nuget,
+                "/v3/flatcontainer/Newtonsoft.Json/13.0.3/Newtonsoft.Json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/serilog/4.0.0-dev-02108/serilog.4.0.0-dev-02108.nupkg",
+                true,
+            ),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3/package.nupkg", true),
+            (Chocolatey, "v2/package/chocolatey/2.2.2/package.nupkg", true),
+            (
+                Powershell,
+                "v3/flatcontainer/pester/5.6.1/pester.5.6.1.nupkg",
+                true,
+            ),
+            (Nuget, "v3/index.json", false),
+            (Nuget, "v3/flatcontainer/newtonsoft.json/index.json", false),
+            (Nuget, "v3/registration/newtonsoft.json/index.json", false),
+            (
+                Nuget,
+                "v3/registration/newtonsoft.json/page/13.0.1/13.0.3.json",
+                false,
+            ),
+            (Nuget, "v3/search/0f1e2d3c", false),
+            (Nuget, "v3/autocomplete/0f1e2d3c", false),
+            (Nuget, "v2/FindPackagesById__id_newtonsoft.json_", false),
+            (Nuget, "v2/continuation/0f1e2d3c", false),
+            // Not the file of that version, or not a flat-container shape.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.2.nupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.snupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/extra/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
+            (Nuget, "v3/flatcontainer//13.0.3/.13.0.3.nupkg", false),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3", false),
+            // The hosted artifact path keeps its current (mutable) class.
+            (
+                Nuget,
+                "newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
             // GitHub-shaped paths must not change generic write permissions.
             (
                 Generic,
@@ -1819,13 +2104,15 @@ mod tests {
             let pinned = [
                 format!("{id}/resolve/{HF_SHA}/model.safetensors"),
                 format!("{id}/resolve/{HF_SHA}/onnx/model.onnx"),
+            ];
+            let pointers = [
+                // #6652: model info and listings at a sha are revalidated, a
+                // hosted upstream lists added files under the same sha.
                 format!("api/models/{id}/revision/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}/onnx"),
                 format!("api/models/{id}/tree/{HF_SHA}?recursive=true&expand=false"),
                 format!("api/models/{id}/tree/{HF_SHA}?cursor=abc%2Fdef%3D%3D&recursive=true"),
-            ];
-            let pointers = [
                 format!("{id}/resolve/main/config.json"),
                 format!("{id}/resolve/v1.0/config.json"),
                 format!("{id}/resolve/refs%2Fpr%2F1/config.json"),

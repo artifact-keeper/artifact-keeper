@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::require_repo_id_config_visible;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -596,7 +596,7 @@ async fn get_repo_signing_config(
     // signatures are required and which key signs its artifacts. Gate on the
     // repo's visibility before reading. Missing repo and not-visible repo return
     // the SAME existence-hiding 404 so the id is not a cross-tenant oracle.
-    require_repo_id_visible(&state.db, &auth, repo_id, "Repository not found").await?;
+    require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found").await?;
 
     let svc = signing_service(&state);
     let config = svc.get_signing_config(repo_id).await?;
@@ -842,7 +842,9 @@ async fn audit_signing_key(
 /// the repo signing config all subvert the artifact-signing trust model, so
 /// they are admin-only. Centralizing the check keeps the policy in one place.
 fn require_signing_admin(auth: &AuthExtension) -> Result<()> {
-    auth.require_admin()
+    // A repository-restricted credential is never a signing admin, whatever
+    // repository it names: token scope binds ahead of admin (#3901).
+    auth.require_unscoped_admin("repository signing administration")
 }
 
 /// Project a repository signing config into its scalar fields, defaulting to
@@ -2106,5 +2108,54 @@ mod config_route_key_capability_tests {
             post_config(&f, serde_json::json!({"signing_key_id": Uuid::new_v4()})).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         f.teardown().await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_write_signing_config_outside_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_b, _kb, _db) = tdh::create_repo(&pool, "local", "generic").await;
+        let (owner, _) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let r = update_repo_signing_config(
+            State(state),
+            Extension(scoped_admin()),
+            Path(repo_b),
+            Json(UpdateSigningConfigPayload {
+                signing_key_id: None,
+                sign_metadata: Some(true),
+                sign_packages: Some(true),
+                require_signatures: Some(true),
+            }),
+        )
+        .await
+        .map(|_| ());
+        tdh::cleanup(&pool, repo_b, owner).await;
+        assert!(forbidden(&r), "signing config on B: {r:?}");
     }
 }

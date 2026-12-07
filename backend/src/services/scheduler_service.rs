@@ -328,739 +328,884 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
     }
 }
 
-/// Spawn all background scheduler tasks.
-/// Returns join handles for graceful shutdown (not currently used, fire-and-forget).
-///
-/// `proxy_service` lets scheduled lifecycle runs evict Remote repositories'
-/// proxy-cached objects (#3734); `None` when this instance has no proxy cache.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_all(
-    db: PgPool,
-    config: Config,
-    _primary_storage: Arc<dyn crate::storage::StorageBackend>,
-    storage_registry: Arc<crate::storage::StorageRegistry>,
-    smtp_service: Option<Arc<SmtpService>>,
-    event_bus: Arc<EventBus>,
-    advisory_client: Arc<crate::services::scanner_service::AdvisoryClient>,
-    proxy_service: Option<Arc<crate::services::proxy_service::ProxyService>>,
-    npm_packument_cache: Option<Arc<crate::services::npm_packument_cache::NpmPackumentCache>>,
+// ---------------------------------------------------------------------------
+// Periodic job plumbing
+// ---------------------------------------------------------------------------
+//
+// Each background job below is a value with one `tick` (a single run of the
+// job) and `spawn_all` only builds the jobs and hands them to a driver. The
+// drivers own the timing: [`run_on_interval`] sleeps the startup delay and then
+// ticks once per period, [`run_on_cron`] ticks at each occurrence of a cron
+// schedule. Keeping the job bodies out of the `loop { ticker.tick() }` lets a
+// test run one tick directly, and the timing with tokio's paused clock.
+
+/// When a [`ScheduledJob`] runs next, asked after each of its ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextRun {
+    /// At the next tick of the job's interval (every job but one).
+    Interval,
+    /// A full interval from now: the interval restarts.
+    RestartInterval,
+    /// After this delay, ahead of the interval.
+    After(Duration),
+}
+
+/// One periodic background job started by [`spawn_all`].
+trait ScheduledJob: Send + 'static {
+    /// One run of the job. Failures are logged here, never returned: a failed
+    /// run must not end the job's loop.
+    fn tick(&mut self) -> impl std::future::Future<Output = ()> + Send;
+
+    /// When to run next.
+    fn next_run(&self) -> NextRun {
+        NextRun::Interval
+    }
+}
+
+/// Sleep `startup`, then run `job` once per `period` for ever, with `missed`
+/// deciding how ticks that fell behind are caught up.
+async fn run_on_interval<J: ScheduledJob>(
+    startup: Duration,
+    period: Duration,
+    missed: MissedTickBehavior,
+    mut job: J,
 ) {
-    // Daily metrics snapshot (runs every hour, captures once per day via UPSERT)
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            // Initial delay to let the server start up
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let service = AnalyticsService::new(db);
-            let mut ticker = interval(Duration::from_secs(3600)); // 1 hour
-
-            loop {
+    tokio::time::sleep(startup).await;
+    let mut ticker = interval(period);
+    ticker.set_missed_tick_behavior(missed);
+    let mut next = NextRun::Interval;
+    loop {
+        match next {
+            NextRun::After(delay) => tokio::time::sleep(delay).await,
+            NextRun::Interval | NextRun::RestartInterval => {
                 ticker.tick().await;
-                tracing::debug!("Running daily metrics snapshot");
-
-                if let Err(e) = service.capture_daily_snapshot().await {
-                    tracing::warn!("Failed to capture daily storage snapshot: {}", e);
-                }
-                if let Err(e) = service.capture_repository_snapshots().await {
-                    tracing::warn!("Failed to capture repository snapshots: {}", e);
-                }
-            }
-        });
-    }
-
-    // Gauge metrics updater (every 5 minutes)
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let mut ticker = interval(Duration::from_secs(300)); // 5 minutes
-
-            loop {
-                ticker.tick().await;
-                if let Err(e) = update_gauge_metrics(&db).await {
-                    tracing::warn!("Failed to update gauge metrics: {}", e);
-                }
-            }
-        });
-    }
-
-    // Lapsed finding acknowledgements (every 5 minutes, #5153). Every gate reads
-    // `expires_at` itself; this writes the audit row and refreshes stored scores.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let mut ticker = interval(Duration::from_secs(300));
-            let service =
-                crate::services::finding_acknowledgements::FindingAcknowledgementService::new(db);
-
-            loop {
-                ticker.tick().await;
-                if let Err(e) = service.record_expired().await {
-                    tracing::warn!("Failed to record lapsed acknowledgements: {}", e);
-                }
-            }
-        });
-    }
-
-    // MCP introspection queue (every 15 minutes, #5253): return expired worker
-    // claims and re-queue remote probes that are due. DB-only and idempotent
-    // (`IdempotentDbOnly`): one open job per target is a unique index.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(120)).await;
-            let mut ticker = interval(Duration::from_secs(900));
-            loop {
-                ticker.tick().await;
-                crate::services::mcp_introspection::scheduler_tick(&db).await;
-            }
-        });
-    }
-
-    // API-token cache invalidation map prune (every hour).
-    //
-    // The invalidation map records when each user's API-token cache entries
-    // were marked stale. Entries older than 2 * API_TOKEN_CACHE_TTL_SECS
-    // (10 min) are no longer needed because any cache entry they would
-    // reject has itself expired. Pruning during invalidate_user_token_cache_entries
-    // covers the high-churn case; this periodic task keeps memory bounded
-    // when deactivations are infrequent. Issue #931.
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let mut ticker = interval(Duration::from_secs(3600)); // 1 hour
-
-        loop {
-            ticker.tick().await;
-            let dropped = crate::services::auth_service::prune_stale_user_token_invalidations();
-            if dropped > 0 {
-                tracing::debug!(
-                    "Pruned {} stale API-token cache invalidation entries",
-                    dropped
-                );
             }
         }
-    });
-
-    // Refresh-token jti table cleanup (every hour). Drops rows whose
-    // underlying refresh JWT expired more than the grace window ago. The
-    // grace allows admins / forensics to inspect recently-replayed tokens
-    // (their `revoked_at` row would otherwise vanish the moment the JWT
-    // expired). Issue #1174.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(90)).await;
-            let mut ticker = interval(Duration::from_secs(3600)); // 1 hour
-            let grace = chrono::Duration::hours(24);
-
-            loop {
-                ticker.tick().await;
-                match crate::services::auth_service::AuthService::cleanup_expired_refresh_token_jti(
-                    &db, grace,
-                )
-                .await
-                {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::debug!("Pruned {} expired refresh_token_jti rows", n);
-                    }
-                    Err(e) => {
-                        tracing::warn!("refresh_token_jti cleanup failed: {}", e);
-                    }
-                }
-                match crate::services::auth_service::AuthService::cleanup_expired_totp_pending_jti(
-                    &db, grace,
-                )
-                .await
-                {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::debug!("Pruned {} expired totp_pending_jti rows", n);
-                    }
-                    Err(e) => {
-                        tracing::warn!("totp_pending_jti cleanup failed: {}", e);
-                    }
-                }
-            }
-        });
+        job.tick().await;
+        next = job.next_run();
+        if next == NextRun::RestartInterval {
+            ticker.reset();
+        }
     }
+}
 
-    // Health monitoring (every 60 seconds)
-    //
-    // Singleton lease (cluster_work): without it every replica writes a
-    // health-log row per interval and the alert_state upsert advances
-    // consecutive_failures by replica count. Holding (not releasing) the
-    // lease pins the job to one healthy replica — the same owner renews on
-    // each 60s tick — while the 90s TTL hands the job over within ~30s of
-    // that replica dying.
-    {
-        let db = db.clone();
-        let config_clone = config.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(15)).await;
-            let monitor = HealthMonitorService::new(db.clone(), MonitorConfig::default());
-            let mut ticker = interval(Duration::from_secs(60));
+/// A cron-driven job's schedule: the configured expression, and what runs
+/// when it does not parse.
+struct CronSpec {
+    /// The configured expression (5, 6 or 7 fields).
+    expression: String,
+    /// The setting it came from, named in the warning for an invalid one.
+    setting: &'static str,
+    /// The schedule used when `expression` is invalid.
+    default_expression: &'static str,
+    /// `default_expression` in words, for the same warning.
+    default_description: &'static str,
+    /// The delay used when the next occurrence is already in the past.
+    fallback_delay: Duration,
+}
 
-            loop {
-                ticker.tick().await;
-                let Some(_lease) =
-                    crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                        &db,
-                        "health_monitor",
-                        90.0,
-                    )
-                    .await
-                else {
-                    tracing::debug!("Another replica owns the health monitor lease; skipping");
-                    continue;
-                };
-                match monitor.check_all_services(&config_clone).await {
-                    Ok(results) => {
-                        for entry in &results {
-                            if entry.status != "healthy" {
-                                tracing::warn!(
-                                    "Service '{}' is {}: {:?}",
-                                    entry.service_name,
-                                    entry.status,
-                                    entry.message
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Health monitoring cycle failed: {}", e);
-                    }
-                }
+impl CronSpec {
+    /// The schedule to run on: the configured one, else the default.
+    fn schedule(&self) -> Schedule {
+        let normalized = normalize_cron_expression(&self.expression);
+        match parse_cron_schedule(&normalized) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(
+                    "Invalid {} '{}', falling back to {}",
+                    self.setting,
+                    self.expression,
+                    self.default_description,
+                );
+                Schedule::from_str(self.default_expression).expect("default cron is valid")
             }
-        });
+        }
     }
+}
 
-    // Lifecycle policy execution (configurable check interval)
-    //
-    // Singleton lease (cluster_work): every replica evaluates the same due
-    // policies from last_run_at, so without coordination each due policy
-    // executes once per replica (duplicate soft-delete scans, metrics, and
-    // last_run bookkeeping). The lease is released after the tick — the
-    // fresh last_run_at then gates the next replica's is_policy_due check —
-    // and the 1h TTL bounds a crashed mid-execution holder.
-    {
-        let db = db.clone();
-        let check_secs = config.lifecycle_check_interval_secs;
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(60)).await;
-            let service = LifecycleService::new(db.clone())
-                .with_proxy_service(proxy_service)
-                .with_npm_packument_cache(npm_packument_cache);
-            let mut ticker = interval(Duration::from_secs(check_secs));
+/// Sleep `startup`, then run `job` at every occurrence of `spec` for ever.
+async fn run_on_cron<J: ScheduledJob>(startup: Duration, spec: CronSpec, mut job: J) {
+    tokio::time::sleep(startup).await;
+    let schedule = spec.schedule();
+    loop {
+        let next = schedule
+            .upcoming(Utc)
+            .next()
+            .expect("cron schedule should always have a next occurrence");
+        let delay = (next - Utc::now()).to_std().unwrap_or(spec.fallback_delay);
+        tokio::time::sleep(delay).await;
+        job.tick().await;
+    }
+}
 
-            loop {
-                ticker.tick().await;
-                tracing::debug!("Checking for due lifecycle policies");
+/// Run `work` as the holder of the singleton lease `lease_name`, or skip it
+/// (logging `skip_message`) when another replica holds the lease.
+///
+/// A pass can outlive the lease TTL, which would let a second replica start a
+/// duplicate pass, so the lease is heartbeated for as long as `work` runs, and
+/// `work` gets the lease-loss token so a lost lease stops it at its next
+/// boundary instead of letting it finish concurrently with the new owner's
+/// (#3502). The lease is released afterwards: the next occurrence goes to
+/// whichever replica claims it first.
+async fn with_renewed_lease<F, Fut>(
+    db: &PgPool,
+    lease_name: &str,
+    ttl_secs: f64,
+    skip_message: &str,
+    work: F,
+) where
+    F: FnOnce(tokio_util::sync::CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some(lease) =
+        crate::services::cluster_work::try_acquire_scheduler_lease_quiet(db, lease_name, ttl_secs)
+            .await
+    else {
+        tracing::debug!("{}", skip_message);
+        return;
+    };
+    let (renewal, lost) = lease.spawn_renewal_with_cancellation(db.clone(), ttl_secs);
+    work(lost).await;
+    drop(renewal);
+    lease.release(db).await;
+}
 
-                let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                    &db,
-                    "lifecycle_policy_execution",
-                    LIFECYCLE_LEASE_TTL_SECS,
-                )
-                .await
-                else {
-                    tracing::debug!("Another replica owns the lifecycle lease; skipping tick");
-                    continue;
-                };
-                // A cycle over many policies can outlive the fixed TTL, which
-                // would let a second replica start a duplicate cycle. Keep the
-                // lease alive for as long as this one runs, and hand the
-                // lease-loss token to the cycle so a lost lease stops the
-                // destructive sweep instead of letting it finish concurrently
-                // with the new owner's (#3502).
-                let (lease_renewal, lease_lost) =
-                    lease.spawn_renewal_with_cancellation(db.clone(), LIFECYCLE_LEASE_TTL_SECS);
+// ---------------------------------------------------------------------------
+// The jobs
+// ---------------------------------------------------------------------------
 
-                match service.execute_due_policies(&lease_lost).await {
-                    Ok(results) => {
-                        report_lifecycle_cycle(&results);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Lifecycle policy execution failed: {}", e);
-                    }
-                }
+/// Daily metrics snapshot (runs every hour, captures once per day via UPSERT).
+struct MetricsSnapshotJob {
+    service: AnalyticsService,
+}
 
-                drop(lease_renewal);
-                lease.release(&db).await;
+impl ScheduledJob for MetricsSnapshotJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Running daily metrics snapshot");
+
+        if let Err(e) = self.service.capture_daily_snapshot().await {
+            tracing::warn!("Failed to capture daily storage snapshot: {}", e);
+        }
+        if let Err(e) = self.service.capture_repository_snapshots().await {
+            tracing::warn!("Failed to capture repository snapshots: {}", e);
+        }
+    }
+}
+
+/// Prometheus gauge metrics updater.
+struct GaugeMetricsJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for GaugeMetricsJob {
+    async fn tick(&mut self) {
+        if let Err(e) = update_gauge_metrics(&self.db).await {
+            tracing::warn!("Failed to update gauge metrics: {}", e);
+        }
+    }
+}
+
+/// Lapsed finding acknowledgements (#5153). Every gate reads `expires_at`
+/// itself; this writes the audit row and refreshes stored scores.
+struct LapsedAcknowledgementsJob {
+    service: crate::services::finding_acknowledgements::FindingAcknowledgementService,
+}
+
+impl ScheduledJob for LapsedAcknowledgementsJob {
+    async fn tick(&mut self) {
+        if let Err(e) = self.service.record_expired().await {
+            tracing::warn!("Failed to record lapsed acknowledgements: {}", e);
+        }
+    }
+}
+
+/// Migration jobs whose replica died (#6253): pause `running` jobs whose
+/// worker claim lapsed so `/resume` takes them. DB-only and idempotent
+/// (`IdempotentDbOnly`).
+struct StaleMigrationJobsJob {
+    service: crate::services::migration_service::MigrationService,
+}
+
+impl ScheduledJob for StaleMigrationJobsJob {
+    async fn tick(&mut self) {
+        if let Err(e) = self.service.pause_stale_running_jobs().await {
+            tracing::warn!(
+                "Failed to pause migration jobs whose worker was lost: {}",
+                e
+            );
+        }
+    }
+}
+
+/// MCP introspection queue (#5253): return expired worker claims and re-queue
+/// remote probes that are due. DB-only and idempotent (`IdempotentDbOnly`):
+/// one open job per target is a unique index.
+struct McpIntrospectionJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for McpIntrospectionJob {
+    async fn tick(&mut self) {
+        crate::services::mcp_introspection::scheduler_tick(&self.db).await;
+    }
+}
+
+/// API-token cache invalidation map prune.
+///
+/// The invalidation map records when each user's API-token cache entries
+/// were marked stale. Entries older than 2 * API_TOKEN_CACHE_TTL_SECS
+/// (10 min) are no longer needed because any cache entry they would
+/// reject has itself expired. Pruning during invalidate_user_token_cache_entries
+/// covers the high-churn case; this periodic task keeps memory bounded
+/// when deactivations are infrequent. Issue #931.
+struct TokenInvalidationPruneJob;
+
+impl ScheduledJob for TokenInvalidationPruneJob {
+    async fn tick(&mut self) {
+        let dropped = crate::services::auth_service::prune_stale_user_token_invalidations();
+        if dropped > 0 {
+            tracing::debug!(
+                "Pruned {} stale API-token cache invalidation entries",
+                dropped
+            );
+        }
+    }
+}
+
+/// Refresh-token and TOTP-pending jti table cleanup. Drops rows whose
+/// underlying JWT expired more than `grace` ago. The grace allows admins /
+/// forensics to inspect recently-replayed tokens (their `revoked_at` row would
+/// otherwise vanish the moment the JWT expired). Issue #1174.
+struct JtiCleanupJob {
+    db: PgPool,
+    grace: chrono::Duration,
+}
+
+impl ScheduledJob for JtiCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_service::AuthService;
+        match AuthService::cleanup_expired_refresh_token_jti(&self.db, self.grace).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::debug!("Pruned {} expired refresh_token_jti rows", n);
             }
-        });
-    }
-
-    // Stuck-scan janitor (every `stuck_scan_check_interval_secs`, default 10 min).
-    //
-    // Pre-allocated `scan_results` rows can be left wedged in `status='running'`
-    // when the scan worker crashes mid-flight (OOM, pod evicted, panic, deploy
-    // mid-scan). Without this sweep they accumulate forever, polluting
-    // dashboards and the dedup path. Reaps rows whose `started_at` predates
-    // `stuck_scan_threshold_secs` (issue #1015).
-    //
-    // Multi-replica safety (PR #1212 audit, H3): `cleanup_stuck_scans_with_limit`
-    // takes `pg_try_advisory_xact_lock(STUCK_SCAN_LOCK_ID)` inside the
-    // reap transaction so only one replica writes audit rows per tick. The
-    // startup delay is jittered (M2) so replicas do not contend on the
-    // very first tick. `MissedTickBehavior::Delay` keeps the cadence
-    // honest when a tick takes longer than the interval (large backlog).
-    {
-        let db = db.clone();
-        let threshold_secs = config.stuck_scan_threshold_secs;
-        let check_secs = config.stuck_scan_check_interval_secs;
-        let reap_limit = config.stuck_scan_reap_limit;
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(90)).await;
-            let service = ScanResultService::new(db);
-            let mut ticker = interval(Duration::from_secs(check_secs));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-            loop {
-                ticker.tick().await;
-                tracing::debug!("Sweeping for stuck 'running' scan_results rows");
-
-                match service
-                    .cleanup_stuck_scans_with_limit(Duration::from_secs(threshold_secs), reap_limit)
-                    .await
-                {
-                    Ok(reaped) if reaped > 0 => {
-                        tracing::info!(
-                            "Stuck-scan janitor: reaped {} orphaned scan_results rows (threshold: {}s)",
-                            reaped,
-                            threshold_secs,
-                        );
-                        metrics_service::record_cleanup("stuck_scans", reaped);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("Stuck-scan janitor sweep failed: {}", e);
-                    }
-                }
+            Err(e) => {
+                tracing::warn!("refresh_token_jti cleanup failed: {}", e);
             }
-        });
+        }
+        match AuthService::cleanup_expired_totp_pending_jti(&self.db, self.grace).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::debug!("Pruned {} expired totp_pending_jti rows", n);
+            }
+            Err(e) => {
+                tracing::warn!("totp_pending_jti cleanup failed: {}", e);
+            }
+        }
     }
+}
 
-    // Storage scrub (#3910): opt-in (`STORAGE_SCRUB_INTERVAL_SECS` > 0),
-    // report-only, bounded per pass by `STORAGE_SCRUB_MAX_OBJECTS` /
-    // `STORAGE_SCRUB_MAX_BYTES`, resuming from the persisted cursor. The
-    // service's cluster-wide advisory lock keeps replicas (and a concurrent
-    // admin-triggered run) from scrubbing at the same time; a tick that loses
-    // the lock is skipped.
-    if config.storage_scrub_interval_secs > 0 {
-        let db = db.clone();
-        let registry = storage_registry.clone();
-        let every = config.storage_scrub_interval_secs.max(60);
-        let opts = crate::services::storage_scrub_service::ScrubOptions {
-            max_objects: config.storage_scrub_max_objects.max(1),
-            max_bytes: config.storage_scrub_max_bytes.max(1),
-            repair: false,
-            repository_id: None,
+/// Health monitoring.
+///
+/// Singleton lease (cluster_work): without it every replica writes a
+/// health-log row per interval and the alert_state upsert advances
+/// consecutive_failures by replica count. Holding (not releasing) the
+/// lease pins the job to one healthy replica — the same owner renews on
+/// each 60s tick — while the 90s TTL hands the job over within ~30s of
+/// that replica dying.
+struct HealthMonitorJob {
+    db: PgPool,
+    lease_name: &'static str,
+    monitor: HealthMonitorService,
+    config: Config,
+    storage: Arc<dyn crate::storage::StorageBackend>,
+}
+
+impl ScheduledJob for HealthMonitorJob {
+    async fn tick(&mut self) {
+        let Some(_lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
+            &self.db,
+            self.lease_name,
+            90.0,
+        )
+        .await
+        else {
+            tracing::debug!("Another replica owns the health monitor lease; skipping");
+            return;
         };
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(300)).await;
-            let service =
-                crate::services::storage_scrub_service::StorageScrubService::new(db, registry);
-            let mut ticker = interval(Duration::from_secs(every));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                match service.run(&opts).await {
-                    Ok(r) if r.corrupt + r.missing > 0 => tracing::error!(
-                        corrupt = r.corrupt,
-                        missing = r.missing,
-                        checked = r.objects_checked,
-                        "Storage scrub found damaged objects; see GET /api/v1/admin/storage-scrub/findings"
-                    ),
-                    Ok(r) => tracing::debug!(checked = r.objects_checked, "Storage scrub pass clean"),
-                    Err(crate::error::AppError::Conflict(_)) => {
-                        tracing::debug!("Storage scrub already running elsewhere; skipping tick")
-                    }
-                    Err(e) => tracing::warn!("Storage scrub pass failed: {}", e),
-                }
-            }
-        });
-    }
-
-    // LDAP directory reconcile (#3830): every `LDAP_SYNC_INTERVAL` seconds
-    // (default 3600, `0` disables) re-read each active LDAP user, re-sync
-    // their LDAP group memberships and admin status, and -- only with
-    // `LDAP_SYNC_DEACTIVATE=true` -- deactivate users the directory no
-    // longer has. One replica runs a pass at a time (advisory lock); the
-    // pass logs its own summary. A pass with no enabled LDAP provider costs
-    // two queries.
-    if let Some(every) = crate::services::ldap_sync_service::sync_interval_from_env() {
-        let db = db.clone();
-        let auth = Arc::new(crate::services::auth_service::AuthService::new(
-            db.clone(),
-            Arc::new(config.clone()),
-        ));
-        let settings = Arc::new(crate::services::ldap_sync_service::settings_from_env());
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(600)).await;
-            let mut ticker = interval(every);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                // Each pass runs as its own task so a panic inside it is
-                // reported here instead of ending this loop for good.
-                let (db, auth, settings) = (db.clone(), auth.clone(), settings.clone());
-                let pass = tokio::spawn(async move {
-                    crate::services::ldap_sync_service::run_ldap_sync(&db, &auth, &settings).await
-                });
-                match pass.await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => tracing::warn!("LDAP directory reconcile pass failed: {}", e),
-                    Err(e) => tracing::error!("LDAP directory reconcile pass panicked: {}", e),
-                }
-            }
-        });
-    }
-
-    // Storage garbage collection (cron-based, default: hourly)
-    {
-        let db = db.clone();
-        let config_clone = config.clone();
-        let gc_registry = storage_registry.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(120)).await;
-            // Kept for the blob-GC readiness gate below; the pool itself is
-            // also moved into the GC service below.
-            let gate_db = db.clone();
-            // Post-GC storage-stats refresher (#2056): recompute the
-            // deduplicated `repository_storage_stats` right after each GC pass
-            // so the materialized numbers settle once reclaim has run. This is
-            // read-only accounting and never touches the quota path.
-            let stats_service = crate::services::storage_stats_service::StorageStatsService::new(
-                db.clone(),
-                &config_clone.storage_backend,
-            );
-            // The orphaned row-less Maven flat-object sweep is opt-in for the
-            // same reason blob deletion is (#3431): its candidates are keys
-            // the catalog cannot see, which on a migrated instance is the
-            // expected state of legitimate legacy data. Unset, that sweep
-            // reports what it would reclaim and deletes nothing.
-            let service =
-                crate::services::storage_gc_service::StorageGcService::new(db, gc_registry)
-                    .with_trash_retention_days(config_clone.gc_trash_retention_days)
-                    .with_maven_flat_gc_enabled(config_clone.maven_flat_gc_enabled)
-                    .with_min_blob_age_secs(config_clone.blob_gc_min_age_secs);
-
-            let normalized = normalize_cron_expression(&config_clone.gc_schedule);
-            let gc_schedule = match parse_cron_schedule(&normalized) {
-                Some(s) => s,
-                None => {
-                    tracing::warn!(
-                        "Invalid GC_SCHEDULE '{}', falling back to hourly",
-                        config_clone.gc_schedule,
-                    );
-                    Schedule::from_str("0 0 * * * *").expect("default hourly cron is valid")
-                }
-            };
-
-            loop {
-                let next = gc_schedule
-                    .upcoming(Utc)
-                    .next()
-                    .expect("cron schedule should always have a next occurrence");
-                let delay = (next - Utc::now())
-                    .to_std()
-                    .unwrap_or(std::time::Duration::from_secs(3600));
-                tokio::time::sleep(delay).await;
-
-                // Multi-replica safety (#3384/#3503): without a lease,
-                // every replica computes the same `next` occurrence and fires
-                // this tick at the same instant, running every workload in it
-                // concurrently on every replica. The singleton lease now
-                // covers the WHOLE tick — `run_gc` plus the blob-GC
-                // mark/sweep and the post-GC storage-stats recompute in the
-                // `follow_on` closure below — so a replica either owns this
-                // occurrence outright or skips it entirely. (#3385 leased
-                // only `run_gc`; measured with two replicas the leased
-                // `maven_flat_object_owner` scan dropped to 1/minute while
-                // the un-leased `oci_blobs` scans stayed at 4-6/minute, and
-                // the losing replica fired the un-leased half at the same
-                // instant as the winner. #3503 closes that residual gap.)
-                //
-                // Only the scheduled tick is gated — the on-demand
-                // admin/per-repo GC endpoints call
-                // `run_gc`/`run_gc_for_repository` directly and must keep
-                // working even while a scheduled tick holds this lease. See
-                // `StorageGcService::run_scheduled_tick`.
-                //
-                // #3502: the tick hands its lease-loss token to the follow-on
-                // so the blob sweep and the stats recompute stop at their own
-                // boundaries if this replica loses the job mid-tick.
-                let gc_service = &service;
-                let gate_db = &gate_db;
-                let stats_service = &stats_service;
-                let follow_on = move |lease_lost: tokio_util::sync::CancellationToken| async move {
-                    run_storage_gc_tick_follow_on(
-                        gc_service,
-                        gate_db,
-                        stats_service,
-                        config_clone.blob_gc_enabled,
-                        config_clone.blob_gc_sweep_grace_secs as i64,
-                        Some(&lease_lost),
-                    )
-                    .await
-                };
-                service
-                    .run_scheduled_tick(
-                        crate::services::storage_gc_service::SCHEDULED_GC_JOB_NAME,
-                        follow_on,
-                    )
-                    .await;
-            }
-        });
-    }
-
-    // Deduplicated storage-stats refresher (cron-based, default: every 4h).
-    // Materializes `repository_storage_stats` / `instance_storage_stats` so the
-    // storage API reads are O(1). Independent of GC so stats stay fresh even
-    // when nothing is reclaimed (#2056). Read-only: never affects quota.
-    {
-        let db = db.clone();
-        let config_clone = config.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(150)).await;
-            let stats_service = crate::services::storage_stats_service::StorageStatsService::new(
-                db,
-                &config_clone.storage_backend,
-            );
-
-            let normalized = normalize_cron_expression(&config_clone.storage_stats_schedule);
-            let schedule = match parse_cron_schedule(&normalized) {
-                Some(s) => s,
-                None => {
-                    tracing::warn!(
-                        "Invalid STORAGE_STATS_SCHEDULE '{}', falling back to every 4h",
-                        config_clone.storage_stats_schedule,
-                    );
-                    Schedule::from_str("0 0 */4 * * *").expect("default 4-hourly cron is valid")
-                }
-            };
-
-            loop {
-                let next = schedule
-                    .upcoming(Utc)
-                    .next()
-                    .expect("cron schedule should always have a next occurrence");
-                let delay = (next - Utc::now())
-                    .to_std()
-                    .unwrap_or(std::time::Duration::from_secs(4 * 3600));
-                tokio::time::sleep(delay).await;
-
-                tracing::debug!("Running scheduled deduplicated storage-stats refresh");
-                // Cluster-leased (#3503): one replica per occurrence. The job
-                // name is operator-visible in `scheduler_leases`.
-                stats_service
-                    .run_scheduled_refresh(
-                        crate::services::storage_stats_service::SCHEDULED_STORAGE_STATS_JOB_NAME,
-                    )
-                    .await;
-            }
-        });
-    }
-
-    // Usage-ledger reconciler (PF-007 #2523, every 30 min).
-    // Trues up `repository_usage_ledger` against the authoritative live sums
-    // so drift from any write path that did not maintain the ledger self-heals.
-    // Cheap index-ranged aggregates off the request path; the mandatory safety
-    // net behind the ledger-serialized quota admission.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(200)).await;
-            let repo_service = crate::services::repository_service::RepositoryService::new(db);
-            let mut ticker = interval(Duration::from_secs(1800));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                match repo_service.reconcile_all_usage_ledgers().await {
-                    Ok(report) if report.repositories_repaired > 0 => {
+        match self
+            .monitor
+            .check_all_services(&self.config, Some(&self.storage))
+            .await
+        {
+            Ok(results) => {
+                for entry in &results {
+                    if entry.status != "healthy" {
                         tracing::warn!(
-                            repositories_checked = report.repositories_checked,
-                            repositories_repaired = report.repositories_repaired,
-                            drift_bytes = report.total_drift_bytes,
-                            "Repaired repository_usage_ledger drift"
+                            "Service '{}' is {}: {:?}",
+                            entry.service_name,
+                            entry.status,
+                            entry.message
                         );
                     }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("Usage-ledger reconciliation failed: {}", e);
-                    }
                 }
             }
-        });
-    }
-
-    // Backup schedule execution (check every 5 minutes)
-    {
-        let db = db.clone();
-        let config_clone = config.clone();
-        let backup_registry = storage_registry.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(45)).await;
-            let mut ticker = interval(Duration::from_secs(300)); // 5 minutes
-
-            loop {
-                ticker.tick().await;
-                if let Err(e) =
-                    execute_due_backup_schedules(&db, &config_clone, &backup_registry).await
-                {
-                    tracing::warn!("Backup schedule check failed: {}", e);
-                }
+            Err(e) => {
+                tracing::warn!("Health monitoring cycle failed: {}", e);
             }
-        });
+        }
     }
+}
 
-    // Sync policy re-evaluation (every 5 minutes)
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(120)).await;
-            let mut ticker = interval(Duration::from_secs(300)); // 5 minutes
+/// Expired SSO session cleanup (#6657): deletes the login state of SSO flows
+/// that were started but never completed. Every unauthenticated visit to an
+/// enabled provider's login URL writes one `sso_sessions` row, and only a
+/// completed callback used to remove it. One replica at a time; the lease is
+/// renewed for the whole pass and a lost lease stops it between batches.
+struct SsoSessionCleanupJob {
+    db: PgPool,
+    lease_name: &'static str,
+}
 
-            loop {
-                ticker.tick().await;
-                tracing::debug!("Running periodic sync policy evaluation");
-
-                let svc = SyncPolicyService::new(db.clone());
-                if let Err(e) = svc.evaluate_policies().await {
-                    tracing::warn!("Periodic sync policy evaluation failed: {}", e);
-                }
-            }
-        });
-    }
-
-    // Webhook delivery retry processor (every 30 seconds)
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let mut ticker = interval(Duration::from_secs(30));
-            loop {
-                ticker.tick().await;
-                if let Err(e) = crate::api::handlers::webhooks::process_webhook_retries(&db).await {
-                    tracing::warn!("Webhook retry processing failed: {}", e);
-                }
-            }
-        });
-    }
-
-    // Webhook previous-secret cleanup (every 10 minutes). Clears the
-    // overlap-window ciphertext once the rotation grace period expires.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut ticker = interval(Duration::from_secs(600));
-            loop {
-                ticker.tick().await;
-                match crate::api::handlers::webhooks::cleanup_expired_previous_secrets(&db).await {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::info!("Cleared {} expired webhook previous-secret entries", n)
-                    }
-                    Err(e) => tracing::warn!("Webhook previous-secret cleanup failed: {}", e),
-                }
-            }
-        });
-    }
-
-    // Curation upstream metadata sync (checks every 5 minutes for repos due for sync)
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(45)).await;
-            let mut ticker = interval(Duration::from_secs(300));
-            let mut pause = UpstreamPauseGate::new(upstream_pause::CURATION_SYNC_JOB);
-
-            loop {
-                ticker.tick().await;
-                // #5288: no upstream fetch (nor popularity lookup) while the
-                // instance is disconnected; due repos sync on the first tick
-                // after the switch is turned off.
-                if pause.skip_tick(&db).await {
-                    continue;
-                }
-                tracing::debug!("Checking for curation repos due for upstream sync");
-
-                // Cluster-lease the sweep (#2357 S11): only one replica runs the
-                // scheduled curation sync per tick. Without this every replica
-                // fans out N concurrent upstream syncs. A TTL slightly above the
-                // 300s tick keeps the job pinned to its current holder; if the
-                // lease table is unreachable the replica skips the tick rather
-                // than crashing the loop.
-                let lease = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                    &db,
-                    "curation_sync",
-                    CURATION_SYNC_LEASE_TTL_SECS,
+impl ScheduledJob for SsoSessionCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_config_service::{self as auth_config, AuthConfigService};
+        let db = &self.db;
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            auth_config::SSO_SESSION_CLEANUP_LEASE_TTL_SECS,
+            "Another replica owns the SSO session cleanup lease",
+            |lost| async move {
+                match AuthConfigService::cleanup_expired_sessions(
+                    db,
+                    auth_config::SSO_SESSION_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
                 )
-                .await;
-                if lease.is_none() {
-                    tracing::debug!(
-                        "Curation sync: another replica holds the lease; skipping tick"
-                    );
-                    continue;
-                }
-
-                // A sweep over many staging repos can outlive the TTL (each
-                // repo is an upstream fetch + evaluate), which would let a
-                // second replica start a duplicate cycle while this one is
-                // still running. Heartbeat the lease for the whole cycle,
-                // and hand the lease-loss token to the sweep so a lost lease
-                // stops it between repos instead of letting it finish
-                // concurrently with the new owner's cycle (#3502).
-                let renewal = lease.as_ref().map(|l| {
-                    l.spawn_renewal_with_cancellation(db.clone(), CURATION_SYNC_LEASE_TTL_SECS)
-                });
-
-                if let Err(e) =
-                    run_curation_sync_cycle(&db, None, renewal.as_ref().map(|(_, lost)| lost)).await
+                .await
                 {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO login sessions"),
+                    Err(e) => tracing::warn!("Expired SSO session cleanup failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Expired SSO exchange code cleanup (#6658): deletes exchange codes that were
+/// never redeemed, shortly after they expire. A code is removed when it is
+/// redeemed, so only abandoned logins leave one behind. One replica at a time;
+/// the lease is renewed for the whole pass and a lost lease stops it between
+/// batches.
+struct SsoExchangeCodeCleanupJob {
+    db: PgPool,
+    lease_name: &'static str,
+}
+
+impl ScheduledJob for SsoExchangeCodeCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_config_service::{self as auth_config, AuthConfigService};
+        let db = &self.db;
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            auth_config::SSO_EXCHANGE_CODE_CLEANUP_LEASE_TTL_SECS,
+            "Another replica owns the SSO exchange code cleanup lease",
+            |lost| async move {
+                match AuthConfigService::cleanup_expired_exchange_codes(
+                    db,
+                    auth_config::SSO_EXCHANGE_CODE_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO exchange codes"),
+                    Err(e) => tracing::warn!("Expired SSO exchange code cleanup failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Health log retention (#6656): deletes `service_health_log` rows older than
+/// `HEALTH_LOG_RETENTION_DAYS` (default 30). The health monitor writes one row
+/// per probed service every minute, so without this the table grows for as
+/// long as the instance runs. One replica at a time; the lease is renewed for
+/// the whole pass and a lost lease stops it between batches (#3502).
+struct HealthLogRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    monitor: HealthMonitorService,
+    days: i32,
+}
+
+impl ScheduledJob for HealthLogRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::health_monitor_service as health;
+        let (monitor, days) = (&self.monitor, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            health::HEALTH_LOG_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the health log retention lease",
+            |lost| async move {
+                match monitor
+                    .cleanup_health_log(days, health::HEALTH_LOG_RETENTION_BATCH_SIZE, Some(&lost))
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        rows_deleted = n,
+                        "Health log retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Health log retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Metric snapshot retention (#6659): deletes daily `storage_metrics` and
+/// `repository_metrics` snapshots older than `METRICS_SNAPSHOT_RETENTION_DAYS`
+/// (default 400). The snapshot job adds one row a day, plus one per
+/// repository, so without this both tables grow for as long as the instance
+/// runs. One replica at a time; the lease is renewed for the whole pass and a
+/// lost lease stops it between batches.
+struct MetricsSnapshotRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    service: AnalyticsService,
+    days: i32,
+}
+
+impl ScheduledJob for MetricsSnapshotRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::analytics_service as analytics;
+        let (service, days) = (&self.service, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            analytics::METRICS_SNAPSHOT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the metric snapshot retention lease",
+            |lost| async move {
+                match service
+                    .cleanup_old_snapshots(
+                        days,
+                        analytics::METRICS_SNAPSHOT_RETENTION_BATCH_SIZE,
+                        Some(&lost),
+                    )
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        rows_deleted = n,
+                        "Metric snapshot retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Metric snapshot retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Lifecycle policy execution.
+///
+/// Singleton lease (cluster_work): every replica evaluates the same due
+/// policies from last_run_at, so without coordination each due policy
+/// executes once per replica (duplicate soft-delete scans, metrics, and
+/// last_run bookkeeping). The lease is released after the tick — the
+/// fresh last_run_at then gates the next replica's is_policy_due check —
+/// and the 1h TTL bounds a crashed mid-execution holder. A cycle over many
+/// policies can outlive the TTL, so the lease is heartbeated and a lost lease
+/// stops the destructive sweep (#3502).
+struct LifecycleJob {
+    db: PgPool,
+    lease_name: &'static str,
+    service: LifecycleService,
+}
+
+impl ScheduledJob for LifecycleJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Checking for due lifecycle policies");
+        let service = &self.service;
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            LIFECYCLE_LEASE_TTL_SECS,
+            "Another replica owns the lifecycle lease; skipping tick",
+            |lease_lost| async move {
+                match service.execute_due_policies(&lease_lost).await {
+                    Ok(results) => report_lifecycle_cycle(&results),
+                    Err(e) => tracing::warn!("Lifecycle policy execution failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Stuck-scan janitor.
+///
+/// Pre-allocated `scan_results` rows can be left wedged in `status='running'`
+/// when the scan worker crashes mid-flight (OOM, pod evicted, panic, deploy
+/// mid-scan). Without this sweep they accumulate forever, polluting
+/// dashboards and the dedup path. Reaps rows whose `started_at` predates
+/// `stuck_scan_threshold_secs` (issue #1015).
+///
+/// Multi-replica safety (PR #1212 audit, H3): `cleanup_stuck_scans_with_limit`
+/// takes `pg_try_advisory_xact_lock(STUCK_SCAN_LOCK_ID)` inside the
+/// reap transaction so only one replica writes audit rows per tick.
+struct StuckScanJob {
+    service: ScanResultService,
+    threshold_secs: u64,
+    reap_limit: i64,
+}
+
+impl ScheduledJob for StuckScanJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Sweeping for stuck 'running' scan_results rows");
+
+        match self
+            .service
+            .cleanup_stuck_scans_with_limit(
+                Duration::from_secs(self.threshold_secs),
+                self.reap_limit,
+            )
+            .await
+        {
+            Ok(reaped) if reaped > 0 => {
+                tracing::info!(
+                    "Stuck-scan janitor: reaped {} orphaned scan_results rows (threshold: {}s)",
+                    reaped,
+                    self.threshold_secs,
+                );
+                metrics_service::record_cleanup("stuck_scans", reaped);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Stuck-scan janitor sweep failed: {}", e);
+            }
+        }
+    }
+}
+
+/// Storage scrub (#3910): report-only, bounded per pass by `opts`, resuming
+/// from the persisted cursor. The service's cluster-wide advisory lock keeps
+/// replicas (and a concurrent admin-triggered run) from scrubbing at the same
+/// time; a tick that loses the lock is skipped.
+struct StorageScrubJob {
+    service: crate::services::storage_scrub_service::StorageScrubService,
+    opts: crate::services::storage_scrub_service::ScrubOptions,
+}
+
+impl ScheduledJob for StorageScrubJob {
+    async fn tick(&mut self) {
+        match self.service.run(&self.opts).await {
+            Ok(r) if r.corrupt + r.missing > 0 => tracing::error!(
+                corrupt = r.corrupt,
+                missing = r.missing,
+                checked = r.objects_checked,
+                "Storage scrub found damaged objects; see GET /api/v1/admin/storage-scrub/findings"
+            ),
+            Ok(r) => tracing::debug!(checked = r.objects_checked, "Storage scrub pass clean"),
+            Err(crate::error::AppError::Conflict(_)) => {
+                tracing::debug!("Storage scrub already running elsewhere; skipping tick")
+            }
+            Err(e) => tracing::warn!("Storage scrub pass failed: {}", e),
+        }
+    }
+}
+
+/// LDAP directory reconcile (#3830): re-read each active LDAP user, re-sync
+/// their LDAP group memberships and admin status, and -- only with
+/// `LDAP_SYNC_DEACTIVATE=true` -- deactivate users the directory no longer
+/// has. One replica runs a pass at a time (advisory lock); the pass logs its
+/// own summary.
+struct LdapSyncJob {
+    db: PgPool,
+    auth: Arc<crate::services::auth_service::AuthService>,
+    settings: Arc<crate::services::ldap_sync_service::LdapSyncSettings>,
+}
+
+impl ScheduledJob for LdapSyncJob {
+    async fn tick(&mut self) {
+        // Each pass runs as its own task so a panic inside it is reported
+        // here instead of ending the job's loop for good.
+        let (db, auth, settings) = (self.db.clone(), self.auth.clone(), self.settings.clone());
+        let pass = tokio::spawn(async move {
+            crate::services::ldap_sync_service::run_ldap_sync(&db, &auth, &settings).await
+        });
+        match pass.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("LDAP directory reconcile pass failed: {}", e),
+            Err(e) => tracing::error!("LDAP directory reconcile pass panicked: {}", e),
+        }
+    }
+}
+
+/// Storage garbage collection (cron-based, default: hourly).
+///
+/// Multi-replica safety (#3384/#3503): without a lease, every replica
+/// computes the same `next` occurrence and fires this tick at the same
+/// instant, running every workload in it concurrently on every replica. The
+/// singleton lease covers the WHOLE tick — `run_gc` plus the blob-GC
+/// mark/sweep and the post-GC storage-stats recompute in the follow-on — so a
+/// replica either owns this occurrence outright or skips it entirely. (#3385
+/// leased only `run_gc`; measured with two replicas the leased
+/// `maven_flat_object_owner` scan dropped to 1/minute while the un-leased
+/// `oci_blobs` scans stayed at 4-6/minute, and the losing replica fired the
+/// un-leased half at the same instant as the winner. #3503 closes that
+/// residual gap.)
+///
+/// Only the scheduled tick is gated — the on-demand admin/per-repo GC
+/// endpoints call `run_gc`/`run_gc_for_repository` directly and must keep
+/// working even while a scheduled tick holds this lease. See
+/// `StorageGcService::run_scheduled_tick`.
+///
+/// #3502: the tick hands its lease-loss token to the follow-on so the blob
+/// sweep and the stats recompute stop at their own boundaries if this replica
+/// loses the job mid-tick.
+struct StorageGcJob {
+    service: crate::services::storage_gc_service::StorageGcService,
+    /// Kept for the blob-GC readiness gate.
+    gate_db: PgPool,
+    /// Post-GC storage-stats refresher (#2056): recompute the deduplicated
+    /// `repository_storage_stats` right after each GC pass so the
+    /// materialized numbers settle once reclaim has run. This is read-only
+    /// accounting and never touches the quota path.
+    stats_service: crate::services::storage_stats_service::StorageStatsService,
+    blob_gc_enabled: bool,
+    blob_gc_sweep_grace_secs: i64,
+}
+
+impl ScheduledJob for StorageGcJob {
+    async fn tick(&mut self) {
+        let (gc_service, gate_db, stats_service) =
+            (&self.service, &self.gate_db, &self.stats_service);
+        let (blob_gc_enabled, grace_secs) = (self.blob_gc_enabled, self.blob_gc_sweep_grace_secs);
+        let follow_on = move |lease_lost: tokio_util::sync::CancellationToken| async move {
+            run_storage_gc_tick_follow_on(
+                gc_service,
+                gate_db,
+                stats_service,
+                blob_gc_enabled,
+                grace_secs,
+                Some(&lease_lost),
+            )
+            .await
+        };
+        self.service
+            .run_scheduled_tick(
+                crate::services::storage_gc_service::SCHEDULED_GC_JOB_NAME,
+                follow_on,
+            )
+            .await;
+    }
+}
+
+/// Deduplicated storage-stats refresher (cron-based, default: every 4h).
+/// Materializes `repository_storage_stats` / `instance_storage_stats` so the
+/// storage API reads are O(1). Independent of GC so stats stay fresh even
+/// when nothing is reclaimed (#2056). Read-only: never affects quota.
+struct StorageStatsJob {
+    service: crate::services::storage_stats_service::StorageStatsService,
+}
+
+impl ScheduledJob for StorageStatsJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Running scheduled deduplicated storage-stats refresh");
+        // Cluster-leased (#3503): one replica per occurrence. The job name is
+        // operator-visible in `scheduler_leases`.
+        self.service
+            .run_scheduled_refresh(
+                crate::services::storage_stats_service::SCHEDULED_STORAGE_STATS_JOB_NAME,
+            )
+            .await;
+    }
+}
+
+/// Usage-ledger reconciler (PF-007 #2523). Trues up
+/// `repository_usage_ledger` against the authoritative live sums so drift
+/// from any write path that did not maintain the ledger self-heals. Cheap
+/// index-ranged aggregates off the request path; the mandatory safety net
+/// behind the ledger-serialized quota admission.
+struct UsageLedgerJob {
+    service: crate::services::repository_service::RepositoryService,
+}
+
+impl ScheduledJob for UsageLedgerJob {
+    async fn tick(&mut self) {
+        match self.service.reconcile_all_usage_ledgers().await {
+            Ok(report) if report.repositories_repaired > 0 => {
+                tracing::warn!(
+                    repositories_checked = report.repositories_checked,
+                    repositories_repaired = report.repositories_repaired,
+                    drift_bytes = report.total_drift_bytes,
+                    "Repaired repository_usage_ledger drift"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Usage-ledger reconciliation failed: {}", e);
+            }
+        }
+    }
+}
+
+/// Trigger-kept row counts behind `/admin/stats` (#3094, migration 414).
+/// Seeds any table not seeded yet (the first run after the upgrade; until
+/// then the endpoint keeps its live COUNT(*)), compacts the delta rows so a
+/// read sums a handful of rows, and trues every table up once a day on one
+/// replica (scheduler lease, skipped while fresh): the drift safety net for
+/// writes made with triggers off.
+struct RowCountsJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for RowCountsJob {
+    async fn tick(&mut self) {
+        match crate::services::row_counts::seed_missing(&self.db).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(tables = n, "Seeded trigger-kept row counts"),
+            Err(e) => tracing::warn!("Row-count seeding failed: {}", e),
+        }
+        // Lease-gated and skipped while every table was trued up in the last
+        // 23 h: one full COUNT(*) per table per day for the whole cluster, not
+        // one per replica.
+        match crate::services::row_counts::true_up_if_due(&self.db).await {
+            Ok(done) => {
+                for (table, drift) in done {
+                    if let Some(drift) = drift.filter(|d| *d != 0) {
+                        tracing::warn!(table, drift, "Repaired trigger-kept row-count drift");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("Row-count true-up failed: {}", e),
+        }
+        if let Err(e) = crate::services::row_counts::compact(&self.db).await {
+            tracing::warn!("Row-count compaction failed: {}", e);
+        }
+    }
+}
+
+/// Backup schedule execution.
+struct BackupSchedulesJob {
+    db: PgPool,
+    config: Config,
+    storage_registry: Arc<crate::storage::StorageRegistry>,
+}
+
+impl ScheduledJob for BackupSchedulesJob {
+    async fn tick(&mut self) {
+        if let Err(e) =
+            execute_due_backup_schedules(&self.db, &self.config, &self.storage_registry).await
+        {
+            tracing::warn!("Backup schedule check failed: {}", e);
+        }
+    }
+}
+
+/// Sync policy re-evaluation.
+struct SyncPolicyJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for SyncPolicyJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Running periodic sync policy evaluation");
+
+        let svc = SyncPolicyService::new(self.db.clone());
+        if let Err(e) = svc.evaluate_policies().await {
+            tracing::warn!("Periodic sync policy evaluation failed: {}", e);
+        }
+    }
+}
+
+/// Webhook previous-secret cleanup. Clears the overlap-window ciphertext once
+/// the rotation grace period expires.
+struct WebhookSecretCleanupJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for WebhookSecretCleanupJob {
+    async fn tick(&mut self) {
+        match crate::api::handlers::webhooks::cleanup_expired_previous_secrets(&self.db).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Cleared {} expired webhook previous-secret entries", n),
+            Err(e) => tracing::warn!("Webhook previous-secret cleanup failed: {}", e),
+        }
+    }
+}
+
+/// Curation upstream metadata sync (checks for repos due for sync).
+///
+/// Cluster-leased (#2357 S11): only one replica runs the scheduled curation
+/// sync per tick. Without this every replica fans out N concurrent upstream
+/// syncs. A TTL slightly above the 300s tick keeps the job pinned to its
+/// current holder; if the lease table is unreachable the replica skips the
+/// tick rather than crashing the loop. A sweep over many staging repos can
+/// outlive the TTL (each repo is an upstream fetch + evaluate), so the lease
+/// is heartbeated and a lost lease stops the sweep between repos (#3502).
+struct CurationSyncJob {
+    db: PgPool,
+    lease_name: &'static str,
+    pause: UpstreamPauseGate,
+}
+
+impl ScheduledJob for CurationSyncJob {
+    async fn tick(&mut self) {
+        // #5288: no upstream fetch (nor popularity lookup) while the instance
+        // is disconnected; due repos sync on the first tick after the switch
+        // is turned off.
+        if self.pause.skip_tick(&self.db).await {
+            return;
+        }
+        tracing::debug!("Checking for curation repos due for upstream sync");
+        let db = &self.db;
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            CURATION_SYNC_LEASE_TTL_SECS,
+            "Curation sync: another replica holds the lease; skipping tick",
+            |lost| async move {
+                if let Err(e) = run_curation_sync_cycle(db, None, Some(&lost)).await {
                     tracing::warn!("Curation sync cycle failed: {}", e);
                 }
-
-                drop(renewal);
-                if let Some(lease) = lease {
-                    lease.release(&db).await;
-                }
-            }
-        });
+            },
+        )
+        .await;
     }
+}
 
-    // RPM curated-version retention (#2359): opt-in via
-    // `RPM_VERSION_RETENTION_KEEP` (unset / 0 keeps every version). Hourly,
-    // one replica at a time; the lease is renewed for the whole pass and a
-    // lost lease stops it between repositories (#3502).
-    if let Some(keep) = crate::services::rpm_version_retention::keep_from_env() {
+/// RPM curated-version retention (#2359): one replica at a time; the lease is
+/// renewed for the whole pass and a lost lease stops it between repositories
+/// (#3502).
+struct RpmVersionRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    registry: Arc<crate::storage::StorageRegistry>,
+    keep: u32,
+}
+
+impl ScheduledJob for RpmVersionRetentionJob {
+    async fn tick(&mut self) {
         use crate::services::rpm_version_retention as retention;
-        let db = db.clone();
-        let registry = storage_registry.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(180)).await;
-            let mut ticker = interval(Duration::from_secs(retention::RETENTION_INTERVAL_SECS));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                    &db,
-                    retention::RETENTION_LEASE_NAME,
-                    retention::RETENTION_LEASE_TTL_SECS,
-                )
-                .await
-                else {
-                    tracing::debug!("Another replica owns the RPM version retention lease");
-                    continue;
-                };
-                let (renewal, lost) = lease.spawn_renewal_with_cancellation(
-                    db.clone(),
-                    retention::RETENTION_LEASE_TTL_SECS,
-                );
-                match retention::run_retention_pass(&db, &registry, keep, None, Some(&lost)).await {
+        let (db, registry, keep) = (&self.db, &self.registry, self.keep);
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            retention::RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the RPM version retention lease",
+            |lost| async move {
+                match retention::run_retention_pass(db, registry, keep, None, Some(&lost)).await {
                     Ok(r) if r.versions_pruned > 0 || r.delete_failures > 0 => tracing::info!(
                         keep,
                         versions_pruned = r.versions_pruned,
@@ -1071,59 +1216,55 @@ pub fn spawn_all(
                     Ok(_) => {}
                     Err(e) => tracing::warn!("RPM version retention pass failed: {}", e),
                 }
-                drop(renewal);
-                lease.release(&db).await;
-            }
-        });
+            },
+        )
+        .await;
     }
+}
 
-    // audit_log retention (#4718): hourly, applies the `audit_retention_days`
-    // system setting (read on every pass; absent, zero or negative turns it
-    // off). One replica at a time; the lease is renewed for the whole pass and
-    // a lost lease stops it between batches (#3502). The period in force is
-    // logged once at startup and each pass logs one summary line.
-    {
+/// audit_log retention (#4718): applies the `audit_retention_days` system
+/// setting (read on every pass; absent, zero or negative turns it off). One
+/// replica at a time; the lease is renewed for the whole pass and a lost lease
+/// stops it between batches (#3502). Each pass logs one summary line.
+struct AuditRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+}
+
+impl AuditRetentionJob {
+    /// Log the retention period in force, once at startup.
+    async fn log_startup(&self) {
         use crate::services::audit_retention as retention;
-        let db = db.clone();
-        tokio::spawn(async move {
-            match retention::configured_retention_days(&db).await {
-                Ok(days) => tracing::info!("{}", retention::startup_message(days)),
-                Err(e) => tracing::warn!("Audit retention: could not read the setting: {}", e),
+        match retention::configured_retention_days(&self.db).await {
+            Ok(days) => tracing::info!("{}", retention::startup_message(days)),
+            Err(e) => tracing::warn!("Audit retention: could not read the setting: {}", e),
+        }
+    }
+}
+
+impl ScheduledJob for AuditRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::audit_retention as retention;
+        let db = &self.db;
+        let days = match retention::configured_retention_days(db).await {
+            Ok(Some(days)) => days,
+            Ok(None) => {
+                tracing::debug!("Audit retention is off; skipping");
+                return;
             }
-            tokio::time::sleep(jittered_startup_delay(240)).await;
-            let mut ticker = interval(Duration::from_secs(
-                retention::AUDIT_RETENTION_INTERVAL_SECS,
-            ));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let days = match retention::configured_retention_days(&db).await {
-                    Ok(Some(days)) => days,
-                    Ok(None) => {
-                        tracing::debug!("Audit retention is off; skipping");
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Audit retention: could not read the setting: {}", e);
-                        continue;
-                    }
-                };
-                let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                    &db,
-                    retention::AUDIT_RETENTION_LEASE_NAME,
-                    retention::AUDIT_RETENTION_LEASE_TTL_SECS,
-                )
-                .await
-                else {
-                    tracing::debug!("Another replica owns the audit retention lease");
-                    continue;
-                };
-                let (renewal, lost) = lease.spawn_renewal_with_cancellation(
-                    db.clone(),
-                    retention::AUDIT_RETENTION_LEASE_TTL_SECS,
-                );
+            Err(e) => {
+                tracing::warn!("Audit retention: could not read the setting: {}", e);
+                return;
+            }
+        };
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            retention::AUDIT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the audit retention lease",
+            |lost| async move {
                 match retention::apply_retention(
-                    &db,
+                    db,
                     Some(days),
                     retention::AUDIT_RETENTION_BATCH_SIZE,
                     Some(&lost),
@@ -1139,318 +1280,834 @@ pub fn spawn_all(
                     ),
                     Err(e) => tracing::warn!("Audit retention pass failed: {}", e),
                 }
-                drop(renewal);
-                lease.release(&db).await;
+            },
+        )
+        .await;
+    }
+}
+
+/// Build record retention (artifact-keeper-web#618): applies the
+/// `build_retention_days` and `build_retention_keep_last` system settings
+/// (read on every pass, both off by default).
+struct BuildRetentionJob {
+    db: PgPool,
+}
+
+impl BuildRetentionJob {
+    /// Log the policy in force, once at startup.
+    async fn log_startup(&self) {
+        use crate::services::build_retention as retention;
+        match retention::configured_policy(&self.db).await {
+            Ok(policy) => tracing::info!("{}", retention::startup_message(policy)),
+            Err(e) => tracing::warn!("Build retention: could not read the settings: {}", e),
+        }
+    }
+}
+
+impl ScheduledJob for BuildRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::build_retention as retention;
+        match retention::configured_policy(&self.db).await {
+            Ok(policy) if policy.is_off() => {
+                tracing::debug!("Build retention is off, skipping")
             }
+            Ok(policy) => {
+                if let Err(e) = retention::run_pass(&self.db, policy).await {
+                    tracing::warn!("Build retention pass failed: {}", e);
+                }
+            }
+            Err(e) => tracing::warn!("Build retention: could not read the settings: {}", e),
+        }
+    }
+}
+
+/// Download statistics retention (#4541): trims download_statistics and
+/// proxy_download_statistics on one replica at a time; the lease is renewed
+/// for the whole pass and a lost lease stops it between batches (#3502).
+struct DownloadStatsRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    days: i32,
+}
+
+impl ScheduledJob for DownloadStatsRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::download_stats_retention as retention;
+        let (db, days) = (&self.db, self.days);
+        with_renewed_lease(
+            db,
+            self.lease_name,
+            retention::DOWNLOAD_STATS_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the download statistics retention lease",
+            |lost| async move {
+                match retention::apply_retention(
+                    db,
+                    Some(days),
+                    retention::DOWNLOAD_STATS_RETENTION_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(r) => tracing::info!(
+                        retention_days = days,
+                        hosted_rows_deleted = r.hosted_rows_deleted,
+                        proxy_rows_deleted = r.proxy_rows_deleted,
+                        batches = r.batches,
+                        interrupted = r.interrupted,
+                        "Download statistics retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Download statistics retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Proxy-cache re-catalog sweep (#6429): restores the catalog row of a cached
+/// entry whose row was lost (the async catalog commit of #5635, or a failed
+/// best-effort write). One replica at a time; the lease is renewed for the
+/// whole pass and a lost lease stops it between pages.
+///
+/// A chunk that stopped mid-walk is continued after a short pause; the
+/// interval separates complete walks, and the next walk starts a full
+/// interval after a complete one ended, however long it took.
+struct RecatalogJob {
+    db: PgPool,
+    lease_name: &'static str,
+    sweep: crate::services::proxy_cache_recatalog::RecatalogSweep,
+    /// The last pass stopped mid-walk and is continued soon.
+    mid_walk: bool,
+    /// The last pass completed a walk.
+    completed: bool,
+}
+
+impl ScheduledJob for RecatalogJob {
+    async fn tick(&mut self) {
+        use crate::services::proxy_cache_recatalog as recatalog;
+        self.mid_walk = false;
+        self.completed = false;
+        let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
+            &self.db,
+            self.lease_name,
+            recatalog::LEASE_TTL_SECS,
+        )
+        .await
+        else {
+            tracing::debug!("Another replica owns the proxy-cache re-catalog lease");
+            return;
+        };
+        let (renewal, lost) =
+            lease.spawn_renewal_with_cancellation(self.db.clone(), recatalog::LEASE_TTL_SECS);
+        match self.sweep.run_pass(Some(&lost), Some(&lease)).await {
+            Ok(report) => {
+                recatalog::log_pass(&report);
+                self.mid_walk = !report.complete && !report.interrupted;
+                self.completed = report.complete;
+            }
+            Err(e) => tracing::warn!("Proxy-cache re-catalog pass failed: {}", e),
+        }
+        drop(renewal);
+        lease.release(&self.db).await;
+    }
+
+    fn next_run(&self) -> NextRun {
+        if self.mid_walk {
+            NextRun::After(crate::services::proxy_cache_recatalog::CONTINUE_DELAY)
+        } else if self.completed {
+            NextRun::RestartInterval
+        } else {
+            NextRun::Interval
+        }
+    }
+}
+
+/// Chunked upload session cleanup + orphaned staging sweeps.
+///
+/// #1654: the DB-tracked session reaper only covers uploads that inserted a
+/// session row. A monolithic incus upload — or a chunked one killed before its
+/// INSERT — stages bytes to a file with no DB row, so a receive cut short by
+/// OOM / eviction / restart leaves an orphan that nothing reaps; the incus
+/// sweep runs on the same cadence and 24h threshold as the session reaper.
+/// #3922: the reaper also purges staged chunk objects of failed, cancelled
+/// and expired sessions, which live in each repository's storage backend.
+struct UploadCleanupJob {
+    db: PgPool,
+    storage_path: String,
+    registry: Arc<crate::storage::StorageRegistry>,
+}
+
+impl ScheduledJob for UploadCleanupJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Cleaning up expired upload sessions");
+
+        match crate::services::upload_service::UploadService::cleanup_expired(
+            &self.db,
+            &self.registry,
+        )
+        .await
+        {
+            Ok(count) if count > 0 => {
+                tracing::info!("Cleaned up {} expired upload sessions", count);
+            }
+            Err(e) => {
+                tracing::warn!("Upload session cleanup failed: {}", e);
+            }
+            _ => {}
+        }
+
+        let scratch = std::path::Path::new(&self.storage_path).join(".uploads");
+        let stale_scratch =
+            crate::services::upload_service::sweep_stale_assembly_scratch(&scratch).await;
+        if stale_scratch > 0 {
+            tracing::info!(
+                "Removed {} stale chunked-upload scratch file(s)",
+                stale_scratch
+            );
+        }
+
+        // #3916: generic uploads staged on object storage by a replica that
+        // died before promoting or deleting them.
+        let stale_staging =
+            crate::api::handlers::proxy_helpers::sweep_stale_generic_upload_staging(
+                &self.db,
+                &self.registry,
+                crate::api::handlers::proxy_helpers::GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
+            )
+            .await;
+        if stale_staging > 0 {
+            tracing::info!(
+                "Removed {} orphaned generic upload staging object(s)",
+                stale_staging
+            );
+        }
+
+        let swept =
+            crate::api::handlers::incus::sweep_orphan_staging_files(&self.storage_path, 24).await;
+        if swept > 0 {
+            tracing::info!("Swept {} orphaned incus staging file(s)", swept);
+        }
+    }
+}
+
+/// Password expiry notifications.
+struct PasswordExpiryJob {
+    db: PgPool,
+    smtp: Arc<SmtpService>,
+    expiry_days: u32,
+    warning_tiers: Vec<u32>,
+}
+
+impl ScheduledJob for PasswordExpiryJob {
+    async fn tick(&mut self) {
+        tracing::debug!("Checking for password expiry notifications");
+
+        match crate::services::password_expiry_service::send_expiry_notifications(
+            &self.db,
+            &self.smtp,
+            self.expiry_days,
+            &self.warning_tiers,
+        )
+        .await
+        {
+            Ok(count) if count > 0 => {
+                tracing::info!("Sent {} password expiry notification(s)", count,);
+            }
+            Err(e) => {
+                tracing::warn!("Password expiry notification check failed: {}", e);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Download-ticket cleanup.
+///
+/// Tickets self-expire on use via `expires_at > NOW()` in
+/// `validate_download_ticket`, so this is hygiene rather than correctness.
+/// 30-second TTL plus high churn means rows accumulate quickly under load
+/// even though each row is small. A 10-minute cadence keeps the table from
+/// unbounded growth without spamming the database.
+struct DownloadTicketCleanupJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for DownloadTicketCleanupJob {
+    async fn tick(&mut self) {
+        use crate::services::auth_config_service::AuthConfigService;
+        tracing::debug!("Cleaning up expired download tickets");
+
+        match AuthConfigService::cleanup_expired_download_tickets(&self.db).await {
+            Ok(count) if count > 0 => {
+                tracing::debug!("Cleaned up {} expired download tickets", count);
+            }
+            Err(e) => {
+                tracing::warn!("Download ticket cleanup failed: {}", e);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Age-gate auto-approval sweep.
+///
+/// The npm packument / PyPI simple-index filters intentionally do NOT flip a
+/// pending review to `approved` when its version crosses the age threshold —
+/// that would be a write on a cacheable metadata GET. Instead this sweep does
+/// the bookkeeping off the request path: one UPDATE per tick approves every
+/// pending review whose version has aged past its repo's threshold. Serving is
+/// unaffected in the interim (the filters decide directly from the publish
+/// timestamp), so this only keeps the review queue's persisted status accurate.
+/// The UPDATE is idempotent and row-locked, so running it on multiple replicas
+/// is safe; startup jitter de-synchronizes replicas' first tick.
+struct AgeGateJob {
+    service: AgeGateService,
+}
+
+impl ScheduledJob for AgeGateJob {
+    async fn tick(&mut self) {
+        match self.service.auto_approve_aged_reviews().await {
+            Ok(n) if n > 0 => {
+                tracing::info!("Age-gate sweep: auto-approved {} aged review(s)", n);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Age-gate auto-approval sweep failed: {}", e);
+            }
+        }
+    }
+}
+
+/// Environment advisory re-evaluation (#4055): drain detected advisory deltas
+/// and re-evaluate stored environments against them.
+///
+/// The DELTA does the scoping — the advisory client's cache refresh detects
+/// "the answer for (ecosystem, name) changed" and persists one row per
+/// package; this tick only processes what changed, so there is no timer
+/// walking every environment. Singleton lease (cluster_work): without it every
+/// replica drains the same pending rows and replays the same transitions. The
+/// lease is released after the tick — processed_at then gates what the next
+/// occurrence picks up.
+struct EnvironmentReevalJob {
+    db: PgPool,
+    lease_name: &'static str,
+    service: crate::services::environment_reeval::EnvironmentReevalService,
+    pause: UpstreamPauseGate,
+}
+
+impl ScheduledJob for EnvironmentReevalJob {
+    async fn tick(&mut self) {
+        // #5288: re-evaluation queries OSV; pending deltas wait.
+        if self.pause.skip_tick(&self.db).await {
+            return;
+        }
+        let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
+            &self.db,
+            self.lease_name,
+            120.0,
+        )
+        .await
+        else {
+            tracing::debug!(
+                "Another replica owns the environment re-evaluation lease; skipping tick"
+            );
+            return;
+        };
+        match self.service.process_pending_deltas(100).await {
+            Ok(n) if n > 0 => {
+                tracing::info!("Environment re-evaluation: processed {n} advisory delta(s)");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Environment re-evaluation tick failed: {}", e);
+            }
+        }
+        lease.release(&self.db).await;
+    }
+}
+
+/// Spawn all background scheduler tasks.
+/// Returns join handles for graceful shutdown (not currently used, fire-and-forget).
+///
+/// `proxy_service` lets scheduled lifecycle runs evict Remote repositories'
+/// proxy-cached objects (#3734); `None` when this instance has no proxy cache.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_all(
+    db: PgPool,
+    config: Config,
+    primary_storage: Arc<dyn crate::storage::StorageBackend>,
+    storage_registry: Arc<crate::storage::StorageRegistry>,
+    smtp_service: Option<Arc<SmtpService>>,
+    event_bus: Arc<EventBus>,
+    advisory_client: Arc<crate::services::scanner_service::AdvisoryClient>,
+    proxy_service: Option<Arc<crate::services::proxy_service::ProxyService>>,
+    npm_packument_cache: Option<Arc<crate::services::npm_packument_cache::NpmPackumentCache>>,
+    lifecycle_derived_state: crate::services::lifecycle_service::SweepDerivedState,
+) {
+    use MissedTickBehavior::{Burst, Delay, Skip};
+    let secs = Duration::from_secs;
+
+    tokio::spawn(run_on_interval(
+        secs(30),
+        secs(3600),
+        Burst,
+        MetricsSnapshotJob {
+            service: AnalyticsService::new(db.clone()),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(10),
+        secs(300),
+        Burst,
+        GaugeMetricsJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(30),
+        secs(300),
+        Burst,
+        LapsedAcknowledgementsJob {
+            service: crate::services::finding_acknowledgements::FindingAcknowledgementService::new(
+                db.clone(),
+            ),
+        },
+    ));
+    // From startup, every minute.
+    tokio::spawn(run_on_interval(
+        Duration::ZERO,
+        secs(60),
+        Burst,
+        StaleMigrationJobsJob {
+            service: crate::services::migration_service::MigrationService::new(db.clone()),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(120),
+        secs(900),
+        Burst,
+        McpIntrospectionJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(60),
+        secs(3600),
+        Burst,
+        TokenInvalidationPruneJob,
+    ));
+    tokio::spawn(run_on_interval(
+        secs(90),
+        secs(3600),
+        Burst,
+        JtiCleanupJob {
+            db: db.clone(),
+            grace: chrono::Duration::hours(24),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(15),
+        secs(60),
+        Burst,
+        HealthMonitorJob {
+            db: db.clone(),
+            lease_name: "health_monitor",
+            monitor: HealthMonitorService::new(db.clone(), MonitorConfig::default()),
+            config: config.clone(),
+            storage: primary_storage.clone(),
+        },
+    ));
+    // `SSO_SESSION_CLEANUP_INTERVAL_SECS` (default 600; `0` turns it off).
+    if let Some(every) =
+        crate::services::auth_config_service::sso_session_cleanup_interval_from_env()
+    {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(60),
+            secs(every),
+            Delay,
+            SsoSessionCleanupJob {
+                db: db.clone(),
+                lease_name: crate::services::auth_config_service::SSO_SESSION_CLEANUP_LEASE_NAME,
+            },
+        ));
+    }
+    // `SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS` (default 60; `0` turns it off).
+    if let Some(every) =
+        crate::services::auth_config_service::sso_exchange_code_cleanup_interval_from_env()
+    {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(30),
+            secs(every),
+            Delay,
+            SsoExchangeCodeCleanupJob {
+                db: db.clone(),
+                lease_name:
+                    crate::services::auth_config_service::SSO_EXCHANGE_CODE_CLEANUP_LEASE_NAME,
+            },
+        ));
+    } else {
+        tracing::warn!(
+            "SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS=0: expired SSO exchange codes are not deleted"
+        );
+    }
+    // `HEALTH_LOG_RETENTION_DAYS` (default 30; zero or negative keeps every row).
+    if let Some(days) =
+        crate::services::health_monitor_service::health_log_retention_days_from_env()
+    {
+        use crate::services::health_monitor_service as health;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(300),
+            secs(health::HEALTH_LOG_RETENTION_INTERVAL_SECS),
+            Delay,
+            HealthLogRetentionJob {
+                db: db.clone(),
+                lease_name: health::HEALTH_LOG_RETENTION_LEASE_NAME,
+                monitor: HealthMonitorService::new(db.clone(), MonitorConfig::default()),
+                days,
+            },
+        ));
+    }
+    // `METRICS_SNAPSHOT_RETENTION_DAYS` (default 400; zero or negative keeps
+    // every snapshot).
+    if let Some(days) =
+        crate::services::analytics_service::metrics_snapshot_retention_days_from_env()
+    {
+        use crate::services::analytics_service as analytics;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(600),
+            secs(analytics::METRICS_SNAPSHOT_RETENTION_INTERVAL_SECS),
+            Delay,
+            MetricsSnapshotRetentionJob {
+                db: db.clone(),
+                lease_name: analytics::METRICS_SNAPSHOT_RETENTION_LEASE_NAME,
+                service: AnalyticsService::new(db.clone()),
+                days,
+            },
+        ));
+    }
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(60),
+        secs(config.lifecycle_check_interval_secs),
+        Burst,
+        LifecycleJob {
+            db: db.clone(),
+            lease_name: "lifecycle_policy_execution",
+            service: LifecycleService::new(db.clone())
+                .with_proxy_service(proxy_service.clone())
+                .with_npm_packument_cache(npm_packument_cache)
+                .with_derived_state(lifecycle_derived_state),
+        },
+    ));
+    // `Delay` keeps the cadence honest when a tick takes longer than the
+    // interval (large backlog); the jittered startup keeps replicas from
+    // contending on the very first tick (PR #1212 audit, M2).
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(90),
+        secs(config.stuck_scan_check_interval_secs),
+        Delay,
+        StuckScanJob {
+            service: ScanResultService::new(db.clone()),
+            threshold_secs: config.stuck_scan_threshold_secs,
+            reap_limit: config.stuck_scan_reap_limit,
+        },
+    ));
+    // Opt-in: `STORAGE_SCRUB_INTERVAL_SECS` > 0.
+    if config.storage_scrub_interval_secs > 0 {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(300),
+            secs(config.storage_scrub_interval_secs.max(60)),
+            Delay,
+            StorageScrubJob {
+                service: crate::services::storage_scrub_service::StorageScrubService::new(
+                    db.clone(),
+                    storage_registry.clone(),
+                ),
+                opts: crate::services::storage_scrub_service::ScrubOptions {
+                    max_objects: config.storage_scrub_max_objects.max(1),
+                    max_bytes: config.storage_scrub_max_bytes.max(1),
+                    repair: false,
+                    repository_id: None,
+                },
+            },
+        ));
+    }
+    // Every `LDAP_SYNC_INTERVAL` seconds (default 3600, `0` disables). A pass
+    // with no enabled LDAP provider costs two queries.
+    if let Some(every) = crate::services::ldap_sync_service::sync_interval_from_env() {
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(600),
+            every,
+            Delay,
+            LdapSyncJob {
+                db: db.clone(),
+                auth: Arc::new(crate::services::auth_service::AuthService::new(
+                    db.clone(),
+                    Arc::new(config.clone()),
+                )),
+                settings: Arc::new(crate::services::ldap_sync_service::settings_from_env()),
+            },
+        ));
+    }
+    // The orphaned row-less Maven flat-object sweep is opt-in for the same
+    // reason blob deletion is (#3431): its candidates are keys the catalog
+    // cannot see, which on a migrated instance is the expected state of
+    // legitimate legacy data. Unset, that sweep reports what it would reclaim
+    // and deletes nothing.
+    tokio::spawn(run_on_cron(
+        jittered_startup_delay(120),
+        CronSpec {
+            expression: config.gc_schedule.clone(),
+            setting: "GC_SCHEDULE",
+            default_expression: "0 0 * * * *",
+            default_description: "hourly",
+            fallback_delay: secs(3600),
+        },
+        StorageGcJob {
+            service: crate::services::storage_gc_service::StorageGcService::new(
+                db.clone(),
+                storage_registry.clone(),
+            )
+            .with_trash_retention_days(config.gc_trash_retention_days)
+            .with_maven_flat_gc_enabled(config.maven_flat_gc_enabled)
+            .with_min_blob_age_secs(config.blob_gc_min_age_secs),
+            gate_db: db.clone(),
+            stats_service: crate::services::storage_stats_service::StorageStatsService::new(
+                db.clone(),
+                &config.storage_backend,
+            ),
+            blob_gc_enabled: config.blob_gc_enabled,
+            blob_gc_sweep_grace_secs: config.blob_gc_sweep_grace_secs as i64,
+        },
+    ));
+    tokio::spawn(run_on_cron(
+        jittered_startup_delay(150),
+        CronSpec {
+            expression: config.storage_stats_schedule.clone(),
+            setting: "STORAGE_STATS_SCHEDULE",
+            default_expression: "0 0 */4 * * *",
+            default_description: "every 4h",
+            fallback_delay: secs(4 * 3600),
+        },
+        StorageStatsJob {
+            service: crate::services::storage_stats_service::StorageStatsService::new(
+                db.clone(),
+                &config.storage_backend,
+            ),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(200),
+        secs(1800),
+        Skip,
+        UsageLedgerJob {
+            service: crate::services::repository_service::RepositoryService::new(db.clone()),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(5),
+        secs(60),
+        Skip,
+        RowCountsJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(45),
+        secs(300),
+        Burst,
+        BackupSchedulesJob {
+            db: db.clone(),
+            config: config.clone(),
+            storage_registry: storage_registry.clone(),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(120),
+        secs(300),
+        Burst,
+        SyncPolicyJob { db: db.clone() },
+    ));
+
+    // Webhook delivery worker (#5195): claims when a delivery is enqueued or a
+    // lane finishes, and polls every few seconds for retries that came due.
+    {
+        let db = db.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(secs(15)).await;
+            crate::api::handlers::webhooks::run_webhook_delivery_worker(db).await;
         });
     }
 
-    // Download statistics retention (#4541): opt-in via
-    // DOWNLOAD_STATS_RETENTION_DAYS. Trims download_statistics and
-    // proxy_download_statistics on one replica at a time; the lease is renewed
-    // for the whole pass and a lost lease stops it between batches (#3502).
+    tokio::spawn(run_on_interval(
+        secs(60),
+        secs(600),
+        Burst,
+        WebhookSecretCleanupJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
+        secs(45),
+        secs(300),
+        Burst,
+        CurationSyncJob {
+            db: db.clone(),
+            lease_name: "curation_sync",
+            pause: UpstreamPauseGate::new(upstream_pause::CURATION_SYNC_JOB),
+        },
+    ));
+    // Opt-in via `RPM_VERSION_RETENTION_KEEP` (unset / 0 keeps every version).
+    if let Some(keep) = crate::services::rpm_version_retention::keep_from_env() {
+        use crate::services::rpm_version_retention as retention;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(180),
+            secs(retention::RETENTION_INTERVAL_SECS),
+            Delay,
+            RpmVersionRetentionJob {
+                db: db.clone(),
+                lease_name: retention::RETENTION_LEASE_NAME,
+                registry: storage_registry.clone(),
+                keep,
+            },
+        ));
+    }
+    // The audit retention period in force is logged once at startup.
+    {
+        use crate::services::audit_retention as retention;
+        let job = AuditRetentionJob {
+            db: db.clone(),
+            lease_name: retention::AUDIT_RETENTION_LEASE_NAME,
+        };
+        tokio::spawn(async move {
+            job.log_startup().await;
+            run_on_interval(
+                jittered_startup_delay(240),
+                secs(retention::AUDIT_RETENTION_INTERVAL_SECS),
+                Delay,
+                job,
+            )
+            .await
+        });
+    }
+    {
+        use crate::services::build_retention as retention;
+        let job = BuildRetentionJob { db: db.clone() };
+        tokio::spawn(async move {
+            job.log_startup().await;
+            run_on_interval(
+                jittered_startup_delay(240),
+                secs(retention::BUILD_RETENTION_INTERVAL_SECS),
+                Delay,
+                job,
+            )
+            .await
+        });
+    }
+    // Opt-in via DOWNLOAD_STATS_RETENTION_DAYS.
     {
         use crate::services::download_stats_retention as retention;
         let days = retention::retention_days_from_env();
         let every = retention::interval_secs_from_env();
         tracing::info!("{}", retention::startup_message(days, every));
         if let Some(days) = days {
-            let db = db.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(jittered_startup_delay(every.min(240))).await;
-                let mut ticker = interval(Duration::from_secs(every));
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    let Some(lease) =
-                        crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                            &db,
-                            retention::DOWNLOAD_STATS_RETENTION_LEASE_NAME,
-                            retention::DOWNLOAD_STATS_RETENTION_LEASE_TTL_SECS,
-                        )
-                        .await
-                    else {
-                        tracing::debug!(
-                            "Another replica owns the download statistics retention lease"
-                        );
-                        continue;
-                    };
-                    let (renewal, lost) = lease.spawn_renewal_with_cancellation(
-                        db.clone(),
-                        retention::DOWNLOAD_STATS_RETENTION_LEASE_TTL_SECS,
-                    );
-                    match retention::apply_retention(
-                        &db,
-                        Some(days),
-                        retention::DOWNLOAD_STATS_RETENTION_BATCH_SIZE,
-                        Some(&lost),
-                    )
-                    .await
-                    {
-                        Ok(r) => tracing::info!(
-                            retention_days = days,
-                            hosted_rows_deleted = r.hosted_rows_deleted,
-                            proxy_rows_deleted = r.proxy_rows_deleted,
-                            batches = r.batches,
-                            interrupted = r.interrupted,
-                            "Download statistics retention pass"
-                        ),
-                        Err(e) => {
-                            tracing::warn!("Download statistics retention pass failed: {}", e)
-                        }
-                    }
-                    drop(renewal);
-                    lease.release(&db).await;
-                }
-            });
+            tokio::spawn(run_on_interval(
+                jittered_startup_delay(every.min(240)),
+                secs(every),
+                Delay,
+                DownloadStatsRetentionJob {
+                    db: db.clone(),
+                    lease_name: retention::DOWNLOAD_STATS_RETENTION_LEASE_NAME,
+                    days,
+                },
+            ));
         }
     }
-
-    // Chunked upload session cleanup + orphaned incus staging sweep (every hour)
-    {
-        let db = db.clone();
-        // #1654: the DB-tracked session reaper below only covers uploads that
-        // inserted a session row. A monolithic incus upload — or a chunked one
-        // killed before its INSERT — stages bytes to a file with no DB row, so
-        // a receive cut short by OOM / eviction / restart leaves an orphan that
-        // nothing reaps. `sweep_orphan_staging_files` exists but was only wired
-        // to the manual admin /cleanup endpoint (gap in merged #1622). Run it on
-        // the same hourly cadence and 24h threshold as the session reaper.
-        let storage_path = config.storage_path.clone();
-        // #3922: the reaper also purges staged chunk objects of failed,
-        // cancelled and expired sessions, which live in each repository's
-        // storage backend.
-        let upload_registry = storage_registry.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(120)).await;
-            let mut ticker = interval(Duration::from_secs(3600)); // 1 hour
-
-            loop {
-                ticker.tick().await;
-                tracing::debug!("Cleaning up expired upload sessions");
-
-                match crate::services::upload_service::UploadService::cleanup_expired(
-                    &db,
-                    &upload_registry,
-                )
-                .await
-                {
-                    Ok(count) if count > 0 => {
-                        tracing::info!("Cleaned up {} expired upload sessions", count);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Upload session cleanup failed: {}", e);
-                    }
-                    _ => {}
-                }
-
-                let scratch = std::path::Path::new(&storage_path).join(".uploads");
-                let stale_scratch =
-                    crate::services::upload_service::sweep_stale_assembly_scratch(&scratch).await;
-                if stale_scratch > 0 {
-                    tracing::info!(
-                        "Removed {} stale chunked-upload scratch file(s)",
-                        stale_scratch
-                    );
-                }
-
-                // #3916: generic uploads staged on object storage by a
-                // replica that died before promoting or deleting them.
-                let stale_staging =
-                    crate::api::handlers::proxy_helpers::sweep_stale_generic_upload_staging(
-                        &db,
-                        &upload_registry,
-                        crate::api::handlers::proxy_helpers::GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
-                    )
-                    .await;
-                if stale_staging > 0 {
-                    tracing::info!(
-                        "Removed {} orphaned generic upload staging object(s)",
-                        stale_staging
-                    );
-                }
-
-                let swept =
-                    crate::api::handlers::incus::sweep_orphan_staging_files(&storage_path, 24)
-                        .await;
-                if swept > 0 {
-                    tracing::info!("Swept {} orphaned incus staging file(s)", swept);
-                }
-            }
-        });
+    // Off with PROXY_CACHE_RECATALOG_INTERVAL_SECS=0.
+    if let Some(proxy) = proxy_service.as_ref() {
+        use crate::services::proxy_cache_recatalog as recatalog;
+        let sweep_config = recatalog::SweepConfig::from_env();
+        tracing::info!("{}", sweep_config.startup_message());
+        if let Some(every) = sweep_config.interval {
+            let startup = sweep_config.startup_delay_secs();
+            tokio::spawn(run_on_interval(
+                jittered_startup_delay(startup),
+                every,
+                Delay,
+                RecatalogJob {
+                    db: db.clone(),
+                    lease_name: recatalog::LEASE_NAME,
+                    sweep: recatalog::RecatalogSweep::new(
+                        db.clone(),
+                        proxy.cache_storage_backend(),
+                        proxy.cache_scope().clone(),
+                        sweep_config,
+                    ),
+                    mid_walk: false,
+                    completed: false,
+                },
+            ));
+        }
     }
+    tokio::spawn(run_on_interval(
+        secs(120),
+        secs(3600),
+        Burst,
+        UploadCleanupJob {
+            db: db.clone(),
+            storage_path: config.storage_path.clone(),
+            registry: storage_registry.clone(),
+        },
+    ));
 
-    // Password expiry notifications (configurable interval, default: hourly)
+    // Password expiry notifications (configurable interval, default: hourly).
+    //
+    // Named in the one "Background schedulers started" line below; it used
+    // to log its own copy of that line as well (#5656).
+    let password_expiry: &str;
     if config.password_expiry_days > 0 {
         if let Some(smtp) = smtp_service {
-            let db = db.clone();
-            let expiry_days = config.password_expiry_days;
-            let warning_tiers = config.password_expiry_warning_days.clone();
-            let check_secs = config.password_expiry_check_interval_secs;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                let mut ticker = interval(Duration::from_secs(check_secs));
-
-                loop {
-                    ticker.tick().await;
-                    tracing::debug!("Checking for password expiry notifications");
-
-                    match crate::services::password_expiry_service::send_expiry_notifications(
-                        &db,
-                        &smtp,
-                        expiry_days,
-                        &warning_tiers,
-                    )
-                    .await
-                    {
-                        Ok(count) if count > 0 => {
-                            tracing::info!("Sent {} password expiry notification(s)", count,);
-                        }
-                        Err(e) => {
-                            tracing::warn!("Password expiry notification check failed: {}", e);
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            tracing::info!(
-                "Background schedulers started: metrics, health monitor, lifecycle, stuck-scan janitor, backup schedules, sync policies, webhook retries, curation sync, upload cleanup, password expiry notifications"
-            );
+            tokio::spawn(run_on_interval(
+                secs(60),
+                secs(config.password_expiry_check_interval_secs),
+                Burst,
+                PasswordExpiryJob {
+                    db: db.clone(),
+                    smtp,
+                    expiry_days: config.password_expiry_days,
+                    warning_tiers: config.password_expiry_warning_days.clone(),
+                },
+            ));
+            password_expiry = ", password expiry notifications";
         } else {
-            tracing::info!(
-                "Background schedulers started: metrics, health monitor, lifecycle, stuck-scan janitor, backup schedules, sync policies, webhook retries, curation sync, upload cleanup (password expiry notifications skipped: SMTP not configured)"
-            );
+            password_expiry = " (password expiry notifications skipped: SMTP not configured)";
         }
     } else {
-        tracing::info!(
-            "Background schedulers started: metrics, health monitor, lifecycle, stuck-scan janitor, backup schedules, sync policies, webhook retries, curation sync, upload cleanup"
-        );
+        password_expiry = "";
     }
-    // Download-ticket cleanup (every 10 minutes).
-    //
-    // Tickets self-expire on use via `expires_at > NOW()` in
-    // `validate_download_ticket`, so this is hygiene rather than correctness.
-    // 30-second TTL plus high churn means rows accumulate quickly under load
-    // even though each row is small. A 10-minute cadence keeps the table from
-    // unbounded growth without spamming the database.
-    {
-        let db = db.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut ticker = interval(Duration::from_secs(600)); // 10 minutes
-
-            loop {
-                ticker.tick().await;
-                tracing::debug!("Cleaning up expired download tickets");
-
-                match crate::services::auth_config_service::AuthConfigService::cleanup_expired_download_tickets(&db).await {
-                    Ok(count) if count > 0 => {
-                        tracing::debug!("Cleaned up {} expired download tickets", count);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Download ticket cleanup failed: {}", e);
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
-    // Age-gate auto-approval sweep (every 5 minutes).
-    //
-    // The npm packument / PyPI simple-index filters intentionally do NOT flip a
-    // pending review to `approved` when its version crosses the age threshold —
-    // that would be a write on a cacheable metadata GET. Instead this sweep does
-    // the bookkeeping off the request path: one UPDATE per tick approves every
-    // pending review whose version has aged past its repo's threshold. Serving is
-    // unaffected in the interim (the filters decide directly from the publish
-    // timestamp), so this only keeps the review queue's persisted status accurate.
-    // The UPDATE is idempotent and row-locked, so running it on multiple replicas
-    // is safe; startup jitter de-synchronizes replicas' first tick.
-    {
-        let db = db.clone();
-        let event_bus = event_bus.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(75)).await;
-            let service = AgeGateService::new(db, event_bus);
-            let mut ticker = interval(Duration::from_secs(300)); // 5 minutes
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-            loop {
-                ticker.tick().await;
-                match service.auto_approve_aged_reviews().await {
-                    Ok(n) if n > 0 => {
-                        tracing::info!("Age-gate sweep: auto-approved {} aged review(s)", n);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("Age-gate auto-approval sweep failed: {}", e);
-                    }
-                }
-            }
-        });
-    }
-
-    // Environment advisory re-evaluation (#4055): drain detected advisory
-    // deltas and re-evaluate stored environments against them (every 60s).
-    //
-    // The DELTA does the scoping — the advisory client's cache refresh
-    // detects "the answer for (ecosystem, name) changed" and persists one
-    // row per package; this tick only processes what changed, so there is
-    // no timer walking every environment. Singleton lease (cluster_work):
-    // without it every replica drains the same pending rows and replays the
-    // same transitions. The lease is released after the tick — processed_at
-    // then gates what the next occurrence picks up.
-    {
-        let db = db.clone();
-        let event_bus = event_bus.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(jittered_startup_delay(45)).await;
-            let service = crate::services::environment_reeval::EnvironmentReevalService::new(
+    tokio::spawn(run_on_interval(
+        secs(60),
+        secs(600),
+        Burst,
+        DownloadTicketCleanupJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(75),
+        secs(300),
+        Delay,
+        AgeGateJob {
+            service: AgeGateService::new(db.clone(), event_bus.clone()),
+        },
+    ));
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(45),
+        secs(60),
+        Delay,
+        EnvironmentReevalJob {
+            db: db.clone(),
+            lease_name: "environment_reeval",
+            service: crate::services::environment_reeval::EnvironmentReevalService::new(
                 db.clone(),
                 advisory_client,
                 event_bus,
-            );
-            let mut ticker = interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut pause = UpstreamPauseGate::new(upstream_pause::ENVIRONMENT_REEVAL_JOB);
-
-            loop {
-                ticker.tick().await;
-                // #5288: re-evaluation queries OSV; pending deltas wait.
-                if pause.skip_tick(&db).await {
-                    continue;
-                }
-                let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
-                    &db,
-                    "environment_reeval",
-                    120.0,
-                )
-                .await
-                else {
-                    tracing::debug!(
-                        "Another replica owns the environment re-evaluation lease; skipping tick"
-                    );
-                    continue;
-                };
-                match service.process_pending_deltas(100).await {
-                    Ok(n) if n > 0 => {
-                        tracing::info!(
-                            "Environment re-evaluation: processed {n} advisory delta(s)"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("Environment re-evaluation tick failed: {}", e);
-                    }
-                }
-                lease.release(&db).await;
-            }
-        });
-    }
+            ),
+            pause: UpstreamPauseGate::new(upstream_pause::ENVIRONMENT_REEVAL_JOB),
+        },
+    ));
 
     tracing::info!(
-        "Background schedulers started: metrics, health monitor, lifecycle, stuck-scan janitor, backup schedules, sync policies, webhook retries, curation sync, upload cleanup, download ticket cleanup, age-gate auto-approval, environment advisory re-evaluation, audit retention"
+        "Background schedulers started: metrics, health monitor, lifecycle, stuck-scan janitor, backup schedules, sync policies, webhook retries, curation sync, upload cleanup, download ticket cleanup, age-gate auto-approval, environment advisory re-evaluation, audit retention, build retention{password_expiry}"
     );
 }
 
@@ -1777,6 +2434,19 @@ async fn execute_due_backup_schedules(
     config: &Config,
     storage_registry: &Arc<crate::storage::StorageRegistry>,
 ) -> crate::error::Result<()> {
+    execute_due_backup_schedules_for(db, config, storage_registry, None).await
+}
+
+/// [`execute_due_backup_schedules`] over an explicit set of schedules
+/// (`Some(ids)`) or every due one (`None`, the scheduled path). The id-set
+/// form lets a test run the executor without claiming schedules other tests
+/// have seeded; a listed schedule must still be enabled and due.
+async fn execute_due_backup_schedules_for(
+    db: &PgPool,
+    config: &Config,
+    storage_registry: &Arc<crate::storage::StorageRegistry>,
+    only_schedules: Option<&[uuid::Uuid]>,
+) -> crate::error::Result<()> {
     // Find schedules where next_run_at <= now
     let due_schedules = sqlx::query_as::<_, DueBackupSchedule>(
         r#"
@@ -1784,10 +2454,12 @@ async fn execute_due_backup_schedules(
         FROM backup_schedules
         WHERE is_enabled = true
           AND (next_run_at IS NULL OR next_run_at <= NOW())
+          AND ($1::uuid[] IS NULL OR id = ANY($1))
         ORDER BY next_run_at ASC NULLS FIRST
         LIMIT 5
         "#,
     )
+    .bind(only_schedules)
     .fetch_all(db)
     .await
     .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
@@ -1837,6 +2509,14 @@ async fn execute_due_backup_schedules(
         };
 
     for due_schedule in &due_schedules {
+        // #5921: a draining process starts no new backup run; another
+        // replica claims the due run.
+        if crate::services::shutdown_drain::is_draining() {
+            tracing::info!(
+                "draining for shutdown; leaving due scheduled backups to another replica"
+            );
+            break;
+        }
         let claimed = match claim_backup_schedule_run(
             db,
             due_schedule.id,
@@ -2106,6 +2786,15 @@ async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
     metrics_service::set_storage_gauge(stats.storage, stats.artifacts, stats.repos);
     metrics_service::set_user_gauge(stats.users);
     metrics_service::set_db_pool_gauges(db);
+
+    // #6565: the signal behind "this peer keeps failing" is already stored;
+    // publish it per peer without adding a status value or a migration.
+    let peers: Vec<(uuid::Uuid, i32)> =
+        sqlx::query_as("SELECT id, consecutive_failures FROM peer_instances")
+            .fetch_all(db)
+            .await
+            .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    metrics_service::sync_peer_consecutive_failures_gauges(&peers);
 
     Ok(())
 }
@@ -5967,5 +6656,2006 @@ mod tests {
         assert!(LifecycleCycleTotals::from_results(&[lifecycle_result(0, 0, 0, 0)]).is_empty());
         report_lifecycle_cycle(&[]);
         report_lifecycle_cycle(&[lifecycle_result(0, 0, 0, 0)]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Job drivers: timing under tokio's paused clock
+    // -----------------------------------------------------------------------
+
+    /// A job that counts its ticks and follows a script of `next_run` answers
+    /// (one per tick, then `Interval`).
+    struct CountingJob {
+        ticks: Arc<std::sync::atomic::AtomicUsize>,
+        script: std::collections::VecDeque<NextRun>,
+        next: NextRun,
+    }
+
+    impl CountingJob {
+        fn new(
+            ticks: &Arc<std::sync::atomic::AtomicUsize>,
+            script: impl IntoIterator<Item = NextRun>,
+        ) -> Self {
+            Self {
+                ticks: ticks.clone(),
+                script: script.into_iter().collect(),
+                next: NextRun::Interval,
+            }
+        }
+    }
+
+    impl ScheduledJob for CountingJob {
+        async fn tick(&mut self) {
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.next = self.script.pop_front().unwrap_or(NextRun::Interval);
+        }
+
+        fn next_run(&self) -> NextRun {
+            self.next
+        }
+    }
+
+    /// Let every task woken by the last clock move run to its next await.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Move the paused clock forward by `secs` and return the tick count.
+    async fn advance_secs(secs: u64, ticks: &std::sync::atomic::AtomicUsize) -> usize {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        settle().await;
+        ticks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_on_interval_waits_out_the_startup_delay_then_ticks_once_per_period() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver = tokio::spawn(run_on_interval(
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            MissedTickBehavior::Delay,
+            CountingJob::new(&ticks, []),
+        ));
+        settle().await;
+        assert_eq!(advance_secs(0, &ticks).await, 0, "nothing before startup");
+        assert_eq!(
+            advance_secs(29, &ticks).await,
+            0,
+            "still in the startup delay"
+        );
+        assert_eq!(
+            advance_secs(1, &ticks).await,
+            1,
+            "first tick right after it"
+        );
+        assert_eq!(advance_secs(59, &ticks).await, 1, "no tick inside a period");
+        assert_eq!(advance_secs(1, &ticks).await, 2, "one tick per period");
+        assert_eq!(advance_secs(60, &ticks).await, 3);
+        driver.abort();
+    }
+
+    /// `After` runs the job again ahead of the interval; `RestartInterval`
+    /// puts the next run a full period after the tick that asked for it.
+    #[tokio::test(start_paused = true)]
+    async fn run_on_interval_honours_the_jobs_next_run() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver = tokio::spawn(run_on_interval(
+            Duration::ZERO,
+            Duration::from_secs(60),
+            MissedTickBehavior::Delay,
+            CountingJob::new(
+                &ticks,
+                [
+                    NextRun::After(Duration::from_secs(5)),
+                    NextRun::RestartInterval,
+                ],
+            ),
+        ));
+        // t=0: first tick, asks to continue after 5s.
+        assert_eq!(advance_secs(0, &ticks).await, 1);
+        assert_eq!(advance_secs(4, &ticks).await, 1);
+        // t=5: second tick, asks for a fresh interval from now.
+        assert_eq!(advance_secs(1, &ticks).await, 2);
+        // t=60 is where the original interval would have fired.
+        assert_eq!(advance_secs(55, &ticks).await, 2, "the interval restarted");
+        // t=65: a full period after the restart.
+        assert_eq!(advance_secs(5, &ticks).await, 3);
+        assert_eq!(advance_secs(60, &ticks).await, 4, "back on the interval");
+        driver.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_on_cron_ticks_on_every_occurrence_after_startup() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver = tokio::spawn(run_on_cron(
+            Duration::from_secs(10),
+            CronSpec {
+                expression: "* * * * * *".to_string(),
+                setting: "TEST_SCHEDULE",
+                default_expression: "0 0 * * * *",
+                default_description: "hourly",
+                fallback_delay: Duration::from_secs(1),
+            },
+            CountingJob::new(&ticks, []),
+        ));
+        settle().await;
+        assert_eq!(
+            advance_secs(9, &ticks).await,
+            0,
+            "still in the startup delay"
+        );
+        let mut seen = advance_secs(1, &ticks).await;
+        for _ in 0..3 {
+            seen = advance_secs(1, &ticks).await;
+        }
+        assert!(seen >= 2, "an every-second schedule must tick: {seen}");
+        driver.abort();
+    }
+
+    #[test]
+    fn cron_spec_falls_back_to_its_default_for_an_invalid_expression() {
+        let spec = |expression: &str| CronSpec {
+            expression: expression.to_string(),
+            setting: "GC_SCHEDULE",
+            default_expression: "0 0 */4 * * *",
+            default_description: "every 4h",
+            fallback_delay: Duration::from_secs(1),
+        };
+        let first = |s: Schedule| s.upcoming(Utc).next().expect("next occurrence");
+        let default = Schedule::from_str("0 0 */4 * * *").expect("valid");
+        assert_eq!(first(spec("not a cron").schedule()), first(default.clone()));
+        // A valid 5-field expression is used as configured, not the default.
+        let configured = spec("*/5 * * * *").schedule();
+        assert_eq!(
+            first(configured),
+            first(Schedule::from_str("0 */5 * * * *").expect("valid"))
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Jobs: every tick survives a database outage
+    // -----------------------------------------------------------------------
+
+    /// A pool whose every query fails at once, standing in for an unreachable
+    /// database.
+    async fn closed_pool() -> PgPool {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
+            .expect("lazy pool");
+        pool.close().await;
+        pool
+    }
+
+    fn empty_registry() -> Arc<crate::storage::StorageRegistry> {
+        Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::new(),
+            "filesystem".to_string(),
+        ))
+    }
+
+    fn filesystem_backend(dir: &std::path::Path) -> Arc<dyn crate::storage::StorageBackend> {
+        Arc::new(crate::storage::filesystem::FilesystemStorage::new(dir))
+    }
+
+    fn recatalog_sweep(db: PgPool, dir: &std::path::Path) -> RecatalogJob {
+        use crate::services::proxy_cache_recatalog as recatalog;
+        RecatalogJob {
+            db: db.clone(),
+            lease_name: "test-recatalog-unused",
+            sweep: recatalog::RecatalogSweep::new(
+                db,
+                Arc::new(crate::services::storage_service::FilesystemBackend::new(
+                    dir.to_path_buf(),
+                )),
+                crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+                recatalog::SweepConfig::from_values(None, None, None),
+            ),
+            mid_walk: true,
+            completed: true,
+        }
+    }
+
+    /// Config whose SMTP transport is configured (never contacted: the
+    /// notification query fails first).
+    fn smtp_config() -> Config {
+        let mut config = Config::test_config();
+        config.smtp_host = Some("127.0.0.1".to_string());
+        config
+    }
+
+    /// Every job's tick must log and return when the database is down: a run
+    /// that panicked or returned early with an error would end the job's loop
+    /// for good. Lease-gated jobs skip the tick, so their work never starts.
+    #[tokio::test]
+    async fn every_job_tick_returns_when_the_database_is_unreachable() {
+        let db = closed_pool().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config::test_config();
+        let event_bus = Arc::new(EventBus::new(16));
+        let advisory = Arc::new(crate::services::scanner_service::AdvisoryClient::new(None));
+
+        MetricsSnapshotJob {
+            service: AnalyticsService::new(db.clone()),
+        }
+        .tick()
+        .await;
+        GaugeMetricsJob { db: db.clone() }.tick().await;
+        LapsedAcknowledgementsJob {
+            service: crate::services::finding_acknowledgements::FindingAcknowledgementService::new(
+                db.clone(),
+            ),
+        }
+        .tick()
+        .await;
+        StaleMigrationJobsJob {
+            service: crate::services::migration_service::MigrationService::new(db.clone()),
+        }
+        .tick()
+        .await;
+        McpIntrospectionJob { db: db.clone() }.tick().await;
+        TokenInvalidationPruneJob.tick().await;
+        JtiCleanupJob {
+            db: db.clone(),
+            grace: chrono::Duration::hours(24),
+        }
+        .tick()
+        .await;
+        HealthMonitorJob {
+            db: db.clone(),
+            lease_name: "test-health-unused",
+            monitor: HealthMonitorService::new(db.clone(), MonitorConfig::default()),
+            config: config.clone(),
+            storage: filesystem_backend(dir.path()),
+        }
+        .tick()
+        .await;
+        LifecycleJob {
+            db: db.clone(),
+            lease_name: "test-lifecycle-unused",
+            service: LifecycleService::new(db.clone()),
+        }
+        .tick()
+        .await;
+        StuckScanJob {
+            service: ScanResultService::new(db.clone()),
+            threshold_secs: 3600,
+            reap_limit: 10,
+        }
+        .tick()
+        .await;
+        StorageScrubJob {
+            service: crate::services::storage_scrub_service::StorageScrubService::new(
+                db.clone(),
+                empty_registry(),
+            ),
+            opts: crate::services::storage_scrub_service::ScrubOptions {
+                max_objects: 1,
+                max_bytes: 1,
+                repair: false,
+                repository_id: None,
+            },
+        }
+        .tick()
+        .await;
+        LdapSyncJob {
+            db: db.clone(),
+            auth: Arc::new(crate::services::auth_service::AuthService::new(
+                db.clone(),
+                Arc::new(config.clone()),
+            )),
+            settings: Arc::new(crate::services::ldap_sync_service::settings_from_env()),
+        }
+        .tick()
+        .await;
+        StorageGcJob {
+            service: crate::services::storage_gc_service::StorageGcService::new(
+                db.clone(),
+                empty_registry(),
+            ),
+            gate_db: db.clone(),
+            stats_service: crate::services::storage_stats_service::StorageStatsService::new(
+                db.clone(),
+                "filesystem",
+            ),
+            blob_gc_enabled: false,
+            blob_gc_sweep_grace_secs: 3600,
+        }
+        .tick()
+        .await;
+        StorageStatsJob {
+            service: crate::services::storage_stats_service::StorageStatsService::new(
+                db.clone(),
+                "filesystem",
+            ),
+        }
+        .tick()
+        .await;
+        UsageLedgerJob {
+            service: crate::services::repository_service::RepositoryService::new(db.clone()),
+        }
+        .tick()
+        .await;
+        RowCountsJob { db: db.clone() }.tick().await;
+        BackupSchedulesJob {
+            db: db.clone(),
+            config: config.clone(),
+            storage_registry: empty_registry(),
+        }
+        .tick()
+        .await;
+        SyncPolicyJob { db: db.clone() }.tick().await;
+        WebhookSecretCleanupJob { db: db.clone() }.tick().await;
+        CurationSyncJob {
+            db: db.clone(),
+            lease_name: "test-curation-unused",
+            pause: UpstreamPauseGate::new(upstream_pause::CURATION_SYNC_JOB),
+        }
+        .tick()
+        .await;
+        RpmVersionRetentionJob {
+            db: db.clone(),
+            lease_name: "test-rpm-retention-unused",
+            registry: empty_registry(),
+            keep: 3,
+        }
+        .tick()
+        .await;
+        let mut audit = AuditRetentionJob {
+            db: db.clone(),
+            lease_name: "test-audit-retention-unused",
+        };
+        audit.log_startup().await;
+        audit.tick().await;
+        let mut build = BuildRetentionJob { db: db.clone() };
+        build.log_startup().await;
+        build.tick().await;
+        DownloadStatsRetentionJob {
+            db: db.clone(),
+            lease_name: "test-download-stats-unused",
+            days: 30,
+        }
+        .tick()
+        .await;
+        PasswordExpiryJob {
+            db: db.clone(),
+            smtp: Arc::new(SmtpService::new(&smtp_config()).expect("smtp transport")),
+            expiry_days: 90,
+            warning_tiers: vec![14, 7, 1],
+        }
+        .tick()
+        .await;
+        DownloadTicketCleanupJob { db: db.clone() }.tick().await;
+        AgeGateJob {
+            service: AgeGateService::new(db.clone(), event_bus.clone()),
+        }
+        .tick()
+        .await;
+        EnvironmentReevalJob {
+            db: db.clone(),
+            lease_name: "test-env-reeval-unused",
+            service: crate::services::environment_reeval::EnvironmentReevalService::new(
+                db.clone(),
+                advisory,
+                event_bus,
+            ),
+            pause: UpstreamPauseGate::new(upstream_pause::ENVIRONMENT_REEVAL_JOB),
+        }
+        .tick()
+        .await;
+
+        // With blob deletion enabled the readiness gate is consulted first; a
+        // gate that cannot be read forces dry-run, and every phase logs its
+        // own failure.
+        let registry = empty_registry();
+        run_storage_gc_tick_follow_on(
+            &crate::services::storage_gc_service::StorageGcService::new(db.clone(), registry),
+            &db,
+            &crate::services::storage_stats_service::StorageStatsService::new(
+                db.clone(),
+                "filesystem",
+            ),
+            true,
+            3600,
+            None,
+        )
+        .await;
+
+        // A re-catalog tick that could not take its lease leaves no walk in
+        // progress: the next run is the ordinary interval tick.
+        let mut recatalog = recatalog_sweep(db.clone(), dir.path());
+        recatalog.tick().await;
+        assert_eq!(recatalog.next_run(), NextRun::Interval);
+    }
+
+    #[tokio::test]
+    async fn recatalog_job_continues_a_partial_walk_and_restarts_after_a_complete_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut job = recatalog_sweep(closed_pool().await, dir.path());
+        for (mid_walk, completed, expected) in [
+            (
+                true,
+                false,
+                NextRun::After(crate::services::proxy_cache_recatalog::CONTINUE_DELAY),
+            ),
+            (false, true, NextRun::RestartInterval),
+            (false, false, NextRun::Interval),
+        ] {
+            job.mid_walk = mid_walk;
+            job.completed = completed;
+            assert_eq!(
+                job.next_run(),
+                expected,
+                "mid_walk={mid_walk} completed={completed}"
+            );
+        }
+    }
+
+    /// The upload-cleanup tick reaps what the database cannot see: stale
+    /// chunked-upload assembly scratch and orphaned incus staging files, even
+    /// when the session reaper itself fails.
+    #[tokio::test]
+    async fn upload_cleanup_tick_reaps_stale_scratch_and_staging_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let month_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        let stale_file = |path: std::path::PathBuf| {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            let file = std::fs::File::create(&path).expect("create");
+            file.set_modified(month_ago).expect("age the file");
+            path
+        };
+        let scratch = stale_file(dir.path().join(".uploads").join("assemble-stale"));
+        let fresh = dir.path().join(".uploads").join("assemble-fresh");
+        std::fs::write(&fresh, b"in flight").expect("fresh scratch");
+        // `incus::STAGING_FILE_PREFIX`.
+        let staging = stale_file(dir.path().join(".incoming").join("ak-incus-upload-stale"));
+
+        UploadCleanupJob {
+            db: closed_pool().await,
+            storage_path: dir.path().to_string_lossy().into_owned(),
+            registry: empty_registry(),
+        }
+        .tick()
+        .await;
+
+        assert!(!scratch.exists(), "stale assembly scratch is removed");
+        assert!(!staging.exists(), "orphaned incus staging file is removed");
+        assert!(fresh.exists(), "an in-flight assembly is left alone");
+    }
+
+    /// `spawn_all` starts every job and returns at once: the jobs wait out
+    /// their own startup delays (none has fired yet under the paused clock).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_every_background_job() {
+        let db = closed_pool().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = smtp_config();
+        config.storage_path = dir.path().to_string_lossy().into_owned();
+        config.storage_scrub_interval_secs = 3600;
+        config.password_expiry_days = 90;
+        let proxy = Arc::new(crate::services::proxy_service::ProxyService::new(
+            db.clone(),
+            Arc::new(StorageService::new(Arc::new(
+                crate::services::storage_service::FilesystemBackend::new(dir.path().to_path_buf()),
+            ))),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        ));
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        // The opt-in jobs configured from the environment.
+        let opt_in = [
+            (
+                crate::services::rpm_version_retention::RPM_VERSION_RETENTION_KEEP_ENV,
+                "3",
+            ),
+            (
+                crate::services::download_stats_retention::RETENTION_DAYS_ENV,
+                "30",
+            ),
+        ];
+        for (name, value) in opt_in {
+            std::env::set_var(name, value);
+        }
+
+        spawn_all(
+            db,
+            config.clone(),
+            filesystem_backend(dir.path()),
+            empty_registry(),
+            Some(Arc::new(SmtpService::new(&config).expect("smtp transport"))),
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+            Some(proxy),
+            None,
+            crate::services::lifecycle_service::SweepDerivedState::default(),
+        );
+        settle().await;
+        for (name, _) in opt_in {
+            std::env::remove_var(name);
+        }
+
+        // 26 unconditional jobs, plus scrub, password expiry and (unless the
+        // environment turns them off) LDAP sync, the proxy re-catalog and the
+        // SSO session and exchange-code cleanups, the health log retention and
+        // the metric snapshot retention.
+        let started = metrics.num_alive_tasks() - before;
+        assert!(started >= 28, "only {started} background jobs are running");
+
+        // Without SMTP the password-expiry job is not started.
+        let before = metrics.num_alive_tasks();
+        let mut no_smtp = Config::test_config();
+        no_smtp.password_expiry_days = 90;
+        spawn_all(
+            closed_pool().await,
+            no_smtp,
+            filesystem_backend(dir.path()),
+            empty_registry(),
+            None,
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+            None,
+            None,
+            crate::services::lifecycle_service::SweepDerivedState::default(),
+        );
+        settle().await;
+        let started_without = metrics.num_alive_tasks() - before;
+        assert!(
+            started_without < started,
+            "no scrub, password expiry or re-catalog job: {started_without} vs {started}"
+        );
+
+        // Password expiry off: the job is not started either way.
+        let before = metrics.num_alive_tasks();
+        spawn_all(
+            closed_pool().await,
+            Config::test_config(),
+            filesystem_backend(dir.path()),
+            empty_registry(),
+            None,
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+            None,
+            None,
+            crate::services::lifecycle_service::SweepDerivedState::default(),
+        );
+        settle().await;
+        assert_eq!(metrics.num_alive_tasks() - before, started_without);
+    }
+
+    /// How many tasks one `spawn_all` call starts while `env` is applied
+    /// (`Some` sets the variable, `None` removes it); the variables are
+    /// restored afterwards.
+    async fn tasks_started_by_spawn_all(env: &[(&str, Option<&str>)]) -> usize {
+        let saved: Vec<_> = env
+            .iter()
+            .map(|(name, _)| (*name, std::env::var(name).ok()))
+            .collect();
+        let apply = |name: &str, value: Option<&str>| match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        };
+        for (name, value) in env {
+            apply(name, *value);
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        spawn_all(
+            closed_pool().await,
+            Config::test_config(),
+            filesystem_backend(dir.path()),
+            empty_registry(),
+            None,
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+            None,
+            None,
+            crate::services::lifecycle_service::SweepDerivedState::default(),
+        );
+        settle().await;
+        let started = metrics.num_alive_tasks() - before;
+        for (name, value) in saved {
+            apply(name, value.as_deref());
+        }
+        started
+    }
+
+    /// The expired SSO session cleanup runs by default and not when its
+    /// interval is set to `0` (#6657).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_sso_session_cleanup_unless_it_is_off() {
+        use crate::services::auth_config_service::SSO_SESSION_CLEANUP_INTERVAL_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes expired sessions, keeps live ones, and
+    /// releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn sso_session_cleanup_job_deletes_expired_sessions_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        SsoSessionCleanupJob {
+            db: closed_pool().await,
+            lease_name: "test-sso-session-unused",
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let prefix = format!("job-{}-", uuid::Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_sessions (provider_type, provider_id, state, expires_at) \
+                 VALUES ('oidc', gen_random_uuid(), $1, NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed session");
+        }
+        let lease = unique_lease("sso-session");
+        SsoSessionCleanupJob {
+            db: pool.clone(),
+            lease_name: lease,
+        }
+        .tick()
+        .await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM sso_sessions WHERE state LIKE $1")
+                .bind(format!("{prefix}%"))
+                .fetch_all(&pool)
+                .await
+                .expect("read sessions");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM sso_sessions WHERE state LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(
+            left,
+            vec![format!("{prefix}1")],
+            "only the live session stays"
+        );
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The expired SSO exchange code cleanup runs by default and not when its
+    /// interval is set to `0` (#6658).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_sso_exchange_code_cleanup_unless_it_is_off() {
+        use crate::services::auth_config_service::SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes expired codes, keeps live ones, and
+    /// releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn sso_exchange_code_cleanup_job_deletes_expired_codes_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        SsoExchangeCodeCleanupJob {
+            db: closed_pool().await,
+            lease_name: "test-sso-exchange-code-unused",
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let prefix = format!("job{}", uuid::Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_exchange_codes (code, access_token, refresh_token, expires_at) \
+                 VALUES ($1, 'a', 'r', NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed exchange code");
+        }
+        let lease = unique_lease("sso-exchange-code");
+        SsoExchangeCodeCleanupJob {
+            db: pool.clone(),
+            lease_name: lease,
+        }
+        .tick()
+        .await;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT code FROM sso_exchange_codes WHERE code LIKE $1")
+                .bind(format!("{prefix}%"))
+                .fetch_all(&pool)
+                .await
+                .expect("read codes");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM sso_exchange_codes WHERE code LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, vec![format!("{prefix}1")], "only the live code stays");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The health log retention job runs by default and not when retention
+    /// is turned off (#6656).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_health_log_retention_job_unless_it_is_off() {
+        use crate::services::health_monitor_service::HEALTH_LOG_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes rows older than the period, keeps the
+    /// rest, and releases the lease; a pass on an unreachable database skips.
+    #[tokio::test]
+    async fn health_log_retention_job_deletes_expired_rows_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        HealthLogRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-health-log-unused",
+            monitor: HealthMonitorService::new(closed_pool().await, MonitorConfig::default()),
+            days: 30,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // Ages far beyond any other test's rows, so the pass deletes only ours.
+        let service = format!("retention-job-{}", uuid::Uuid::new_v4().simple());
+        for days_ago in [4000, 1] {
+            sqlx::query(
+                "INSERT INTO service_health_log (service_name, status, checked_at) \
+                 VALUES ($1, 'healthy', NOW() - make_interval(days => $2))",
+            )
+            .bind(&service)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed health log");
+        }
+        let lease = unique_lease("health-log");
+        HealthLogRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            monitor: HealthMonitorService::new(pool.clone(), MonitorConfig::default()),
+            days: 3650,
+        }
+        .tick()
+        .await;
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM service_health_log WHERE service_name = $1")
+                .bind(&service)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM service_health_log WHERE service_name = $1")
+            .bind(&service)
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, 1, "only the recent row is kept");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The metric snapshot retention job runs by default and not when
+    /// retention is turned off (#6659).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_metrics_snapshot_retention_job_unless_it_is_off() {
+        use crate::services::analytics_service::METRICS_SNAPSHOT_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass as lease holder deletes snapshots older than the period, keeps
+    /// the rest, and releases the lease; a pass on an unreachable database
+    /// skips.
+    #[tokio::test]
+    async fn metrics_snapshot_retention_job_deletes_old_snapshots_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        MetricsSnapshotRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-metrics-snapshot-unused",
+            service: AnalyticsService::new(closed_pool().await),
+            days: 400,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        // Older than every other test's snapshot (the proxy-backfill test
+        // seeds 1990-07-01, about 13,000 days ago): rows 20,000 days old and a
+        // 15,000-day period, so the pass deletes only rows this test owns.
+        for days_ago in [20000, 1] {
+            sqlx::query(
+                "INSERT INTO repository_metrics (repository_id, snapshot_date) \
+                 VALUES ($1, CURRENT_DATE - $2::int)",
+            )
+            .bind(repo_id)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed repository snapshot");
+        }
+        let lease = unique_lease("metrics-snapshot");
+        MetricsSnapshotRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            service: AnalyticsService::new(pool.clone()),
+            days: 15000,
+        }
+        .tick()
+        .await;
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM repository_metrics WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        delete_lease(&pool, lease).await;
+        assert_eq!(left, 1, "only the recent snapshot is kept");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Jobs against a live database
+    // -----------------------------------------------------------------------
+
+    /// A lease name no other test (or replica) uses.
+    fn unique_lease(prefix: &str) -> &'static str {
+        Box::leak(format!("test-{prefix}-{}", uuid::Uuid::new_v4().simple()).into_boxed_str())
+    }
+
+    async fn lease_row(pool: &PgPool, name: &str) -> Option<(String, bool)> {
+        sqlx::query_as(
+            "SELECT owner_id, lease_expires_at > NOW() FROM scheduler_leases WHERE job_name = $1",
+        )
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .expect("read lease")
+    }
+
+    async fn delete_lease(pool: &PgPool, name: &str) {
+        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+            .bind(name)
+            .execute(pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn with_renewed_lease_runs_the_work_only_as_the_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        // Free lease: the work runs with a live loss token, and the lease is
+        // released (expired at once) afterwards.
+        let free = unique_lease("lease-free");
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let (db, ran_flag) = (&pool, &ran);
+        with_renewed_lease(&pool, free, 60.0, "skip", move |lost| async move {
+            assert!(!lost.is_cancelled(), "a held lease is not lost");
+            let row = lease_row(db, free).await.expect("lease row while held");
+            assert!(row.1, "the lease is live while the work runs");
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        let (_, live) = lease_row(&pool, free).await.expect("lease row");
+        assert!(!live, "the lease is released after the work");
+
+        // Held by another replica: the work is skipped.
+        let held = unique_lease("lease-held");
+        sqlx::query(
+            "INSERT INTO scheduler_leases (job_name, owner_id, claim_token, lease_expires_at) \
+             VALUES ($1, 'another-replica', gen_random_uuid(), NOW() + INTERVAL '1 hour')",
+        )
+        .bind(held)
+        .execute(&pool)
+        .await
+        .expect("seed foreign lease");
+        with_renewed_lease(&pool, held, 60.0, "skip", |_| async {
+            panic!("the work must not run while another replica holds the lease");
+        })
+        .await;
+        assert_eq!(
+            lease_row(&pool, held).await,
+            Some(("another-replica".to_string(), true)),
+            "the foreign lease is left alone"
+        );
+
+        delete_lease(&pool, free).await;
+        delete_lease(&pool, held).await;
+    }
+
+    /// Lease-gated jobs that win their lease run their work (here against a
+    /// failing database, so the error arm) and hand the lease on afterwards;
+    /// the health monitor keeps its lease, pinning the job to this replica.
+    #[tokio::test]
+    async fn lease_gated_jobs_run_their_work_when_they_hold_the_lease() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let down = closed_pool().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let health = unique_lease("health");
+        HealthMonitorJob {
+            db: pool.clone(),
+            lease_name: health,
+            monitor: HealthMonitorService::new(down.clone(), MonitorConfig::default()),
+            config: Config::test_config(),
+            storage: filesystem_backend(dir.path()),
+        }
+        .tick()
+        .await;
+        assert_eq!(
+            lease_row(&pool, health).await.map(|(_, live)| live),
+            Some(true),
+            "the health monitor keeps its lease between ticks"
+        );
+
+        // A live monitor whose storage probe fails reports the unhealthy
+        // service (its base path is a plain file).
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"file").expect("block storage path");
+        let live_health = unique_lease("health-live");
+        HealthMonitorJob {
+            db: pool.clone(),
+            lease_name: live_health,
+            monitor: HealthMonitorService::new(pool.clone(), MonitorConfig::default()),
+            config: Config::test_config(),
+            storage: filesystem_backend(&blocked),
+        }
+        .tick()
+        .await;
+
+        // A live sweep over an empty cache completes its walk, so the next
+        // walk waits a full interval.
+        let live_recatalog = unique_lease("recatalog-live");
+        let mut walk = recatalog_sweep(pool.clone(), dir.path());
+        walk.lease_name = live_recatalog;
+        walk.sweep = crate::services::proxy_cache_recatalog::RecatalogSweep::with_job_name(
+            pool.clone(),
+            Arc::new(crate::services::storage_service::FilesystemBackend::new(
+                dir.path().join("empty-cache"),
+            )),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            crate::services::proxy_cache_recatalog::SweepConfig::from_values(None, None, None),
+            live_recatalog,
+        );
+        walk.tick().await;
+        assert_eq!(walk.next_run(), NextRun::RestartInterval, "a complete walk");
+
+        let lifecycle = unique_lease("lifecycle");
+        LifecycleJob {
+            db: pool.clone(),
+            lease_name: lifecycle,
+            service: LifecycleService::new(down.clone()),
+        }
+        .tick()
+        .await;
+
+        let reeval = unique_lease("reeval");
+        EnvironmentReevalJob {
+            db: pool.clone(),
+            lease_name: reeval,
+            service: crate::services::environment_reeval::EnvironmentReevalService::new(
+                down.clone(),
+                Arc::new(crate::services::scanner_service::AdvisoryClient::new(None)),
+                Arc::new(EventBus::new(16)),
+            ),
+            pause: UpstreamPauseGate::new(upstream_pause::ENVIRONMENT_REEVAL_JOB),
+        }
+        .tick()
+        .await;
+
+        let recatalog = unique_lease("recatalog");
+        let mut job = recatalog_sweep(down.clone(), dir.path());
+        job.db = pool.clone();
+        job.lease_name = recatalog;
+        job.tick().await;
+        assert_eq!(
+            job.next_run(),
+            NextRun::Interval,
+            "a failed pass neither continues nor restarts the walk"
+        );
+
+        // A retention period no row can be older than: the pass runs and
+        // deletes nothing.
+        let download_stats = unique_lease("download-stats");
+        DownloadStatsRetentionJob {
+            db: pool.clone(),
+            lease_name: download_stats,
+            days: crate::services::download_stats_retention::MAX_RETENTION_DAYS,
+        }
+        .tick()
+        .await;
+
+        for name in [lifecycle, recatalog, download_stats] {
+            assert_eq!(
+                lease_row(&pool, name).await.map(|(_, live)| live),
+                Some(false),
+                "{name}: the lease is released after the pass"
+            );
+        }
+        // The re-evaluation tick only runs while upstream jobs are not paused.
+        if !upstream_jobs_paused(&pool).await {
+            assert_eq!(
+                lease_row(&pool, reeval).await.map(|(_, live)| live),
+                Some(false),
+                "the re-evaluation lease is released after the tick"
+            );
+        }
+        for name in [
+            health,
+            live_health,
+            live_recatalog,
+            lifecycle,
+            reeval,
+            recatalog,
+            download_stats,
+        ] {
+            delete_lease(&pool, name).await;
+        }
+    }
+
+    /// Housekeeping jobs whose sweep only removes rows already past their
+    /// expiry: each removes a seeded expired row and keeps a live one.
+    #[tokio::test]
+    async fn expiry_cleanup_jobs_remove_expired_rows_only() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let ticket = |suffix: &str| format!("sched-{}-{suffix}", user_id.simple());
+        for (name, offset_secs) in [("old", -3600.0), ("live", 3600.0)] {
+            sqlx::query(
+                "INSERT INTO download_tickets (ticket, user_id, purpose, expires_at) \
+                 VALUES ($1, $2, 'download', NOW() + make_interval(secs => $3))",
+            )
+            .bind(ticket(name))
+            .bind(user_id)
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed ticket");
+        }
+        let (refresh_jti, totp_jti) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO refresh_token_jti (jti, user_id, family_id, issued_at, expires_at) \
+             VALUES ($1, $2, gen_random_uuid(), NOW() - INTERVAL '10 days', NOW() - INTERVAL '2 days')",
+        )
+        .bind(refresh_jti)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed refresh jti");
+        sqlx::query(
+            "INSERT INTO totp_pending_jti (jti, user_id, expires_at) \
+             VALUES ($1, $2, NOW() - INTERVAL '2 days')",
+        )
+        .bind(totp_jti)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed totp jti");
+
+        // The second pass finds nothing left of what the first removed.
+        for _ in 0..2 {
+            DownloadTicketCleanupJob { db: pool.clone() }.tick().await;
+            JtiCleanupJob {
+                db: pool.clone(),
+                grace: chrono::Duration::hours(24),
+            }
+            .tick()
+            .await;
+        }
+
+        let tickets: Vec<String> =
+            sqlx::query_scalar("SELECT ticket FROM download_tickets WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_all(&pool)
+                .await
+                .expect("read tickets");
+        assert_eq!(tickets, vec![ticket("live")]);
+        let jti_left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM refresh_token_jti WHERE jti = $1) \
+                  + (SELECT count(*) FROM totp_pending_jti WHERE jti = $2)",
+        )
+        .bind(refresh_jti)
+        .bind(totp_jti)
+        .fetch_one(&pool)
+        .await
+        .expect("count jti rows");
+        assert_eq!(jti_left, 0, "jti rows expired past the grace are pruned");
+
+        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// Read-only and settings-gated jobs complete against a live database:
+    /// the gauge refresh reads its counts, and the retention jobs read their
+    /// settings (off unless a peer test turned one on).
+    #[tokio::test]
+    async fn read_only_jobs_complete_against_a_live_database() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        update_gauge_metrics(&pool)
+            .await
+            .expect("gauge metrics read the live counts");
+        GaugeMetricsJob { db: pool.clone() }.tick().await;
+        let mut audit = AuditRetentionJob {
+            db: pool.clone(),
+            lease_name: unique_lease("audit"),
+        };
+        audit.log_startup().await;
+        audit.tick().await;
+        let mut build = BuildRetentionJob { db: pool.clone() };
+        build.log_startup().await;
+        build.tick().await;
+    }
+
+    /// Set the JSON `value` of system setting `key`, returning what was there.
+    async fn swap_setting(
+        pool: &PgPool,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let previous: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+                .bind(key)
+                .fetch_optional(pool)
+                .await
+                .expect("read setting");
+        match value {
+            Some(value) => sqlx::query(
+                "INSERT INTO system_settings (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(key)
+            .bind(value)
+            .execute(pool)
+            .await
+            .expect("write setting"),
+            None => sqlx::query("DELETE FROM system_settings WHERE key = $1")
+                .bind(key)
+                .execute(pool)
+                .await
+                .expect("clear setting"),
+        };
+        previous
+    }
+
+    /// With retention turned on, the audit and build retention jobs run a
+    /// pass. A century-long period keeps every row any test wrote.
+    #[tokio::test]
+    async fn retention_jobs_run_a_pass_when_retention_is_on() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::{audit_retention, build_retention};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let century = Some(serde_json::json!(36_500));
+        let audit_before = swap_setting(
+            &pool,
+            audit_retention::AUDIT_RETENTION_SETTING,
+            century.clone(),
+        )
+        .await;
+        let build_before = swap_setting(
+            &pool,
+            build_retention::BUILD_RETENTION_DAYS_SETTING,
+            century,
+        )
+        .await;
+
+        let audit_lease = unique_lease("audit-on");
+        AuditRetentionJob {
+            db: pool.clone(),
+            lease_name: audit_lease,
+        }
+        .tick()
+        .await;
+        BuildRetentionJob { db: pool.clone() }.tick().await;
+        let audit_lease_live = lease_row(&pool, audit_lease).await.map(|(_, live)| live);
+
+        swap_setting(
+            &pool,
+            audit_retention::AUDIT_RETENTION_SETTING,
+            audit_before,
+        )
+        .await;
+        swap_setting(
+            &pool,
+            build_retention::BUILD_RETENTION_DAYS_SETTING,
+            build_before,
+        )
+        .await;
+        delete_lease(&pool, audit_lease).await;
+        assert_eq!(
+            audit_lease_live,
+            Some(false),
+            "the audit pass ran under its lease and released it"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Backup schedule execution (scoped to the test's own schedules)
+    // -----------------------------------------------------------------------
+
+    /// Config whose filesystem storage lives in `dir`.
+    fn backup_config(dir: &std::path::Path) -> Config {
+        let mut config = Config::test_config();
+        config.storage_backend = "filesystem".to_string();
+        config.storage_path = dir.to_string_lossy().into_owned();
+        config
+    }
+
+    /// Point schedule `id` at `repo_id` only, so its backup archives one repo.
+    async fn scope_schedule_to_repo(pool: &PgPool, id: uuid::Uuid, repo_id: uuid::Uuid) {
+        sqlx::query("UPDATE backup_schedules SET include_repositories = $2 WHERE id = $1")
+            .bind(id)
+            .bind(vec![repo_id])
+            .execute(pool)
+            .await
+            .expect("scope schedule");
+    }
+
+    async fn schedule_runs(pool: &PgPool, id: uuid::Uuid) -> Vec<(String, Option<uuid::Uuid>)> {
+        sqlx::query_as(
+            "SELECT status, backup_id FROM backup_schedule_runs WHERE schedule_id = $1 ORDER BY started_at",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .expect("read runs")
+    }
+
+    async fn next_run_at(pool: &PgPool, id: uuid::Uuid) -> Option<chrono::DateTime<Utc>> {
+        sqlx::query_scalar("SELECT next_run_at FROM backup_schedules WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read schedule")
+    }
+
+    async fn delete_schedule_and_backups(pool: &PgPool, id: uuid::Uuid) {
+        let backups: Vec<uuid::Uuid> = schedule_runs(pool, id)
+            .await
+            .into_iter()
+            .filter_map(|(_, b)| b)
+            .collect();
+        cleanup_test_backup_schedule(pool, id).await;
+        for backup in backups {
+            cleanup_test_backup(pool, backup).await;
+        }
+    }
+
+    /// A due schedule is claimed, its backup runs and completes, and the
+    /// schedule advances to its next occurrence.
+    #[tokio::test]
+    async fn due_backup_schedule_runs_and_advances() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (id, due_at) = insert_test_backup_schedule(&pool).await;
+        scope_schedule_to_repo(&pool, id, repo_id).await;
+
+        execute_due_backup_schedules_for(
+            &pool,
+            &backup_config(dir.path()),
+            &empty_registry(),
+            Some(&[id]),
+        )
+        .await
+        .expect("executor runs");
+
+        let runs = schedule_runs(&pool, id).await;
+        assert_eq!(
+            runs.len(),
+            1,
+            "exactly one run for the occurrence: {runs:?}"
+        );
+        assert_eq!(runs[0].0, "completed");
+        let backup_id = runs[0].1.expect("the run names its backup");
+        let status: String = sqlx::query_scalar("SELECT status::text FROM backups WHERE id = $1")
+            .bind(backup_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read backup");
+        assert_eq!(status, "completed");
+        let next = next_run_at(&pool, id).await.expect("next occurrence");
+        assert!(next > due_at && next > Utc::now(), "advanced to {next}");
+
+        delete_schedule_and_backups(&pool, id).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// A backup that fails to write its archive is recorded as a failed run,
+    /// and the schedule still advances: a broken target does not make the
+    /// schedule fire every five minutes.
+    #[tokio::test]
+    async fn failed_scheduled_backup_is_recorded_and_the_schedule_advances() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Archives go under `backups/`; a plain file there makes every write fail.
+        std::fs::write(dir.path().join("backups"), b"not a directory").expect("block archives");
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (id, due_at) = insert_test_backup_schedule(&pool).await;
+        scope_schedule_to_repo(&pool, id, repo_id).await;
+
+        execute_due_backup_schedules_for(
+            &pool,
+            &backup_config(dir.path()),
+            &empty_registry(),
+            Some(&[id]),
+        )
+        .await
+        .expect("a failed backup is not an executor error");
+
+        let runs = schedule_runs(&pool, id).await;
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].0, "failed");
+        assert!(runs[0].1.is_some(), "the failed run still names its backup");
+        assert!(next_run_at(&pool, id).await.expect("next") > due_at);
+
+        delete_schedule_and_backups(&pool, id).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// An occurrence that already has a finished run cannot be claimed again,
+    /// so the executor starts no second backup for it.
+    #[tokio::test]
+    async fn backup_occurrence_with_a_finished_run_is_not_run_again() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (id, due_at) = insert_test_backup_schedule(&pool).await;
+        sqlx::query(
+            "INSERT INTO backup_schedule_runs \
+                 (schedule_id, scheduled_for, claimed_by, claim_token, claim_expires_at, \
+                  status, completed_at) \
+             VALUES ($1, $2, 'another-replica', gen_random_uuid(), NOW(), 'completed', NOW())",
+        )
+        .bind(id)
+        .bind(due_at)
+        .execute(&pool)
+        .await
+        .expect("seed finished run");
+
+        execute_due_backup_schedules_for(
+            &pool,
+            &backup_config(dir.path()),
+            &empty_registry(),
+            Some(&[id]),
+        )
+        .await
+        .expect("executor runs");
+
+        assert_eq!(
+            schedule_runs(&pool, id).await,
+            vec![("completed".to_string(), None)]
+        );
+        assert_eq!(next_run_at(&pool, id).await, Some(due_at), "not advanced");
+        cleanup_test_backup_schedule(&pool, id).await;
+    }
+
+    /// Storage that cannot be opened fails the check before any occurrence is
+    /// claimed; with nothing due, storage is never opened at all.
+    #[tokio::test]
+    async fn backup_executor_claims_nothing_when_storage_is_unavailable() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut broken = Config::test_config();
+        broken.storage_backend = "no-such-backend".to_string();
+
+        execute_due_backup_schedules_for(
+            &pool,
+            &broken,
+            &empty_registry(),
+            Some(&[uuid::Uuid::new_v4()]),
+        )
+        .await
+        .expect("nothing due: storage is never opened");
+
+        let (id, due_at) = insert_test_backup_schedule(&pool).await;
+        let err = execute_due_backup_schedules_for(&pool, &broken, &empty_registry(), Some(&[id]))
+            .await
+            .expect_err("an unknown storage backend fails the check");
+        assert!(err.to_string().contains("no-such-backend"), "{err}");
+        assert!(schedule_runs(&pool, id).await.is_empty(), "nothing claimed");
+        assert_eq!(next_run_at(&pool, id).await, Some(due_at));
+        cleanup_test_backup_schedule(&pool, id).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // RPM curation sync: signature and checksum chain of trust (#2357, #2569)
+    // -----------------------------------------------------------------------
+
+    /// A fresh Ed25519 OpenPGP key: its armored public half and the secret key.
+    fn test_gpg_key() -> (String, pgp::SignedSecretKey) {
+        use pgp::composed::key::{KeyType, SecretKeyParamsBuilder};
+        use pgp::types::KeyVersion;
+        let mut params = SecretKeyParamsBuilder::default();
+        params
+            .version(KeyVersion::V4)
+            .key_type(KeyType::EdDSALegacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("curation sync test <ci@example.test>".to_string())
+            .passphrase(None);
+        let mut rng = rand08::rngs::OsRng;
+        let secret = params
+            .build()
+            .expect("key params")
+            .generate(rng)
+            .expect("generate key")
+            .sign(&mut rng, String::new)
+            .expect("self-certify key");
+        let public = pgp::composed::SignedPublicKey::from(secret.clone())
+            .to_armored_string(pgp::ArmorOptions::default())
+            .expect("armor public key");
+        (public, secret)
+    }
+
+    /// An armored detached signature by `key` over `data`.
+    fn detached_signature(key: &pgp::SignedSecretKey, data: &[u8]) -> String {
+        use chrono::SubsecRound;
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::PublicKeyTrait;
+        let mut config = SignatureConfig::v4(
+            SignatureType::Binary,
+            key.algorithm(),
+            pgp::crypto::hash::HashAlgorithm::SHA2_256,
+        );
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())),
+            Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Utc::now().trunc_subsecs(0),
+            )),
+        ];
+        config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::Issuer(key.key_id()))];
+        let signature = config.sign(key, String::new, data).expect("sign");
+        let mut out = Vec::new();
+        pgp::armor::write(
+            &vec![pgp::composed::StandaloneSignature::new(signature)],
+            pgp::armor::BlockType::Signature,
+            &mut out,
+            None,
+            true,
+        )
+        .expect("armor signature");
+        String::from_utf8(out).expect("armor is ASCII")
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    /// How a signed RPM upstream misbehaves.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum SignedUpstream {
+        /// Everything verifies.
+        Valid,
+        /// No `repomd.xml.asc` is published.
+        NoSignature,
+        /// The signature is over other bytes.
+        BadSignature,
+        /// repomd pins a different compressed primary.
+        WrongPin,
+        /// repomd pins the compressed primary but a different decompressed one.
+        WrongOpenChecksum,
+    }
+
+    /// Serve a signed RPM repository at `prefix` whose primary lists `primary`.
+    async fn mount_signed_rpm_upstream(
+        server: &wiremock::MockServer,
+        prefix: &str,
+        primary: &str,
+        key: &pgp::SignedSecretKey,
+        shape: SignedUpstream,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let primary_gz = gzip(primary.as_bytes());
+        let pin = match shape {
+            SignedUpstream::WrongPin => sha256_hex(b"another primary"),
+            _ => sha256_hex(&primary_gz),
+        };
+        let open_pin = match shape {
+            SignedUpstream::WrongOpenChecksum => sha256_hex(b"another primary"),
+            _ => sha256_hex(primary.as_bytes()),
+        };
+        let repomd = format!(
+            r#"<repomd><data type="primary"><checksum type="sha256">{pin}</checksum><open-checksum type="sha256">{open_pin}</open-checksum><location href="repodata/primary.xml.gz"/></data></repomd>"#
+        );
+        let signed = match shape {
+            SignedUpstream::BadSignature => b"not the repomd".to_vec(),
+            _ => repomd.clone().into_bytes(),
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/repodata/repomd.xml")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(repomd))
+            .mount(server)
+            .await;
+        if shape != SignedUpstream::NoSignature {
+            Mock::given(method("GET"))
+                .and(path(format!("{prefix}/repodata/repomd.xml.asc")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string(detached_signature(key, &signed)),
+                )
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/repodata/primary.xml.gz")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(primary_gz))
+            .mount(server)
+            .await;
+    }
+
+    const ONE_PACKAGE_PRIMARY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+<package type="rpm"><name>bash</name><arch>x86_64</arch><version epoch="0" ver="5.2" rel="1.el9"/><checksum type="sha256" pkgid="YES">abc123</checksum><location href="Packages/bash-5.2-1.el9.x86_64.rpm"/></package>
+</metadata>"#;
+
+    async fn trust_gpg_key(pool: &PgPool, remote_id: uuid::Uuid, public_key: &str) {
+        sqlx::query("UPDATE repositories SET trusted_gpg_key = $2 WHERE id = $1")
+            .bind(remote_id)
+            .bind(public_key)
+            .execute(pool)
+            .await
+            .expect("set trusted key");
+    }
+
+    async fn staged_package_names(pool: &PgPool, staging_id: uuid::Uuid) -> Vec<String> {
+        let mut names: Vec<String> = sqlx::query_scalar(
+            "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
+        )
+        .bind(staging_id)
+        .fetch_all(pool)
+        .await
+        .expect("read curation packages");
+        names.sort();
+        names
+    }
+
+    async fn delete_curation_repos(pool: &PgPool, ids: &[uuid::Uuid]) {
+        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+            .bind(ids)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(pool)
+            .await;
+    }
+
+    /// With a trusted key on the Remote, only an upstream whose repomd.xml
+    /// signature verifies AND whose primary matches both checksums repomd pins
+    /// is ingested; every other shape fails its own repo (named in the
+    /// cycle's error, left unstamped) without stopping the sweep. The valid
+    /// upstream also requires the Remote's credentials on every fetch.
+    #[tokio::test]
+    async fn test_signed_rpm_curation_sync_enforces_the_chain_of_trust() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let with_auth =
+            std::env::var("JWT_SECRET").is_ok() || std::env::var("SSO_ENCRYPTION_KEY").is_ok();
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let (public_key, secret_key) = test_gpg_key();
+
+        let shapes = [
+            SignedUpstream::Valid,
+            SignedUpstream::NoSignature,
+            SignedUpstream::BadSignature,
+            SignedUpstream::WrongPin,
+            SignedUpstream::WrongOpenChecksum,
+        ];
+        let mut staging = Vec::new();
+        let mut cleanup = Vec::new();
+        for shape in shapes {
+            let prefix = format!("/{shape:?}").to_lowercase();
+            mount_signed_rpm_upstream(&server, &prefix, ONE_PACKAGE_PRIMARY, &secret_key, shape)
+                .await;
+            let staging_id = uuid::Uuid::new_v4();
+            let remote_id = seed_curation_pair_for(
+                &pool,
+                staging_id,
+                &format!("{}{prefix}", server.uri()),
+                "rpm",
+                false,
+            )
+            .await;
+            trust_gpg_key(&pool, remote_id, &public_key).await;
+            if shape == SignedUpstream::Valid && with_auth {
+                crate::services::upstream_auth::save_upstream_auth(
+                    &pool,
+                    remote_id,
+                    "basic",
+                    r#"{"username":"curation","password":"not-a-real-secret"}"#,
+                )
+                .await
+                .expect("save upstream credentials");
+            }
+            staging.push((shape, staging_id));
+            cleanup.extend([staging_id, remote_id]);
+        }
+        let ids: Vec<uuid::Uuid> = staging.iter().map(|(_, id)| *id).collect();
+
+        let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
+
+        let mut outcomes = Vec::new();
+        for (shape, id) in &staging {
+            outcomes.push((
+                *shape,
+                curation_last_synced_at(&pool, *id).await.is_some(),
+                staged_package_names(&pool, *id).await,
+            ));
+        }
+        let received = server.received_requests().await.unwrap_or_default();
+        delete_curation_repos(&pool, &cleanup).await;
+
+        let err = result
+            .expect_err("the untrusted upstreams fail the cycle")
+            .to_string();
+        for (shape, stamped, names) in outcomes {
+            let id = staging.iter().find(|(s, _)| *s == shape).expect("shape").1;
+            if shape == SignedUpstream::Valid {
+                assert!(stamped, "the verified repo is synced");
+                assert_eq!(names, vec!["bash".to_string()]);
+                assert!(!err.contains(&id.to_string()), "valid repo reported: {err}");
+            } else {
+                assert!(!stamped, "{shape:?}: a refused repo stays unstamped");
+                assert!(names.is_empty(), "{shape:?}: nothing ingested: {names:?}");
+                assert!(
+                    err.contains(&id.to_string()),
+                    "{shape:?} not reported: {err}"
+                );
+            }
+        }
+        for reason in [
+            "repomd.xml.asc unavailable",
+            "signature verification FAILED",
+            "does NOT match the checksum pinned",
+            "open-checksum mismatch",
+        ] {
+            assert!(err.contains(reason), "missing {reason:?} in {err}");
+        }
+        if with_auth {
+            let valid: Vec<_> = received
+                .iter()
+                .filter(|r| r.url.path().starts_with("/valid/"))
+                .collect();
+            assert_eq!(valid.len(), 3, "repomd, signature and primary fetched");
+            assert!(
+                valid
+                    .iter()
+                    .all(|r| r.headers.contains_key("authorization")),
+                "every fetch carries the Remote's credentials"
+            );
+        }
+    }
+
+    /// Failure shapes of the unsigned RPM and Debian walks, and the repos the
+    /// sweep skips without failing: each lands on its own repo only.
+    #[tokio::test]
+    async fn test_curation_sync_reports_each_unusable_upstream_on_its_own_repo() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let with_auth =
+            std::env::var("JWT_SECRET").is_ok() || std::env::var("SSO_ENCRYPTION_KEY").is_ok();
+
+        // Nothing due among the listed repos: an empty sweep succeeds.
+        run_curation_sync_cycle_for(&pool, Some(&[uuid::Uuid::new_v4()]), None)
+            .await
+            .expect("an empty sweep is not a failure");
+
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        // RPM upstreams whose repomd is served but whose primary is missing.
+        for prefix in ["/noprimary", "/refused"] {
+            Mock::given(method("GET"))
+                .and(path(format!("{prefix}/repodata/repomd.xml")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    r#"<repomd><data type="primary"><location href="repodata/primary.xml.gz"/></data></repomd>"#,
+                ))
+                .mount(&server)
+                .await;
+        }
+        // RPM whose primary declares a package but lists none.
+        mount_rpm_upstream(
+            &server,
+            "/hollow",
+            "repodata/primary.xml.gz",
+            gzip(br#"<metadata packages="1"></metadata>"#),
+        )
+        .await;
+        // Debian upstream that only serves the uncompressed index.
+        Mock::given(method("GET"))
+            .and(path("/plain/Packages"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "Package: hello\nVersion: 2.10-3\nArchitecture: amd64\nFilename: pool/main/h/hello/hello_2.10-3_amd64.deb\nSHA256: abc123\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let base = server.uri();
+        let ids: Vec<uuid::Uuid> = (0..6).map(|_| uuid::Uuid::new_v4()).collect();
+        let [noprimary, hollow, refused, plain, missing, unsupported] =
+            <[uuid::Uuid; 6]>::try_from(ids.clone()).expect("six ids");
+        let mut cleanup = ids.clone();
+        cleanup.push(seed_rpm_curation_pair(&pool, noprimary, &format!("{base}/noprimary")).await);
+        cleanup.push(seed_rpm_curation_pair(&pool, hollow, &format!("{base}/hollow")).await);
+        // No trusted key and no opt-in: the fail-closed default refuses it.
+        cleanup.push(
+            seed_curation_pair_for(&pool, refused, &format!("{base}/refused"), "rpm", false).await,
+        );
+        let plain_remote = seed_debian_curation_pair(&pool, plain, &format!("{base}/plain")).await;
+        cleanup.push(plain_remote);
+        if with_auth {
+            crate::services::upstream_auth::save_upstream_auth(
+                &pool,
+                plain_remote,
+                "basic",
+                r#"{"username":"curation","password":"not-a-real-secret"}"#,
+            )
+            .await
+            .expect("save upstream credentials");
+        }
+        cleanup.push(seed_debian_curation_pair(&pool, missing, &format!("{base}/missing")).await);
+        // A format the sync has no walker for.
+        cleanup.push(
+            seed_curation_pair_for(&pool, unsupported, &format!("{base}/maven"), "maven", true)
+                .await,
+        );
+
+        let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
+        // A second sweep over the synced Debian repo finds its package already
+        // decided and leaves it alone.
+        let resweep = run_curation_sync_cycle_for(&pool, Some(&[plain]), None).await;
+
+        let stamped = |id| {
+            let pool = pool.clone();
+            async move { curation_last_synced_at(&pool, id).await.is_some() }
+        };
+        let outcome = (
+            stamped(noprimary).await,
+            stamped(hollow).await,
+            stamped(refused).await,
+            stamped(plain).await,
+            stamped(missing).await,
+            stamped(unsupported).await,
+        );
+        let plain_packages = staged_package_names(&pool, plain).await;
+        let plain_status: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM curation_packages WHERE staging_repo_id = $1")
+                .bind(plain)
+                .fetch_all(&pool)
+                .await
+                .expect("read status");
+        delete_curation_repos(&pool, &cleanup).await;
+
+        let err = result
+            .expect_err("the broken upstreams fail the cycle")
+            .to_string();
+        assert!(
+            err.contains(&noprimary.to_string()) && err.contains("primary.xml fetch failed"),
+            "{err}"
+        );
+        assert!(err.contains(&hollow.to_string()), "{err}");
+        assert!(
+            err.contains(&refused.to_string()) && err.contains("no trusted GPG key"),
+            "{err}"
+        );
+        for skipped in [plain, missing, unsupported] {
+            assert!(
+                !err.contains(&skipped.to_string()),
+                "{skipped} is not a failure: {err}"
+            );
+        }
+        assert_eq!(
+            outcome,
+            (false, false, false, true, false, false),
+            "only the Debian repo served by its plain index is synced"
+        );
+        assert_eq!(plain_packages, vec!["hello".to_string()]);
+        assert!(
+            plain_status.iter().all(|s| s != "pending"),
+            "the ingested package is decided: {plain_status:?}"
+        );
+        resweep.expect("re-syncing a decided package succeeds");
+    }
+
+    // -----------------------------------------------------------------------
+    // On-demand (pypi / npm) curation evaluation (#2955)
+    // -----------------------------------------------------------------------
+
+    /// Queue a pending on-demand row the way the proxy seam does.
+    async fn enqueue_ondemand(
+        pool: &PgPool,
+        staging_id: uuid::Uuid,
+        remote_id: uuid::Uuid,
+        format: &str,
+        name: &str,
+        metadata: serde_json::Value,
+    ) -> uuid::Uuid {
+        crate::services::curation_service::CurationService::new(pool.clone())
+            .upsert_package(
+                staging_id,
+                remote_id,
+                format,
+                name,
+                "1.0.0",
+                None,
+                None,
+                None,
+                &format!("{name}/1.0.0"),
+                &metadata,
+                None,
+            )
+            .await
+            .expect("enqueue pending package")
+            .id
+    }
+
+    async fn package_state(pool: &PgPool, id: uuid::Uuid) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, attestation_state FROM curation_packages WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read package")
+    }
+
+    /// The sync evaluates what the proxy enqueued for on-demand families: an
+    /// npm row records the unsupported-attestation outcome (and a marker that
+    /// claims verification is dropped before evaluation), a pypi row whose
+    /// upstream has no attestation stays unverified, and both are decided.
+    #[tokio::test]
+    async fn test_curation_sync_evaluates_pending_ondemand_packages() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let (npm_staging, npm_remote) = seed_curation_pair(&pool, "ondemand-npm").await;
+        let npm_pkg = enqueue_ondemand(
+            &pool,
+            npm_staging,
+            npm_remote,
+            "npm",
+            "left-pad",
+            serde_json::json!({}),
+        )
+        .await;
+        // A stored row can only carry a marker by a direct write; evaluation
+        // must still not trust it.
+        sqlx::query(
+            "UPDATE curation_packages SET metadata = jsonb_build_object($2::text, \
+             jsonb_build_object('state', 'verified', 'owner', 'planted')) WHERE id = $1",
+        )
+        .bind(npm_pkg)
+        .bind(crate::services::curation::publisher_source::VERIFICATION_MARKER)
+        .execute(&pool)
+        .await
+        .expect("plant marker");
+
+        let pypi_staging = uuid::Uuid::new_v4();
+        let pypi_remote = seed_curation_pair_for(
+            &pool,
+            pypi_staging,
+            &format!("{}/simple", server.uri()),
+            "pypi",
+            false,
+        )
+        .await;
+        let pypi_pkg = enqueue_ondemand(
+            &pool,
+            pypi_staging,
+            pypi_remote,
+            "pypi",
+            "demo",
+            serde_json::json!({}),
+        )
+        .await;
+
+        let mut ids = [npm_staging, pypi_staging];
+        ids.sort();
+        let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
+        let npm = package_state(&pool, npm_pkg).await;
+        let pypi = package_state(&pool, pypi_pkg).await;
+        let stamped = (
+            curation_last_synced_at(&pool, npm_staging).await.is_some(),
+            curation_last_synced_at(&pool, pypi_staging).await.is_some(),
+        );
+        delete_curation_repos(&pool, &[npm_staging, npm_remote, pypi_staging, pypi_remote]).await;
+
+        result.expect("on-demand evaluation never fails the sweep");
+        assert_eq!(stamped, (true, true));
+        assert_eq!(
+            npm.1.as_deref(),
+            Some("failed"),
+            "npm attestation is unsupported"
+        );
+        assert_ne!(npm.0, "pending", "the npm row is decided");
+        assert_ne!(
+            pypi.1.as_deref(),
+            Some("verified"),
+            "no attestation, no verification"
+        );
+        assert!(pypi.1.is_some(), "the pypi verdict is recorded");
+        assert_ne!(pypi.0, "pending", "the pypi row is decided");
     }
 }

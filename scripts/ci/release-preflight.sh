@@ -416,12 +416,18 @@ else
   #
   # So: among the sha's runs ON THE AUDITED BRANCH, newest first by run id,
   # the first run that BUILT decides, red or green; a run still in flight
-  # ABOVE it blocks (it cannot be classified until it ends). Runs older than
+  # ABOVE it blocks (it cannot be classified until it ends), except a
+  # dispatch that has already skipped every image build job, which can build
+  # nothing and is passed over like a completed PROMOTE (#6166). Runs older than
   # the deciding build do not matter, in flight or not. A completed dispatch "built nothing"
   # when it lists no jobs (cancelled before starting) or when Security Scan
   # skipped and no job failed (PROMOTE). Security Scan is also skipped when an
   # earlier build job fails, and that failed build stays the verdict. A push
-  # run always built (a branch push builds each commit once, #6080).
+  # run is always the commit's build: a branch push gets one run per commit.
+  # On main that run can be REPLACED while it waits (cancelled, zero jobs:
+  # main pushes coalesce, #6242); it then decides red here until it is
+  # re-run, which the Release Candidate does before dispatching this
+  # preflight (`gh run rerun <id>` by hand otherwise).
   #
   # The branch: PREFLIGHT_BRANCH, else a branch-shaped PREFLIGHT_REF. The
   # Release Candidate passes the commit sha as PREFLIGHT_REF
@@ -472,6 +478,22 @@ else
           end' 2>/dev/null)" || k='?'
     echo "${k:-?}"
   }
+  # An IN-FLIGHT dispatch that has already skipped every image build job
+  # (#6166). A PROMOTE or floating-tag dispatch skips them the moment its
+  # publish-preflight job ends (run 44116256357: 36 s in, then ~2 min of
+  # re-tag jobs), and a skipped job never runs, so the run can build nothing
+  # whatever happens next. "nothing" only then: no build job listed yet
+  # (publish-preflight still running), any build job not completed-skipped,
+  # or an unreadable answer all keep the run blocking as before.
+  inflight_built_nothing() {
+    local k
+    # shellcheck disable=SC2016 # a jq program, not shell
+    k="$(gh run view "$1" --repo "$REPO" --json jobs --jq '
+          [.jobs[] | select(.name | test("^(Backend|Backend Alpine|OpenSCAP|Scanner Adapter) \\("))] as $b
+          | if ($b | length) > 0 and all($b[]; .status == "completed" and .conclusion == "skipped")
+            then "nothing" else "pending" end' 2>/dev/null)" || k=pending
+    [[ "$k" == nothing ]]
+  }
   PICK=""
   pick() { # stdin: runs on ONE branch, newest first -> PICK="<id> <status>" or ""
     local c_id c_status c_event
@@ -479,8 +501,15 @@ else
     while read -r c_id c_status c_event _; do
       [[ -n "$c_id" ]] || continue
       if [[ "$c_status" != "completed" ]]; then
-        # In flight: no verdict yet, and a dispatch cannot be classified
-        # until it ends. Blocks below.
+        # In flight: no verdict yet. Blocks below, unless it is a dispatch
+        # that has already skipped every build job (#6166): a PROMOTE or
+        # floating-tag run on HEAD's sha, which hid the push run's verdict
+        # for its two minutes (candidate 44116177519, preflight 44116420573).
+        # A push run in flight is always this commit's build and blocks.
+        if [[ "$c_event" != push ]] && inflight_built_nothing "$c_id"; then
+          note "run $c_id ($c_event, $c_status) has skipped every image build (a PROMOTE or re-tag run in flight); not this commit's build"
+          continue
+        fi
         PICK="$c_id $c_status"; return
       fi
       if [[ "$c_event" != push ]]; then
@@ -554,6 +583,15 @@ else
       bad "Docker Publish for HEAD is still '$run_status' (run $run_id) -- its verdict does not exist yet."
       note "  -> run: $(printf '%s/actions/runs/%s' "https://github.com/$REPO" "$run_id")"
       note "  -> wait for it to complete, then re-run preflight. Do not tag ahead of the gate."
+    elif [[ "$(gh run view "$run_id" --repo "$REPO" --json jobs --jq '.jobs | length' 2>/dev/null)" == 0 ]]; then
+      # The commit's push run never started a job: replaced while pending by
+      # a newer main push (main pushes coalesce, #6242) or cancelled before
+      # a runner took it. Not a failed build and not unmeasurable: there are
+      # simply no images yet, and re-running that run builds them.
+      bad "Docker Publish for HEAD was cancelled before it built anything (run $run_id) -- this commit has no images."
+      note "  -> run: $(printf '%s/actions/runs/%s' "https://github.com/$REPO" "$run_id")"
+      note "  -> re-run it (gh run rerun $run_id; a re-run is never replaced again), wait for it, then re-run preflight."
+      note "     The Release Candidate does this itself before it dispatches this preflight."
     else
       sec="$(sec_of "$run_id")"
       man="$(man_of "$run_id")"
@@ -932,21 +970,79 @@ else
     # an issue number is a NOT_FOUND error that fails the whole query; here an
     # issue resolves to an empty object, is left out of the map, and is still
     # in range_prs, so an entry citing that issue accounts for the commit.
+    #
+    # A merged PR can also stop resolving at all: when its author's account is
+    # deleted GitHub answers its number with NOT_FOUND (#6407 since
+    # 2026-11-21). One such alias used to fail the whole query and leave check
+    # 5 INFRA on main. GraphQL still returns `data` for every other alias next
+    # to the `errors`, so the response is read in full: a NOT_FOUND on a PR
+    # alias whose value is null is tolerated and reported by number below;
+    # any other error, or a response with no `data.repository`, is still
+    # INFRA. An unresolvable PR keeps its place in range_prs, so it is
+    # reconciled by PR number and commit paths, just without closing issues.
     closes_map=""
+    unresolvable_prs=""
     if [[ -n "$range_prs" ]]; then
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "INFRA: jq is required to read the PR->closing-issue map for ${prev_tag}..HEAD" >&2
+        infra_exit
+      fi
       gql="query{repository(owner:\"${REPO%%/*}\",name:\"${REPO##*/}\"){"
       idx=0
+      gql_prs=()
       while IFS= read -r p; do
         [[ -z "$p" ]] && continue
         gql+=" p${idx}: issueOrPullRequest(number:${p}){... on PullRequest{number closingIssuesReferences(first:20){nodes{number}}}}"
+        gql_prs[idx]="$p"
         idx=$((idx + 1))
       done <<< "$range_prs"
       gql+="}}"
-      if ! closes_map="$(gh api graphql -f query="$gql" \
-            --jq '.data.repository | to_entries[] | select(.value.number != null) | "\(.value.number):\([.value.closingIssuesReferences.nodes[].number] | join(","))"' \
-            2>/dev/null)"; then
+      # gh exits non-zero whenever `errors` is present, and then prints the
+      # raw body without applying --jq, so the body is taken as is and judged
+      # here rather than by gh's exit code alone.
+      gql_rc=0
+      gql_body="$(gh api graphql -f query="$gql" 2>/dev/null)" || gql_rc=$?
+      # One line per finding: `MAP <pr>:<issues>`, `GONE <alias>` (a tolerated
+      # NOT_FOUND) or `BAD <reason>` (anything that must fail closed).
+      # shellcheck disable=SC2016 # a jq program, not shell
+      gql_lines="$(printf '%s' "$gql_body" | jq -r '
+        if type != "object" then "BAD the response is not a JSON object"
+        elif (.data.repository | type) != "object" then
+          "BAD no data.repository: \([.errors[]?.message] | join("; "))"
+        else
+          ((.errors // [])[] as $e
+           | if $e.type == "NOT_FOUND"
+                and ($e.path | type) == "array" and ($e.path | length) == 2
+                and $e.path[0] == "repository"
+                and ($e.path[1] | type) == "string" and ($e.path[1] | test("^p[0-9]+$"))
+                and .data.repository[$e.path[1]] == null
+             then "GONE \($e.path[1])"
+             else "BAD \($e.type // "untyped error"): \($e.message // "")"
+             end),
+          (if $gql_rc_nonzero and ((.errors // []) | length) == 0
+           then "BAD gh exited non-zero with no GraphQL errors" else empty end),
+          (.data.repository | to_entries[] | select(.value.number != null)
+           | "MAP \(.value.number):\([.value.closingIssuesReferences.nodes[].number] | join(","))")
+        end' --argjson gql_rc_nonzero "$([[ $gql_rc -ne 0 ]] && echo true || echo false)" 2>/dev/null)" \
+        || gql_lines="BAD the response is not valid JSON (gh exit ${gql_rc})"
+      # jq reads an empty body as no input at all and prints nothing, which
+      # would pass for an empty map.
+      [[ -z "${gql_body//[[:space:]]/}" ]] && gql_lines="BAD empty response (gh exit ${gql_rc})"
+      if printf '%s\n' "$gql_lines" | grep -q '^BAD '; then
         echo "INFRA: could not resolve the PR->closing-issue map for ${prev_tag}..HEAD" >&2
+        printf '%s\n' "$gql_lines" | sed -n 's/^BAD /       /p' | head -5 >&2
         infra_exit
+      fi
+      closes_map="$(printf '%s\n' "$gql_lines" | sed -n 's/^MAP //p')"
+      while IFS= read -r alias; do
+        [[ -z "$alias" ]] && continue
+        unresolvable_prs+="${gql_prs[${alias#p}]}"$'\n'
+      done < <(printf '%s\n' "$gql_lines" | sed -n 's/^GONE //p')
+      unresolvable_prs="$(printf '%s' "$unresolvable_prs" | grep -E '^[0-9]+$' | sort -un || true)"
+      if [[ -n "$unresolvable_prs" ]]; then
+        note "unresolvable PRs (deleted or inaccessible): $(printf '%s\n' "$unresolvable_prs" | sed 's/^/#/' | paste -sd, - | sed 's/,/, /g')"
+        note "  -> GitHub answers these numbers with NOT_FOUND, so their closing issues are"
+        note "     unknown; each is still reconciled by its PR number and changed paths."
       fi
     fi
     closing_issues="$(printf '%s\n' "$closes_map" | cut -d: -f2 | tr ',' '\n' \
@@ -971,13 +1067,80 @@ else
       note "     shape), or its lead reference is wrong."
     fi
 
+    # -- a PR and its full revert, both in range, cancel out (#6363) --------
+    # Neither one ships: the tree at HEAD is as if both never merged, so
+    # neither can carry an entry, and every cut that held such a pair used to
+    # need a hand-written citation PR (#6251 for 1.12.2). A pair cancels only
+    # when the revert is the EXACT inverse of the reverted PR's diff, checked
+    # with `git patch-id`, so a partial back-out (#6235 shape) still needs its
+    # own entry. Candidates are the commit `git revert` names ("This reverts
+    # commit <sha>.") and, for a `Revert "..."` subject or a body that says
+    # revert / back out, every in-range PR number the commit cites.
+    #   cancelled: `<pr> <partner pr>` per line, both directions. A PR is in at
+    #   most one pair.
+    cancelled=""
+    patch_id() { # <from> <to>: the stable patch-id of `git diff <from> <to>`
+      git diff "$1" "$2" 2>/dev/null | git patch-id --stable 2>/dev/null | cut -d' ' -f1
+    }
+    while IFS= read -r rline; do
+      [[ -z "$rline" ]] && continue
+      rsha="${rline%% *}"
+      rsubj="${rline#* }"
+      [[ "$rsubj" =~ \(#([0-9]+)\)$ ]] || continue
+      rpr="${BASH_REMATCH[1]}"
+      rbody="$(git log -1 --format=%b "$rsha" 2>/dev/null || true)"
+      targets=""
+      while IFS= read -r tsha; do
+        [[ -z "$tsha" ]] && continue
+        tline="$(printf '%s\n' "$range_log" | grep -m1 "^${tsha}" || true)"
+        [[ -n "$tline" ]] && targets+="${tline%% *}"$'\n'
+      done < <(printf '%s\n' "$rbody" | grep -oE 'This reverts commit [0-9a-f]{7,40}' | awk '{print $4}')
+      # loud: the commit says it is a revert or back-out, so a near miss is
+      # worth reporting. A body that merely mentions a revert is checked, but
+      # a mismatch there is silent.
+      loud=0
+      if [[ -n "$targets" ]] || printf '%s\n' "$rsubj" | grep -qiE '^revert "|revert|back(ed|s|ing)?[ -]?out'; then
+        loud=1
+      fi
+      if [[ "$loud" -eq 1 ]] || printf '%s\n' "$rbody" | grep -qiE 'revert|back(ed|s|ing)?[ -]?out'; then
+        while IFS= read -r tpr; do
+          [[ -z "$tpr" || "$tpr" == "$rpr" ]] && continue
+          tline="$(printf '%s\n' "$range_log" | grep -m1 -E "\\(#${tpr}\\)\$" || true)"
+          [[ -n "$tline" ]] && targets+="${tline%% *}"$'\n'
+        done < <(printf '%s\n%s\n' "${rsubj% (#*}" "$rbody" | grep -oE '#[0-9]{2,6}' | tr -d '#' | sort -u)
+      fi
+      while IFS= read -r tsha; do
+        [[ -z "$tsha" || "$tsha" == "$rsha" ]] && continue
+        tsubj="$(printf '%s\n' "$range_log" | grep -m1 "^${tsha} " | cut -d' ' -f2-)"
+        [[ "$tsubj" =~ \(#([0-9]+)\)$ ]] || continue
+        tpr="${BASH_REMATCH[1]}"
+        fwd="$(patch_id "${tsha}^" "$tsha")"
+        inv="$(patch_id "$rsha" "${rsha}^")"
+        if [[ -n "$fwd" && "$fwd" == "$inv" ]]; then
+          # A PR pairs at most once. The log is newest first, so a reapply
+          # (a revert of the revert) pairs with the revert, and the original
+          # PR, whose change ships again, still needs its entry.
+          if printf '%s' "$cancelled" | grep -qE "^(${tpr}|${rpr}) "; then
+            continue
+          fi
+          cancelled+="${tpr} ${rpr}"$'\n'"${rpr} ${tpr}"$'\n'
+        elif [[ "$loud" -eq 1 ]]; then
+          note "  ! #${rpr} backs out #${tpr} only in part (its diff is not the exact inverse),"
+          note "    so both still need an entry."
+        fi
+      done < <(printf '%s' "$targets" | sort -u)
+    done <<< "$range_log"
+
     # -- backward: commits in the range that the section does not mention ----
     undocumented=0
     exempted=0
+    backed_out=0
     while IFS= read -r p; do
       [[ -z "$p" ]] && continue
-      subj="$(printf '%s\n' "$subjects" | grep -m1 -F "(#${p})" || true)"
-      sha="$(printf '%s\n' "$range_log" | grep -m1 -F "(#${p})" | cut -d' ' -f1 || true)"
+      # Anchored at the end: a revert's subject also holds the reverted PR's
+      # `(#N)` (`Revert "x (#107)" (#108)`), and must not be taken for #107.
+      subj="$(printf '%s\n' "$subjects" | grep -m1 -E "\\(#${p}\\)\$" || true)"
+      sha="$(printf '%s\n' "$range_log" | grep -m1 -E "\\(#${p}\\)\$" | cut -d' ' -f1 || true)"
       # Deliberately narrow, and identical to the release-branch gate's path C
       # (#3829): a release prep, a changelog-only commit, a dependency bump or
       # a CI/workflow-only commit -- each confined to its own path set -- are
@@ -991,6 +1154,22 @@ else
       # it. Writing one produces another such commit, and so on. The exemption
       # is safe for the same reason `chore(release):` is: the commit's content
       # IS the bookkeeping, so there is nothing it could omit.
+      partner="$(printf '%s' "$cancelled" | awk -v p="$p" '$1 == p { print $2; exit }')"
+      if [[ -n "$partner" ]]; then
+        backed_out=$((backed_out + 1))
+        note "  ~ #$p cancels out with #${partner} (a full revert, both in range; neither ships): $(printf '%s' "$subj" | cut -c1-60)"
+        # Not a failure: an entry for a change that does not ship is worth a
+        # look, but a hand-written note about the back-out is legitimate.
+        for candidate in "$p" $(printf '%s\n' "$closes_map" | grep -m1 "^${p}:" | cut -d: -f2 | tr ',' ' '); do
+          [[ -z "$candidate" ]] && continue
+          if printf '%s\n' "$primary_refs" | grep -qx "$candidate"; then
+            note "    ! warning: a pending entry still leads with #${candidate}, but #$p was backed out"
+            note "      in this range; drop the entry unless it describes the back-out."
+            break
+          fi
+        done
+        continue
+      fi
       exempt_detail=""
       if [[ -n "$sha" ]]; then
         # The verdict comes back in globals, never through a command
@@ -1036,7 +1215,7 @@ else
     fi
 
     if [[ -z "$unresolved" && "$undocumented" -eq 0 ]]; then
-      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt)"
+      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt, $backed_out backed out$([[ -n "$unresolvable_prs" ]] && printf ', %s unresolvable' "$(printf '%s\n' "$unresolvable_prs" | grep -c .)"))"
     fi
   fi
 fi

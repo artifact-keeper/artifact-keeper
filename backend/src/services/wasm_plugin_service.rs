@@ -43,6 +43,33 @@ pub struct TestMetadata {
 /// Detached-signature file name suffix expected alongside a plugin's WASM file.
 const PLUGIN_SIG_SUFFIX: &str = ".sig";
 
+/// The largest WASM module a Git source may provide (#6639): every replica
+/// loads it from the database, so it must stay a reasonable row.
+pub const MAX_GIT_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read the module a Git source provides, refusing one over
+/// [`MAX_GIT_MODULE_BYTES`] before reading it.
+async fn read_module_bounded(path: &Path) -> Result<Vec<u8>> {
+    let len = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read WASM binary: {}", e)))?
+        .len();
+    if len > MAX_GIT_MODULE_BYTES {
+        return Err(AppError::Validation(format!(
+            "WASM binary is {len} bytes, over the {MAX_GIT_MODULE_BYTES}-byte limit for plugins"
+        )));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read WASM binary: {}", e)))
+}
+
+/// Lowercase hex sha256 of a module, the key it is stored and verified by.
+pub(crate) fn module_sha256(wasm: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(wasm))
+}
+
 /// Compute the detached-signature path for a WASM file: `<wasm>.sig`.
 ///
 /// e.g. `/plugins/foo.wasm` -> `/plugins/foo.wasm.sig`.
@@ -140,6 +167,10 @@ pub struct WasmPluginService {
     require_signed: bool,
     /// Operator-provisioned base64 Ed25519 public key trusted to sign plugins.
     trusted_pubkey: Option<String>,
+    /// sha256 of the module each registered plugin was activated from, so a
+    /// reconcile can tell a module replaced on another replica from the one
+    /// already loaded here (#6639).
+    loaded_modules: tokio::sync::Mutex<std::collections::HashMap<Uuid, String>>,
 }
 
 impl WasmPluginService {
@@ -157,7 +188,21 @@ impl WasmPluginService {
             plugins_dir,
             require_signed,
             trusted_pubkey,
+            loaded_modules: Default::default(),
         }
+    }
+
+    /// The database pool (#6639: the replica sync lives in
+    /// `wasm_plugin_replicas`).
+    pub(crate) fn db(&self) -> &PgPool {
+        &self.db
+    }
+
+    /// The modules this replica has activated, by plugin id.
+    pub(crate) fn loaded_modules(
+        &self,
+    ) -> &tokio::sync::Mutex<std::collections::HashMap<Uuid, String>> {
+        &self.loaded_modules
     }
 
     /// Get the plugin registry.
@@ -171,7 +216,11 @@ impl WasmPluginService {
     /// it against the operator-provisioned trusted Ed25519 key, and applies the
     /// fail-closed [`signature_gate`]. Shared by the ZIP, Git, and reload
     /// ingress paths so the policy lives in exactly one place.
-    async fn enforce_signature_policy(&self, wasm_path: &Path, wasm_bytes: &[u8]) -> Result<()> {
+    pub(crate) async fn enforce_signature_policy(
+        &self,
+        wasm_path: &Path,
+        wasm_bytes: &[u8],
+    ) -> Result<()> {
         let sig_path = sig_path_for(wasm_path);
         let sig_contents = tokio::fs::read_to_string(&sig_path).await.ok();
         let sig_present = sig_contents.is_some();
@@ -185,6 +234,34 @@ impl WasmPluginService {
             sig_present,
             sig_valid,
         )
+    }
+
+    /// Admit a module found on this replica's disk for a plugin installed
+    /// before modules were stored (#6639). With `PLUGINS_REQUIRE_SIGNED` the
+    /// install policy applies in full; without it, a detached signature next
+    /// to the file must still verify against the trusted key when one is
+    /// configured.
+    pub(crate) async fn verify_legacy_module(
+        &self,
+        wasm_path: &Path,
+        wasm_bytes: &[u8],
+    ) -> Result<()> {
+        if self.require_signed {
+            return self.enforce_signature_policy(wasm_path, wasm_bytes).await;
+        }
+        let sig = tokio::fs::read_to_string(sig_path_for(wasm_path))
+            .await
+            .ok();
+        match (sig, self.trusted_pubkey.as_deref()) {
+            (Some(sig), Some(key)) if !verify_ed25519(key, wasm_bytes, &sig) => {
+                Err(AppError::Validation(
+                    "Plugin signature verification failed: the signature does not match \
+                     the trusted publisher key"
+                        .to_string(),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     // =========================================================================
@@ -931,9 +1008,7 @@ impl WasmPluginService {
 
         // Find and validate WASM binary
         let wasm_path = self.find_wasm_binary(temp_dir.path()).await?;
-        let wasm_bytes = tokio::fs::read(&wasm_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read WASM binary: {}", e)))?;
+        let wasm_bytes = read_module_bounded(&wasm_path).await?;
 
         // Validate WASM component
         self.registry
@@ -962,6 +1037,7 @@ impl WasmPluginService {
                 Some(url),
                 git_ref,
                 &dest_path,
+                &wasm_bytes,
             )
             .await?;
 
@@ -989,6 +1065,7 @@ impl WasmPluginService {
             url,
         )
         .await;
+        self.notify_plugins_changed(plugin.id).await;
 
         info!(
             "Plugin {} v{} installed successfully from Git",
@@ -1178,6 +1255,7 @@ impl WasmPluginService {
         source_url: Option<&str>,
         source_ref: Option<&str>,
         wasm_path: &Path,
+        wasm_bytes: &[u8],
     ) -> Result<Plugin> {
         let capabilities = serde_json::to_value(manifest.to_capabilities())
             .map_err(|e| AppError::Internal(format!("Failed to serialize capabilities: {}", e)))?;
@@ -1193,6 +1271,13 @@ impl WasmPluginService {
         // with the new WASM fields. Using raw query to handle all fields.
         let plugin_id = Uuid::new_v4();
 
+        // The row and its module commit together, so no replica ever sees a
+        // plugin it has no module for (#6639).
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         sqlx::query!(
             r#"
             INSERT INTO plugins (
@@ -1218,7 +1303,7 @@ impl WasmPluginService {
             capabilities,
             resource_limits
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -1228,6 +1313,11 @@ impl WasmPluginService {
                 AppError::Database(msg)
             }
         })?;
+        crate::services::wasm_plugin_replicas::upsert_module(&mut *tx, plugin_id, wasm_bytes)
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Fetch the created plugin
         self.get_wasm_plugin(plugin_id).await
@@ -1277,7 +1367,7 @@ impl WasmPluginService {
     }
 
     /// Activate a plugin in the registry.
-    async fn activate_plugin(
+    pub(crate) async fn activate_plugin(
         &self,
         plugin: &Plugin,
         wasm_bytes: &[u8],
@@ -1302,21 +1392,19 @@ impl WasmPluginService {
             .await
             .map_err(|e| AppError::Internal(format!("Failed to activate plugin: {}", e)))?;
 
+        self.loaded_modules
+            .lock()
+            .await
+            .insert(plugin.id, module_sha256(wasm_bytes));
         info!("Plugin {} activated in registry", plugin.name);
         Ok(())
     }
 
-    /// Activate a plugin at startup by loading its WASM bytes and registering with the runtime.
-    /// This is used during server startup to load all active plugins.
-    pub async fn activate_plugin_at_startup(
-        &self,
-        plugin: &Plugin,
-        wasm_path: &std::path::Path,
-    ) -> Result<()> {
-        // Read the WASM bytes from the file path
-        let wasm_bytes = tokio::fs::read(wasm_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read WASM file: {}", e)))?;
+    /// Activate a plugin from its stored module (#6639): the copy in the
+    /// database, verified by its sha256, or this replica's cached file when it
+    /// still matches. Used by the startup load and the replica sync.
+    pub async fn activate_plugin_at_startup(&self, plugin: &Plugin) -> Result<()> {
+        let wasm_bytes = self.load_plugin_module(plugin).await?;
 
         // Parse manifest from stored JSON
         let manifest: PluginManifest = plugin
@@ -1338,10 +1426,8 @@ impl WasmPluginService {
         }
 
         // Load WASM and activate
-        if let Some(ref wasm_path) = plugin.wasm_path {
-            let wasm_bytes = tokio::fs::read(wasm_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to read WASM: {}", e)))?;
+        if plugin.wasm_path.is_some() {
+            let wasm_bytes = self.load_plugin_module(&plugin).await?;
 
             // Parse manifest from stored JSON
             let manifest: PluginManifest = plugin
@@ -1375,6 +1461,7 @@ impl WasmPluginService {
         }
 
         self.log_plugin_enabled(plugin_id, &plugin.name).await;
+        self.notify_plugins_changed(plugin_id).await;
 
         self.get_wasm_plugin(plugin_id).await
     }
@@ -1411,6 +1498,7 @@ impl WasmPluginService {
         }
 
         self.log_plugin_disabled(plugin_id, &plugin.name).await;
+        self.notify_plugins_changed(plugin_id).await;
 
         self.get_wasm_plugin(plugin_id).await
     }
@@ -1488,7 +1576,14 @@ impl WasmPluginService {
 
         // Create plugin record in database
         let plugin = self
-            .create_plugin_record(&manifest, PluginSourceType::WasmZip, None, None, &dest_path)
+            .create_plugin_record(
+                &manifest,
+                PluginSourceType::WasmZip,
+                None,
+                None,
+                &dest_path,
+                &wasm_bytes,
+            )
             .await?;
 
         // Create format handler record
@@ -1515,6 +1610,7 @@ impl WasmPluginService {
             "ZIP upload",
         )
         .await;
+        self.notify_plugins_changed(plugin.id).await;
 
         info!(
             "Plugin {} v{} installed successfully from ZIP",
@@ -1687,8 +1783,15 @@ impl WasmPluginService {
             )
             .await
             .map_err(|e| AppError::Internal(format!("Failed to reload plugin: {}", e)))?;
+        // This replica now runs the new module: a reconcile here must not
+        // compile it again.
+        self.loaded_modules
+            .lock()
+            .await
+            .insert(plugin_id, module_sha256(&new_wasm));
 
-        // Update database record
+        // Update database record and the stored module together, so another
+        // replica never pairs the new module with the old manifest (#6639).
         let manifest_json = serde_json::to_value(&new_manifest)
             .map_err(|e| AppError::Internal(format!("Failed to serialize manifest: {}", e)))?;
         let capabilities = serde_json::to_value(new_manifest.to_capabilities())
@@ -1696,6 +1799,11 @@ impl WasmPluginService {
         let resource_limits = serde_json::to_value(new_manifest.to_resource_limits())
             .map_err(|e| AppError::Internal(format!("Failed to serialize limits: {}", e)))?;
 
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         sqlx::query!(
             r#"
             UPDATE plugins
@@ -1708,9 +1816,14 @@ impl WasmPluginService {
             capabilities,
             resource_limits
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        crate::services::wasm_plugin_replicas::upsert_module(&mut *tx, plugin_id, &new_wasm)
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Log reload
         self.log_plugin_reloaded(
@@ -1720,6 +1833,7 @@ impl WasmPluginService {
             &new_manifest.plugin.version,
         )
         .await;
+        self.notify_plugins_changed(plugin_id).await;
 
         info!(
             "Plugin {} reloaded from v{} to v{}",
@@ -1752,9 +1866,7 @@ impl WasmPluginService {
 
         let manifest = self.discover_manifest(temp_dir.path()).await?;
         let wasm_path = self.find_wasm_binary(temp_dir.path()).await?;
-        let wasm_bytes = tokio::fs::read(&wasm_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read WASM: {}", e)))?;
+        let wasm_bytes = read_module_bounded(&wasm_path).await?;
 
         // Reload ingress is gated by the same supply-chain policy as install:
         // a re-clone must still carry a valid signature over the new WASM
@@ -1861,6 +1973,8 @@ impl WasmPluginService {
             }
         }
 
+        self.loaded_modules.lock().await.remove(&plugin_id);
+        self.notify_plugins_changed(plugin_id).await;
         info!("Plugin {} uninstalled successfully", plugin.name);
 
         Ok(())
@@ -2961,6 +3075,32 @@ timeout_secs = 30
         let short = base64::engine::general_purpose::STANDARD.encode([0u8; 8]);
         assert!(!verify_ed25519(&short, msg, &sig));
         assert!(!verify_ed25519(&pubkey, msg, &short));
+    }
+
+    /// A plugin signature made for 1.12.4 (a publisher's Ed25519 signature
+    /// over the raw WASM bytes, `plugin.wasm.sig`) verifies against its key
+    /// on this tree, and still refuses a modified module (#6729).
+    #[test]
+    fn plugin_signatures_from_1_12_4_verify() {
+        use base64::Engine;
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_fixtures/crypto-golden-1.12.4/fixtures.json"
+        ))
+        .expect("fixtures.json parses");
+        let rows = doc["plugin_signatures"]
+            .as_array()
+            .expect("plugin_signatures");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let key = row["public_key_b64"].as_str().expect("key");
+            let sig = row["signature_b64"].as_str().expect("sig");
+            let mut wasm = base64::engine::general_purpose::STANDARD
+                .decode(row["wasm_b64"].as_str().expect("wasm"))
+                .expect("wasm base64");
+            assert!(verify_ed25519(key, &wasm, sig));
+            wasm.push(0);
+            assert!(!verify_ed25519(key, &wasm, sig));
+        }
     }
 
     #[test]

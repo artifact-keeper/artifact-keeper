@@ -97,7 +97,40 @@ case "$1" in
           echo "gh: Could not resolve to a PullRequest with the number of ${FAKE_ISSUE_NUMBER}." >&2
           exit 1
         fi
-        [ -n "${FAKE_CLOSES_MAP-}" ] && printf '%s\n' "$FAKE_CLOSES_MAP"
+        # $FAKE_GRAPHQL_RAW replays a response body verbatim, with gh's exit
+        # code $FAKE_GRAPHQL_RC (default 1, as gh exits on any `errors`).
+        if [ -n "${FAKE_GRAPHQL_RAW-}" ]; then
+          printf '%s\n' "$FAKE_GRAPHQL_RAW"; exit "${FAKE_GRAPHQL_RC-1}"
+        fi
+        # Otherwise answer as the API does: a `data.repository` object keyed
+        # by the query's own `pN:` aliases. A number in $FAKE_CLOSES_MAP is a
+        # PR; any other number resolves to `{}` (an issue). A number in
+        # $FAKE_UNRESOLVABLE_PRS (space separated) is a PR GitHub no longer
+        # resolves (a deleted author, #6407): its alias is null and `errors`
+        # carries a NOT_FOUND for it -- or $FAKE_GRAPHQL_ERROR_TYPE, to prove
+        # that other error types still fail closed. gh then exits 1 and
+        # prints the body unfiltered, which is what the real one does.
+        q=""; prev=""
+        for a in "$@"; do [ "$prev" = "-f" ] && q="${a#query=}"; prev="$a"; done
+        pairs="$(printf '%s' "$q" | grep -oE 'p[0-9]+: issueOrPullRequest\(number:[0-9]+\)' \
+                 | sed -E 's/: issueOrPullRequest\(number:/ /; s/\)$//')"
+        body="$(jq -nc --arg pairs "$pairs" --arg map "${FAKE_CLOSES_MAP-}" \
+                  --arg gone " ${FAKE_UNRESOLVABLE_PRS-} " --arg et "${FAKE_GRAPHQL_ERROR_TYPE:-NOT_FOUND}" '
+          ($map | split("\n") | map(select(length > 0) | split(":")
+                | {key: .[0], value: (.[1] // "" | split(",") | map(select(length > 0) | tonumber))})
+                | from_entries) as $m
+          | ($pairs | split("\n") | map(select(length > 0) | split(" "))) as $ps
+          | {data: {repository: ($ps | map(.[0] as $a | .[1] as $n
+                | {key: $a, value: (if ($gone | contains(" " + $n + " ")) then null
+                                    elif $m[$n] then {number: ($n | tonumber),
+                                         closingIssuesReferences: {nodes: ($m[$n] | map({number: .}))}}
+                                    else {} end)}) | from_entries)},
+             errors: [$ps[] | .[0] as $a | .[1] as $n | select($gone | contains(" " + $n + " "))
+                      | {type: $et, path: ["repository", $a],
+                         message: "Could not resolve to an issue or pull request with the number of \($n)."}]}
+          | if (.errors | length) == 0 then del(.errors) else . end')"
+        printf '%s\n' "$body"
+        printf '%s' "$body" | grep -q '"errors"' && exit 1
         exit 0
         ;;
       *milestones*)
@@ -161,6 +194,10 @@ case "$1" in
         cv="FAKE_FAILED_CONCLUSION_$3"; nv="FAKE_NO_JOBS_$3"; xv="FAKE_VIEW_FAIL_$3"
         ov="FAKE_NO_SCAN_JOB_$3"  # =1: the run lists jobs but no Security Scan
         [ "${!xv-0}" = "1" ] && exit 1
+        # FAKE_JOBS_JSON_<id>: the run's whole jobs document, verbatim (an
+        # in-flight run's jobs carry status as well as conclusion, #6166).
+        jv="FAKE_JOBS_JSON_$3"
+        if [ -n "${!jv-}" ]; then printf '%s\n' "${!jv}" | jq -r "$jqx"; exit 0; fi
         if [ "${!nv-0}" = "1" ]; then echo '{"jobs":[]}' | jq -r "$jqx"; exit 0; fi
         if [ "${!ov-0}" = "1" ]; then
           echo '{"jobs":[{"name":"Resolve inputs","conclusion":"success"}]}' | jq -r "$jqx"; exit 0
@@ -352,6 +389,17 @@ FAKE_NO_JOBS_907=1 \
 FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
   expect "jobless cancelled dispatch over a green push run -> READY" 0 "run 907 (workflow_dispatch) built nothing"
 
+# 4q2. A PUSH run replaced while pending (main pushes coalesce, #6242) lists
+#      no jobs: NOT READY with the re-run instruction, not INFRA.
+FAKE_RUNS=$'801 completed push' \
+FAKE_NO_JOBS_801=1 \
+  expect "push run replaced before any job -> NOT READY, re-run it" 1 "gh run rerun 801"
+
+# 4q3. ...and once re-run green (same run id, new attempt), READY again.
+FAKE_RUNS=$'801 completed push' \
+FAKE_SECURITY_SCAN_801=success FAKE_MANIFEST_801=success \
+  expect "replaced push run, re-run green -> READY" 0 "this commit's images published cleanly"
+
 # 4r. A newer dispatch whose jobs cannot be read is INFRA, not a skip.
 FAKE_RUNS=$'908 completed workflow_dispatch\n800 completed push' \
 FAKE_VIEW_FAIL_908=1 \
@@ -366,7 +414,8 @@ FAKE_FAILED_JOB_909="Backend (linux/amd64)" FAKE_FAILED_CONCLUSION_909=cancelled
 FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
   expect "newer rebuild with a cancelled build job -> NOT READY" 1 "run 909: Security Scan=skipped"
 
-# 4t. A run still in flight above a completed build blocks (no verdict yet).
+# 4t. A run still in flight above a completed build blocks (no verdict yet)
+#     while it may still build; one that has skipped every build is 4ab.
 FAKE_RUNS=$'910 in_progress workflow_dispatch\n800 completed push' \
 FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
   expect "in-flight dispatch above a green push run -> NOT READY (wait)" 1 "still 'in_progress'"
@@ -422,6 +471,67 @@ FAKE_RUNS=$'918 completed workflow_dispatch\n800 completed push' \
 FAKE_SECURITY_SCAN_918=skipped FAKE_MANIFEST_918=success FAKE_EXTRA_FAILED_918="Apply Floating Tags" \
 FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
   expect "failed PROMOTE over a green push run -> READY" 0 "run 918 (workflow_dispatch) built nothing"
+
+# 4ab. THE #6166 RACE (candidate 44116177519, preflight 44116420573 at
+#      15:37:15Z). The floating-tag dispatch 44116256357 on e808fdac was
+#      still in_progress: publish-preflight done, every image build job and
+#      Security Scan skipped at 15:36:58, the re-tag manifest jobs running.
+#      It can build nothing, so it must not hide the green push run 44080746556
+#      ("still 'in_progress'" refused the candidate).
+# shellcheck disable=SC2016 # a literal matrix job name, not an expansion
+J_PROMOTE_INFLIGHT='{"jobs":[
+  {"name":"Publish identity preflight","status":"completed","conclusion":"success"},
+  {"name":"Backend (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"OpenSCAP (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Scanner Adapter (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Backend Alpine (${{ matrix.platform }})","status":"completed","conclusion":"skipped"},
+  {"name":"Security Scan","status":"completed","conclusion":"skipped"},
+  {"name":"Backend Multi-Arch Manifest","status":"in_progress","conclusion":""},
+  {"name":"OpenSCAP Multi-Arch Manifest","status":"in_progress","conclusion":""}]}'
+FAKE_RUNS=$'920 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight floating-tag dispatch over a green push run -> READY (#6166)" 0 "run 920 (workflow_dispatch, in_progress) has skipped every image build"
+
+# 4ac. ...and over a RED push run, the red still decides.
+FAKE_RUNS=$'920 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=failure FAKE_MANIFEST_800=skipped \
+  expect "in-flight floating-tag dispatch over a red push run -> NOT READY" 1 "did NOT cleanly publish"
+
+# 4ad. A dispatch whose publish-preflight is still running lists no build
+#      job yet: it may still build, so it blocks as before.
+FAKE_RUNS=$'921 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_921='{"jobs":[{"name":"Publish identity preflight","status":"in_progress","conclusion":""}]}' \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch, build jobs not listed yet -> NOT READY (wait)" 1 "still 'in_progress' (run 921)"
+
+# 4ae. An in-flight dispatch that IS building (a hand-dispatched rebuild):
+#      its verdict is coming, so it blocks.
+FAKE_RUNS=$'922 in_progress workflow_dispatch\n800 completed push' \
+FAKE_JOBS_JSON_922='{"jobs":[
+  {"name":"Publish identity preflight","status":"completed","conclusion":"success"},
+  {"name":"Backend (linux/arm64)","status":"completed","conclusion":"success"},
+  {"name":"Backend (linux/amd64)","status":"queued","conclusion":""}]}' \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch with a build job queued -> NOT READY (wait)" 1 "still 'in_progress' (run 922)"
+
+# 4af. Its jobs cannot be read: no guess, it blocks (not INFRA, as before).
+FAKE_RUNS=$'923 in_progress workflow_dispatch\n800 completed push' \
+FAKE_VIEW_FAIL_923=1 \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight dispatch, jobs unreadable -> NOT READY (wait)" 1 "still 'in_progress' (run 923)"
+
+# 4ag. A PUSH run in flight is this commit's build whatever its jobs show.
+FAKE_RUNS=$'924 in_progress push\n800 completed push' \
+FAKE_JOBS_JSON_924="$J_PROMOTE_INFLIGHT" \
+FAKE_SECURITY_SCAN_800=success FAKE_MANIFEST_800=success \
+  expect "in-flight push run -> NOT READY (wait), never passed over" 1 "still 'in_progress' (run 924)"
+
+# 4ah. Only an in-flight floating-tag dispatch and no build: not built.
+FAKE_RUNS='920 in_progress workflow_dispatch' \
+FAKE_JOBS_JSON_920="$J_PROMOTE_INFLIGHT" \
+  expect "only an in-flight floating-tag dispatch -> NOT READY (not built)" 1 "NOT been built"
 
 # 5. The explicit human override reports the red but does not block. Separate
 #    from PREFLIGHT_SKIP_DOCKER_HEALTH on purpose: "I looked, it is red,
@@ -1170,6 +1280,173 @@ else
   fail "range subject ending in an issue number: expected exit 0, got $rc"
   sed 's/^/        /' "$WORK/out.txt" >&2
 fi
+
+# 11b. A merged PR GitHub can no longer resolve (its author's account was
+#     deleted: #6407 since 2026-11-21). GraphQL answers its alias with null
+#     plus a NOT_FOUND error next to the data for every other PR, and that one
+#     error used to fail the whole query and leave check 5 INFRA on main. Now
+#     the partial data is read, the PR is named in the output, and it is still
+#     reconciled by its own number: never silently dropped. Any other error,
+#     or a NOT_FOUND that is not on a PR alias, still fails closed.
+run5c() { # <changelog>; FAKE_* from the caller's environment
+  printf '%s\n' "$1" > "$REPO5C/CHANGELOG.md"
+  ( cd "$REPO5C" && PATH="$STUB4:$PATH" PREFLIGHT_REPO=artifact-keeper/artifact-keeper \
+      PREFLIGHT_SKIP_DOCKER_HEALTH=1 PREFLIGHT_SKIP_VERSION_PIN=1 \
+      FAKE_CLOSES_MAP="$CLOSES_MAP" FAKE_ISSUE_NUMBER=203 \
+      bash scripts/ci/release-preflight.sh >"$WORK/out.txt" 2>&1 )
+}
+expect5c() { # <label> <want exit> <changelog> <needle>...
+  local label="$1" want="$2" cl="$3" rc n missing=""
+  shift 3
+  run5c "$cl"; rc=$?
+  for n in "$@"; do grep -qF -- "$n" "$WORK/out.txt" || missing+=" '$n'"; done
+  if [ "$rc" != "$want" ] || [ -n "$missing" ]; then
+    fail "$label: expected exit $want, got $rc; missing:${missing:- none}"
+    sed 's/^/        /' "$WORK/out.txt" >&2
+  else
+    pass "$label (exit $rc)"
+  fi
+}
+CL5C_BY_PR='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#102). cites the PR: its closing issue cannot be looked up.
+- **gamma is fixed** (#203). prose about gamma.'
+CL5C_BY_ISSUE='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#202). prose about beta.
+- **gamma is fixed** (#203). prose about gamma.'
+
+FAKE_UNRESOLVABLE_PRS=102 \
+  expect5c "unresolvable PR cited by number -> READY, and named" 0 "$CL5C_BY_PR" \
+  "unresolvable PRs (deleted or inaccessible): #102" "pending sections reconcile" "1 unresolvable"
+FAKE_UNRESOLVABLE_PRS="101 102" \
+  expect5c "several unresolvable PRs are all named" 1 "$CL5C_BY_PR" \
+  "unresolvable PRs (deleted or inaccessible): #101, #102"
+# Its closing issue is unknown, so an entry citing only the issue does not
+# account for it: both directions still flag it rather than dropping it.
+FAKE_UNRESOLVABLE_PRS=102 \
+  expect5c "unresolvable PR cited only by its issue -> NOT READY" 1 "$CL5C_BY_ISSUE" \
+  "unresolvable PRs (deleted or inaccessible): #102" "reference work that is NOT in" "  - #102"
+FAKE_UNRESOLVABLE_PRS=102 FAKE_GRAPHQL_ERROR_TYPE=FORBIDDEN \
+  expect5c "a non-NOT_FOUND error on a PR alias -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "FORBIDDEN"
+FAKE_GRAPHQL_RAW='{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository"}]}' \
+  expect5c "NOT_FOUND on the repository, not a PR alias -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "no data.repository"
+FAKE_GRAPHQL_RAW='{"data":{"repository":{"p0":null}},"errors":[{"type":"NOT_FOUND","path":["repository","p0"]},{"type":"RATE_LIMITED","message":"slow down"}]}' \
+  expect5c "a tolerable NOT_FOUND next to another error -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "RATE_LIMITED"
+FAKE_GRAPHQL_RAW='502 Bad Gateway' \
+  expect5c "a non-JSON response -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "not valid JSON"
+FAKE_GRAPHQL_RAW=' ' FAKE_GRAPHQL_RC=0 \
+  expect5c "an empty response with exit 0 -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "empty response"
+FAKE_GRAPHQL_RAW='{"data":{"repository":{}}}' FAKE_GRAPHQL_RC=1 \
+  expect5c "gh fails with no GraphQL errors -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "no GraphQL errors"
+
+# 12. BACKED-OUT PRS (#6363). A PR and its full revert, both in range, cancel
+#     out: neither ships, so neither can carry an entry, and before this every
+#     such cut needed a hand-written citation PR (#6251 for 1.12.2). A pair
+#     cancels only on an EXACT inverse (git patch-id), so a partial back-out
+#     still needs its entry, and a reapply leaves the original PR to cite.
+REPO5D="$WORK/repo5d"
+cp -r "$REPO5" "$REPO5D"
+git -C "$REPO5D" reset -q --hard "$(git -C "$REPO5D" log --format=%H -1 --grep='(#104)$')"
+git5d() { git -C "$REPO5D" -c user.email=t@t -c user.name=t "$@"; }
+BASE_CL='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#202). prose about beta.
+
+## [9.9.8] - 2026-01-01
+- older work'
+run5d() { # <closes map>: runs check 5 on REPO5D with BASE_CL
+  printf '%s\n' "$BASE_CL" > "$REPO5D/CHANGELOG.md"
+  ( cd "$REPO5D" && PATH="$STUB4:$PATH" PREFLIGHT_REPO=artifact-keeper/artifact-keeper \
+      PREFLIGHT_SKIP_DOCKER_HEALTH=1 PREFLIGHT_SKIP_VERSION_PIN=1 \
+      FAKE_CLOSES_MAP="$1" \
+      bash scripts/ci/release-preflight.sh >"$WORK/out.txt" 2>&1 )
+}
+expect5d() { # <label> <want exit> <closes map> <needle> [absent needle]
+  local rc absent=""
+  [ -n "${5-}" ] && absent=" and no '$5'"
+  run5d "$3"; rc=$?
+  if [ "$rc" != "$2" ] || ! grep -qF -- "$4" "$WORK/out.txt" \
+     || { [ -n "${5-}" ] && grep -qF -- "$5" "$WORK/out.txt"; }; then
+    fail "$1: expected exit $2 with '$4'${absent}, got $rc"
+    sed 's/^/        /' "$WORK/out.txt" >&2
+  else
+    pass "$1 (exit $rc)"
+  fi
+}
+MAP5D=$'101:201\n102:202\n103:\n104:'
+
+# 12a. `git revert` of a PR, merged as its own PR: both cancel -> READY.
+mkdir -p "$REPO5D/backend/src"
+printf 'pub fn x() {}\n' > "$REPO5D/backend/src/x.rs"
+git5d add backend/src/x.rs; git5d commit -qm "feat(x): add x (#107)"
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Revert \"feat(x): add x (#107)\" (#108)" \
+  -m "This reverts commit $(git5d rev-parse HEAD~1)."
+MAP5D+=$'\n107:301\n108:'
+expect5d "a PR and its full revert in range cancel out -> READY" 0 "$MAP5D" \
+  "#107 cancels out with #108"
+
+# 12b. A back-out that GitHub's revert button wrote (`Reverts owner/repo#N`
+#      body, no `This reverts commit`) is paired by the PR number it cites.
+printf 'pub fn y() {}\n' > "$REPO5D/backend/src/y.rs"
+git5d add backend/src/y.rs; git5d commit -qm "feat(y): add y (#109)"
+git5d rm -q backend/src/y.rs
+git5d commit -qm "fix(y): back out y (#110)" -m "Reverts artifact-keeper/artifact-keeper#109"
+MAP5D+=$'\n109:302\n110:'
+expect5d "a back-out citing the PR number cancels out -> READY" 0 "$MAP5D" \
+  "4 backed out" "only in part"
+
+# 12b'. ...and an entry still leading with a cancelled PR's issue is a
+#       warning, not a failure.
+SAVED_CL="$BASE_CL"
+BASE_CL="${BASE_CL/'prose about beta.'/'prose about beta.'
+- **y is added** (#302). prose about y.}"
+expect5d "an entry for a backed-out PR warns but stays READY" 0 "$MAP5D" \
+  "still leads with #302, but #109 was backed out"
+BASE_CL="$SAVED_CL"
+
+# 12c. A PARTIAL back-out (#6235 shape) is not an inverse: both still need an
+#      entry, and the near miss is named.
+printf 'pub fn z1() {}\n' > "$REPO5D/backend/src/z1.rs"
+printf 'pub fn z2() {}\n' > "$REPO5D/backend/src/z2.rs"
+git5d add backend/src; git5d commit -qm "feat(z): add z1 and z2 (#111)"
+git5d rm -q backend/src/z2.rs
+git5d commit -qm "fix(z): back out z2 from #111 (#112)"
+MAP5D+=$'\n111:303\n112:'
+expect5d "a partial back-out does not cancel -> NOT READY" 1 "$MAP5D" \
+  "#112 backs out #111 only in part"
+
+# 12d. A REAPPLY. #114 reverts #113 and #115 reverts #114: the change ships
+#      again, so #113 still needs its entry; #114 and #115 cancel.
+git -C "$REPO5D" reset -q --hard HEAD~2
+printf 'pub fn w() {}\n' > "$REPO5D/backend/src/w.rs"
+git5d add backend/src/w.rs; git5d commit -qm "feat(w): add w (#113)"
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Revert \"feat(w): add w (#113)\" (#114)" -m "This reverts commit $(git5d rev-parse HEAD~1)."
+git5d revert --no-edit HEAD >/dev/null
+git5d commit -q --amend -m "Reapply \"feat(w): add w (#113)\" (#115)" -m "This reverts commit $(git5d rev-parse HEAD~1)."
+MAP5D=$'101:201\n102:202\n103:\n104:\n107:301\n108:\n109:302\n110:\n113:304\n114:\n115:'
+expect5d "a reapply leaves the original PR to cite -> NOT READY" 1 "$MAP5D" \
+  "  - #113" "#113 cancels out"
+BASE_CL="${BASE_CL/'prose about beta.'/'prose about beta.'
+- **w is back** (#304). prose about w.}"
+expect5d "...and citing it reconciles -> READY" 0 "$MAP5D" "#114 cancels out with #115"
 
 echo
 echo "release-preflight check 6 (curated notes finished, #4468)"
