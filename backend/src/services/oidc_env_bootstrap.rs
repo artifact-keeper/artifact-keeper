@@ -27,6 +27,7 @@ pub struct OidcEnvVars {
     pub map_groups_to_groups: Option<String>,
     pub auto_create_users: Option<String>,
     pub pkce_enabled: Option<String>,
+    pub allowed_signing_algs: Option<String>,
 }
 
 /// Pure function that assembles a CreateOidcConfigRequest from optional values.
@@ -68,6 +69,22 @@ pub fn build_oidc_request_from_values(env: OidcEnvVars) -> Option<CreateOidcConf
             "display_name_claim".into(),
             serde_json::Value::String(claim),
         );
+    }
+
+    // #6810: comma or space separated, validated by the create/update path,
+    // so a bad value stops the boot instead of dropping the restriction.
+    if let Some(algs) = env.allowed_signing_algs {
+        let algs: Vec<serde_json::Value> = algs
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|a| !a.is_empty())
+            .map(|a| serde_json::Value::String(a.to_string()))
+            .collect();
+        if !algs.is_empty() {
+            attr_map.insert(
+                "allowed_signing_algs".into(),
+                serde_json::Value::Array(algs),
+            );
+        }
     }
 
     // Provider toggles configurable via env for GitOps/disconnected deploys
@@ -149,10 +166,12 @@ pub fn plan_admin_group_reconcile(
 ///
 /// Exactly the keys [`build_oidc_request_from_values`] can put in the mapping
 /// (from `OIDC_GROUPS_CLAIM`, `OIDC_REDIRECT_URI`, `OIDC_USERNAME_CLAIM`,
-/// `OIDC_EMAIL_CLAIM` and `OIDC_DISPLAY_NAME_CLAIM`). Nothing outside this set and
+/// `OIDC_EMAIL_CLAIM`, `OIDC_DISPLAY_NAME_CLAIM` and
+/// `OIDC_ALLOWED_SIGNING_ALGS`). Nothing outside this set and
 /// [`ALWAYS_ENV_OWNED_MAPPING_KEYS`] is ever removed by a reconcile, which
 /// bounds the damage a hand-edited [`ENV_OWNED_KEYS_MARKER`] can do.
-pub const DERIVABLE_MAPPING_KEYS: [&str; 5] = [
+pub const DERIVABLE_MAPPING_KEYS: [&str; 6] = [
+    "allowed_signing_algs",
     "display_name_claim",
     "email_claim",
     "groups_claim",
@@ -921,6 +940,7 @@ mod tests {
             email_claim: Some("mail".into()),
             display_name_claim: Some("displayName".into()),
             admin_group: Some("platform-admins".into()),
+            allowed_signing_algs: Some("RS384".into()),
             ..Default::default()
         })
         .unwrap();
@@ -940,6 +960,55 @@ mod tests {
         // request field and ALWAYS_ENV_OWNED_MAPPING_KEYS.
         assert!(!written.contains(&"admin_group"));
         assert_eq!(req.admin_group.as_deref(), Some("platform-admins"));
+    }
+
+    #[test]
+    fn test_bootstrap_request_allowed_signing_algs_6810() {
+        let algs = |v: &str| {
+            build_oidc_request_from_values(OidcEnvVars {
+                allowed_signing_algs: Some(v.into()),
+                ..env(
+                    Some("https://idp.example.com"),
+                    Some("client"),
+                    Some("secret"),
+                )
+            })
+            .unwrap()
+            .attribute_mapping
+            .unwrap()
+            .get("allowed_signing_algs")
+            .cloned()
+        };
+        assert_eq!(
+            algs("RS384, PS384 ES384"),
+            Some(serde_json::json!(["RS384", "PS384", "ES384"]))
+        );
+        // Passed through as written: the create/update path rejects it.
+        assert_eq!(algs("rs256"), Some(serde_json::json!(["rs256"])));
+        assert_eq!(algs(""), None);
+        assert_eq!(algs(" , "), None);
+    }
+
+    /// Unsetting OIDC_ALLOWED_SIGNING_ALGS removes the restriction it set,
+    /// and one an admin set through the API survives the boot.
+    #[test]
+    fn test_mapping_reconcile_allowed_signing_algs_follows_the_env_6810() {
+        let env_set = serde_json::json!({
+            "allowed_signing_algs": ["RS384"],
+            ENV_OWNED_KEYS_MARKER: ["allowed_signing_algs"],
+        });
+        let plan = plan_mapping_reconcile(&env_set, Some(&serde_json::json!({})));
+        assert!(plan.desired.get("allowed_signing_algs").is_none());
+
+        let admin_set = serde_json::json!({
+            "allowed_signing_algs": ["RS384"],
+            ENV_OWNED_KEYS_MARKER: [],
+        });
+        let plan = plan_mapping_reconcile(&admin_set, Some(&serde_json::json!({})));
+        assert_eq!(
+            plan.desired["allowed_signing_algs"],
+            serde_json::json!(["RS384"])
+        );
     }
 
     /// The #3507 headline: a `groups_claim` an admin set through the admin API
