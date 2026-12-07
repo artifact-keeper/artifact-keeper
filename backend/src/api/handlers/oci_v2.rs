@@ -4127,14 +4127,17 @@ fn resolved_repo(
     )))
 }
 
-/// Check whether an upstream URL points to Docker Hub.
+/// Check whether an upstream URL, or a registry `host[:port]` such as `ns`,
+/// points to Docker Hub. A default port (`:443`, `:80`) is ignored.
 fn is_docker_hub(upstream_url: &str) -> bool {
-    let host = upstream_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("");
+    let host = strip_default_port(
+        upstream_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(""),
+    );
     host == "docker.io" || host.ends_with(".docker.io")
 }
 
@@ -19558,6 +19561,29 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_official_image_on_docker_hub_with_default_port() {
+        assert_eq!(
+            super::normalize_docker_image("alpine", "https://registry-1.docker.io:443"),
+            "library/alpine"
+        );
+    }
+
+    #[test]
+    fn test_is_docker_hub_ignores_default_port() {
+        for host in [
+            "docker.io:443",
+            "registry-1.docker.io:443",
+            "index.docker.io:80",
+            "https://registry-1.docker.io:443/v2",
+        ] {
+            assert!(super::is_docker_hub(host), "{host}");
+        }
+        for host in ["docker.io:5000", "docker.io:4430", "docker.io.example:443"] {
+            assert!(!super::is_docker_hub(host), "{host}");
+        }
+    }
+
+    #[test]
     fn test_normalize_official_image_on_docker_hub() {
         assert_eq!(
             super::normalize_docker_image("alpine", "https://registry-1.docker.io"),
@@ -20074,6 +20100,10 @@ mod tests {
                 "{upstream}"
             );
         }
+        assert!(upstream_serves_namespace(
+            "https://registry-1.docker.io",
+            "docker.io:443"
+        ));
         assert!(upstream_serves_namespace("https://Quay.io/v2/", "quay.io"));
         assert!(upstream_serves_namespace(
             "https://registry.example:5000",
@@ -49716,7 +49746,12 @@ mod oci_read_authz_tests {
             Err(_) => panic!("resolving {image} without ns failed"),
         };
         let mut docker_hub = Vec::new();
-        for ns in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+        for ns in [
+            "docker.io",
+            "registry-1.docker.io",
+            "index.docker.io",
+            "docker.io:443",
+        ] {
             docker_hub.push((ns, resolve_read_with_ns(&pool, &image, ns).await));
         }
         let other_resolved = resolve_read_with_ns(&pool, &image, &other).await;
