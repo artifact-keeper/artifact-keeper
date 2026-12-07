@@ -49,9 +49,9 @@ mod provider {
             kx_group_names(&installed),
             [
                 NamedGroup::X25519MLKEM768,
+                NamedGroup::secp384r1,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
-                NamedGroup::secp384r1,
             ]
         );
         // Apart from the explicit group list, aws-lc-rs's default provider.
@@ -206,9 +206,10 @@ mod provider {
 /// With the default settings (#6729, #6731):
 ///
 /// * Redis (`rediss://`) is on rustls with the installed default provider
-///   (aws-lc-rs): it offers exactly `[X25519MLKEM768, X25519, secp256r1,
-///   secp384r1]`, reaches a hybrid-only peer and a PQC-capable peer on the
-///   hybrid, and still reaches every classical and TLS 1.2-only peer.
+///   (aws-lc-rs): it offers exactly `[X25519MLKEM768, secp384r1, X25519,
+///   secp256r1]`, reaches a hybrid-only peer and a PQC-capable peer on the
+///   hybrid, still reaches every classical and TLS 1.2-only peer, and
+///   settles on P-384 with a classical peer that follows its order (#6806).
 /// * The backend's reqwest clients are NOT on rustls: opensearch's default
 ///   `native-tls` feature makes native-tls reqwest's default backend, so they
 ///   use the platform stack (OpenSSL on Linux), whatever provider is
@@ -408,14 +409,24 @@ mod loopback {
         }
     }
 
+    /// #6806: a peer with X25519, P-256 and P-384 but no ML-KEM, that
+    /// follows the client's order, settles on P-384, not X25519.
     #[tokio::test]
-    async fn redis_rediss_reaches_tls12_only_peer() {
+    async fn redis_rediss_settles_on_p384_with_a_classical_peer() {
+        let (pong, seen) = redis(PeerSpec::classical()).await;
+        assert_eq!(pong.expect("PING"), "PONG");
+        assert_eq!(seen.offered_groups, DEFAULT_KX_GROUPS);
+        assert_eq!(seen.result, Ok(tls13(NamedGroup::secp384r1)), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn redis_rediss_reaches_tls12_only_peer_on_p384() {
         let (pong, seen) = redis(PeerSpec::tls12_only()).await;
         assert_eq!(pong.expect("PING"), "PONG");
         assert_eq!(
             seen.result,
             Ok(Negotiated {
-                group: Some(NamedGroup::X25519),
+                group: Some(NamedGroup::secp384r1),
                 version: Some(ProtocolVersion::TLSv1_2),
             })
         );
@@ -443,7 +454,7 @@ mod loopback {
 /// process) and uses Redis and the rustls control client. The backend's
 /// reqwest clients stay on native-tls in every mode.
 mod rollbacks {
-    use crate::tls_provider::{install, select, ProviderKind};
+    use crate::tls_provider::{install, select, PqMode, ProviderKind};
     use crate::tls_test_support::{
         backend_https_get, backend_redis_ping, spawn_peer, HandshakeOutcome, Negotiated, PeerApp,
         PeerSpec, ReqwestTls,
@@ -451,15 +462,15 @@ mod rollbacks {
     use rustls::{NamedGroup, ProtocolVersion};
 
     const CLASSICAL: [NamedGroup; 3] = [
+        NamedGroup::secp384r1,
         NamedGroup::X25519,
         NamedGroup::secp256r1,
-        NamedGroup::secp384r1,
     ];
 
     fn roll_back(provider: Option<&str>, pq: Option<&str>, kind: ProviderKind) {
         let selection = install(select(provider, pq)).expect("install the rollback");
         assert_eq!(selection.kind, kind);
-        assert!(!selection.pq);
+        assert_eq!(selection.pq, PqMode::Off);
         assert_eq!(selection.kx_groups, CLASSICAL);
     }
 
@@ -482,13 +493,13 @@ mod rollbacks {
         (response, peer.outcome().await)
     }
 
-    /// Offers exactly the classical list, settles on X25519 with a
-    /// PQC-capable peer, reaches P-384 and TLS 1.2 peers, and cannot reach a
-    /// hybrid-only peer: on Redis and on the rustls control.
+    /// Offers exactly the classical list, settles on P-384 with a
+    /// PQC-capable peer (#6806), reaches X25519-only and TLS 1.2 peers, and
+    /// cannot reach a hybrid-only peer: on Redis and on the rustls control.
     async fn assert_classical_only() {
         for (spec, group) in [
-            (PeerSpec::pq_capable(), NamedGroup::X25519),
-            (PeerSpec::p384_only(), NamedGroup::secp384r1),
+            (PeerSpec::pq_capable(), NamedGroup::secp384r1),
+            (PeerSpec::x25519_only(), NamedGroup::X25519),
         ] {
             let (pong, seen) = redis(spec.clone()).await;
             assert_eq!(pong.expect("PING"), "PONG");
@@ -502,8 +513,11 @@ mod rollbacks {
         let (pong, seen) = redis(PeerSpec::tls12_only()).await;
         assert_eq!(pong.expect("PING"), "PONG");
         assert_eq!(
-            seen.result.expect("TLS 1.2 handshake").version,
-            Some(ProtocolVersion::TLSv1_2)
+            seen.result.expect("TLS 1.2 handshake"),
+            Negotiated {
+                group: Some(NamedGroup::secp384r1),
+                version: Some(ProtocolVersion::TLSv1_2),
+            }
         );
         let (pong, seen) = redis(PeerSpec::hybrid_only()).await;
         pong.expect_err("no common group, so the handshake must fail");
@@ -538,6 +552,81 @@ mod rollbacks {
             (&native.offered_groups, &native.offered_suites),
             (&rustls.offered_groups, &rustls.offered_suites)
         );
+    }
+}
+
+/// `AK_TLS_PQ=required` (#6806): aws-lc-rs offering the X25519MLKEM768
+/// hybrid and nothing else, so only a post-quantum peer is reached. One
+/// install per nextest process, as in `rollbacks`.
+mod pq_required {
+    use crate::tls_provider::{install, select, PqMode, ProviderKind};
+    use crate::tls_test_support::{
+        backend_https_get, backend_redis_ping, spawn_peer, HandshakeOutcome, Negotiated, PeerApp,
+        PeerSpec, ReqwestTls,
+    };
+    use rustls::{NamedGroup, ProtocolVersion};
+
+    fn require_pq() {
+        let selection = install(select(None, Some("required"))).expect("install required");
+        assert_eq!(selection.kind, ProviderKind::AwsLcRs);
+        assert_eq!(selection.pq, PqMode::Required);
+        assert_eq!(selection.kx_groups, [NamedGroup::X25519MLKEM768]);
+    }
+
+    async fn redis(spec: PeerSpec) -> (redis::RedisResult<String>, HandshakeOutcome) {
+        let mut peer = spawn_peer(spec, PeerApp::Resp).await;
+        let pong = backend_redis_ping(&peer).await;
+        (pong, peer.outcome().await)
+    }
+
+    async fn https(spec: PeerSpec) -> (reqwest::Result<String>, HandshakeOutcome) {
+        let mut peer = spawn_peer(spec, PeerApp::Http).await;
+        let response = backend_https_get(&peer, ReqwestTls::Rustls).await;
+        (response, peer.outcome().await)
+    }
+
+    fn hybrid() -> Negotiated {
+        Negotiated {
+            group: Some(NamedGroup::X25519MLKEM768),
+            version: Some(ProtocolVersion::TLSv1_3),
+        }
+    }
+
+    #[tokio::test]
+    async fn required_reaches_post_quantum_peers_on_the_hybrid() {
+        require_pq();
+        for spec in [PeerSpec::pq_capable(), PeerSpec::hybrid_only()] {
+            let (pong, seen) = redis(spec.clone()).await;
+            assert_eq!(pong.expect("PING"), "PONG");
+            assert_eq!(seen.offered_groups, [NamedGroup::X25519MLKEM768]);
+            assert_eq!(seen.result, Ok(hybrid()), "{seen:?}");
+            let (response, seen) = https(spec).await;
+            assert_eq!(response.expect("HTTPS request"), "ok");
+            assert_eq!(seen.result, Ok(hybrid()), "{seen:?}");
+        }
+    }
+
+    /// A classical peer, P-384 included, is refused rather than reached on
+    /// a classical group, and so is a TLS 1.2-only peer.
+    #[tokio::test]
+    async fn required_refuses_classical_and_tls12_peers() {
+        require_pq();
+        for spec in [
+            PeerSpec::classical(),
+            PeerSpec::p384_only(),
+            PeerSpec::x25519_only(),
+        ] {
+            let (pong, seen) = redis(spec.clone()).await;
+            pong.expect_err("no common group, so the handshake must fail");
+            assert_eq!(seen.offered_groups, [NamedGroup::X25519MLKEM768]);
+            let err = seen.result.expect_err("server must refuse");
+            assert!(err.contains("NoKxGroupsInCommon"), "{spec:?}: {err}");
+            let (response, _) = https(spec).await;
+            response.expect_err("HTTPS must fail too");
+        }
+        let (pong, seen) = redis(PeerSpec::tls12_only()).await;
+        pong.expect_err("TLS 1.2 has no hybrid, so the handshake must fail");
+        seen.result.expect_err("server must refuse");
     }
 }
 

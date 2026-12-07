@@ -6,9 +6,19 @@
 //!
 //! | Setting | Provider | Key-exchange groups offered, in order |
 //! |---|---|---|
-//! | neither set (default), or `AK_TLS_PROVIDER=aws-lc-rs` | aws-lc-rs | X25519MLKEM768, X25519, secp256r1, secp384r1 |
-//! | `AK_TLS_PQ=off` | aws-lc-rs | X25519, secp256r1, secp384r1 |
-//! | `AK_TLS_PROVIDER=ring` | ring | X25519, secp256r1, secp384r1 (1.12 behaviour) |
+//! | neither set (default), or `AK_TLS_PROVIDER=aws-lc-rs` | aws-lc-rs | X25519MLKEM768, secp384r1, X25519, secp256r1 |
+//! | `AK_TLS_PQ=off` | aws-lc-rs | secp384r1, X25519, secp256r1 |
+//! | `AK_TLS_PQ=required` | aws-lc-rs | X25519MLKEM768 only |
+//! | `AK_TLS_PROVIDER=ring` | ring | secp384r1, X25519, secp256r1 |
+//!
+//! The classical fallback puts P-384 first (#6806): the NSA PQC advisory
+//! leaves P-384 and P-521 as the only elliptic curves it keeps. A peer that
+//! honours the client's order picks P-384 when it has it. Under the default
+//! the ClientHello also carries a free X25519 key share (the hybrid's
+//! classical half, rustls `client/hs.rs`), and a server that takes any key
+//! share it supports, OpenSSL among them, settles on X25519. Under `off` and
+//! ring the only key share is P-384. `required` offers no classical group at
+//! all, so a peer without ML-KEM, or on TLS 1.2, fails the handshake.
 //!
 //! The aws-lc-rs lists are built here, not taken from rustls's defaults: in
 //! rustls 0.23.46 `aws_lc_rs::DEFAULT_KX_GROUPS` keeps X25519MLKEM768 in every
@@ -36,7 +46,8 @@ use rustls::NamedGroup;
 /// Chooses the provider: `aws-lc-rs` (default) or `ring` (the rollback).
 pub const ENV_PROVIDER: &str = "AK_TLS_PROVIDER";
 /// Under `aws-lc-rs`: `on` (default) offers the X25519MLKEM768 hybrid first,
-/// `off` offers no ML-KEM group. Ignored, with a warning, under `ring`.
+/// `off` offers no ML-KEM group, `required` offers only the hybrid. Ignored
+/// under `ring`, with a warning, or an error for `required`.
 pub const ENV_PQ: &str = "AK_TLS_PQ";
 
 /// The crypto backend of the installed provider.
@@ -56,6 +67,28 @@ impl ProviderKind {
     }
 }
 
+/// What [`ENV_PQ`] puts in effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqMode {
+    /// No ML-KEM group.
+    Off,
+    /// The hybrid first, then the classical groups.
+    On,
+    /// The hybrid only: a peer without it fails the handshake.
+    Required,
+}
+
+impl PqMode {
+    /// The name in logs, metrics and `AK_TLS_PQ`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Required => "required",
+        }
+    }
+}
+
 /// Something about the settings an operator should hear about once logging
 /// is up (installation runs before tracing exists).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +97,8 @@ pub enum SelectionNote {
     UnknownProvider(String),
     /// `AK_TLS_PQ` held something unknown; ring is used. Logged at error.
     UnknownPq(String),
-    /// `AK_TLS_PQ` was set under ring, which has no hybrid. Logged at warn.
+    /// `AK_TLS_PQ` was set under ring, which has no hybrid. Logged at warn,
+    /// or at error for `required`, which ring cannot meet.
     PqIgnoredUnderRing(String),
 }
 
@@ -72,15 +106,15 @@ pub enum SelectionNote {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsSelection {
     pub kind: ProviderKind,
-    /// Whether the X25519MLKEM768 hybrid is offered.
-    pub pq: bool,
+    /// Whether, and how, the X25519MLKEM768 hybrid is offered.
+    pub pq: PqMode,
     /// The groups the provider offers, in order.
     pub kx_groups: Vec<NamedGroup>,
     pub notes: Vec<SelectionNote>,
 }
 
 impl TlsSelection {
-    /// `X25519MLKEM768,X25519,secp256r1,secp384r1`: the form logs and the
+    /// `X25519MLKEM768,secp384r1,X25519,secp256r1`: the form logs and the
     /// metric label carry.
     pub fn kx_groups_label(&self) -> String {
         self.kx_groups
@@ -103,31 +137,42 @@ fn setting(raw: Option<&str>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn parse_pq(value: &str) -> Option<bool> {
+fn parse_pq(value: &str) -> Option<PqMode> {
     match value {
-        "on" | "true" | "1" | "yes" => Some(true),
-        "off" | "false" | "0" | "no" => Some(false),
+        "on" | "true" | "1" | "yes" => Some(PqMode::On),
+        "off" | "false" | "0" | "no" => Some(PqMode::Off),
+        "required" => Some(PqMode::Required),
         _ => None,
     }
 }
 
 /// The groups the aws-lc-rs provider offers for `pq`, in order.
-fn aws_lc_rs_groups(pq: bool) -> Vec<&'static dyn SupportedKxGroup> {
+fn aws_lc_rs_groups(pq: PqMode) -> Vec<&'static dyn SupportedKxGroup> {
     use rustls::crypto::aws_lc_rs::kx_group;
-    let mut groups: Vec<&'static dyn SupportedKxGroup> = Vec::with_capacity(4);
-    if pq {
-        groups.push(kx_group::X25519MLKEM768);
+    let classical = [kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1];
+    match pq {
+        PqMode::Off => classical.to_vec(),
+        PqMode::On => std::iter::once(kx_group::X25519MLKEM768)
+            .chain(classical)
+            .collect(),
+        PqMode::Required => vec![kx_group::X25519MLKEM768],
     }
-    groups.extend([kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1]);
+}
+
+/// ring's groups with P-384 moved to the front, the rest in ring's order.
+fn ring_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    let mut groups = rustls::crypto::ring::default_provider().kx_groups;
+    groups.sort_by_key(|g| g.name() != NamedGroup::secp384r1);
     groups
 }
 
 fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
-    let provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = ring_groups();
     Selected {
         selection: TlsSelection {
             kind: ProviderKind::Ring,
-            pq: false,
+            pq: PqMode::Off,
             kx_groups: provider.kx_groups.iter().map(|g| g.name()).collect(),
             notes,
         },
@@ -151,19 +196,19 @@ pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
             ring_selected(notes)
         }
         None | Some("aws-lc-rs" | "aws_lc_rs") => {
-            let pq_on = match pq_raw.as_deref() {
-                None => true,
+            let pq = match pq_raw.as_deref() {
+                None => PqMode::On,
                 Some(v) => match parse_pq(v) {
-                    Some(on) => on,
+                    Some(mode) => mode,
                     None => return ring_selected(vec![SelectionNote::UnknownPq(v.to_string())]),
                 },
             };
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-            provider.kx_groups = aws_lc_rs_groups(pq_on);
+            provider.kx_groups = aws_lc_rs_groups(pq);
             Selected {
                 selection: TlsSelection {
                     kind: ProviderKind::AwsLcRs,
-                    pq: pq_on,
+                    pq,
                     kx_groups: provider.kx_groups.iter().map(|g| g.name()).collect(),
                     notes: Vec::new(),
                 },
@@ -240,11 +285,12 @@ fn note_message(note: &SelectionNote) -> (bool, String) {
             true,
             format!("{ENV_PROVIDER}={v:?} is not aws-lc-rs or ring; using ring"),
         ),
-        SelectionNote::UnknownPq(v) => {
-            (true, format!("{ENV_PQ}={v:?} is not on or off; using ring"))
-        }
+        SelectionNote::UnknownPq(v) => (
+            true,
+            format!("{ENV_PQ}={v:?} is not on, off or required; using ring"),
+        ),
         SelectionNote::PqIgnoredUnderRing(v) => (
-            false,
+            parse_pq(v) == Some(PqMode::Required),
             format!(
                 "{ENV_PQ}={v:?} is ignored: {ENV_PROVIDER}=ring offers no \
                  post-quantum group"
@@ -264,7 +310,7 @@ pub fn log_selection(selection: &TlsSelection) {
     }
     tracing::info!(
         tls_provider = selection.kind.as_str(),
-        tls_pq = selection.pq,
+        tls_pq = selection.pq.as_str(),
         tls_kx_groups = %selection.kx_groups_label(),
         "rustls crypto provider installed (Redis and other rustls clients; \
          Postgres keeps ring, outbound HTTPS uses the linked OpenSSL)"
@@ -277,11 +323,10 @@ pub const METRIC: &str = "ak_tls_crypto_provider_info";
 /// `ak_tls_crypto_provider_info{provider, pq, kx_groups} 1`, for dashboards
 /// and the release-gate canary that asserts the provider in use.
 pub fn publish_metric(selection: &TlsSelection) {
-    let pq = if selection.pq { "on" } else { "off" };
     metrics::gauge!(
         METRIC,
         "provider" => selection.kind.as_str(),
-        "pq" => pq,
+        "pq" => selection.pq.as_str(),
         "kx_groups" => selection.kx_groups_label(),
     )
     .set(1.0);
@@ -298,10 +343,17 @@ mod tests {
         NamedGroup::MLKEM768,
         NamedGroup::MLKEM1024,
     ];
+    /// P-384 first in every mode (#6806).
     const CLASSICAL: [NamedGroup; 3] = [
+        NamedGroup::secp384r1,
         NamedGroup::X25519,
         NamedGroup::secp256r1,
+    ];
+    const DEFAULT: [NamedGroup; 4] = [
+        NamedGroup::X25519MLKEM768,
         NamedGroup::secp384r1,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
     ];
 
     fn groups(selected: &Selected) -> Vec<NamedGroup> {
@@ -323,33 +375,30 @@ mod tests {
         for (p, q) in [(None, None), (Some(""), Some("  ")), (None, Some(""))] {
             let s = select(p, q);
             assert_eq!(s.selection.kind, ProviderKind::AwsLcRs);
-            assert!(s.selection.pq);
+            assert_eq!(s.selection.pq, PqMode::On);
             assert_eq!(backend(&s), "AwsLcRs");
-            assert_eq!(
-                groups(&s),
-                [
-                    NamedGroup::X25519MLKEM768,
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1,
-                ]
-            );
+            assert_eq!(groups(&s), DEFAULT);
             assert!(s.selection.notes.is_empty());
         }
     }
 
-    /// The rollback: exactly what 1.12 installed.
+    /// The rollback: the 1.12 provider, with P-384 moved to the front.
     #[test]
-    fn ring_is_the_1_12_provider_unchanged() {
+    fn ring_is_the_1_12_provider_with_p384_first() {
         for (p, q) in [(Some("ring"), None), (Some(" RING "), None)] {
             let s = select(p, q);
             assert_eq!(s.selection.kind, ProviderKind::Ring);
-            assert!(!s.selection.pq);
+            assert_eq!(s.selection.pq, PqMode::Off);
             assert_eq!(backend(&s), "Ring");
             assert_eq!(groups(&s), CLASSICAL);
             assert!(s.selection.notes.is_empty());
             let main = rustls::crypto::ring::default_provider();
             assert_eq!(s.provider.cipher_suites.len(), main.cipher_suites.len());
+            let mut sorted = groups(&s);
+            let mut ring: Vec<NamedGroup> = main.kx_groups.iter().map(|g| g.name()).collect();
+            sorted.sort_by_key(|g| u16::from(*g));
+            ring.sort_by_key(|g| u16::from(*g));
+            assert_eq!(sorted, ring, "reordered, nothing added or removed");
         }
     }
 
@@ -365,17 +414,9 @@ mod tests {
         ] {
             let s = select(Some("aws-lc-rs"), q);
             assert_eq!(s.selection.kind, ProviderKind::AwsLcRs, "{q:?}");
-            assert!(s.selection.pq);
+            assert_eq!(s.selection.pq, PqMode::On);
             assert_eq!(backend(&s), "AwsLcRs");
-            assert_eq!(
-                groups(&s),
-                [
-                    NamedGroup::X25519MLKEM768,
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1,
-                ]
-            );
+            assert_eq!(groups(&s), DEFAULT);
             assert_eq!(s.selection.kx_groups, groups(&s));
             assert!(s.selection.notes.is_empty());
         }
@@ -394,10 +435,66 @@ mod tests {
         for q in ["off", "OFF", "false", "0", "no"] {
             let s = select(Some("AWS-LC-RS"), Some(q));
             assert_eq!(s.selection.kind, ProviderKind::AwsLcRs);
-            assert!(!s.selection.pq);
+            assert_eq!(s.selection.pq, PqMode::Off);
             assert_eq!(groups(&s), CLASSICAL, "{q}");
             assert!(!groups(&s).iter().any(|g| MLKEM.contains(g)));
         }
+    }
+
+    /// The classical fallback puts P-384 ahead of X25519 and P-256 in every
+    /// mode that has one (#6806), and drops none of them.
+    #[test]
+    fn classical_fallback_prefers_p384_in_every_mode() {
+        for (p, q) in [
+            (None, None),
+            (Some("aws-lc-rs"), Some("on")),
+            (None, Some("off")),
+            (Some("ring"), None),
+        ] {
+            let classical: Vec<NamedGroup> = groups(&select(p, q))
+                .into_iter()
+                .filter(|g| !MLKEM.contains(g))
+                .collect();
+            assert_eq!(classical, CLASSICAL, "{p:?} {q:?}");
+        }
+    }
+
+    /// `required` (#6806): the hybrid and nothing a classical-only peer could
+    /// settle on.
+    #[test]
+    fn pq_required_offers_only_the_hybrid() {
+        for q in ["required", " REQUIRED "] {
+            let s = select(None, Some(q));
+            assert_eq!(s.selection.kind, ProviderKind::AwsLcRs);
+            assert_eq!(backend(&s), "AwsLcRs");
+            assert_eq!(s.selection.pq, PqMode::Required);
+            assert_eq!(groups(&s), [NamedGroup::X25519MLKEM768]);
+            assert_eq!(s.selection.kx_groups, groups(&s));
+            assert!(s.selection.notes.is_empty());
+        }
+        assert_eq!(
+            select(Some("aws-lc-rs"), Some("required"))
+                .selection
+                .kx_groups_label(),
+            "X25519MLKEM768"
+        );
+    }
+
+    /// ring has no hybrid, so `required` cannot be met there: ring runs with
+    /// its classical groups and the note is logged at error, not warn.
+    #[test]
+    fn pq_required_under_ring_is_an_error_note() {
+        let s = select(Some("ring"), Some("Required"));
+        assert_eq!(s.selection.kind, ProviderKind::Ring);
+        assert_eq!(s.selection.pq, PqMode::Off);
+        assert_eq!(groups(&s), CLASSICAL);
+        assert_eq!(
+            s.selection.notes,
+            [SelectionNote::PqIgnoredUnderRing("required".into())]
+        );
+        let (error, msg) = note_message(&s.selection.notes[0]);
+        assert!(error, "logged at error");
+        assert!(msg.contains("AK_TLS_PROVIDER=ring"), "{msg}");
     }
 
     #[test]
@@ -421,14 +518,16 @@ mod tests {
             s.selection.notes,
             [SelectionNote::UnknownPq("maybe".into())]
         );
-        assert!(note_message(&s.selection.notes[0]).0, "logged at error");
+        let (error, msg) = note_message(&s.selection.notes[0]);
+        assert!(error, "logged at error");
+        assert!(msg.contains("on, off or required"), "{msg}");
     }
 
     #[test]
     fn pq_under_ring_is_ignored_with_a_warning() {
         let s = select(Some("ring"), Some("on"));
         assert_eq!(s.selection.kind, ProviderKind::Ring);
-        assert!(!s.selection.pq);
+        assert_eq!(s.selection.pq, PqMode::Off);
         assert_eq!(
             s.selection.notes,
             [SelectionNote::PqIgnoredUnderRing("on".into())]
@@ -443,13 +542,16 @@ mod tests {
         let s = select(Some("aws-lc-rs"), None).selection;
         assert_eq!(
             s.kx_groups_label(),
-            "X25519MLKEM768,X25519,secp256r1,secp384r1"
+            "X25519MLKEM768,secp384r1,X25519,secp256r1"
         );
         assert_eq!(s.kind.as_str(), "aws-lc-rs");
         assert_eq!(
             select(Some("ring"), None).selection.kx_groups_label(),
-            "X25519,secp256r1,secp384r1"
+            "secp384r1,X25519,secp256r1"
         );
+        assert_eq!(PqMode::On.as_str(), "on");
+        assert_eq!(PqMode::Off.as_str(), "off");
+        assert_eq!(PqMode::Required.as_str(), "required");
         assert_eq!(ProviderKind::Ring.as_str(), "ring");
     }
 
@@ -475,6 +577,34 @@ mod tests {
         log_selection(&s);
     }
 
+    /// The labels of the one [`METRIC`] series `s` publishes.
+    fn metric_labels(s: &TlsSelection) -> Vec<(String, String)> {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || publish_metric(s));
+        let snapshot = snapshotter.snapshot().into_vec();
+        let (key, ..) = snapshot
+            .iter()
+            .find(|(k, ..)| k.key().name() == METRIC)
+            .expect("metric recorded");
+        key.key()
+            .labels()
+            .map(|l| (l.key().to_string(), l.value().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn metric_names_pq_required_and_the_hybrid_only_list() {
+        let labels = metric_labels(&select(None, Some("required")).selection);
+        assert!(labels.contains(&("pq".into(), "required".into())));
+        assert!(labels.contains(&("kx_groups".into(), "X25519MLKEM768".into())));
+        let labels = metric_labels(&select(Some("ring"), Some("required")).selection);
+        assert!(
+            labels.contains(&("pq".into(), "off".into())),
+            "ring is classical"
+        );
+    }
+
     #[test]
     fn metric_carries_provider_pq_and_groups() {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -495,7 +625,7 @@ mod tests {
         assert!(labels.contains(&("pq".into(), "on".into())));
         assert!(labels.contains(&(
             "kx_groups".into(),
-            "X25519MLKEM768,X25519,secp256r1,secp384r1".into()
+            "X25519MLKEM768,secp384r1,X25519,secp256r1".into()
         )));
         match value {
             metrics_util::debugging::DebugValue::Gauge(v) => assert_eq!(v.into_inner(), 1.0),

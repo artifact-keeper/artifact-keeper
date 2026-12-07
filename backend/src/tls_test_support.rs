@@ -50,9 +50,9 @@ pub(crate) const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// with the X25519MLKEM768 hybrid first (#6731, `tls_provider::select`).
 pub(crate) const DEFAULT_KX_GROUPS: &[NamedGroup] = &[
     NamedGroup::X25519MLKEM768,
+    NamedGroup::secp384r1,
     NamedGroup::X25519,
     NamedGroup::secp256r1,
-    NamedGroup::secp384r1,
 ];
 
 /// Install the process-default rustls provider exactly as the backend's
@@ -138,6 +138,16 @@ impl PeerSpec {
 
     pub(crate) fn p384_only() -> Self {
         Self::only(PeerBackend::Ring, NamedGroup::secp384r1)
+    }
+
+    /// A classical server with ring's groups (X25519, P-256, P-384) and no
+    /// ML-KEM, TLS 1.2 and 1.3: what most Redis and Postgres servers look like.
+    pub(crate) fn classical() -> Self {
+        Self {
+            backend: PeerBackend::Ring,
+            groups: None,
+            versions: ALL_VERSIONS,
+        }
     }
 
     /// A classical server that speaks TLS 1.2 and nothing newer.

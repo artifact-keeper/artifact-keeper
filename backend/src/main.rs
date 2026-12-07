@@ -4000,8 +4000,12 @@ mod tests {
             selection.kind,
             artifact_keeper_backend::tls_provider::ProviderKind::AwsLcRs
         );
-        assert!(!selection.pq, "AK_TLS_PQ=off from the env file was ignored");
-        assert_eq!(selection.kx_groups_label(), "X25519,secp256r1,secp384r1");
+        assert_eq!(
+            selection.pq,
+            artifact_keeper_backend::tls_provider::PqMode::Off,
+            "AK_TLS_PQ=off from the env file was ignored"
+        );
+        assert_eq!(selection.kx_groups_label(), "secp384r1,X25519,secp256r1");
 
         std::env::remove_var("AK_ENV_FILE");
         std::env::remove_var("AK_TLS_PQ");
