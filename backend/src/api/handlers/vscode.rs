@@ -16,8 +16,8 @@
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{self, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Extension;
@@ -27,6 +27,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::borrow::Cow;
+use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
 use crate::api::extractors::{request_base_url_from_host_header, RequestBaseUrl};
@@ -39,11 +40,137 @@ use crate::models::repository::{RepositoryFormat, RepositoryType, RepositoryVisi
 use crate::util::bounded_archive;
 
 // ---------------------------------------------------------------------------
+// Gallery CORS
+// ---------------------------------------------------------------------------
+
+const VSCODE_CORS_MAX_AGE_SECS: u64 = 600;
+const VSCODE_CORS_ALLOW_METHODS_HEADER: &str = "GET, POST, OPTIONS";
+const VSCODE_CORS_ALLOW_HEADERS_HEADER: &str = "content-type, authorization, accept, \
+    x-market-client-id, x-market-user-id, vscode-sessionid, x-market-search-activity-id, \
+    x-client-commit, x-client-name, x-client-version, x-machine-id";
+
+const X_MARKET_CLIENT_ID: HeaderName = HeaderName::from_static("x-market-client-id");
+const X_MARKET_USER_ID: HeaderName = HeaderName::from_static("x-market-user-id");
+const VSCODE_SESSION_ID: HeaderName = HeaderName::from_static("vscode-sessionid");
+const X_MARKET_SEARCH_ACTIVITY_ID: HeaderName =
+    HeaderName::from_static("x-market-search-activity-id");
+const X_CLIENT_COMMIT: HeaderName = HeaderName::from_static("x-client-commit");
+const X_CLIENT_NAME: HeaderName = HeaderName::from_static("x-client-name");
+const X_CLIENT_VERSION: HeaderName = HeaderName::from_static("x-client-version");
+const X_MACHINE_ID: HeaderName = HeaderName::from_static("x-machine-id");
+
+/// Route-local CORS policy for public VS Code gallery, asset, and package
+/// download routes: any origin (including Electron's `vscode-file://vscode-app`),
+/// no credentials, and the headers VS Code / Windsurf / Devin Desktop send.
+pub(crate) fn gallery_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+            X_MARKET_CLIENT_ID,
+            X_MARKET_USER_ID,
+            VSCODE_SESSION_ID,
+            X_MARKET_SEARCH_ACTIVITY_ID,
+            X_CLIENT_COMMIT,
+            X_CLIENT_NAME,
+            X_CLIENT_VERSION,
+            X_MACHINE_ID,
+        ])
+        .max_age(std::time::Duration::from_secs(VSCODE_CORS_MAX_AGE_SECS))
+}
+
+/// Whether `path` is a public VS Code gallery, asset, or package download
+/// route that Electron desktop clients (`Origin: vscode-file://vscode-app`)
+/// and browser editors fetch cross-origin without credentials.
+///
+/// Write routes such as `POST /vscode/{repo_key}/api/extensions` are excluded
+/// and stay governed by the instance `CORS_ORIGINS`.
+pub fn is_vscode_gallery_cors_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/vscode/") else {
+        return false;
+    };
+    let Some((repo_key, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if repo_key.is_empty() {
+        return false;
+    }
+    tail.starts_with("gallery/")
+        || tail.starts_with("asset/")
+        || (tail.starts_with("extensions/") && tail.ends_with("/download"))
+}
+
+/// A CORS preflight (`OPTIONS` + `Access-Control-Request-Method`) targeting a
+/// public VS Code gallery, asset, or package download route.
+pub fn is_vscode_gallery_preflight(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    method == Method::OPTIONS
+        && is_vscode_gallery_cors_path(path)
+        && headers
+            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| {
+                m.eq_ignore_ascii_case("GET")
+                    || m.eq_ignore_ascii_case("HEAD")
+                    || m.eq_ignore_ascii_case("POST")
+                    || m.eq_ignore_ascii_case("OPTIONS")
+            })
+}
+
+/// Answer CORS preflights and enforce `Access-Control-Allow-Origin: *` (with
+/// no credentials) on public VS Code gallery, asset, and download routes.
+///
+/// Mounted outside the instance-wide `CorsLayer` in `main.rs` so preflights
+/// from desktop origins such as `vscode-file://vscode-app` are not answered
+/// without `Access-Control-Allow-Origin`, and development mode's
+/// `allow_credentials(true)` never leaks onto wildcard gallery responses.
+pub async fn vscode_gallery_cors(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    if is_vscode_gallery_preflight(&method, &path, request.headers()) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                VSCODE_CORS_ALLOW_METHODS_HEADER,
+            )
+            .header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                VSCODE_CORS_ALLOW_HEADERS_HEADER,
+            )
+            .header(
+                header::ACCESS_CONTROL_MAX_AGE,
+                VSCODE_CORS_MAX_AGE_SECS.to_string(),
+            )
+            .body(Body::empty())
+            .unwrap();
+    }
+    let apply_cors = is_vscode_gallery_cors_path(&path)
+        && matches!(method, Method::GET | Method::HEAD | Method::POST);
+    let mut resp = next.run(request).await;
+    if apply_cors {
+        let h = resp.headers_mut();
+        h.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
 pub fn router() -> Router<SharedState> {
-    Router::new()
+    let gallery = Router::new()
         // Open VSX gallery gateway. Keep these separate from the legacy
         // `/api/...` surface below for backwards compatibility.
         .route("/:repo_key/gallery/manifest", get(gallery_manifest))
@@ -73,14 +200,19 @@ pub fn router() -> Router<SharedState> {
             "/:repo_key/asset/:publisher/:name/:version/:target_platform/:asset_type",
             get(gallery_asset),
         )
-        .route("/:repo_key/item", get(gallery_item))
-        // Query extensions (marketplace API)
-        .route("/:repo_key/api/extensionquery", get(query_extensions))
-        // Download VSIX
+        // Download VSIX (also the redirect target and `files[].source` for
+        // hosted gallery entries)
         .route(
             "/:repo_key/extensions/:publisher/:name/:version/download",
             get(download_vsix),
         )
+        .layer(gallery_cors());
+
+    Router::new()
+        .merge(gallery)
+        .route("/:repo_key/item", get(gallery_item))
+        // Query extensions (marketplace API)
+        .route("/:repo_key/api/extensionquery", get(query_extensions))
         // Publish extension
         .route("/:repo_key/api/extensions", post(publish_extension))
         // Latest version info
@@ -3335,6 +3467,18 @@ fn hosted_version_json(
     // Upstream omits `targetPlatform` on a platform-independent build.
     if version.target_platform != DEFAULT_TARGET_PLATFORM {
         entry["targetPlatform"] = serde_json::json!(version.target_platform);
+    }
+    if flags & GALLERY_INCLUDE_ASSET_URI_FLAG != 0 {
+        let asset_base = gallery_asset_base_url(
+            base_url,
+            repo_key,
+            &extension.publisher,
+            &extension.name,
+            &version.version,
+            &version.target_platform,
+        );
+        entry["assetUri"] = serde_json::json!(asset_base);
+        entry["fallbackAssetUri"] = serde_json::json!(asset_base);
     }
     if flags & GALLERY_VERSION_PROPERTIES_FLAG != 0 {
         let mut properties = Vec::new();
@@ -9332,6 +9476,11 @@ mod hosted_gallery_tests {
             "https://ak.example/vscode/vscode-internal/extensions/acme/demo/2.0.0/download"
         );
         assert_eq!(
+            version["assetUri"],
+            "https://ak.example/vscode/vscode-internal/asset/acme/demo/2.0.0/linux-x64"
+        );
+        assert_eq!(version["fallbackAssetUri"], version["assetUri"]);
+        assert_eq!(
             version["properties"][0]["key"], GALLERY_ENGINE_PROPERTY,
             "a client cannot decide compatibility without the engine range"
         );
@@ -9353,6 +9502,14 @@ mod hosted_gallery_tests {
             GALLERY_LATEST_VERSION_QUERY_FLAGS,
         );
         assert!(platformless["versions"][0].get("targetPlatform").is_none());
+        assert_eq!(
+            platformless["versions"][0]["assetUri"],
+            "https://ak.example/vscode/vscode-internal/asset/other/tool/0.1.0/universal"
+        );
+        assert_eq!(
+            platformless["versions"][0]["fallbackAssetUri"],
+            platformless["versions"][0]["assetUri"]
+        );
     }
 
     /// A client gets only what its flags asked for.
@@ -9363,6 +9520,8 @@ mod hosted_gallery_tests {
         assert_eq!(json["versions"].as_array().map(Vec::len), Some(1));
         assert!(json["versions"][0].get("files").is_none());
         assert!(json["versions"][0].get("properties").is_none());
+        assert!(json["versions"][0].get("assetUri").is_none());
+        assert!(json["versions"][0].get("fallbackAssetUri").is_none());
         assert!(json.get("categories").is_none());
 
         let all = hosted_extension_json(
@@ -10781,5 +10940,602 @@ mod serve_key_4365_tests {
             leaf("microsoft.visualstudio.services.vsixpackage"),
             leaf(GALLERY_VSIX_ASSET_TYPE)
         );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod gallery_cors_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::Request;
+    use tower_http::cors::AllowOrigin;
+
+    const VSCODE_ORIGIN: &str = "vscode-file://vscode-app";
+
+    fn preflight_request(uri: &str, request_method: &str, request_headers: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri(uri)
+            .header(header::ORIGIN, VSCODE_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, request_method)
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, request_headers)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn assert_preflight_headers(headers: &HeaderMap, context: &str) {
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "{context}: Access-Control-Allow-Origin"
+        );
+        assert!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none(),
+            "{context}: gallery CORS must not allow credentials"
+        );
+        let methods = headers
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        for method in ["GET", "POST", "OPTIONS"] {
+            assert!(
+                methods.contains(method),
+                "{context}: missing method {method} in {methods}"
+            );
+        }
+        let allow_headers = headers
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        for required in [
+            "content-type",
+            "authorization",
+            "accept",
+            "x-market-client-id",
+            "x-market-user-id",
+            "vscode-sessionid",
+            "x-market-search-activity-id",
+            "x-client-commit",
+            "x-client-name",
+            "x-client-version",
+            "x-machine-id",
+        ] {
+            assert!(
+                allow_headers.contains(required),
+                "{context}: missing header {required} in {allow_headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn gallery_cors_path_and_preflight_classification() {
+        for path in [
+            "/vscode/devin-vscode-remote/gallery/extensionquery",
+            "/vscode/devin-vscode-remote/gallery/redhat/vscode-yaml/latest",
+            "/vscode/devin-vscode-remote/gallery/vscode/redhat/vscode-yaml/latest",
+            "/vscode/devin-vscode-remote/gallery/manifest",
+            "/vscode/devin-vscode-remote/gallery/publishers/redhat/vsextensions/vscode-yaml/1.0.0/vspackage",
+            "/vscode/devin-vscode-remote/asset/redhat/vscode-yaml/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
+            "/vscode/local-repo/extensions/acme/demo/1.0.0/download",
+        ] {
+            assert!(is_vscode_gallery_cors_path(path), "expected match: {path}");
+        }
+
+        for path in [
+            "/vscode/local-repo/api/extensions",
+            "/vscode/local-repo/api/extensionquery",
+            "/vscode//gallery/extensionquery",
+            "/vscode/only-repo",
+            "/api/v1/repositories",
+            "/health",
+        ] {
+            assert!(
+                !is_vscode_gallery_cors_path(path),
+                "expected no match: {path}"
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("POST"),
+        );
+        assert!(is_vscode_gallery_preflight(
+            &Method::OPTIONS,
+            "/vscode/r/gallery/extensionquery",
+            &headers
+        ));
+        assert!(!is_vscode_gallery_preflight(
+            &Method::POST,
+            "/vscode/r/gallery/extensionquery",
+            &headers
+        ));
+        assert!(!is_vscode_gallery_preflight(
+            &Method::OPTIONS,
+            "/vscode/r/api/extensions",
+            &headers
+        ));
+
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("DELETE"),
+        );
+        assert!(!is_vscode_gallery_preflight(
+            &Method::OPTIONS,
+            "/vscode/r/gallery/extensionquery",
+            &headers
+        ));
+    }
+
+    /// Reproduces the production CORS setup (`CORS_ORIGINS=https://registry.example.com`)
+    /// and development CORS setup (`allow_credentials(true)`) from `main.rs`,
+    /// verifying Electron's `Origin: vscode-file://vscode-app` receives
+    /// `Access-Control-Allow-Origin: *` (with no credentials) on preflights and
+    /// actual gallery/asset/download requests while non-gallery routes remain
+    /// bound to `CORS_ORIGINS`.
+    #[tokio::test]
+    async fn gallery_cors_allows_vscode_electron_origin_in_production_and_dev() {
+        let base_routes = || {
+            let gallery = Router::new()
+                .route(
+                    "/vscode/:repo/gallery/extensionquery",
+                    post(|| async { (StatusCode::OK, "{}") }),
+                )
+                .route(
+                    "/vscode/:repo/gallery/:pub/:name/latest",
+                    get(|| async { (StatusCode::OK, "{}") }),
+                )
+                .route(
+                    "/vscode/:repo/asset/:pub/:name/:ver/:plat/:asset",
+                    get(|| async { (StatusCode::OK, "asset-bytes") }),
+                )
+                .route(
+                    "/vscode/:repo/extensions/:pub/:name/:ver/download",
+                    get(|| async { (StatusCode::OK, "vsix-bytes") }),
+                )
+                .layer(gallery_cors());
+            Router::new()
+                .merge(gallery)
+                .route(
+                    "/vscode/:repo/api/extensions",
+                    post(|| async { (StatusCode::CREATED, "ok") }),
+                )
+                .route("/health", get(|| async { (StatusCode::OK, "ok") }))
+        };
+
+        let prod_instance_cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list([HeaderValue::from_static(
+                "https://registry.example.com",
+            )]))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                header::ACCEPT,
+                X_MARKET_CLIENT_ID,
+                X_MARKET_USER_ID,
+                VSCODE_SESSION_ID,
+                X_MARKET_SEARCH_ACTIVITY_ID,
+            ]);
+
+        let dev_instance_cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(|_, _| true))
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_credentials(true);
+
+        for (label, instance_cors) in [
+            ("production", prod_instance_cors),
+            ("development", dev_instance_cors),
+        ] {
+            let app = base_routes()
+                .layer(instance_cors)
+                .layer(axum::middleware::from_fn(vscode_gallery_cors));
+
+            for (uri, method) in [
+                ("/vscode/devin-vscode-remote/gallery/extensionquery", "POST"),
+                (
+                    "/vscode/devin-vscode-remote/gallery/redhat/vscode-yaml/latest",
+                    "GET",
+                ),
+                (
+                    "/vscode/devin-vscode-remote/asset/redhat/vscode-yaml/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
+                    "GET",
+                ),
+                (
+                    "/vscode/local-repo/extensions/acme/demo/1.0.0/download",
+                    "GET",
+                ),
+            ] {
+                let (status, _, headers) = tdh::send_with_headers(
+                    app.clone(),
+                    preflight_request(
+                        uri,
+                        method,
+                        "content-type, x-market-client-id, x-client-name, x-client-version",
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{label} preflight {uri}");
+                assert_preflight_headers(&headers, &format!("{label} preflight {uri}"));
+            }
+
+            let (status, _, headers) = tdh::send_with_headers(
+                app.clone(),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/vscode/devin-vscode-remote/gallery/extensionquery")
+                    .header(header::ORIGIN, VSCODE_ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{label} POST extensionquery");
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            assert!(headers
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none());
+
+            for uri in [
+                "/vscode/devin-vscode-remote/gallery/redhat/vscode-yaml/latest",
+                "/vscode/devin-vscode-remote/asset/redhat/vscode-yaml/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
+                "/vscode/local-repo/extensions/acme/demo/1.0.0/download",
+            ] {
+                let (status, _, headers) = tdh::send_with_headers(
+                    app.clone(),
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::ORIGIN, VSCODE_ORIGIN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{label} GET {uri}");
+                assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+                assert!(headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+            }
+
+            if label == "production" {
+                for (method, uri) in [
+                    (Method::POST, "/vscode/local-repo/api/extensions"),
+                    (Method::GET, "/health"),
+                ] {
+                    let (_, _, headers) = tdh::send_with_headers(
+                        app.clone(),
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header(header::ORIGIN, VSCODE_ORIGIN)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await;
+                    assert!(
+                        headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+                        "non-gallery route {uri} must not allow {VSCODE_ORIGIN}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// End-to-end virtual gallery test: anonymous VS Code / Devin Desktop
+    /// client (`Origin: vscode-file://vscode-app`) queries a virtual repo
+    /// merging a hosted member and a remote member, resolves `/latest` for
+    /// both, and downloads both the hosted VSIX (via `fallbackAssetUri`) and a
+    /// remote asset.
+    #[tokio::test]
+    async fn virtual_gallery_merges_hosted_and_remote_with_cors_and_downloads() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+
+        let (local_id, local_key, local_dir) = tdh::create_repo(&fx.pool, "local", "vscode").await;
+        tdh::publish_repo(&fx.pool, local_id).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, local_id, 1).await;
+
+        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let gallery_root = format!("{}/vscode/gallery", server.uri());
+        let remote_ext = serde_json::json!({
+            "publisher": { "publisherName": "redhat", "displayName": "Red Hat" },
+            "extensionName": "vscode-yaml",
+            "displayName": "YAML",
+            "shortDescription": "YAML support",
+            "flags": "public",
+            "versions": [{
+                "version": "1.15.0",
+                "lastUpdated": "2025-01-01T00:00:00Z",
+                "assetUri": format!("{}/vscode/asset/redhat/vscode-yaml/1.15.0", server.uri()),
+                "fallbackAssetUri": format!("{}/vscode/asset/redhat/vscode-yaml/1.15.0", server.uri()),
+                "files": [
+                    {
+                        "assetType": GALLERY_VSIX_ASSET_TYPE,
+                        "source": format!("{}/vscode/asset/redhat/vscode-yaml/1.15.0/Microsoft.VisualStudio.Services.VSIXPackage", server.uri()),
+                    },
+                    {
+                        "assetType": "Microsoft.VisualStudio.Services.Content.Details",
+                        "source": format!("{}/vscode/asset/redhat/vscode-yaml/1.15.0/Microsoft.VisualStudio.Services.Content.Details", server.uri()),
+                    },
+                ],
+            }],
+            "statistics": [],
+            "tags": [],
+        });
+        Mock::given(method("POST"))
+            .and(path("/vscode/gallery/extensionquery"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "extensions": [remote_ext],
+                    "resultMetadata": [{
+                        "metadataType": "ResultCount",
+                        "metadataItems": [{ "name": "TotalCount", "count": 1 }],
+                    }],
+                }],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/vscode/asset/redhat/vscode-yaml/1.15.0/Microsoft.VisualStudio.Services.Content.Details",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/markdown")
+                    .set_body_string("# YAML README"),
+            )
+            .mount(&server)
+            .await;
+
+        let (remote_id, remote_key, _) = tdh::create_repo(&fx.pool, "remote", "vscode").await;
+        tdh::publish_repo(&fx.pool, remote_id).await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(&gallery_root)
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point remote member at mock gallery");
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, remote_id, 2).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), cache_dir.path().to_str().unwrap(), proxy);
+
+        // Publish a real `.vsix` to the local hosted member via the publish route.
+        let local_vsix = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let pkg = serde_json::json!({
+                "publisher": "acme",
+                "name": "internal-tools",
+                "version": "1.2.3",
+                "displayName": "Internal Tools",
+                "description": "Local extension",
+                "engines": { "vscode": "^1.80.0" },
+            })
+            .to_string();
+            writer
+                .start_file("extension/package.json", options)
+                .unwrap();
+            writer.write_all(pkg.as_bytes()).unwrap();
+            let vsixmanifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0">
+  <Metadata>
+    <Identity Id="internal-tools" Version="1.2.3" Publisher="acme"/>
+  </Metadata>
+</PackageManifest>"#;
+            writer
+                .start_file("extension.vsixmanifest", options)
+                .unwrap();
+            writer.write_all(vsixmanifest.as_bytes()).unwrap();
+            writer.finish().unwrap();
+            cursor.into_inner()
+        };
+        let pub_app = tdh::router_with_auth(
+            Router::new().nest("/vscode", super::router()),
+            state.clone(),
+            tdh::make_auth(fx.user_id, "publisher"),
+        );
+        let (pub_status, pub_body) = tdh::send(
+            pub_app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/vscode/{local_key}/api/extensions"))
+                .body(Body::from(local_vsix.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            pub_status.is_success(),
+            "publish failed: {pub_status} {}",
+            String::from_utf8_lossy(&pub_body)
+        );
+        let _ = local_dir;
+
+        // Anonymous router wrapped in production CORS + `vscode_gallery_cors`.
+        let prod_cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list([HeaderValue::from_static(
+                "https://registry.example.com",
+            )]))
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
+        let anon_app = tdh::router_anon(Router::new().nest("/vscode", super::router()), state)
+            .layer(prod_cors)
+            .layer(axum::middleware::from_fn(vscode_gallery_cors));
+
+        // 1. Preflight + merged extensionquery on the virtual repo.
+        let (pf_status, _, pf_headers) = tdh::send_with_headers(
+            anon_app.clone(),
+            preflight_request(
+                &format!("/vscode/{}/gallery/extensionquery", fx.repo_key),
+                "POST",
+                "content-type, accept, x-market-client-id, x-client-name",
+            ),
+        )
+        .await;
+        assert_eq!(pf_status, StatusCode::OK);
+        assert_preflight_headers(&pf_headers, "virtual extensionquery preflight");
+
+        let query_body = serde_json::json!({
+            "filters": [{
+                "criteria": [{ "filterType": 8, "value": "Microsoft.VisualStudio.Code" }],
+                "pageNumber": 1,
+                "pageSize": 50,
+            }],
+            "flags": 950,
+        })
+        .to_string();
+        let (q_status, q_body, q_headers) = tdh::send_with_headers(
+            anon_app.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/vscode/{}/gallery/extensionquery", fx.repo_key))
+                .header(header::ORIGIN, VSCODE_ORIGIN)
+                .header(header::HOST, "registry.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(query_body))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(q_status, StatusCode::OK);
+        assert_eq!(q_headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let q_json: serde_json::Value = serde_json::from_slice(&q_body).unwrap();
+        let exts = q_json["results"][0]["extensions"].as_array().unwrap();
+        assert_eq!(
+            exts.len(),
+            2,
+            "must merge local and remote members: {q_json}"
+        );
+
+        let hosted = exts
+            .iter()
+            .find(|e| e["extensionName"] == "internal-tools")
+            .expect("hosted extension present");
+        let hosted_fallback = hosted["versions"][0]["fallbackAssetUri"]
+            .as_str()
+            .expect("hosted version carries fallbackAssetUri for VS Code install");
+        assert!(
+            hosted_fallback.contains(&format!(
+                "/vscode/{local_key}/asset/acme/internal-tools/1.2.3/universal"
+            )),
+            "unexpected hosted fallbackAssetUri: {hosted_fallback}"
+        );
+
+        let remote = exts
+            .iter()
+            .find(|e| e["extensionName"] == "vscode-yaml")
+            .expect("remote extension present");
+        let remote_asset_uri = remote["versions"][0]["assetUri"]
+            .as_str()
+            .expect("remote version carries rewritten assetUri");
+        assert!(
+            remote_asset_uri.contains(&format!(
+                "/vscode/{remote_key}/asset/redhat/vscode-yaml/1.15.0/universal"
+            )),
+            "unexpected remote assetUri: {remote_asset_uri}"
+        );
+
+        // 2. `/latest` on the virtual repo resolves the hosted extension with CORS.
+        let (l_status, l_body, l_headers) = tdh::send_with_headers(
+            anon_app.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/vscode/{}/gallery/acme/internal-tools/latest",
+                    fx.repo_key
+                ))
+                .header(header::ORIGIN, VSCODE_ORIGIN)
+                .header(header::HOST, "registry.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(l_status, StatusCode::OK);
+        assert_eq!(l_headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let l_json: serde_json::Value = serde_json::from_slice(&l_body).unwrap();
+        assert_eq!(l_json["versions"][0]["version"], "1.2.3");
+
+        // 3. Download hosted VSIX the exact way VS Code does (`fallbackAssetUri/VSIXPackage?redirect=true`).
+        let hosted_asset_path = format!(
+            "{}/{}?redirect=true",
+            hosted_fallback
+                .strip_prefix("http://registry.example.com")
+                .unwrap(),
+            GALLERY_VSIX_ASSET_TYPE
+        );
+        let (a_status, _, a_headers) = tdh::send_with_headers(
+            anon_app.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri(hosted_asset_path)
+                .header(header::ORIGIN, VSCODE_ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(a_status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(a_headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let redirect_loc = a_headers[header::LOCATION].to_str().unwrap().to_string();
+
+        let (dl_status, dl_body, dl_headers) = tdh::send_with_headers(
+            anon_app.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri(redirect_loc)
+                .header(header::ORIGIN, VSCODE_ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dl_status, StatusCode::OK);
+        assert_eq!(dl_headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(dl_body.as_ref(), local_vsix.as_slice());
+
+        // 4. Fetch remote README asset via the rewritten `assetUri` with CORS.
+        let remote_readme_path = format!(
+            "{}/Microsoft.VisualStudio.Services.Content.Details",
+            remote_asset_uri
+                .strip_prefix("http://registry.example.com")
+                .unwrap(),
+        );
+        let (r_status, r_body, r_headers) = tdh::send_with_headers(
+            anon_app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(remote_readme_path)
+                .header(header::ORIGIN, VSCODE_ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        drop(server);
+        fx.teardown().await;
+
+        assert_eq!(r_status, StatusCode::OK);
+        assert_eq!(r_headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(r_body.as_ref(), b"# YAML README");
     }
 }

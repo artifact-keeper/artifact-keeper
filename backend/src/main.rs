@@ -1568,6 +1568,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         .layer(axum::middleware::from_fn(
             artifact_keeper_backend::api::handlers::mcp::mcp_cors_preflight,
         ))
+        // VS Code gallery, asset, and package download routes answer
+        // cross-origin preflights and requests for desktop/web editors (such
+        // as `Origin: vscode-file://vscode-app`) with `Access-Control-Allow-Origin: *`
+        // and no credentials; the instance CORS layer above would otherwise
+        // omit `Access-Control-Allow-Origin` for origins outside `CORS_ORIGINS`.
+        .layer(axum::middleware::from_fn(
+            artifact_keeper_backend::api::handlers::vscode::vscode_gallery_cors,
+        ))
         .layer(axum::middleware::from_fn(
             artifact_keeper_backend::api::middleware::security_headers::security_headers_middleware,
         ))
