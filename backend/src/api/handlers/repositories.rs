@@ -2949,7 +2949,7 @@ fn validate_trusted_gpg_key(key: &str) -> Result<()> {
 /// `builtin_key` (#3070): the stored key only when it names a different
 /// handler, i.e. a WASM plugin. A NULL, blank, or redundant (equal to the
 /// built-in) stored key yields `None` so plain repositories omit the field.
-fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
+pub(super) fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
     stored.filter(|k| {
         let k = k.trim();
         !k.is_empty() && !k.eq_ignore_ascii_case(builtin_key)
@@ -12928,18 +12928,18 @@ fn derive_generic_path_coordinate(
     is_npm_format: bool,
     fallback_name: String,
 ) -> (String, Option<String>) {
-    let segments: Vec<&str> = path.split('/').collect();
-    let npm_scoped = is_npm_format && segments.first().is_some_and(|s| s.starts_with('@'));
-    if npm_scoped && segments.len() >= 4 {
-        (
-            format!("{}/{}", segments[0], segments[1]),
-            Some(segments[2].to_string()),
-        )
-    } else if segments.len() >= 3 {
-        (segments[0].to_string(), Some(segments[1].to_string()))
-    } else {
-        (fallback_name, None)
+    if let Some((scope, rest)) = path
+        .split_once('/')
+        .filter(|(scope, _)| is_npm_format && scope.starts_with('@'))
+    {
+        if let Some((name, version)) = crate::formats::generic::path_coordinates(rest) {
+            return (format!("{scope}/{name}"), Some(version.to_owned()));
+        }
     }
+    crate::formats::generic::path_coordinates(path)
+        .map_or((fallback_name, None), |(name, version)| {
+            (name.to_owned(), Some(version.to_owned()))
+        })
 }
 
 /// After verifying declared checksums and running any WASM format plugin,
