@@ -823,7 +823,7 @@ fn check_membership_editable(external_source: Option<Option<String>>) -> Result<
 const GLOBAL_ROLE_GROUPS: &str = "groups that hold a global role";
 
 /// Does this group carry an instance-wide role (`group_global_roles`, migration
-/// 454)? Such a group confers that role on every member, so only an unscoped
+/// 466)? Such a group confers that role on every member, so only an unscoped
 /// admin may add members to it or rename it. The writes check this in their own
 /// statement, this read only picks the error after one was refused.
 async fn group_holds_global_role(db: &sqlx::PgPool, id: Uuid) -> Result<bool> {
