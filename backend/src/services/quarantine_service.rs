@@ -1285,7 +1285,7 @@ pub async fn check_artifact_download(db: &PgPool, artifact_id: Uuid) -> Result<(
 /// Guardrail: when the artifact row is absent (deleted / never existed) this is
 /// a no-op `Ok(())`, exactly as the pre-#2954 quarantine-only check was, and
 /// when no enabled scan policy matches the repo the policy evaluation returns
-/// `allowed` — so a repo without a scan policy sees NO change.
+/// `allowed`. An optional external decision runs after both local gates.
 pub async fn enforce_download_gate(db: &PgPool, artifact_id: Uuid) -> Result<()> {
     let Some((status, until, repository_id)) =
         fetch_quarantine_fields_with_repo(db, artifact_id).await?
@@ -1354,7 +1354,8 @@ pub async fn enforce_hold_gate_rows(db: &PgPool, rows: &[GateRow<'_>]) -> Result
 /// Same decision and order as the per-row gate, from the fields in hand: the
 /// quarantine half of every row first (no statement unless one is held), then
 /// the scan-policy half, evaluated only when an enabled policy applies to the
-/// row's repository (one statement per repository).
+/// row's repository (one statement per repository). External decisions, when
+/// configured, run only after every row has passed these local checks.
 pub async fn enforce_download_gate_rows(
     db: &PgPool,
     rows: &[GateRow<'_>],
@@ -1488,7 +1489,8 @@ pub struct DownloadGateRow<'a> {
 
 /// [`enforce_download_gate`] for a caller that already holds the artifact's
 /// quarantine fields and knows whether a scan policy applies, so the common
-/// download (no hold, no scan policy) costs no further statement (#4181).
+/// download (no hold, no scan policy, external decisions disabled) costs no
+/// further statement (#4181).
 ///
 /// Same decision, same order, same responses: the quarantine state first
 /// (409 quarantined / 403 rejected, see [`check_download_allowed`]), then the
@@ -1506,7 +1508,8 @@ pub async fn enforce_download_gate_for_row(db: &PgPool, row: &DownloadGateRow<'_
     crate::services::download_decision_service::enforce(db, row.artifact_id).await
 }
 
-/// The scan-policy half of [`enforce_download_gate`], for callers that have
+/// The scan-policy and external-decision steps of [`enforce_download_gate`],
+/// for callers that have
 /// ALREADY applied the quarantine half from a row they hold (#3220).
 ///
 /// `proxy_helpers::local_lookup_artifact` selects `quarantine_status` /
