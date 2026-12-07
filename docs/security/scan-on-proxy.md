@@ -314,10 +314,11 @@ under scan-on-proxy has no verdict and writes no entry.
 A repository can push a webhook and an email when a scan records a `vulnerable`
 verdict (#5160). The event is `proxy_scan_vulnerable` for webhooks and
 `proxy_scan.vulnerable` for email subscriptions. It is published only when the
-verdict is **new for the digest or changes on a rescan**; a later pull refused
-from the cached verdict does not publish again. Verdicts are keyed on the digest
-and shared across repositories, so this is what keeps a busy package from
-flooding receivers.
+verdict is **new for the (digest, repository) pair or when max severity
+escalates on a rescan**; a later pull refused from the cached verdict does not
+publish again, and a same-severity rescan does not re-notify. Verdicts are keyed
+on the digest and shared across repositories, but notification dedup is per
+repository so repo-scoped receivers for the same digest can still be notified.
 
 The webhook payload carries the repository key and format, the scanned file
 name, the package name and version (or the image and tag for an OCI manifest),
