@@ -1114,6 +1114,7 @@ impl DependencyTrackService {
         operation: &str,
         pagination_end: PaginationEnd,
     ) -> Result<Vec<T>> {
+        let page_size = self.page_size as usize;
         let mut page: u32 = 1;
         let mut all = Vec::new();
         let mut pages_fetched: u32 = 0;
@@ -1150,15 +1151,15 @@ impl DependencyTrackService {
                 ));
             }
 
-            // DT 4.x project findings ignore pagination and return the full
-            // array with its exact count. DT 5.x can return a paginated array
-            // and mark a count as a lower bound. Only an exact count matching
-            // the first batch proves that no further request is needed.
-            let first_page_total = if page == 1
+            // DT 4.x project findings can return the full array regardless of
+            // pageSize. A first batch larger than pageSize detects that even
+            // without a total. A DT 5.x lower bound cannot establish completeness.
+            let check_first_page = page == 1
                 && matches!(
                     pagination_end,
                     PaginationEnd::ShortPageOrCompleteFirstResponse
-                )
+                );
+            let first_page_total = if check_first_page
                 && response
                     .headers()
                     .get("X-Total-Count-Type")
@@ -1193,7 +1194,10 @@ impl DependencyTrackService {
             all.extend(batch);
             pages_fetched += 1;
 
-            if batch_len < self.page_size as usize || first_page_total == Some(batch_len) {
+            if batch_len < page_size
+                || (check_first_page && batch_len > page_size)
+                || first_page_total == Some(batch_len)
+            {
                 break;
             }
 
@@ -2539,7 +2543,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_findings_returns_complete_non_paginated_response_once() {
-        for count in [0, 33, 499, 500, 501, 1797] {
+        for (count, include_total) in [
+            (0, true),
+            (33, true),
+            (499, true),
+            (500, true),
+            (501, true),
+            (1797, true),
+            (501, false),
+            (1797, false),
+        ] {
             let server = MockServer::start().await;
             let expected: Vec<_> = (0..count)
                 .map(|index| {
@@ -2551,15 +2564,17 @@ mod tests {
                 })
                 .collect();
 
-            // Dependency-Track 4.x returns the same full array for any page.
+            let mut response = ResponseTemplate::new(200).set_body_json(&expected);
+            if include_total {
+                response = response.insert_header("X-Total-Count", count.to_string());
+            }
+
             Mock::given(method("GET"))
                 .and(path("/api/v1/finding/project/abc-123"))
+                .and(query_param("pageNumber", "1"))
+                .and(query_param("pageSize", "500"))
                 .and(header("X-Api-Key", "test-key"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .insert_header("X-Total-Count", count.to_string())
-                        .set_body_json(&expected),
-                )
+                .respond_with(response)
                 .expect(1)
                 .mount(&server)
                 .await;
