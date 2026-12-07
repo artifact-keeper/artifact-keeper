@@ -13307,6 +13307,7 @@ async fn record_verdict_row(
             verdict.low_count,
             verdict.max_severity_token(),
             verdict.has_fix_available,
+            verdict.max_fixable_severity.as_ref().map(|s| s.as_str()),
             verdict.scanner_version.as_deref(),
             Some(repo_id),
             verdict.components_cataloged,
@@ -13573,7 +13574,13 @@ pub(crate) fn stored_verdict_blocks_under_gate(
     });
     match row {
         None => true,
-        Some(r) => severity_gate.blocks_with_fix(row_max_severity, r.has_fix_available),
+        Some(r) => severity_gate.blocks_with_fix(
+            row_max_severity,
+            r.has_fix_available,
+            r.max_fixable_severity
+                .as_deref()
+                .and_then(crate::models::security::Severity::from_str_loose),
+        ),
     }
 }
 
@@ -13669,8 +13676,11 @@ fn scan_inline_serve_decision(
     match result {
         Ok(verdict)
             if verdict.is_vulnerable()
-                && severity_gate
-                    .blocks_with_fix(verdict.max_severity, verdict.has_fix_available) =>
+                && severity_gate.blocks_with_fix(
+                    verdict.max_severity,
+                    verdict.has_fix_available,
+                    verdict.max_fixable_severity,
+                ) =>
         {
             tracing::warn!(repo_id = %repo_id, file = %filename, digest = %digest, "blocking proxy pull: inline scan found vulnerabilities");
             ProxyScanServeOutcome::Deny(scan_blocked_response(filename))
@@ -13823,6 +13833,10 @@ pub(crate) fn verdict_from_stored_row(
             .as_deref()
             .and_then(crate::models::security::Severity::from_str_loose),
         has_fix_available: row.has_fix_available,
+        max_fixable_severity: row
+            .max_fixable_severity
+            .as_deref()
+            .and_then(crate::models::security::Severity::from_str_loose),
         scanner_version: row.scanner_version.clone(),
         packages: Vec::new(),
         scan_completeness: None,
@@ -17455,6 +17469,7 @@ mod tests {
             low_count: 0,
             max_severity: max_severity.map(str::to_string),
             has_fix_available: None,
+            max_fixable_severity: max_severity.map(str::to_string),
             scanner_version: Some("grype-0.117.0+db-2026-09-01".to_string()),
             scanned_at: Utc::now(),
         }
@@ -17957,6 +17972,7 @@ mod tests {
                     0,
                     (verdict == "vulnerable").then_some("critical"),
                     None,
+                    (verdict == "vulnerable").then_some("critical"),
                     Some("grype-test"),
                     None,
                     Some(1),
@@ -18201,6 +18217,7 @@ mod tests {
             low_count: 0,
             max_severity: None,
             has_fix_available: None,
+            max_fixable_severity: None,
             scanner_version: Some("grype-test".to_string()),
             scanned_at: Utc::now(),
         };
@@ -18600,6 +18617,7 @@ mod tests {
             low_count: 3,
             max_severity: max_severity.map(|s| s.to_string()),
             has_fix_available: None,
+            max_fixable_severity: max_severity.map(|s| s.to_string()),
             scanner_version: Some("grype-1.0.0".to_string()),
             scanned_at: Utc::now(),
         };
@@ -18652,6 +18670,7 @@ mod tests {
             low_count: 0,
             max_severity: Some("high".to_string()),
             has_fix_available: fix,
+            max_fixable_severity: Some("high".to_string()),
             scanner_version: Some("grype-1.0.0".to_string()),
             scanned_at: Utc::now(),
         };

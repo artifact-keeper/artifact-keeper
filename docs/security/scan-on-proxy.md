@@ -105,13 +105,20 @@ also has to have an available fix to block:
   and `no-fix` mean there is no fix;
 - the answer is recorded once per digest as `has_fix_available` and reused by
   the cached verdict, inline scan, OCI blob and referrer checks, and the
-  `proxy-blocked` and `would_block` views;
+  `proxy-blocked` and `would_block` views; the highest severity among fixable or
+  unknown-fix findings is recorded as `max_fixable_severity` so an explicit
+  no-fix critical does not keep a fixable-low digest blocked;
 - the verdict blocks only when both conditions hold: the scan did not explicitly
   rule out a fix, and the severity passes the gate. An explicit "no fix
   available" answer, or a finding below the severity threshold, releases the
   artifact. An unknown fix answer, including verdicts recorded before this field
   existed, fails closed and keeps blocking when the severity passes. If any
   finding has a fix, the verdict still blocks.
+- the legacy `ProxyScanService::record_verdict` writer predates fix evidence; it
+  clears `has_fix_available` and `max_fixable_severity` when it replaces a
+  verdict, so a rescan recorded through it loses the opt-in evidence and fails
+  closed. Callers that can supply fix evidence should use
+  `record_verdict_with_catalog`.
 
 This setting never turns record-only into enforcement, and it is part of the
 instance-locked policy above. Verdicts themselves are unchanged: `vulnerable`

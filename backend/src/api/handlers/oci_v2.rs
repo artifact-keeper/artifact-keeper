@@ -12564,7 +12564,7 @@ async fn blob_vulnerable_verdict_status(
     let refs = sqlx::query_as::<_, BlobVerdictRef>(
         r#"
         SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
-               psr.has_fix_available
+               psr.max_fixable_severity, psr.has_fix_available
         FROM manifest_blob_refs mbr
         JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
@@ -12614,7 +12614,7 @@ async fn blob_vulnerable_verdict_status_any(
     let refs = sqlx::query_as::<_, BlobVerdictRef>(
         r#"
         SELECT DISTINCT psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
-               psr.has_fix_available
+               psr.max_fixable_severity, psr.has_fix_available
         FROM manifest_blob_refs mbr
         JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
@@ -12649,6 +12649,8 @@ pub(crate) struct BlobVerdictRef {
     /// Highest observed severity of the referencing manifest's verdict, for
     /// the #3243 severity-threshold gate. `None` (legacy rows) fails closed.
     pub max_severity: Option<String>,
+    /// Highest severity among fixable/unknown-fix findings (#5233 review).
+    pub max_fixable_severity: Option<String>,
     /// Whether the scan reported an available fix (#5233). `None` fails closed.
     pub has_fix_available: Option<bool>,
 }
@@ -12735,6 +12737,9 @@ pub(crate) fn classify_blob_verdicts(
                     .as_deref()
                     .and_then(crate::models::security::Severity::from_str_loose),
                 r.has_fix_available,
+                r.max_fixable_severity
+                    .as_deref()
+                    .and_then(crate::models::security::Severity::from_str_loose),
             )
         })
         .collect();
@@ -12950,6 +12955,8 @@ pub(crate) struct BlobReferrer {
     pub scanned_at: Option<chrono::DateTime<chrono::Utc>>,
     pub scanner_version: Option<String>,
     pub max_severity: Option<String>,
+    /// Highest severity among fixable/unknown-fix findings (#5233 review).
+    pub max_fixable_severity: Option<String>,
     /// Whether the scan reported an available fix (#5233). `None` fails closed.
     pub has_fix_available: Option<bool>,
 }
@@ -13026,6 +13033,7 @@ pub(crate) fn manifest_gate_serves_referrer(
             low_count: 0,
             max_severity: referrer.max_severity.clone(),
             has_fix_available: referrer.has_fix_available,
+            max_fixable_severity: referrer.max_fixable_severity.clone(),
             scanner_version: referrer.scanner_version.clone(),
             scanned_at,
         }),
@@ -13058,6 +13066,10 @@ pub(crate) fn manifest_gate_serves_referrer(
                         .as_deref()
                         .and_then(crate::models::security::Severity::from_str_loose),
                     referrer.has_fix_available,
+                    referrer
+                        .max_fixable_severity
+                        .as_deref()
+                        .and_then(crate::models::security::Severity::from_str_loose),
                 ),
                 ServeDecision::ScanInline => false,
             }
@@ -43312,6 +43324,7 @@ mod proxy_scan_block_tests {
                 0,
                 None,
                 None,
+                None,
                 Some("grype-1.0.0-test"),
                 Some(fx.repo_id),
                 // The image gate records what it cataloged with a clean image
@@ -45238,6 +45251,7 @@ mod proxy_scan_block_tests {
             scanned_at: verdict.map(|_| chrono::Utc::now() - chrono::Duration::days(age_days)),
             scanner_version: verdict.map(|_| "grype-1.0.0-test".to_string()),
             max_severity: max_severity.map(str::to_string),
+            max_fixable_severity: max_severity.map(str::to_string),
             has_fix_available: None,
         }
     }
@@ -45586,6 +45600,7 @@ mod proxy_scan_block_tests {
             scanned_at: now - chrono::Duration::days(age_days),
             scanner_version: version.map(|v| v.to_string()),
             max_severity: Some("critical".to_string()),
+            max_fixable_severity: Some("critical".to_string()),
             has_fix_available: None,
         };
         let gate = crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny;
@@ -45667,6 +45682,7 @@ mod proxy_scan_block_tests {
             scanned_at: now - chrono::Duration::days(1),
             scanner_version: Some("grype-1.0.0".to_string()),
             max_severity: max_severity.map(|v| v.to_string()),
+            max_fixable_severity: max_severity.map(|v| v.to_string()),
             has_fix_available: None,
         };
         let high = ProxySeverityGate::Threshold(Severity::High);
@@ -45735,6 +45751,7 @@ mod proxy_scan_block_tests {
             scanned_at: now - chrono::Duration::days(1),
             scanner_version: Some("grype-1.0.0".to_string()),
             max_severity: Some("high".to_string()),
+            max_fixable_severity: Some("high".to_string()),
             has_fix_available: fix,
         };
         let high = ProxySeverityGate::Threshold(Severity::High);
@@ -46635,6 +46652,7 @@ mod proxy_scan_block_tests {
                 0,
                 0,
                 0,
+                None,
                 None,
                 None,
                 Some("grype-1.0.0-test"),
@@ -47829,6 +47847,7 @@ mod proxy_scan_block_tests {
             0,
             0,
             0,
+            None,
             None,
             None,
             Some("grype-1.0.0-test"),

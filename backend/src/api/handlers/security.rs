@@ -5673,6 +5673,7 @@ mod tests {
                 0,
                 vulnerable.then_some("critical"),
                 None,
+                vulnerable.then_some("critical"),
                 Some("grype-test"),
                 Some(fx.repo_id),
                 components_cataloged,
@@ -6371,6 +6372,7 @@ mod tests {
                 0,
                 Some("critical"),
                 None,
+                Some("critical"),
                 Some("grype-test"),
                 Some(fx.repo_id),
                 Some(3),
@@ -9187,6 +9189,7 @@ mod tests {
                             low_count: 0,
                             max_severity: None,
                             has_fix_available: None,
+                            max_fixable_severity: None,
                             scanner_version: None,
                             scanned_at: chrono::Utc::now(),
                         };

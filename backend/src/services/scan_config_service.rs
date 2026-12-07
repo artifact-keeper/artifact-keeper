@@ -504,7 +504,19 @@ pub(crate) fn proxy_policy_weakened(before: &MergedScanConfig, after: &MergedSca
         &after.proxy_scan_action,
         after.block_only_if_fix_available,
     );
-    gate_after != gate_before && ProxySeverityGate::stricter(gate_before, gate_after) == gate_before
+    if gate_after == gate_before {
+        return false;
+    }
+    let combined = ProxySeverityGate::stricter(gate_before, gate_after);
+    // Pure weakening: the before gate is already the stricter one.
+    if combined == gate_before {
+        return true;
+    }
+    // Mixed transition (combined differs from both): neither side is strictly
+    // stricter, e.g. dropping fix-opt-in while raising the threshold. Treat as
+    // weakening so the #4363 lock does not silently allow a sideways move that
+    // loses fixable-finding coverage.
+    combined != gate_after
 }
 
 /// The six mutable columns of a scan-config write, after merging a partial
@@ -690,10 +702,11 @@ mod tests {
         let mut opt_in_low = merged(true, "fail_open", true, "low");
         opt_in_low.block_only_if_fix_available = true;
         let critical = merged(true, "fail_open", true, "critical");
-        // Threshold(Critical) is weaker than FixOnly{Low}: the opt-in drop
-        // still leaves Low as the stricter threshold (#5233 review).
+        // Mixed transition: dropping the opt-in while raising the threshold
+        // is neither purely stricter nor purely weaker. The lock rejects it
+        // because it would lose fixable-finding coverage (#5233 review).
         assert!(proxy_policy_weakened(&opt_in_low, &critical));
-        assert!(!proxy_policy_weakened(&critical, &opt_in_low));
+        assert!(proxy_policy_weakened(&critical, &opt_in_low));
 
         let record_plain = merged(true, "record_only", true, "high");
         let mut record = record_plain.clone();

@@ -331,6 +331,7 @@ pub(crate) struct ProxyBlockCandidate {
     /// whose proxy path runs the gate can block (#4582).
     pub format: String,
     pub max_severity: Option<String>,
+    pub max_fixable_severity: Option<String>,
     pub proxy_scan_action: String,
     pub block_on_policy_violation: bool,
     pub block_only_if_fix_available: bool,
@@ -360,6 +361,7 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
                 &r.proxy_scan_action,
                 r.max_severity.as_deref(),
                 r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -382,6 +384,7 @@ pub(crate) fn proxy_gate_refuses(
     proxy_scan_action: &str,
     max_severity: Option<&str>,
     has_fix_available: Option<bool>,
+    max_fixable_severity: Option<&str>,
 ) -> bool {
     crate::formats::format_key_enforces_scan_on_proxy(format)
         && crate::services::scan_config_service::proxy_severity_gate_for_row(
@@ -393,6 +396,7 @@ pub(crate) fn proxy_gate_refuses(
         .blocks_with_fix(
             max_severity.and_then(Severity::from_str_loose),
             has_fix_available,
+            max_fixable_severity.and_then(Severity::from_str_loose),
         )
 }
 
@@ -409,6 +413,7 @@ pub(crate) fn proxy_gate_would_refuse(
     severity_threshold: &str,
     max_severity: Option<&str>,
     has_fix_available: Option<bool>,
+    max_fixable_severity: Option<&str>,
 ) -> bool {
     proxy_gate_refuses(
         format,
@@ -418,6 +423,7 @@ pub(crate) fn proxy_gate_would_refuse(
         crate::services::proxy_scan_service::ProxyScanAction::FailClosed.as_db_str(),
         max_severity,
         has_fix_available,
+        max_fixable_severity,
     )
 }
 
@@ -435,6 +441,7 @@ pub(crate) fn count_would_block_proxy_digests(rows: &[ProxyBlockCandidate]) -> i
                 &r.severity_threshold,
                 r.max_severity.as_deref(),
                 r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -486,6 +493,7 @@ pub struct ProxyBlockedEntry {
     pub path: String,
     pub checksum_sha256: String,
     pub max_severity: Option<String>,
+    pub max_fixable_severity: Option<String>,
     pub findings_count: i32,
     pub critical_count: i32,
     pub high_count: i32,
@@ -3922,6 +3930,7 @@ impl ScanResultService {
                 &r.proxy_scan_action,
                 r.max_severity.as_deref(),
                 r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         });
         Ok(rows)
@@ -3964,6 +3973,7 @@ impl ScanResultService {
                     &entry.proxy_scan_action,
                     entry.max_severity.as_deref(),
                     entry.has_fix_available,
+                    entry.max_fixable_severity.as_deref(),
                 ) {
                     page.entries.push(entry);
                     if page.entries.len() >= limit {
@@ -4000,6 +4010,7 @@ impl ScanResultService {
                 &r.severity_threshold,
                 r.max_severity.as_deref(),
                 r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         });
         Ok(rows)
@@ -4085,6 +4096,7 @@ impl ScanResultService {
             SELECT r.id AS repository_id, r.key AS repository_key,
                    r.format::text AS repository_format,
                    cached.path, psr.checksum_sha256, psr.max_severity,
+                   psr.max_fixable_severity,
                    psr.findings_count, psr.critical_count, psr.high_count,
                    psr.medium_count, psr.low_count, psr.scanned_at,
                    psr.has_fix_available,
@@ -4507,6 +4519,7 @@ mod tests {
             format: format.to_string(),
             checksum_sha256: digest.to_string(),
             max_severity: max_severity.map(str::to_string),
+            max_fixable_severity: max_severity.map(str::to_string),
             proxy_scan_action: action.to_string(),
             block_on_policy_violation,
             block_only_if_fix_available: false,
@@ -4553,7 +4566,8 @@ mod tests {
             true,
             "high",
             Some("high"),
-            Some(false)
+            Some(false),
+            Some("high")
         ));
 
         for fix in [None, Some(true)] {
@@ -4597,13 +4611,14 @@ mod tests {
                     ] {
                         let ctx = format!("{format} {block} {threshold} {severity:?}");
                         let would = proxy_gate_would_refuse(
-                            format, block, false, threshold, severity, None,
+                            format, block, false, threshold, severity, None, severity,
                         );
                         for action in ["fail_open", "fail_closed"] {
                             assert_eq!(
                                 would,
                                 proxy_gate_refuses(
-                                    format, block, false, threshold, action, severity, None
+                                    format, block, false, threshold, action, severity, None,
+                                    severity
                                 ),
                                 "{ctx}: an enforcing repository lists exactly the preview"
                             );
@@ -4616,7 +4631,8 @@ mod tests {
                                 threshold,
                                 "record_only",
                                 severity,
-                                None
+                                None,
+                                severity
                             ),
                             "{ctx}: record-only itself keeps refusing nothing"
                         );
@@ -4633,6 +4649,7 @@ mod tests {
                             low_count: 0,
                             max_severity: severity.map(str::to_string),
                             has_fix_available: None,
+                            max_fixable_severity: severity.map(str::to_string),
                             scanner_version: Some("v".to_string()),
                             scanned_at: now,
                         };

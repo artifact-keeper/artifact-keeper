@@ -30,7 +30,8 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
 use crate::models::security::{
-    findings_fix_available, ProxyFinding, RawFinding, RawPackage, Severity, VulnDbProvenance,
+    findings_fix_available, findings_max_fixable_severity, ProxyFinding, RawFinding, RawPackage,
+    Severity, VulnDbProvenance,
 };
 use crate::models::user::User;
 use crate::services::advisory_exclusions::AdvisoryExclusions;
@@ -6027,6 +6028,10 @@ pub struct ProxyScanVerdict {
     /// (#5233). `Some(false)` means every blocking finding explicitly had no
     /// fix; `None` means unknown and keeps blocking under the opt-in.
     pub has_fix_available: Option<bool>,
+    /// Highest severity among findings that are fixable or have unknown fix
+    /// evidence (#5233 review). Used by the fix-available gate so an explicit
+    /// no-fix critical does not keep a fixable-low digest blocked.
+    pub max_fixable_severity: Option<Severity>,
     /// Scanner binary + CVE-DB version string (e.g.
     /// `grype-0.83.0+db-2026-08-10`, #3287), for CVE-DB freshness gating of a
     /// reused verdict.
@@ -6333,6 +6338,7 @@ pub fn aggregate_proxy_verdict(
         low_count: count(Severity::Low),
         max_severity,
         has_fix_available: findings_fix_available(findings),
+        max_fixable_severity: findings_max_fixable_severity(findings),
         scanner_version,
         // Populated by `run_inline_proxy_scanners_target` after aggregation.
         // Kept out of this signature deliberately: the verdict contract

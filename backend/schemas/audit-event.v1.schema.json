@@ -235,7 +235,7 @@
     "ScanConfigAuditState": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["scan_enabled", "scan_on_upload", "scan_on_proxy", "block_on_policy_violation", "block_only_if_fix_available", "severity_threshold", "proxy_scan_action"],
+      "required": ["scan_enabled", "scan_on_upload", "scan_on_proxy", "block_on_policy_violation", "severity_threshold", "proxy_scan_action"],
       "description": "A repository scan configuration carried by a REPOSITORY_UPDATED scan-config change (#3645).",
       "properties": {
         "scan_enabled": { "type": "boolean" },
