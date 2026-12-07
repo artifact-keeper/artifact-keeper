@@ -1379,10 +1379,15 @@ pub async fn enforce_download_gate_rows(
             }
         };
         if policy_applies {
-            enforce_scan_policy_gate(db, row.artifact_id, row.repository_id)
+            enforce_scan_policy_only(db, row.artifact_id, row.repository_id)
                 .await
                 .map_err(|e| (row.artifact_id, e))?;
         }
+    }
+    for row in rows {
+        crate::services::download_decision_service::enforce(db, row.artifact_id)
+            .await
+            .map_err(|e| (row.artifact_id, e))?;
     }
     Ok(())
 }
@@ -1495,10 +1500,10 @@ pub async fn enforce_download_gate_for_row(db: &PgPool, row: &DownloadGateRow<'_
     {
         return Err(refine_hold_refusal(db, row.artifact_id, row.repository_id, e).await);
     }
-    if !row.scan_policy_applies {
-        return Ok(());
+    if row.scan_policy_applies {
+        enforce_scan_policy_only(db, row.artifact_id, row.repository_id).await?;
     }
-    enforce_scan_policy_gate(db, row.artifact_id, row.repository_id).await
+    crate::services::download_decision_service::enforce(db, row.artifact_id).await
 }
 
 /// The scan-policy half of [`enforce_download_gate`], for callers that have
@@ -1519,6 +1524,15 @@ pub async fn enforce_download_gate_for_row(db: &PgPool, row: &DownloadGateRow<'_
 /// artifact row, and `local_lookup_artifact` passes the `repository_id` its own
 /// `WHERE` clause matched on.
 pub async fn enforce_scan_policy_gate(
+    db: &PgPool,
+    artifact_id: Uuid,
+    repository_id: Uuid,
+) -> Result<()> {
+    enforce_scan_policy_only(db, artifact_id, repository_id).await?;
+    crate::services::download_decision_service::enforce(db, artifact_id).await
+}
+
+async fn enforce_scan_policy_only(
     db: &PgPool,
     artifact_id: Uuid,
     repository_id: Uuid,

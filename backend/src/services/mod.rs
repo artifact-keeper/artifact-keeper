@@ -218,3 +218,5 @@ pub mod metrics_service;
 pub mod scheduler_service;
 pub mod sync_worker;
 pub mod vuln_db_status;
+
+pub mod download_decision_service;

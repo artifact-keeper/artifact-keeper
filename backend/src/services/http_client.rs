@@ -248,6 +248,24 @@ pub fn internal_service_client_builder() -> ClientBuilder {
     apply_custom_ca_cert(builder)
 }
 
+/// Client for the validated operator download-decision endpoint. Only an
+/// explicitly configured loopback host bypasses the internal-service resolver;
+/// redirects are disabled so that exception cannot reach another destination.
+pub fn download_decision_client_builder(endpoint: &url::Url) -> ClientBuilder {
+    let loopback = match endpoint.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let builder = if loopback {
+        apply_custom_ca_cert(plain_client_builder().no_proxy())
+    } else {
+        internal_service_client_builder()
+    };
+    builder.redirect(Policy::none())
+}
+
 /// Return a [`ClientBuilder`] for **webhook delivery** requests. Mirrors
 /// [`base_client_builder`] — same custom-CA handling — but wires the SSRF
 /// DNS resolver and redirect policy in the webhook trust class, so the

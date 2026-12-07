@@ -211,6 +211,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Load configuration
     let config = Config::from_env()?;
+    artifact_keeper_backend::services::download_decision_service::initialize(
+        &config.download_decision,
+    )?;
     artifact_keeper_backend::api::middleware::tracing::warn_if_trace_context_untrusted(&config);
 
     // Log active allocator

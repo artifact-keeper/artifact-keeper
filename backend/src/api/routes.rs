@@ -424,6 +424,10 @@ pub fn create_router(state: SharedState) -> Router {
     ));
 
     // Apply setup guard (locks API until admin password is changed)
+    router = router.layer(middleware::from_fn_with_state(
+        state.db.clone(),
+        crate::api::middleware::download_decision::download_decision_middleware,
+    ));
     router = router.layer(middleware::from_fn_with_state(state.clone(), setup_guard));
 
     // Apply demo mode guard if enabled

@@ -1478,6 +1478,8 @@ egress services/ci_oidc_service.rs::resolve_provider_for_assertion not-a-storage
 egress services/conda_allowlist.rs::enforced_allowlist_with_source not-a-storage-read
 egress services/crypto_report.rs::report not-a-storage-read
 egress services/crypto_report.rs::warm not-a-storage-read
+egress services/download_decision_service.rs::answer not-a-storage-read
+egress services/download_decision_service.rs::enforce_as not-a-storage-read
 egress services/grype_scanner.rs::copy_storage_object_to_file internal-read
 egress services/grype_scanner.rs::resolve_layout_manifest internal-read
 egress services/manifest_blob_refs_backfill.rs::process_candidate internal-read
@@ -1501,7 +1503,7 @@ egress services/promotion_rule_service.rs::update not-a-storage-read
 egress services/proxy_cache_cap.rs::cap_bytes not-a-storage-read
 egress services/proxy_cache_recatalog.rs::read_sidecar internal-read
 egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
-egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
+egress services/proxy_service.rs::fetch_buffered_with_cache_path_inner route-helper
 egress services/proxy_service.rs::fetch_dists_with_revalidation route-helper
 egress services/proxy_service.rs::forget_cached_sidecar_miss not-a-storage-read
 egress services/proxy_service.rs::get_cache_ttl_override not-a-storage-read

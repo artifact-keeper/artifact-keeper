@@ -1004,9 +1004,110 @@ impl std::str::FromStr for UpstreamFetchAuditMode {
     }
 }
 
+/// Failure handling for the optional download decision endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadDecisionFailureMode {
+    Open,
+    Closed,
+}
+
+/// Operator-configured download decision settings. The secret is never logged.
+#[derive(Clone)]
+pub struct DownloadDecisionConfig {
+    pub url: Option<url::Url>,
+    pub timeout_ms: u64,
+    pub failure_mode: DownloadDecisionFailureMode,
+    pub secret: Option<String>,
+    pub cache_ttl_seconds: u64,
+    pub repositories: Vec<String>,
+}
+
+impl Default for DownloadDecisionConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            timeout_ms: 2000,
+            failure_mode: DownloadDecisionFailureMode::Closed,
+            secret: None,
+            cache_ttl_seconds: 60,
+            repositories: Vec::new(),
+        }
+    }
+}
+
+impl DownloadDecisionConfig {
+    /// Parse through a supplied environment reader so validation is testable
+    /// without changing the process environment.
+    pub fn from_values(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let url = get("AK_DOWNLOAD_DECISION_URL")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                let invalid = || AppError::Config(
+                    "AK_DOWNLOAD_DECISION_URL must be HTTPS or loopback HTTP, without credentials or a fragment".into(),
+                );
+                let parsed = url::Url::parse(v.trim()).map_err(|_| invalid())?;
+                let loopback = match parsed.host() {
+                    Some(url::Host::Domain(host)) => host == "localhost",
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    None => false,
+                };
+                if parsed.host().is_none()
+                    || !(parsed.scheme() == "https" || parsed.scheme() == "http" && loopback)
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(invalid());
+                }
+                Ok(parsed)
+            })
+            .transpose()?;
+        let bounded = |key: &str, default: u64, min: u64, max: u64| -> Result<u64> {
+            let Some(raw) = get(key) else {
+                return Ok(default);
+            };
+            raw.parse::<u64>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .ok_or_else(|| {
+                    AppError::Config(format!("{key} must be an integer in {min}..={max}"))
+                })
+        };
+        let failure_mode = match get("AK_DOWNLOAD_DECISION_FAILURE_MODE")
+            .as_deref()
+            .unwrap_or("closed")
+        {
+            "open" => DownloadDecisionFailureMode::Open,
+            "closed" => DownloadDecisionFailureMode::Closed,
+            _ => {
+                return Err(AppError::Config(
+                    "AK_DOWNLOAD_DECISION_FAILURE_MODE must be open or closed".into(),
+                ))
+            }
+        };
+        Ok(Self {
+            url,
+            timeout_ms: bounded("AK_DOWNLOAD_DECISION_TIMEOUT_MS", 2000, 50, 30_000)?,
+            failure_mode,
+            secret: get("AK_DOWNLOAD_DECISION_SECRET"),
+            cache_ttl_seconds: bounded("AK_DOWNLOAD_DECISION_CACHE_TTL_SECONDS", 60, 0, 86_400)?,
+            repositories: get("AK_DOWNLOAD_DECISION_REPOSITORIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+}
+
 /// Application configuration
 #[derive(Clone)]
 pub struct Config {
+    /// Optional synchronous download decision endpoint.
+    pub download_decision: DownloadDecisionConfig,
     /// Database connection URL
     pub database_url: String,
 
@@ -2350,6 +2451,7 @@ redacted_debug!(Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            download_decision: DownloadDecisionConfig::default(),
             database_url: String::new(),
             bind_address: "0.0.0.0:8080".into(),
             log_level: "info".into(),
@@ -2585,6 +2687,7 @@ impl Config {
                 .as_deref(),
         );
         let config = Self {
+            download_decision: DownloadDecisionConfig::from_values(|key| env::var(key).ok())?,
             database_url: secret_or_env("DATABASE_URL")
                 .map_err(AppError::Config)?
                 .ok_or_else(|| AppError::Config("DATABASE_URL not set".into()))?,

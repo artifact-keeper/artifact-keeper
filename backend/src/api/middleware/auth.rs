@@ -138,6 +138,19 @@ fn record_request_user(auth: Option<&AuthExtension>) {
     }
 }
 
+/// Capture identity next to request-user recording, before extensions move.
+fn request_principal(
+    auth: Option<&AuthExtension>,
+) -> Option<crate::util::request_context::RequestPrincipal> {
+    if !crate::services::download_decision_service::enabled() {
+        return None;
+    }
+    auth.map(|ext| crate::util::request_context::RequestPrincipal {
+        id: ext.user_id,
+        username: ext.username.clone(),
+    })
+}
+
 /// Marker request extension inserted alongside [`AuthExtension`] when the
 /// caller authenticated via a single-use download ticket (`?ticket=`).
 ///
@@ -1473,9 +1486,14 @@ pub async fn auth_middleware(
             // read-scope service-account token on POST /api/v1/permissions.
             // See #1438 (B10).
             record_request_user(Some(&ext));
+            let principal = request_principal(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
-            return next.run(request).await;
+            return crate::util::request_context::with_principal_scope(
+                principal,
+                next.run(request),
+            )
+            .await;
         }
         Err(msg) => msg,
     };
@@ -1490,10 +1508,15 @@ pub async fn auth_middleware(
             // `Extension<Option<AuthExtension>>` handlers resolve under a
             // ticket-authenticated request too (#1438 / B10).
             record_request_user(Some(&ext));
+            let principal = request_principal(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
             request.extensions_mut().insert(DownloadTicketAuth);
-            return next.run(request).await;
+            return crate::util::request_context::with_principal_scope(
+                principal,
+                next.run(request),
+            )
+            .await;
         }
     }
 
@@ -2621,11 +2644,12 @@ pub async fn optional_auth_middleware(
     }
 
     record_request_user(auth_ext.as_ref());
+    let principal = request_principal(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext);
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
     }
-    next.run(request).await
+    crate::util::request_context::with_principal_scope(principal, next.run(request)).await
 }
 
 /// Authentication for the generic repository download route,
@@ -2748,11 +2772,12 @@ pub async fn repository_download_auth_middleware(
     }
 
     record_request_user(auth_ext.as_ref());
+    let principal = request_principal(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext);
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
     }
-    next.run(request).await
+    crate::util::request_context::with_principal_scope(principal, next.run(request)).await
 }
 
 /// Whether an anonymous caller may read `repo_key` on the download route:
@@ -2873,8 +2898,9 @@ pub async fn admin_middleware(
     }
 
     record_request_user(Some(&auth_ext));
+    let principal = request_principal(Some(&auth_ext));
     request.extensions_mut().insert(auth_ext);
-    next.run(request).await
+    crate::util::request_context::with_principal_scope(principal, next.run(request)).await
 }
 
 /// State for the repo visibility middleware.
@@ -4165,6 +4191,7 @@ pub async fn repo_visibility_middleware(
 
     // Insert auth extension for downstream handlers.
     record_request_user(auth_ext.as_ref());
+    let principal = request_principal(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext.clone());
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
@@ -4581,7 +4608,7 @@ pub async fn repo_visibility_middleware(
     // per-handler plumbing.
     crate::util::bounded_archive::run_with_tenant_scope(
         crate::util::bounded_archive::TenantKey::Repo(repo.id),
-        next.run(request),
+        crate::util::request_context::with_principal_scope(principal, next.run(request)),
     )
     .await
 }
