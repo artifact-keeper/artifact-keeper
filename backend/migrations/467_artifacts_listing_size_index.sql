@@ -6,7 +6,7 @@
 -- id` and continues from a `(size_bytes, id)` keyset. Without an index leading
 -- on `(repository_id, size_bytes)` every page reads and sorts all of the
 -- repository's rows. Partial on `is_deleted = false` like the listing, which
--- never shows tombstoned artifacts. The created-at order is 456.
+-- never shows tombstoned artifacts. The created-at order is 468.
 --
 -- Cost: two scans of `artifacts` under SHARE UPDATE EXCLUSIVE, which blocks no
 -- reads or writes; the build first waits for transactions already open on the
