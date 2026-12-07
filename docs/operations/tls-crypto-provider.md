@@ -35,11 +35,13 @@ negotiates a classical group, so classical-only servers keep working, and TLS
 one of the three the NSA PQC advisory keeps. Which one a server picks is its
 own choice:
 
-- A server that follows the client's order picks P-384 when it has it.
-- With the hybrid on, the ClientHello also carries an X25519 key share (the
-  hybrid's classical half). A server that takes any key share it supports,
-  OpenSSL by default, settles on X25519 without a round trip. With
-  `AK_TLS_PQ=off` or `ring` the only key share is P-384.
+- The ClientHello carries one key share, for the first group: the hybrid, or
+  P-384 with `AK_TLS_PQ=off` and `ring`. It leaves out the X25519 share that
+  usually rides along with the hybrid, which a server that takes any share it
+  supports (OpenSSL with a plain group list) would pick over P-384.
+- A classical server that follows the client's order, or takes the share it
+  is given, settles on P-384. Under the default that costs one
+  HelloRetryRequest round trip on each new connection.
 - A server that ranks its own groups (OpenSSL 3.5's default list puts X25519
   ahead of P-384) keeps its choice.
 

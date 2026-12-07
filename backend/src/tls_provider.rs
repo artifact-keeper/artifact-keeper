@@ -12,13 +12,16 @@
 //! | `AK_TLS_PROVIDER=ring` | ring | secp384r1, X25519, secp256r1 |
 //!
 //! The classical fallback puts P-384 first (#6806): the NSA PQC advisory
-//! leaves P-384 and P-521 as the only elliptic curves it keeps. A peer that
-//! honours the client's order picks P-384 when it has it. Under the default
-//! the ClientHello also carries a free X25519 key share (the hybrid's
-//! classical half, rustls `client/hs.rs`), and a server that takes any key
-//! share it supports, OpenSSL among them, settles on X25519. Under `off` and
-//! ring the only key share is P-384. `required` offers no classical group at
-//! all, so a peer without ML-KEM, or on TLS 1.2, fails the handshake.
+//! leaves P-384 and P-521 as the only elliptic curves it keeps. The
+//! ClientHello carries one key share, for the first group. rustls would add
+//! a free X25519 share next to the hybrid (its classical half, rustls
+//! `client/hs.rs`), and a server that takes any share it supports, OpenSSL
+//! with a plain group list among them, would settle on X25519 with it.
+//! [`HybridAlone`] leaves that share out, so a classical peer that follows
+//! the client's order asks for P-384 in a HelloRetryRequest. A server that
+//! ranks its own groups still keeps its choice. `required` offers no
+//! classical group at all, so a peer without ML-KEM, or on TLS 1.2, fails
+//! the handshake.
 //!
 //! The aws-lc-rs lists are built here, not taken from rustls's defaults: in
 //! rustls 0.23.46 `aws_lc_rs::DEFAULT_KX_GROUPS` keeps X25519MLKEM768 in every
@@ -40,8 +43,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::NamedGroup;
+use rustls::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
+use rustls::{NamedGroup, ProtocolVersion, SupportedProtocolVersion};
 
 /// Chooses the provider: `aws-lc-rs` (default) or `ring` (the rollback).
 pub const ENV_PROVIDER: &str = "AK_TLS_PROVIDER";
@@ -146,13 +149,77 @@ fn parse_pq(value: &str) -> Option<PqMode> {
     }
 }
 
+/// aws-lc-rs's X25519MLKEM768 without the X25519 key share rustls sends
+/// beside it, so that share cannot pull a classical peer onto X25519 ahead of
+/// P-384 (#6806). Everything else is the wrapped group's.
+#[derive(Debug)]
+struct HybridAlone;
+
+impl HybridAlone {
+    fn inner() -> &'static dyn SupportedKxGroup {
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768
+    }
+}
+
+impl SupportedKxGroup for HybridAlone {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Ok(Box::new(NoComponentShare(Self::inner().start()?)))
+    }
+
+    fn start_and_complete(
+        &self,
+        peer_pub_key: &[u8],
+    ) -> Result<rustls::crypto::CompletedKeyExchange, rustls::Error> {
+        Self::inner().start_and_complete(peer_pub_key)
+    }
+
+    fn name(&self) -> NamedGroup {
+        Self::inner().name()
+    }
+
+    fn fips(&self) -> bool {
+        Self::inner().fips()
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        Self::inner().usable_for_version(version)
+    }
+}
+
+/// A started hybrid exchange that reports no classical component.
+struct NoComponentShare(Box<dyn ActiveKeyExchange>);
+
+impl ActiveKeyExchange for NoComponentShare {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        self.0.complete(peer_pub_key)
+    }
+
+    fn complete_for_tls_version(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+        tls_version: &SupportedProtocolVersion,
+    ) -> Result<SharedSecret, rustls::Error> {
+        self.0.complete_for_tls_version(peer_pub_key, tls_version)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.0.pub_key()
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.0.group()
+    }
+}
+
+static HYBRID_ALONE: HybridAlone = HybridAlone;
+
 /// The groups the aws-lc-rs provider offers for `pq`, in order.
 fn aws_lc_rs_groups(pq: PqMode) -> Vec<&'static dyn SupportedKxGroup> {
     use rustls::crypto::aws_lc_rs::kx_group;
     let classical = [kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1];
     match pq {
         PqMode::Off => classical.to_vec(),
-        PqMode::On => std::iter::once(kx_group::X25519MLKEM768)
+        PqMode::On => std::iter::once(&HYBRID_ALONE as &'static dyn SupportedKxGroup)
             .chain(classical)
             .collect(),
         PqMode::Required => vec![kx_group::X25519MLKEM768],
@@ -457,6 +524,90 @@ mod tests {
                 .collect();
             assert_eq!(classical, CLASSICAL, "{p:?} {q:?}");
         }
+    }
+
+    /// The groups of the key shares in the first ClientHello a rustls client
+    /// on `selected` sends.
+    fn key_shares(selected: Selected) -> Vec<NamedGroup> {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(selected.provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(
+            Arc::new(config),
+            "peer.example".try_into().expect("server name"),
+        )
+        .expect("client connection");
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire).expect("ClientHello");
+        let take = |b: &mut &[u8], n: usize| {
+            let (head, rest) = b.split_at(n);
+            *b = rest;
+            head.to_vec()
+        };
+        let u16_at = |v: &[u8]| usize::from(u16::from_be_bytes([v[0], v[1]]));
+        // record header, handshake header, version, random
+        let mut b: &[u8] = &wire[5 + 4 + 2 + 32..];
+        let n = usize::from(take(&mut b, 1)[0]);
+        take(&mut b, n);
+        let n = u16_at(&take(&mut b, 2));
+        take(&mut b, n);
+        let n = usize::from(take(&mut b, 1)[0]);
+        take(&mut b, n);
+        let n = u16_at(&take(&mut b, 2));
+        let mut exts = &take(&mut b, n)[..];
+        while !exts.is_empty() {
+            let kind = u16_at(&take(&mut exts, 2));
+            let n = u16_at(&take(&mut exts, 2));
+            let body = take(&mut exts, n);
+            if kind != 0x0033 {
+                continue;
+            }
+            let mut shares = &body[2..];
+            let mut groups = Vec::new();
+            while !shares.is_empty() {
+                let g = take(&mut shares, 2);
+                groups.push(NamedGroup::from(u16::from_be_bytes([g[0], g[1]])));
+                let n = u16_at(&take(&mut shares, 2));
+                take(&mut shares, n);
+            }
+            return groups;
+        }
+        panic!("no key_share extension in the ClientHello");
+    }
+
+    /// One key share, for the first group: no free X25519 share beside the
+    /// hybrid, which a key-share-first server (OpenSSL) would pick over
+    /// P-384 (#6806).
+    #[test]
+    fn client_hello_carries_no_x25519_share_beside_the_hybrid() {
+        for (p, q, want) in [
+            (None, None, NamedGroup::X25519MLKEM768),
+            (None, Some("required"), NamedGroup::X25519MLKEM768),
+            (None, Some("off"), NamedGroup::secp384r1),
+            (Some("ring"), None, NamedGroup::secp384r1),
+        ] {
+            assert_eq!(key_shares(select(p, q)), [want], "{p:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn hybrid_alone_is_the_aws_lc_rs_hybrid_apart_from_the_share() {
+        let inner = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+        assert_eq!(HYBRID_ALONE.name(), inner.name());
+        assert_eq!(HYBRID_ALONE.fips(), inner.fips());
+        for v in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+            assert_eq!(
+                HYBRID_ALONE.usable_for_version(v),
+                inner.usable_for_version(v)
+            );
+        }
+        assert!(inner.start().unwrap().hybrid_component().is_some());
+        let ours = HYBRID_ALONE.start().unwrap();
+        assert!(ours.hybrid_component().is_none());
+        assert_eq!(ours.group(), NamedGroup::X25519MLKEM768);
+        assert_eq!(ours.pub_key().len(), inner.start().unwrap().pub_key().len());
     }
 
     /// `required` (#6806): the hybrid and nothing a classical-only peer could
