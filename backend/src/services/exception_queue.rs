@@ -927,7 +927,8 @@ mod tests {
         )
         .await
         .expect("refuse d2");
-        let rows: Vec<(Uuid, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        type ReviewRow = (Uuid, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<ReviewRow> = sqlx::query_as(
             "SELECT id, basis_digest, basis_refusal, justification FROM age_gate_reviews
              WHERE repository_id = $1 ORDER BY basis_digest",
         )
