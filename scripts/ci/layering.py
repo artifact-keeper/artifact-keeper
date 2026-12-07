@@ -7,8 +7,11 @@ layers reference the upper ones in production code (services -> api most of
 all), so no cut is mechanical. This counts those upward references per file,
 compares them with scripts/ci/layering-baseline.json, and fails when any
 file's count for any upward target grows, or a file without one gains one.
-A count that falls is reported so the baseline can be tightened; it never
-fails, so two pull requests that each remove a reference do not conflict.
+It also fails when a count falls below its entry (#6804): the change that
+removes a reference lowers the entry with `write`, so a later change cannot
+add it back up to the old number. Two pull requests that lower the same or
+a neighbouring entry conflict on the baseline, or the merge queue's run of the second one
+fails, and a rerun of `write` settles it.
 
 Layers, lowest first (the coarse split's crates):
 
@@ -51,10 +54,13 @@ The baseline has two parts:
     layering.py write            rewrite `files` from the tree
 
 `write` is never run to make an increase pass: move what the lower layer
-needs down a layer, or pass it in (CLAUDE.md, "Layering ratchet"). Its
-sanctioned uses: absorbing a merged pending delta (check names the entry),
-and a rename or split that does not raise the total. A removal needs no
-`write`; the notice is enough.
+needs down a layer, or pass it in (CLAUDE.md, "Layering ratchet"). It
+refuses to write a count above what `check` allows (the baseline plus its
+pending deltas), so on its own it only lowers entries, absorbs a merged
+pending delta and drops entries the tree no longer has. Its uses: locking in
+a removal (check fails until it runs), absorbing a merged pending delta
+(check names the entry), and, with AK_LAYERING_ALLOW_RAISE=1, a rename or
+split that does not raise the total.
 
 Over-counting, which is conservative: `#[cfg(all(test, ..))]` and
 `#![cfg(test)]` items are counted as production code.
@@ -375,7 +381,7 @@ def cmd_check(src, baseline_path):
     notes = []
     allow = allowance(doc, notes, now)
     pending_files = {f for e in doc["pending"].values() for f in e["files"]}
-    problems, lower = [], []
+    problems = []
     for top in sorted({top_module(rel) for rel in unknown}):
         first = min(rel for rel in unknown if top_module(rel) == top)
         problems.append(f"::error file=backend/src/{first},title=Module outside every layer::"
@@ -402,14 +408,16 @@ def cmd_check(src, baseline_path):
         for t, b in d.items():
             c = now.get(f, {}).get(t, 0)
             if c < b:
-                lower.append(f"backend/src/{f} -> crate::{t}: {b} -> {c}")
+                problems.append(
+                    f"::error file=backend/src/{f},title=Layering baseline not lowered::"
+                    f"backend/src/{f} references crate::{t} {c} times in production code; "
+                    f"the baseline still allows {b}. Lock the decrease in: run `python3 "
+                    f"scripts/ci/layering.py write` and commit "
+                    f"scripts/ci/layering-baseline.json.")
     for n in notes + problems:
         print(n)
     total = sum(sum(d.values()) for d in now.values())
     btotal = sum(sum(d.values()) for d in doc["files"].values())
-    if lower:
-        print(f"::notice title=Layering ratchet can tighten::{len(lower)} upward reference "
-              "count(s) fell below the baseline: " + "; ".join(lower[:10]))
     print(f"layering: {total} upward references in {len(now)} files (baseline {btotal}, "
           f"{len(doc['pending'])} pending entries)"
           + (f", {len(problems)} problem(s)" if problems else ""))
@@ -489,6 +497,17 @@ def cmd_write(src, baseline_path):
         old = load_baseline(baseline_path)
     except (OSError, ValueError):
         old = {"files": {}, "pending": {}}
+    allow = allowance(old, [])
+    raised = [f"backend/src/{f} -> crate::{t}: {allow.get(f, {}).get(t, 0)} -> {c}"
+              for f, d in now.items() for t, c in d.items() if c > allow.get(f, {}).get(t, 0)]
+    if raised and os.environ.get("AK_LAYERING_ALLOW_RAISE") != "1":
+        for r in raised:
+            print(f"::error title=Layering baseline not written::{r}")
+        print(f"layering: not written, {len(raised)} count(s) above what check allows. Move what "
+              "the lower layer needs down a layer, or pass it in. A rename or split that does "
+              "not raise the total sets AK_LAYERING_ALLOW_RAISE=1 and says why in the pull "
+              "request.", file=sys.stderr)
+        return 1
     pending = {}
     for pr, entry in old["pending"].items():
         kept = {}
