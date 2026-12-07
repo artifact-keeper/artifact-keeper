@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "ak-build-info"
-version = "1.12.4"
+version = "1.13.0"
 
 [[package]]
 name = "aligned-vec"
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "artifact-keeper-backend"
-version = "1.12.4"
+version = "1.13.0"
 dependencies = [
  "aes-gcm",
  "ak-build-info",
