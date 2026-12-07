@@ -670,10 +670,16 @@ instance, on every scan path (queued, in-process, proxy pulls, repository and
 admin rescans), labelled by scan type (`grype`, `dependency`, `image`,
 `filesystem`, `incus`, `openscap` and so on). It is per pod, so `sum()` it. A
 scan waiting for the Trivy scanner adapter to become ready counts while it
-waits, so `sum(ak_scans_in_flight{scanner=~"image|filesystem|incus"}) > 0` or
-pending depth above zero is enough to wake an adapter scaled to zero. The in-flight
-table's `ak_proxy_scan_queue_refused_total` and `ak_proxy_scan_abandoned_total`
-still count the pulls that take that path.
+waits. To wake a scanner adapter scaled to zero, use pending depth above zero
+or `increase(ak_scanner_health_check_failures_total{scanner="trivy"}[1m]) > 0`,
+which counts every failed readiness attempt on image and filesystem scans.
+`sum(ak_scans_in_flight{scanner=~"image|filesystem|incus"}) > 0` works for
+this only when `SCANNER_ADAPTER_READY_TIMEOUT_SECS` is longer than the scrape
+interval: the default gate gives up after three attempts, at most about 16 s,
+often between two scrapes.
+A scan type that never ran on an instance has no series, so a `sum()` over it
+returns nothing rather than 0; add `or vector(0)` where an autoscaler (KEDA,
+for one) needs a number.
 
 ## Verdicts and freshness
 
