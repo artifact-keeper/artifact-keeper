@@ -13262,38 +13262,6 @@ async fn scan_and_record(
 /// the alert actionable without turning the webhook into a full CVE export.
 const PROXY_SCAN_NOTIFY_MAX_CVES: usize = 20;
 
-/// Whether a verdict just written to the digest-keyed row warrants a
-/// `proxy_scan.vulnerable` notification (#5160).
-///
-/// A vulnerable verdict notifies when it is new for this repository's
-/// (digest, repo) slot or when max severity escalates. Repository scoping is
-/// enforced by `claim_proxy_scan_notification`.
-fn proxy_scan_verdict_is_notifiable(
-    previous: Option<&str>,
-    previous_max_severity: Option<&str>,
-    new_verdict: &str,
-    new_max_severity: Option<&str>,
-) -> bool {
-    if new_verdict != crate::services::proxy_scan_service::VERDICT_VULNERABLE {
-        return false;
-    }
-    if previous != Some(new_verdict) {
-        return true;
-    }
-    severity_rank(new_max_severity) < severity_rank(previous_max_severity)
-}
-
-fn severity_rank(severity: Option<&str>) -> i32 {
-    match severity.and_then(crate::models::security::Severity::from_str_loose) {
-        Some(crate::models::security::Severity::Critical) => 0,
-        Some(crate::models::security::Severity::High) => 1,
-        Some(crate::models::security::Severity::Medium) => 2,
-        Some(crate::models::security::Severity::Low) => 3,
-        Some(crate::models::security::Severity::Info) => 4,
-        None => 5,
-    }
-}
-
 /// Claim the per-repo notification slot for a vulnerable digest (#5160).
 ///
 /// Verdict rows are digest-keyed and shared across repositories, but webhook
@@ -17234,43 +17202,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // proxy_scan.vulnerable notification (#5160)
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn a_vulnerable_verdict_notifies_only_when_new_changed_or_escalated() {
-        use crate::services::proxy_scan_service::VERDICT_VULNERABLE;
-
-        assert!(proxy_scan_verdict_is_notifiable(
-            None,
-            None,
-            VERDICT_VULNERABLE,
-            Some("high")
-        ));
-        assert!(proxy_scan_verdict_is_notifiable(
-            Some("clean"),
-            None,
-            VERDICT_VULNERABLE,
-            Some("high")
-        ));
-        assert!(!proxy_scan_verdict_is_notifiable(
-            Some(VERDICT_VULNERABLE),
-            Some("high"),
-            VERDICT_VULNERABLE,
-            Some("high")
-        ));
-        assert!(proxy_scan_verdict_is_notifiable(
-            Some(VERDICT_VULNERABLE),
-            Some("high"),
-            VERDICT_VULNERABLE,
-            Some("critical")
-        ));
-        assert!(!proxy_scan_verdict_is_notifiable(
-            Some(VERDICT_VULNERABLE),
-            Some("high"),
-            VERDICT_VULNERABLE,
-            Some("medium")
-        ));
-        assert!(!proxy_scan_verdict_is_notifiable(None, None, "clean", None));
-    }
 
     #[test]
     fn scanned_subject_reports_either_a_package_or_an_image() {
