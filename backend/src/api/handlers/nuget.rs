@@ -586,7 +586,8 @@ fn rewrite_registration_package_content(document: &mut serde_json::Value, ak_fla
 /// The AK flat-container URL for a leaf's `packageContent`, built from the
 /// leaf's `catalogEntry` id and version (or the leaf's own), in the spelling
 /// the flat-container route expects. `None` when the leaf is not a
-/// package-content link or does not name both.
+/// package-content link, does not name both, or carries a value that would
+/// inject path characters into the rewritten URL.
 fn registration_package_content_url(
     object: &serde_json::Map<String, serde_json::Value>,
     ak_flat: &str,
@@ -599,8 +600,11 @@ fn registration_package_content_url(
             .or_else(|| object.get(name))
             .and_then(serde_json::Value::as_str)
     };
-    let id = field("id")?.to_ascii_lowercase();
+    let id = normalize_registration_package_id(field("id")?).ok()?;
     let version = flatcontainer_version(field("version")?);
+    if version.is_empty() || version.contains(['/', '?', '#']) {
+        return None;
+    }
     Some(format!(
         "{ak_flat}/{id}/{version}/{}",
         build_nupkg_filename(&id, &version)
@@ -15640,6 +15644,33 @@ mod registration_only_upstream_6645_tests {
         assert_eq!(
             parse_registration_index(&serde_json::json!({})),
             RegistrationIndex::default()
+        );
+    }
+
+    #[test]
+    fn a_leaf_with_a_hostile_catalog_entry_is_not_rewritten() {
+        let ak_flat = "https://ak.example/nuget/r/v3/flatcontainer";
+        let mut leaf = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "catalogEntry": {"id": "../../evil", "version": "1.0.0"}
+        });
+        assert!(
+            registration_package_content_url(leaf.as_object().unwrap(), ak_flat).is_none(),
+            "a path-traversing id must not be rewritten into an AK URL"
+        );
+        rewrite_registration_package_content(&mut leaf, ak_flat);
+        assert_eq!(
+            leaf["packageContent"], "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "an invalid leaf stays untouched"
+        );
+
+        let bad_version = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "catalogEntry": {"id": "Demo.Pkg", "version": "1.0.0/../../x"}
+        });
+        assert!(
+            registration_package_content_url(bad_version.as_object().unwrap(), ak_flat).is_none(),
+            "a version with path characters must not be rewritten"
         );
     }
 
