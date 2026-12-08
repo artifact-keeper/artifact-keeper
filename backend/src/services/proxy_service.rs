@@ -24197,6 +24197,74 @@ mod tests {
         );
     }
 
+    /// The upstream's `Last-Modified` reaches the caller on the cache miss
+    /// (the fresh fill) and on the cache hit (replayed from the sidecar), next
+    /// to the `ETag`. A client that versions a file by its modification date
+    /// otherwise sees a file with no version (#6921).
+    ///
+    /// Drives the real streaming path (tee + filesystem `put_stream` +
+    /// metadata sidecar) against a wiremock upstream, like the #1365 test above.
+    #[tokio::test]
+    async fn test_streaming_proxy_serves_upstream_last_modified_on_miss_and_hit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        const LAST_MODIFIED: &str = "Tue, 01 Dec 2026 06:48:08 GMT";
+        const ETAG: &str = "\"6b0e6da8-38bb916\"";
+        let body = b"a file whose version is its modification date";
+        let file_path = "free/dbip-city-lite-2026-12.mmdb.gz";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{file_path}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("etag", ETAG)
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .set_body_bytes(body.as_ref()),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("ak-6921-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let repo_key = format!("generic-remote-{}", Uuid::new_v4());
+        let repo = remote_repo_for(&repo_key, &server.uri(), tmp.to_str().unwrap());
+
+        let miss = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("streaming fetch must succeed on a 200 upstream");
+        assert_eq!(miss.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            miss.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a fresh fill must carry the upstream's Last-Modified"
+        );
+        assert_eq!(&drain_stream(miss.body).await[..], body.as_ref());
+
+        tdh::wait_for_cache_commit(&tmp, body.len() as u64).await;
+
+        let hit = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("cached streaming fetch must succeed");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(hit.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            hit.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a cache hit must replay the Last-Modified the sidecar stored"
+        );
+    }
+
     /// #1365 end-to-end regression: an empty upstream body (a 204, an empty
     /// 200, or a HEAD-style probe reaching the streaming download path)
     /// must NOT poison the cache. After draining the empty first response,
@@ -27540,6 +27608,78 @@ mod tests {
         assert_eq!(drain_stream(served.body).await, BODY);
 
         tdh::cleanup(&pool, repo.id, repo.id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The upstream's `Last-Modified` reaches the caller on the cache miss
+    /// (the fresh fill) and on the cache hit (replayed from the sidecar), next
+    /// to the `ETag`. A client that versions a file by its modification date
+    /// otherwise sees a file with no version (#6921).
+    ///
+    /// Drives the real streaming path (tee + filesystem `put_stream` +
+    /// metadata sidecar) against a wiremock upstream.
+    #[tokio::test]
+    async fn test_streaming_proxy_serves_upstream_last_modified_on_miss_and_hit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        const LAST_MODIFIED: &str = "Tue, 01 Dec 2026 06:48:08 GMT";
+        const ETAG: &str = "\"6b0e6da8-38bb916\"";
+        let body = b"a file whose version is its modification date";
+        let file_path = "free/dbip-city-lite-2026-12.mmdb.gz";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{file_path}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("etag", ETAG)
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .set_body_bytes(body.as_ref()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("ak-6921-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let repo_key = format!("generic-remote-{}", Uuid::new_v4());
+        let repo = remote_repo_for(&repo_key, &server.uri(), tmp.to_str().unwrap());
+
+        let miss = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("streaming fetch must succeed on a 200 upstream");
+        assert_eq!(miss.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            miss.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a fresh fill must carry the upstream's Last-Modified"
+        );
+        assert_eq!(&drain_stream(miss.body).await[..], body.as_ref());
+
+        tdh::wait_for_cache_commit(&tmp, body.len() as u64).await;
+
+        let hit = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("cache hit must succeed");
+        assert_eq!(hit.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            hit.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a cache hit must replay the upstream's Last-Modified from the sidecar"
+        );
+        assert_eq!(&drain_stream(hit.body).await[..], body.as_ref());
+
+        server.verify().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
