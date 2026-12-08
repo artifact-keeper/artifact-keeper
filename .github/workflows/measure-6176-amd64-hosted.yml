@@ -1,0 +1,224 @@
+# DO NOT MERGE. Measurement only, for #6176 part C.
+#
+# Does the amd64 release-profile backend image build fit a free GitHub-hosted
+# ubuntu-24.04 runner (4 vCPU, 16 GB)? Each leg runs the same
+# docker/Dockerfile.backend build as docker-publish.yml's amd64 build-backend
+# leg (release profile, jemalloc, same no-cache filters, sbom and provenance),
+# reads the public buildcache-amd64 registry cache, and writes NOTHING: no
+# registry login, no cache-to, no push. The image goes to a local OCI tar that
+# is deleted after the build. No packages permission is requested.
+#
+# Variants:
+#   a  docker-publish.yml today, only runs-on changed: CARGO_BUILD_JOBS=8,
+#      20 GiB swapfile, buildkitd with no memory limit.
+#   b  a plus the #6334 caps used by ci.yml's Build Backend Image:
+#      CARGO_BUILD_JOBS=4 and buildkitd memory=12g, memory-swap=27g.
+#   c  b with CARGO_BUILD_JOBS=2.
+name: "Measure #6176 amd64 on hosted"
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/measure-6176-amd64-hosted.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: "amd64 ${{ matrix.variant }} run ${{ matrix.run }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { variant: a, run: 1, jobs: 8, capped: false }
+          - { variant: b, run: 1, jobs: 4, capped: true }
+          - { variant: c, run: 1, jobs: 2, capped: true }
+          - { variant: a, run: 2, jobs: 8, capped: false }
+          - { variant: b, run: 2, jobs: 4, capped: true }
+          - { variant: c, run: 2, jobs: 2, capped: true }
+    steps:
+      - name: Record start
+        run: |
+          mkdir -p "$RUNNER_TEMP/measure"
+          date +%s > "$RUNNER_TEMP/measure/job-start"
+          nproc; free -m; swapon --show; df -h /
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only if the root disk is small. docker-publish.yml's note says the
+      # image has ~86 GB free; this checks rather than assumes.
+      - name: Free disk space if needed
+        run: |
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "root avail before: ${avail_gb} GB"
+          if [ "$avail_gb" -lt 60 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+            sudo docker image prune -af >/dev/null 2>&1 || true
+            echo "freed: now $(df -BG --output=avail / | tail -1 | tr -dc '0-9') GB"
+          fi
+          df -h / | tee "$RUNNER_TEMP/measure/df-before.txt"
+
+      # Same as docker-publish.yml's build-backend "Add swap".
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 20G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 20 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile"
+          fi
+          swapon --show
+          free -m
+
+      - name: Set up Docker Buildx (uncapped, as docker-publish.yml)
+        if: ${{ !matrix.capped }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Set up Docker Buildx (capped, as ci.yml after #6334)
+        if: ${{ matrix.capped }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
+
+      - name: Write sampler
+        run: |
+          cat > "$RUNNER_TEMP/sampler.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # Every 5 s: host memory (free -m), swap, PSI, the buildkit
+          # container's cgroup memory, the largest rustc RSS, root disk.
+          set -u
+          out="$1"
+          cid=$(docker ps -q --filter name=buildx_buildkit | head -1)
+          cg=""
+          for c in /sys/fs/cgroup/system.slice/docker-"$cid"*.scope; do [ -d "$c" ] && cg="$c"; done
+          echo "buildkit container ${cid:-none} cgroup ${cg:-none}" > "$out.meta"
+          [ -n "$cg" ] && cat "$cg/memory.max" "$cg/memory.swap.max" >> "$out.meta" 2>/dev/null
+          printf 'epoch\tmem_used\tmem_avail\tswap_used\tbk_cur_mib\tbk_peak_mib\tbk_swap_mib\trustc_max_rss_mib\trustc_n\tpsi_some10\tpsi_full10\troot_used_gb\troot_avail_gb\n' > "$out"
+          i=0
+          while :; do
+            read -r used avail < <(free -m | awk '/^Mem:/ {print $3, $7}')
+            swap=$(free -m | awk '/^Swap:/ {print $3}')
+            bkc=0; bkp=0; bks=0
+            if [ -n "$cg" ]; then
+              bkc=$(( $(cat "$cg/memory.current" 2>/dev/null || echo 0) / 1048576 ))
+              bkp=$(( $(cat "$cg/memory.peak" 2>/dev/null || echo 0) / 1048576 ))
+              bks=$(( $(cat "$cg/memory.swap.current" 2>/dev/null || echo 0) / 1048576 ))
+            fi
+            read -r rmax rn < <(ps -eo rss=,comm= | awk '$2=="rustc"{n++; if($1>m)m=$1} END{printf "%d %d\n", m/1024, n}')
+            read -r ps10 pf10 < <(awk '/^some/{split($2,a,"=");s=a[2]} /^full/{split($2,b,"=");f=b[2]} END{print s, f}' /proc/pressure/memory)
+            read -r dused davail < <(df -BG --output=used,avail / | tail -1 | tr -d 'G')
+            line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date +%s)" "$used" "$avail" "$swap" "$bkc" "$bkp" "$bks" "$rmax" "$rn" "$ps10" "$pf10" "$dused" "$davail")
+            echo "$line" >> "$out"
+            # Echo every minute so a lost runner still leaves numbers in the log.
+            if [ $((i % 12)) -eq 0 ]; then echo "MEMWATCH $line"; fi
+            i=$((i + 1))
+            sleep 5
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/sampler.sh"
+
+      - name: Build amd64 release image (discarded)
+        id: build
+        env:
+          JOBS: ${{ matrix.jobs }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          M="$RUNNER_TEMP/measure"
+          "$RUNNER_TEMP/sampler.sh" "$M/samples.tsv" &
+          echo $! > "$M/sampler.pid"
+          start=$(date +%s)
+          rc=0
+          docker buildx build --platform linux/amd64 -f docker/Dockerfile.backend \
+            --progress=plain \
+            --build-arg "GIT_SHA=${SHA}" \
+            --build-arg "CARGO_BUILD_JOBS=${JOBS}" \
+            --build-arg CARGO_FEATURES=jemalloc \
+            --cache-from type=registry,ref=ghcr.io/artifact-keeper/artifact-keeper-backend:buildcache-amd64 \
+            --no-cache-filter rootfs-builder \
+            --no-cache-filter grype-bin \
+            --no-cache-filter buildkit-bin \
+            --no-cache-filter grype-db-seed \
+            --no-cache-filter runtime \
+            --sbom=true --provenance=mode=max \
+            --output "type=oci,dest=$RUNNER_TEMP/discard.tar" \
+            . 2>&1 | tee "$M/build.log" || rc=$?
+          end=$(date +%s)
+          kill "$(cat "$M/sampler.pid")" 2>/dev/null || true
+          ls -l "$RUNNER_TEMP/discard.tar" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/discard.tar"
+          echo "$rc" > "$M/build-rc"
+          echo $((end - start)) > "$M/build-secs"
+          echo "build exit ${rc}, $((end - start)) s"
+          exit 0
+
+      - name: Summarise
+        if: always()
+        env:
+          VARIANT: ${{ matrix.variant }}
+          RUN: ${{ matrix.run }}
+          JOBS: ${{ matrix.jobs }}
+          CAPPED: ${{ matrix.capped }}
+        run: |
+          M="$RUNNER_TEMP/measure"
+          kill "$(cat "$M/sampler.pid" 2>/dev/null)" 2>/dev/null || true
+          now=$(date +%s)
+          sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' > "$M/dmesg-oom.txt" || true
+          cid=$(docker ps -q --filter name=buildx_buildkit | head -1)
+          for c in /sys/fs/cgroup/system.slice/docker-"$cid"*.scope; do
+            [ -d "$c" ] && { cat "$c/memory.events" "$c/memory.swap.events" 2>/dev/null > "$M/buildkit-memory-events.txt"; cat "$c/memory.peak" > "$M/buildkit-memory-peak.txt" 2>/dev/null; }
+          done
+          # Per-stage times from the plain progress log: the deps cook and the
+          # backend build RUN steps.
+          python3 - "$M/build.log" > "$M/stages.txt" <<'PY'
+          import re, sys
+          names, done = {}, {}
+          for line in open(sys.argv[1], errors="replace"):
+              m = re.match(r"#(\d+) \[(\S+) .*?\] (RUN .*)", line)
+              if m: names[m.group(1)] = (m.group(2), m.group(3)[:90])
+              m = re.match(r"#(\d+) (DONE|CACHED|ERROR)\s*([\d.]*)", line)
+              if m: done[m.group(1)] = (m.group(2), m.group(3))
+          for k, (stage, cmd) in names.items():
+              if "cargo" in cmd:
+                  st, secs = done.get(k, ("?", ""))
+                  print(f"{stage}\t{st}\t{secs}\t{cmd}")
+          PY
+          {
+            echo "variant=$VARIANT run=$RUN jobs=$JOBS capped=$CAPPED"
+            echo "build_rc=$(cat "$M/build-rc" 2>/dev/null || echo none) build_secs=$(cat "$M/build-secs" 2>/dev/null || echo none)"
+            echo "job_secs_so_far=$(( now - $(cat "$M/job-start") ))"
+            awk -F'\t' 'NR>1 {
+              if ($2>mu) mu=$2; if (mina=="" || $3<mina) mina=$3; if ($4>sw) sw=$4;
+              if ($6>bp) bp=$6; if ($7>bs) bs=$7; if ($8>rr) rr=$8; if ($10>p) p=$10; if ($11>pf) pf=$11;
+              if ($12>du) du=$12; if (mind=="" || $13<mind) mind=$13; n++; if ($3<1024) low++ }
+              END { printf "samples=%d max_mem_used_mib=%d min_mem_avail_mib=%d max_swap_used_mib=%d buildkit_peak_mib=%d buildkit_max_swap_mib=%d max_rustc_rss_mib=%d max_psi_some10=%s max_psi_full10=%s samples_avail_lt_1g=%d max_root_used_gb=%d min_root_avail_gb=%d\n", n, mu, mina, sw, bp, bs, rr, p, pf, low, du, mind }' "$M/samples.tsv"
+            echo "oom_lines=$(wc -l < "$M/dmesg-oom.txt")"
+            grep -ciE 'ResourceExhausted|cannot allocate memory|signal: 9|SIGKILL|error reading from server' "$M/build.log" | sed 's/^/resource_errors=/'
+            echo "--- stages"; cat "$M/stages.txt"
+            echo "--- buildkit memory.events"; cat "$M/buildkit-memory-events.txt" 2>/dev/null
+            echo "--- dmesg oom"; head -5 "$M/dmesg-oom.txt"
+          } | tee "$M/summary.txt"
+          { echo '```'; cat "$M/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          swapon --show; free -m; df -h /
+
+      - name: Upload sampler logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: measure-${{ matrix.variant }}-run${{ matrix.run }}
+          path: ${{ runner.temp }}/measure/
+          retention-days: 14
+
+      - name: Fail if the build failed
+        run: test "$(cat "$RUNNER_TEMP/measure/build-rc")" = 0
