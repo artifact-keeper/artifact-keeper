@@ -2439,13 +2439,19 @@ struct RegistrationIndex {
     linked_pages: Vec<String>,
 }
 
-/// The version a flat container names: lower case, build metadata dropped.
+/// The version a flat container names: lower case, build metadata dropped,
+/// normalized to NuGet's canonical form when possible. NuGet clients normalize
+/// a version before building the download URL (`1.0` becomes `1.0.0`), so the
+/// version list and the leaf rewrite must use the same spelling the client
+/// will request.
 fn flatcontainer_version(version: &str) -> String {
-    version
+    let trimmed = version
         .split('+')
         .next()
         .unwrap_or(version)
-        .to_ascii_lowercase()
+        .trim()
+        .to_ascii_lowercase();
+    crate::formats::nuget::NugetHandler::normalized_version(&trimmed).unwrap_or(trimmed)
 }
 
 /// A registration leaf (`catalogEntry.version`, `packageContent`), or `None`
