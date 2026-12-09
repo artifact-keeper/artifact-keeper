@@ -215,6 +215,39 @@ pub fn check_download_allowed(
     }
 }
 
+/// The quarantine half of the download gate for one row the caller already
+/// read, with the same answers as [`check_download_allowed`]: 409 while the
+/// artifact is held, 403 when it was rejected.
+///
+/// For a path that hands the bytes on without downloading them, such as a
+/// promotion copying the artifact into another repository: what may not be
+/// downloaded from its own repository may not leave it that way either.
+///
+/// Deliberately leaves out the scan-policy half
+/// ([`enforce_scan_policy_gate`]). A promotion evaluates the scan policy
+/// itself, as its promotion policy, and an administrator's
+/// `skip_policy_check` overrides that. A hold or a rejection cannot be
+/// overridden that way.
+pub fn enforce_hold_gate(
+    quarantine_status: Option<&str>,
+    quarantine_until_ts: Option<DateTime<Utc>>,
+) -> Result<()> {
+    check_download_allowed(quarantine_status, quarantine_until_ts, Utc::now())
+}
+
+/// [`enforce_hold_gate`] over several rows that hold the same bytes, or bytes
+/// handed on together (the aliases of an OCI manifest and of its child
+/// manifests): every row must pass, and the first refusal is returned.
+pub fn enforce_hold_gate_rows<'a, I>(rows: I) -> Result<()>
+where
+    I: IntoIterator<Item = (Option<&'a str>, Option<DateTime<Utc>>)>,
+{
+    for (status, until) in rows {
+        enforce_hold_gate(status, until)?;
+    }
+    Ok(())
+}
+
 /// Determine the new quarantine status after a scan completes.
 ///
 /// `has_findings` indicates whether the scan found any issues (true = findings

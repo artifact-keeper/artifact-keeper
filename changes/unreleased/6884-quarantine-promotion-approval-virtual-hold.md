@@ -1,0 +1,5 @@
+---
+section: Security
+issues: [#6884]
+---
+- **Promotion, promotion approval and the virtual member walk honour quarantine holds and rejections** (#6884, GHSA-jx5x-9mjr-9hfj). Promotion did not check the source artifact's quarantine state, so a held or rejected artifact could be promoted into a repository where it downloaded normally. Promotion (single, bulk and approval) now applies the download gate's hold check to the source row, every alias of an OCI manifest and every child manifest of an index, before it copies anything and again inside the transaction that records the copy: a held source answers `409` and a rejected one `403`, and `skip_policy_check` does not override a hold. Approve and reject now claim a pending request with one guarded update, so a request is decided once and a concurrent second decision answers `409`; an approval is spent only by the promotion that records its copy. In a virtual repository, the OCI virtual blob and manifest walks now end with a Remote member's hold (`409`/`403`) when that member's cached copy is held, instead of serving a lower member's copy; the other virtual walks already answered such a hold.

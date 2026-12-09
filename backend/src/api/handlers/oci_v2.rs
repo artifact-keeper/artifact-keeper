@@ -3975,8 +3975,8 @@ async fn authorized_virtual_members(
 ///
 /// Exposed as `pub` so the integration tests in
 /// `tests/oci_virtual_resolution_tests.rs` can exercise the real DB +
-/// upstream HTTP path. Handlers reach for this via the inline call
-/// site, not directly through the public API.
+/// upstream HTTP path. Handlers call [`try_resolve_virtual_blob`], which also
+/// answers a member's hold; this wrapper reads a hold as no resolution.
 pub async fn resolve_virtual_blob(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
@@ -3984,9 +3984,28 @@ pub async fn resolve_virtual_blob(
     image_name: &str,
     digest: &str,
 ) -> Option<VirtualBlobResolution> {
+    try_resolve_virtual_blob(state, auth, repo_id, image_name, digest)
+        .await
+        .unwrap_or(None)
+}
+
+/// [`resolve_virtual_blob`], with a member's hold as `Err`: a member whose
+/// cached copy of the blob is inside a hold (`409`) or was rejected (`403`)
+/// ends the walk with that refusal, and a lower member's copy is not served.
+pub(crate) async fn try_resolve_virtual_blob(
+    state: &SharedState,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    repo_id: Uuid,
+    image_name: &str,
+    digest: &str,
+) -> Result<Option<VirtualBlobResolution>, Response> {
     let cache_key = VirtualResolveKey::new(repo_id, VirtualResolveKind::Blob, image_name, digest);
 
-    let (members, cacheable) = authorized_virtual_members(state, auth, repo_id, &cache_key).await?;
+    let Some((members, cacheable)) =
+        authorized_virtual_members(state, auth, repo_id, &cache_key).await
+    else {
+        return Ok(None);
+    };
 
     // #3836: see `resolve_virtual_manifest`. A 429 or 5xx from a member's
     // upstream is not evidence that the blob does not exist, and recording it
@@ -4006,7 +4025,7 @@ pub async fn resolve_virtual_blob(
         .map(|row| (row.size_bytes, row.storage_key));
 
         if let Some(resolution) = local_blob_resolution(local, member) {
-            return Some(resolution);
+            return Ok(Some(resolution));
         }
 
         if should_attempt_remote_member(
@@ -4053,7 +4072,16 @@ pub async fn resolve_virtual_blob(
                     )
                     .await
                     {
-                        Ok(result) => return Some(VirtualBlobResolution::RemoteStream { result }),
+                        Ok(result) => {
+                            return Ok(Some(VirtualBlobResolution::RemoteStream { result }))
+                        }
+                        // The member holds the blob (a quarantine or Package
+                        // Age Policy hold, or a rejection, from its own
+                        // cache): terminal, never passed over for a lower
+                        // member's copy.
+                        Err(error) if proxy_helpers::is_member_policy_block_response(&error) => {
+                            return Err(error);
+                        }
                         Err(error) => {
                             indeterminate |= !upstream_error_is_definitive_miss(&error);
                             continue;
@@ -4071,7 +4099,7 @@ pub async fn resolve_virtual_blob(
             state.config.oci_virtual_negative_cache_max_entries,
         );
     }
-    None
+    Ok(None)
 }
 
 /// Walk a virtual OCI repo's members in priority order, returning the
@@ -4106,6 +4134,9 @@ pub async fn resolve_virtual_blob(
 ///
 /// `auth` is the CALLER; members the caller could not read directly are
 /// dropped from the walk — see [`authorized_virtual_members`].
+///
+/// Handlers call [`try_resolve_virtual_manifest`], which also answers a
+/// member's hold; this wrapper reads a hold as no resolution.
 pub async fn resolve_virtual_manifest(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
@@ -4113,13 +4144,34 @@ pub async fn resolve_virtual_manifest(
     image_name: &str,
     reference: &str,
     accept: Option<&str>,
-) -> Option<(
+) -> Option<VirtualManifestResolution> {
+    try_resolve_virtual_manifest(state, auth, repo_id, image_name, reference, accept)
+        .await
+        .unwrap_or(None)
+}
+
+/// What [`resolve_virtual_manifest`] resolves: `(manifest_digest,
+/// content_type, body, member, refetched)`.
+pub type VirtualManifestResolution = (
     String,
     Option<String>,
     Bytes,
     crate::models::repository::Repository,
     bool,
-)> {
+);
+
+/// [`resolve_virtual_manifest`], with a member's hold as `Err`: a Remote
+/// member whose cached copy of the manifest is inside a hold (`409`) or was
+/// rejected (`403`) ends the walk with that refusal, and a lower member's
+/// copy is not served.
+pub(crate) async fn try_resolve_virtual_manifest(
+    state: &SharedState,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    repo_id: Uuid,
+    image_name: &str,
+    reference: &str,
+    accept: Option<&str>,
+) -> Result<Option<VirtualManifestResolution>, Response> {
     let is_digest_ref = is_digest_reference(reference);
 
     // #1348 round 1, concern #2: same negative-cache short-circuit as
@@ -4128,7 +4180,11 @@ pub async fn resolve_virtual_manifest(
     let cache_key =
         VirtualResolveKey::new(repo_id, VirtualResolveKind::Manifest, image_name, reference);
 
-    let (members, cacheable) = authorized_virtual_members(state, auth, repo_id, &cache_key).await?;
+    let Some((members, cacheable)) =
+        authorized_virtual_members(state, auth, repo_id, &cache_key).await
+    else {
+        return Ok(None);
+    };
 
     // #3836: set when any member left the question unanswered (a throttled or
     // failing upstream, or a digest mismatch we refused to serve). A walk that
@@ -4200,13 +4256,13 @@ pub async fn resolve_virtual_manifest(
             let manifest_key = manifest_storage_key(&manifest_digest);
             if let Ok(storage) = state.storage_for_repo(&member.storage_location()) {
                 if let Ok(data) = storage.get(&manifest_key).await {
-                    return Some((
+                    return Ok(Some((
                         manifest_digest,
                         content_type,
                         data,
                         member.clone(),
                         refetched,
-                    ));
+                    )));
                 }
             }
         }
@@ -4229,6 +4285,12 @@ pub async fn resolve_virtual_manifest(
                 Some(&member_accept),
             )
             .await;
+            // The member holds the manifest: terminal. A lower member's copy
+            // is not served.
+            let outcome = match outcome.into_hold_refusal() {
+                Ok(refusal) => return Err(refusal),
+                Err(outcome) => outcome,
+            };
             indeterminate |= outcome.is_indeterminate();
             if let Some((content, content_type)) = outcome.into_fetched() {
                 // #1348 round 1, concern #3 (CRITICAL):
@@ -4252,7 +4314,7 @@ pub async fn resolve_virtual_manifest(
                             ct.as_deref(),
                         )
                         .await;
-                        return Some((digest, ct, body, member.clone(), true));
+                        return Ok(Some((digest, ct, body, member.clone(), true)));
                     }
                     None => {
                         warn!(
@@ -4281,7 +4343,7 @@ pub async fn resolve_virtual_manifest(
             state.config.oci_virtual_negative_cache_max_entries,
         );
     }
-    None
+    Ok(None)
 }
 
 fn cached_manifest_reference_key(repo_type: &str, reference: &str, digest: &str) -> String {
@@ -4886,6 +4948,11 @@ enum UpstreamFetchOutcome {
     /// direct Remote manifest GET/HEAD reports it as a gateway error instead
     /// of `MANIFEST_UNKNOWN`.
     UpstreamAuthFailed,
+    /// The Remote holds the object: its cached copy is inside a hold (`409`),
+    /// or was rejected (`403`). As indeterminate as [`Self::Indeterminate`]
+    /// for a caller that only asks that, but a virtual walk answers it
+    /// instead of passing the member over for a lower member's copy.
+    Held(Response),
 }
 
 impl UpstreamFetchOutcome {
@@ -4901,8 +4968,18 @@ impl UpstreamFetchOutcome {
     fn is_indeterminate(&self) -> bool {
         matches!(
             self,
-            UpstreamFetchOutcome::Indeterminate | UpstreamFetchOutcome::UpstreamAuthFailed
+            UpstreamFetchOutcome::Indeterminate
+                | UpstreamFetchOutcome::UpstreamAuthFailed
+                | UpstreamFetchOutcome::Held(_)
         )
+    }
+
+    /// The hold's refusal, if the Remote holds the object.
+    fn into_hold_refusal(self) -> Result<Response, Self> {
+        match self {
+            UpstreamFetchOutcome::Held(refusal) => Ok(refusal),
+            other => Err(other),
+        }
     }
 
     /// The OCI error a direct Remote manifest request returns for an upstream
@@ -4977,6 +5054,9 @@ async fn try_upstream_fetch_with_accept(
         Err(error) if upstream_error_is_definitive_miss(&error) => UpstreamFetchOutcome::Missing,
         Err(error) if proxy_helpers::is_upstream_auth_failure(&error) => {
             UpstreamFetchOutcome::UpstreamAuthFailed
+        }
+        Err(error) if proxy_helpers::is_member_policy_block_response(&error) => {
+            UpstreamFetchOutcome::Held(error)
         }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
     }
@@ -6501,9 +6581,20 @@ async fn handle_head_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some(resolution) =
-            resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest).await
+        let resolved = match try_resolve_virtual_blob(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            digest,
+        )
+        .await
         {
+            Ok(resolved) => resolved,
+            // A member holds the blob: its refusal, not a lower member's copy.
+            Err(refusal) => return refusal,
+        };
+        if let Some(resolution) = resolved {
             return match resolution {
                 VirtualBlobResolution::Local {
                     size_bytes,
@@ -6746,9 +6837,20 @@ async fn handle_get_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some(resolution) =
-            resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest).await
+        let resolved = match try_resolve_virtual_blob(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            digest,
+        )
+        .await
         {
+            Ok(resolved) => resolved,
+            // A member holds the blob: its refusal, not a lower member's copy.
+            Err(refusal) => return refusal,
+        };
+        if let Some(resolution) = resolved {
             return match resolution {
                 VirtualBlobResolution::Local {
                     size_bytes,
@@ -10020,17 +10122,21 @@ async fn handle_head_manifest(
         // as on the direct path, a HEAD indexes nothing (#3611).
         // #3268 review F2: see `authorized_virtual_members`.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some((manifest_digest, content_type, data, member, _refetched)) =
-            resolve_virtual_manifest(
-                state,
-                auth.as_ref(),
-                repo.id,
-                &repo.image,
-                reference,
-                Some(&accept),
-            )
-            .await
+        let resolved = match try_resolve_virtual_manifest(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            reference,
+            Some(&accept),
+        )
+        .await
         {
+            Ok(resolved) => resolved,
+            // A member holds the manifest: its refusal, not a lower member's.
+            Err(refusal) => return refusal,
+        };
+        if let Some((manifest_digest, content_type, data, member, _refetched)) = resolved {
             // #2912 parity with the direct HEAD local arm above, keyed on the
             // resolving MEMBER: a manifest quarantined or rejected in the
             // member must not be reported as available through the Virtual.
@@ -11674,17 +11780,21 @@ async fn handle_get_manifest(
     if repo.repo_type == RepositoryType::Virtual {
         // #3268 review F2: see `authorized_virtual_members`.
         let auth = virtual_caller_auth(claims.as_ref());
-        if let Some((manifest_digest, content_type, data, member, refetched)) =
-            resolve_virtual_manifest(
-                state,
-                auth.as_ref(),
-                repo.id,
-                &repo.image,
-                reference,
-                Some(&accept),
-            )
-            .await
+        let resolved = match try_resolve_virtual_manifest(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            reference,
+            Some(&accept),
+        )
+        .await
         {
+            Ok(resolved) => resolved,
+            // A member holds the manifest: its refusal, not a lower member's.
+            Err(refusal) => return refusal,
+        };
+        if let Some((manifest_digest, content_type, data, member, refetched)) = resolved {
             // The resolving member in its own context (#3023): the scan gate,
             // the catalog write and the download count below all key on it.
             let member_repo = oci_repo_info_from_member(&member, &repo.image);
@@ -19615,6 +19725,111 @@ mod virtual_blob_streaming_fallback_tests {
                 .execute(pool)
                 .await;
         }
+    }
+
+    /// A higher Remote member under a Package Age Policy hold and a lower
+    /// Remote member without one, both serving the same blob and manifest.
+    /// The hold is terminal in both virtual walks: the blob, the manifest by
+    /// tag and the manifest by digest answer the higher member's 409, and the
+    /// lower member is never asked.
+    #[tokio::test]
+    async fn virtual_oci_walk_answers_a_held_higher_member() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let layer = b"held-higher-member-layer".to_vec();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{digest}\",\"size\":{}}},\
+             \"layers\":[]}}",
+            layer.len()
+        )
+        .into_bytes();
+        let mdigest = format!("sha256:{}", sha256_hex(&manifest));
+        let high = MockServer::start().await;
+        let low = MockServer::start().await;
+        for srv in [&high, &low] {
+            for m in ["GET", "HEAD"] {
+                Mock::given(method(m))
+                    .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", "application/octet-stream")
+                            .insert_header("docker-content-digest", digest.as_str())
+                            .set_body_bytes(layer.clone()),
+                    )
+                    .mount(srv)
+                    .await;
+                for r in ["1.0", mdigest.as_str()] {
+                    Mock::given(method(m))
+                        .and(wm_path(format!("/v2/myimage/manifests/{r}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .insert_header(
+                                    "content-type",
+                                    "application/vnd.oci.image.manifest.v1+json",
+                                )
+                                .insert_header("docker-content-digest", mdigest.as_str())
+                                .set_body_bytes(manifest.clone()),
+                        )
+                        .mount(srv)
+                        .await;
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("oci-vheld-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (hi_id, _) = insert_remote_repo(&pool, &high.uri()).await;
+        let (lo_id, _) = insert_remote_repo(&pool, &low.uri()).await;
+        tdh::enable_proxy_quarantine(&pool, hi_id, 60 * 24).await;
+        let (virt_id, _) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, hi_id, 1).await;
+        link_member(&pool, virt_id, lo_id, 2).await;
+
+        let blob = |what: Result<Option<VirtualBlobResolution>, Response>| match what {
+            Err(resp) => Ok(resp.status()),
+            Ok(Some(VirtualBlobResolution::RemoteStream { .. })) => {
+                Err("a member's stream".to_string())
+            }
+            Ok(Some(_)) => Err("another resolution".to_string()),
+            Ok(None) => Err("a miss".to_string()),
+        };
+        let mut failures = Vec::new();
+        let mut expect_409 = |case: &str, got: Result<StatusCode, String>| {
+            if got != Ok(StatusCode::CONFLICT) {
+                failures.push(format!(
+                    "{case}: expected the held member's 409, got {got:?}"
+                ));
+            }
+        };
+
+        let first =
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest).await;
+        expect_409("blob", blob(first));
+        for (case, reference) in [
+            ("manifest by tag", "1.0"),
+            ("manifest by digest", mdigest.as_str()),
+        ] {
+            let got = match super::try_resolve_virtual_manifest(
+                &state, None, virt_id, "myimage", reference, None,
+            )
+            .await
+            {
+                Err(resp) => Ok(resp.status()),
+                Ok(Some((_, _, _, member, _))) => Err(format!("served by {}", member.key)),
+                Ok(None) => Err("a miss".to_string()),
+            };
+            expect_409(case, got);
+        }
+
+        let low_asked = low.received_requests().await.map_or(0, |r| r.len());
+        cleanup(&pool, &[virt_id, hi_id, lo_id]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(low_asked, 0, "the lower member is never asked");
     }
 
     /// Render the resolver output through the real handler helper and collect
