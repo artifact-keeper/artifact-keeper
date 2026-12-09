@@ -493,7 +493,9 @@ fn gate_debian_dists(
 /// deny rather than skip). The Debian security archive's pool is
 /// `pool/updates/{component}/...` (its indexes stay `dists/{suite}/{component}`),
 /// so under `updates/` the next segment is the component that is gated, as
-/// [`pool_file_index_component`] reads it for the index lookup.
+/// [`pool_file_index_component`] reads it for the index lookup. A repository
+/// with a real component named `updates` is therefore gated on the segment
+/// below it too (rare, and consistent with [`pool_file_index_component`]).
 #[allow(clippy::result_large_err)]
 fn gate_debian_pool(
     filter: &DebianRepositoryConfig,
@@ -6120,13 +6122,24 @@ mod tests {
         let resp = gate_debian_pool(&filter, TEST_BASE, "updates", "main").unwrap_err();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         // An allowlist that also names `updates` (the only way around this
-        // before #6797) keeps working.
+        // before #6797) still serves the file. It passes because `main` is in
+        // the list; the extra `updates` entry is harmless, not what admits it.
         let with_updates = DebianRepositoryConfig {
             components: vec!["main".to_string(), "updates".to_string()],
             architectures: vec!["amd64".to_string()],
             ..Default::default()
         };
         assert!(gate_debian_pool(&with_updates, TEST_BASE, "updates", deb).is_ok());
+        // Naming only `updates` no longer admits `pool/updates/main/...`: the
+        // segment below `updates/` is the component that is judged. This is
+        // also what a repository with a real component named `updates` gets.
+        let only_updates = DebianRepositoryConfig {
+            components: vec!["updates".to_string()],
+            architectures: vec!["amd64".to_string()],
+            ..Default::default()
+        };
+        let resp = gate_debian_pool(&only_updates, TEST_BASE, "updates", deb).unwrap_err();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
