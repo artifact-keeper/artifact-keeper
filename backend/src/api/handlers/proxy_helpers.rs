@@ -2607,6 +2607,13 @@ pub(crate) fn build_streaming_response_with_disposition(
     if let Some(ref etag) = result.etag {
         builder = builder.header("etag", etag);
     }
+    // Upstream's modification date, verbatim, next to the validator it belongs
+    // to. A value that is no valid header value is dropped, not an error.
+    if let Some(ref last_modified) = result.last_modified {
+        if let Ok(value) = axum::http::HeaderValue::from_str(last_modified) {
+            builder = builder.header("last-modified", value);
+        }
+    }
     // The proxy no longer decodes upstream bodies (see
     // `http_client::base_client_builder`), so a content-coded body must be
     // declared as such or the client silently writes compressed bytes to disk.
@@ -8162,6 +8169,7 @@ async fn open_local_stream(
         // streaming resolver can record the download exactly once (#2260).
         artifact_id: Some(artifact.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
@@ -17273,6 +17281,7 @@ mod tests {
             content_length,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: content_encoding.map(str::to_string),
             commit_sha: None,
             stale_since: None,
@@ -21012,6 +21021,7 @@ mod tests {
             content_length: Some(0),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -25930,6 +25940,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream")
@@ -25954,6 +25965,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response =
@@ -25980,6 +25992,7 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -26007,6 +26020,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -26028,10 +26042,66 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn result_with_last_modified(last_modified: Option<&str>) -> StreamingFetchResult {
+        StreamingFetchResult {
+            commit_sha: None,
+            content_encoding: None,
+            body: empty_body(),
+            content_type: None,
+            content_length: None,
+            artifact_id: None,
+            etag: None,
+            last_modified: last_modified.map(String::from),
+            stale_since: None,
+        }
+    }
+
+    /// The upstream's modification date reaches the client verbatim, next to
+    /// the `ETag`: a client that versions a file by it (a database refresher,
+    /// a cache validator) otherwise sees a file without a version.
+    #[test]
+    fn test_build_streaming_response_forwards_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let response = build_streaming_response(
+            result_with_last_modified(Some(date)),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok()),
+            Some(date)
+        );
+    }
+
+    #[test]
+    fn test_build_streaming_response_omits_last_modified_when_upstream_has_none() {
+        let response =
+            build_streaming_response(result_with_last_modified(None), "application/octet-stream")
+                .unwrap();
+        assert!(response.headers().get("last-modified").is_none());
+    }
+
+    /// A stored value that is no valid header value must not fail the download.
+    #[test]
+    fn test_build_streaming_response_drops_last_modified_that_is_no_header_value() {
+        let response = build_streaming_response(
+            result_with_last_modified(Some("Tue, 01 Dec 2026\r\nX-Injected: 1")),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("last-modified").is_none());
+        assert!(response.headers().get("x-injected").is_none());
     }
 
     #[test]
@@ -26048,6 +26118,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, weird).unwrap();
@@ -26073,6 +26144,7 @@ mod tests {
             content_length: Some(1234),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", Some("pkg.whl"))
@@ -26105,6 +26177,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", None)

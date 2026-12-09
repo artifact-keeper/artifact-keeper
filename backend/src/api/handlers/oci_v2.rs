@@ -49089,6 +49089,7 @@ mod content_encoding_forwarding_tests {
             content_length: Some(len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: encoding.map(str::to_owned),
             commit_sha: None,
             stale_since: None,
