@@ -71,3 +71,23 @@ jobs:
             lake exe ak-oracle emit "$model" > "$f"
           done
           git diff --exit-code -- vectors/
+
+  tlc:
+    name: TLA+ models match their expected results
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Model-check
+        # check.sh downloads tla2tools.jar at a pinned version, verifies its
+        # checksum, and runs every formal/tla/*.cfg against the outcome its
+        # first line declares, failing on any difference. The runner image's
+        # default Java is enough.
+        run: |
+          set -euo pipefail
+          java -version
+          formal/tla/check.sh
