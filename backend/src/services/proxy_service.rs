@@ -7313,14 +7313,45 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
     ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, false).await
+    }
+
+    /// [`Self::get_cached_artifact_by_path`] with the sidecar read through the
+    /// in-process metadata LRU (#2301), for a caller that checks the same
+    /// cached paths on every request (#6650: the Debian pool checksum lookup).
+    /// A sidecar then costs one storage read per LRU window instead of one per
+    /// call, expired entries included.
+    pub(crate) async fn get_cached_artifact_by_path_memoised(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, true).await
+    }
+
+    async fn cached_artifact_by_path(
+        &self,
+        repo_key: &str,
+        path: &str,
+        memoised: bool,
+    ) -> Result<Option<CachedBody>> {
         // #4506: the Remote's origin policy applies to its cached content too.
         self.ensure_origin_policy_allows_for(RemoteRef::Key(repo_key))
             .await?;
         let cache_key = Self::cache_storage_key(&self.cache_scope, repo_key, path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        // A memoised `None` is not passed down: the read then goes to storage,
+        // so a sidecar written since is still observed (#3335).
+        let metadata = if memoised {
+            self.load_cache_metadata(&metadata_key)
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
         let mutability = self.effective_mutability_by_key(repo_key, path).await;
         self.cache_store
-            .get(&cache_key, &metadata_key, false, None, mutability)
+            .get(&cache_key, &metadata_key, false, metadata, mutability)
             .await
     }
 
