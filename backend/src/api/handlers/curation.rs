@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::{require_repo_id_config_visible, require_repo_id_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::AppError;
@@ -404,7 +404,7 @@ async fn list_rules(
         }
         // Repo-filtered view (global baseline included, as always).
         (_, Some(id)) => {
-            require_repo_id_visible(&state.db, &auth, id, "Repository not found").await?;
+            require_repo_id_config_visible(&state.db, &auth, id, "Repository not found").await?;
             svc.list_rules(Some(id)).await?
         }
         (_, None) => {
@@ -484,7 +484,8 @@ async fn get_rule(
     // the unfiltered `list_rules` aggregate.
     match rule.staging_repo_id {
         Some(repo_id) => {
-            require_repo_id_visible(&state.db, &auth, repo_id, "Curation rule not found").await?
+            require_repo_id_config_visible(&state.db, &auth, repo_id, "Curation rule not found")
+                .await?
         }
         None => auth.require_unscoped_admin("curation rules and packages")?,
     }

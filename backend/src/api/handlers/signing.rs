@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::require_repo_id_config_visible;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -450,7 +450,7 @@ async fn get_repo_signing_config(
     // signatures are required and which key signs its artifacts. Gate on the
     // repo's visibility before reading. Missing repo and not-visible repo return
     // the SAME existence-hiding 404 so the id is not a cross-tenant oracle.
-    require_repo_id_visible(&state.db, &auth, repo_id, "Repository not found").await?;
+    require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found").await?;
 
     let svc = signing_service(&state);
     let config = svc.get_signing_config(repo_id).await?;

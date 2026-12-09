@@ -2911,3 +2911,10 @@ mod csrf_router_tests;
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod basic_csrf_router_tests;
+
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod read_scope_ceiling_tests;

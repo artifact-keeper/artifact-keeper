@@ -175,7 +175,11 @@ pub async fn get_quarantine_status(
     // instead of delegated to a name that means something else.
     let repo_service =
         crate::services::repository_service::RepositoryService::new(state.db.clone());
-    let holds_repository = auth_ext.can_access_repo(row.repository_id)
+    //
+    // GHSA-cq62-w9h8-9q63: a credential whose scopes allow no artifact read
+    // holds no repository here, whatever its owner holds.
+    let holds_repository = auth_ext.reads_artifacts()
+        && auth_ext.can_access_repo(row.repository_id)
         && (auth_ext.is_admin
             || repo_service
                 .user_can_access_repo(

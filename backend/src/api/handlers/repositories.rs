@@ -288,7 +288,9 @@ pub(crate) async fn require_repo_admin(
 /// * global admin           -> everything
 /// * any other principal    -> public repositories plus their own grants
 pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a credential that may read neither artifacts nor
+    // repository configuration lists what an anonymous caller lists.
+    match auth.filter(|a| reads_repository_config(a)) {
         None => RepoVisibility::PublicOnly,
         Some(a) if matches!(a.allowed_repo_ids, AccessScope::Restricted(_)) => RepoVisibility::Ids(
             a.allowed_repo_ids
@@ -345,7 +347,8 @@ pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibilit
 /// renders it with `build_member_visibility_clause_through`, keyed on the
 /// virtual being summed; this value carries the principal unchanged.
 pub(crate) fn member_read_visibility(auth: Option<&AuthExtension>) -> MemberVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: anonymous unless the credential may read artifacts.
+    match crate::api::middleware::auth::read_principal(auth) {
         None => MemberVisibility::Anonymous,
         Some(a) => MemberVisibility::Principal {
             user_id: a.user_id,
@@ -379,7 +382,20 @@ pub(crate) fn member_read_visibility(auth: Option<&AuthExtension>) -> MemberVisi
 /// So: this returns the grant half only, and [`member_passes_token_scope`]
 /// applies the scope half. Composed, they are `require_visible` exactly.
 pub(crate) fn member_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: anonymous unless the credential may read artifacts.
+    grant_visibility_of(crate::api::middleware::auth::read_principal(auth))
+}
+
+/// [`member_grant_visibility`] for a read of virtual MEMBERSHIP (which member
+/// repositories a virtual has: configuration, not contents), so a
+/// repositories scope reaches it as well as `read:artifacts`, as
+/// [`require_config_visible`] decides for the virtual itself.
+pub(crate) fn member_config_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
+    grant_visibility_of(auth.filter(|a| reads_repository_config(a)))
+}
+
+fn grant_visibility_of(principal: Option<&AuthExtension>) -> RepoVisibility {
+    match principal {
         None => RepoVisibility::PublicOnly,
         Some(a) if a.is_admin => RepoVisibility::All,
         Some(a) => RepoVisibility::User(a.user_id),
@@ -512,55 +528,163 @@ pub(crate) const REPOSITORY_NOT_FOUND: &str = "Repository not found";
 ///
 /// Exposed as `pub(crate)` so leaky-read sub-resource handlers in sibling
 /// modules (labels list, security read) can reuse the canonical visibility gate.
+///
+/// # The token's read scope (GHSA-cq62-w9h8-9q63)
+///
+/// A credential that may not read artifacts (neither `read:artifacts` nor
+/// `write:artifacts` among its scopes) is decided here as an anonymous
+/// caller: see
+/// [`read_principal`](crate::api::middleware::auth::read_principal). The
+/// decision itself is the pure [`read_baseline`].
 pub(crate) async fn require_visible(
     repo: &crate::models::repository::Repository,
     auth: &Option<AuthExtension>,
     repo_service: &RepositoryService,
 ) -> Result<()> {
-    if repo.visibility.allows_anonymous_read() {
-        return Ok(());
+    let reads = auth.as_ref().is_some_and(AuthExtension::reads_artifacts);
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// [`require_visible`] for the routes that read or administer a repository's
+/// own CONFIGURATION rather than its artifacts: the repository record and its
+/// settings, virtual membership, routing rules, the release link and labels.
+/// The documented scope for repository configuration is `read:repositories` /
+/// `write:repositories`, so a credential holding a repositories scope reads
+/// past the anonymous baseline here even without `read:artifacts`. Never use
+/// it in front of artifact bytes, paths or artifact listings.
+pub(crate) async fn require_config_visible(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+) -> Result<()> {
+    let reads = auth.as_ref().is_some_and(reads_repository_config);
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// The credential may read a repository's configuration: `read:artifacts`,
+/// or either repositories scope. Sessions pass (no scope ceiling).
+pub(crate) fn reads_repository_config(auth: &AuthExtension) -> bool {
+    auth.reads_artifacts()
+        || auth.has_scope("read:repositories")
+        || auth.has_scope("write:repositories")
+}
+
+/// [`require_visible`] for a route whose own action scope stands in for
+/// `read:artifacts`: the scope is the documented credential for the action
+/// (`promote:artifacts` on the rejection that is the other half of a
+/// promotion), so a token holding it is decided as a reader. The action's own
+/// capability check still follows.
+pub(crate) async fn require_visible_for_action(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    action_scope: &str,
+) -> Result<()> {
+    let reads = auth
+        .as_ref()
+        .is_some_and(|a| a.reads_artifacts() || a.has_scope(action_scope));
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// What a READ of a repository needs before any database lookup
+/// (GHSA-cq62-w9h8-9q63). Mirrored, case for case, by the Lean model on
+/// main (`formal/ArtifactKeeper/Auth/ReadBaseline.lean`), whose oracle
+/// vectors `read_baseline_matches_the_lean_vectors` replays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadBaseline {
+    /// Readable.
+    Allow,
+    /// Refused with the existence-hiding 404.
+    Hidden,
+    /// Readable when the caller holds a grant carrying `read`.
+    IfGranted,
+    /// Readable when an anonymous read rule (#1849) admits the request.
+    IfAnonymousRule,
+}
+
+/// The facts about an authenticated caller that [`read_baseline`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadCaller {
+    /// The credential's scopes allow this read (`read:artifacts`, or for
+    /// [`require_config_visible`] a repositories scope). Sessions always do.
+    pub reads: bool,
+    /// The repository is inside the token's repository restriction.
+    pub in_scope: bool,
+    /// Global administrator.
+    pub is_admin: bool,
+}
+
+/// The read decision of [`require_visible`], without the lookups.
+///
+/// `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`,
+/// and a caller that may not read is the anonymous caller, whose only way
+/// past a non-public repository is an anonymous read rule.
+pub(crate) fn read_baseline(
+    caller: Option<ReadCaller>,
+    visibility: crate::models::repository::RepositoryVisibility,
+) -> ReadBaseline {
+    if visibility.allows_anonymous_read() {
+        return ReadBaseline::Allow;
     }
+    match caller {
+        Some(c) if c.reads => {
+            // Repository-scoped API tokens must still allow this repo. This
+            // sits before the `internal` arm: an anonymous caller is refused
+            // an internal repository outright, so a repository-scoped token
+            // has no credential-free baseline to have fallen below.
+            if !c.in_scope {
+                ReadBaseline::Hidden
+            } else if visibility.allows_authenticated_read() || c.is_admin {
+                // `internal` is readable by any principal that may read, with
+                // no grant: the one respect in which it differs from `private`.
+                ReadBaseline::Allow
+            } else {
+                ReadBaseline::IfGranted
+            }
+        }
+        // Anonymous, or a credential whose scopes do not allow the read.
+        _ => ReadBaseline::IfAnonymousRule,
+    }
+}
+
+async fn require_visible_with(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    reads: bool,
+) -> Result<()> {
     // #4498: the SAME body `RepositoryService::get_by_key` answers for a key
     // that names no repository. Naming the key here made the two 404s
     // distinguishable, so a caller who may not read a repository could still
     // learn that it exists.
     let not_found = || AppError::NotFound(REPOSITORY_NOT_FOUND.to_string());
-    match auth {
-        Some(a) => {
-            // Repository-scoped API tokens must still allow this repo.
-            if !a.can_access_repo(repo.id) {
-                return Err(not_found());
-            }
-            // An `internal` repository is readable by any resolved principal
-            // with no grant at all -- the one respect in which it differs from
-            // `private`. This sits AFTER the token-scope check above, not
-            // before it like the anonymous arm: an anonymous caller is refused
-            // an internal repository outright, so a repository-scoped token has
-            // no credential-free baseline to have fallen below and the ceiling
-            // must keep confining it. A scoped token still gets the
-            // existence-hiding 404 above.
-            if repo.visibility.allows_authenticated_read() {
-                return Ok(());
-            }
-            // Per-repo authorization: admins bypass; everyone else needs a
-            // grant on this repo (or a global assignment) that carries `read`.
-            if a.is_admin
-                || repo_service
-                    .user_can_access_repo(
-                        repo.id,
-                        a.user_id,
-                        // CONTENT (#3331). Every production caller of
-                        // `require_visible` is a read of the repository's
-                        // contents, metadata or configuration — see the
-                        // classification in this function's doc comment — so
-                        // the action is fixed here rather than threaded through
-                        // 23 call sites that would all pass the same value. A
-                        // caller that wants to MUTATE uses
-                        // `require_repo_write_access` + `require_repo_action`
-                        // instead; that split is what keeps this one constant.
-                        crate::services::repository_service::RepoAccess::READ,
-                    )
-                    .await?
+    let caller = auth.as_ref().map(|a| ReadCaller {
+        reads,
+        in_scope: a.can_access_repo(repo.id),
+        is_admin: a.is_admin,
+    });
+    match (read_baseline(caller, repo.visibility), auth) {
+        (ReadBaseline::Allow, _) => Ok(()),
+        (ReadBaseline::Hidden, _) | (ReadBaseline::IfGranted, None) => Err(not_found()),
+        // Per-repo authorization: a grant on this repo (or a global
+        // assignment) that carries `read`.
+        (ReadBaseline::IfGranted, Some(a)) => {
+            if repo_service
+                .user_can_access_repo(
+                    repo.id,
+                    a.user_id,
+                    // CONTENT (#3331). Every production caller of
+                    // `require_visible` is a read of the repository's
+                    // contents, metadata or configuration (see the
+                    // classification in this function's doc comment), so the
+                    // action is fixed here rather than threaded through 23
+                    // call sites that would all pass the same value. A caller
+                    // that wants to MUTATE uses `require_repo_write_access` +
+                    // `require_repo_action` instead; that split is what keeps
+                    // this one constant.
+                    crate::services::repository_service::RepoAccess::READ,
+                )
+                .await?
             {
                 Ok(())
             } else {
@@ -575,7 +699,7 @@ pub(crate) async fn require_visible(
         // or nonexistent one; a lookup error fails CLOSED (denied, not
         // served), matching the anonymous arms in the native-format
         // middleware and the OCI read resolver.
-        None => {
+        (ReadBaseline::IfAnonymousRule, _) => {
             let granted = repo_service
                 .anonymous_can_read_repo(repo.id)
                 .await
@@ -612,6 +736,28 @@ pub(crate) async fn require_repo_id_visible(
         Err(e) => return Err(e),
     };
     match require_visible(&repo, &Some(auth.clone()), &repo_service).await {
+        Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
+        other => other,
+    }
+}
+
+/// [`require_repo_id_visible`] for a read of repository CONFIGURATION by id
+/// (curation rules, promotion rules, signing configuration): decided by
+/// [`require_config_visible`], so a repositories scope reaches it as well as
+/// `read:artifacts` (GHSA-cq62-w9h8-9q63).
+pub(crate) async fn require_repo_id_config_visible(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    not_found_msg: &str,
+) -> Result<()> {
+    let repo_service = RepositoryService::new(db.clone());
+    let repo = match repo_service.get_by_id(repo_id).await {
+        Ok(r) => r,
+        Err(AppError::NotFound(_)) => return Err(AppError::NotFound(not_found_msg.to_string())),
+        Err(e) => return Err(e),
+    };
+    match require_config_visible(&repo, &Some(auth.clone()), &repo_service).await {
         Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
         other => other,
     }
@@ -4376,7 +4522,7 @@ pub async fn get_repository(
 ) -> Result<Json<RepositoryResponse>> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
     // #2785: virtual repos report the union of their members' contents, not
     // their own (empty) rows, so the displayed total matches the child repos.
     // #3081: that union is scoped to the members THIS caller may see, so the
@@ -4569,7 +4715,7 @@ pub async fn get_repository_storage(
 ) -> Result<Json<RepositoryStorageStatsResponse>> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     let row = sqlx::query!(
         r#"
@@ -12028,7 +12174,7 @@ pub async fn list_virtual_members(
     //    `require_visible` short-circuits `Ok` on a public repository, which
     //    would otherwise let a repo-scoped token reach a public virtual
     //    outside its allowed set.
-    require_visible(&repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &service).await?;
     require_repo_access(&auth, repo.id)?;
 
     if repo.repo_type != RepositoryType::Virtual {
@@ -12075,7 +12221,9 @@ pub async fn list_virtual_members(
     // are `require_visible` exactly. Using `visibility_for_auth` here instead
     // got both halves wrong for a repo-scoped token -- see
     // `member_grant_visibility`.
-    let visibility = member_grant_visibility(Some(&auth));
+    // GHSA-cq62-w9h8-9q63: membership is configuration, so the config form,
+    // which a repositories scope reaches.
+    let visibility = member_config_grant_visibility(Some(&auth));
     let member_ids: Vec<Uuid> = members.iter().map(|row| row.member_repo_id).collect();
     let granted: std::collections::HashSet<Uuid> = service
         .filter_visible_repo_ids(&member_ids, &visibility)
