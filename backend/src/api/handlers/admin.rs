@@ -2581,7 +2581,9 @@ pub struct PackagesBackfillResponse {
 ///
 /// Deliberately synchronous and simple: it walks live artifact rows in pages
 /// and upserts as it goes. Requires admin privileges. An optional
-/// `repository_key` scopes the walk to one repository.
+/// `repository_key` scopes the walk to one repository. Naming a hosted generic
+/// repository repairs artifact and catalog coordinates for confirmed legacy
+/// chunked uploads; an unscoped walk skips generic repositories.
 #[utoipa::path(
     post,
     path = "/packages/backfill",

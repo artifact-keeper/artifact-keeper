@@ -35,7 +35,7 @@ use crate::formats::debian::{DebianConfigPatch, DebianRepositoryConfig, DEBIAN_C
 use crate::formats::maven::MavenHandler;
 use crate::models::access_scope::AccessScope;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
-use crate::services::artifact_service::ArtifactService;
+use crate::services::artifact_service::{ArtifactService, ArtifactSort};
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
@@ -2949,7 +2949,7 @@ fn validate_trusted_gpg_key(key: &str) -> Result<()> {
 /// `builtin_key` (#3070): the stored key only when it names a different
 /// handler, i.e. a WASM plugin. A NULL, blank, or redundant (equal to the
 /// built-in) stored key yields `None` so plain repositories omit the field.
-fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
+pub(super) fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
     stored.filter(|k| {
         let k = k.trim();
         !k.is_empty() && !k.eq_ignore_ascii_case(builtin_key)
@@ -8323,6 +8323,41 @@ pub struct ListArtifactsQuery {
     /// the authoritative "is there a next page" signal either way, so walk
     /// pages until it is false rather than up to a lower-bound `total_pages`.
     pub count: Option<String>,
+    /// Order of the flat listing of a hosted repository or a Virtual with one
+    /// member the caller can see (#5040): `path` (the default), `size` or
+    /// `created_at`, ties broken by row id, applied before paging. A
+    /// `next_cursor` is only valid for the order that produced it. Any other
+    /// order answers 400 with `group_by`, on Remote repositories, on a
+    /// Virtual with more than one visible member and on an MCP registry for
+    /// a caller who cannot read all of it, which list by path only. A cursor
+    /// walk is not a snapshot: a row whose size changes mid-walk can repeat
+    /// or be skipped.
+    #[param(value_type = Option<ArtifactSortBy>)]
+    #[schema(value_type = Option<ArtifactSortBy>)]
+    pub sort_by: Option<String>,
+    /// `asc` (the default) or `desc`.
+    #[param(value_type = Option<ArtifactSortOrder>)]
+    #[schema(value_type = Option<ArtifactSortOrder>)]
+    pub sort_order: Option<String>,
+}
+
+/// `sort_by` of the flat artifact listing (#5040), the closed set the
+/// OpenAPI schema advertises. The handler parses the raw string so an
+/// unknown value is the listing's own 400.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortBy {
+    Path,
+    Size,
+    CreatedAt,
+}
+
+/// `sort_order` of the flat artifact listing (#5040).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortOrder {
+    Asc,
+    Desc,
 }
 
 /// `?version=` selector accepted by the artifact metadata/download routes on
@@ -8684,6 +8719,7 @@ async fn list_artifacts_with_notice(
     ),
     responses(
         (status = 200, description = "List of artifacts. For a virtual repository whose members the caller cannot read although it holds read on the virtual, the `X-AK-Virtual-Members-Notice` header says why (#4690)", body = ArtifactListResponse),
+        (status = 400, description = "Invalid `cursor`, `sort_by` or `sort_order`, a cursor replayed under another order, or a sort other than `path` ascending on a listing that lists by path only (`group_by`, Remote, a Virtual with more than one visible member, an MCP registry for a caller who cannot read all of it)"),
         (status = 404, description = "Repository not found"),
     )
 )]
@@ -8727,8 +8763,25 @@ pub async fn list_artifacts(
         count_param,
         ListingCount::flat_default(query.cursor.is_some()),
     );
+    let sort = ArtifactSort::parse(query.sort_by.as_deref(), query.sort_order.as_deref())
+        .ok_or_else(|| {
+            AppError::Validation(
+                "invalid sort: `sort_by` takes path, size or created_at and `sort_order` asc or desc"
+                    .to_string(),
+            )
+        })?;
+    let path_order_only = |listing: &str| {
+        if sort == ArtifactSort::DEFAULT {
+            Ok(())
+        } else {
+            Err(AppError::Validation(format!(
+                "{listing} is listed by path only, drop `sort_by` / `sort_order`"
+            )))
+        }
+    };
 
     if want_component_grouping {
+        path_order_only("group_by=maven_component")?;
         return list_artifacts_grouped_by_maven_component(
             &artifact_service,
             &state,
@@ -8756,6 +8809,7 @@ pub async fn list_artifacts(
     let want_docker_grouping = query.group_by.as_deref() == Some("docker_tag") && is_docker_format;
 
     if want_docker_grouping {
+        path_order_only("group_by=docker_tag")?;
         return list_artifacts_grouped_by_docker_tag(
             &state,
             &repo,
@@ -8783,6 +8837,7 @@ pub async fn list_artifacts(
     // and its proxy cache holds only upstream listing pages, which are not
     // artifacts of the repository. It takes the flat listing below (#5253).
     if repo.repo_type == RepositoryType::Remote && repo.format != RepositoryFormat::Mcp {
+        path_order_only("A Remote repository")?;
         return list_remote_cached_artifacts(
             &state,
             &repo,
@@ -8807,12 +8862,28 @@ pub async fn list_artifacts(
     // never pays a whole-catalog COUNT by default.
     let keyset = decode_cursor_param(query.cursor.as_deref())?;
     let after_path = keyset.as_ref().map(|(path, _)| path.as_str());
-    let offset = if after_path.is_some() { 0 } else { offset };
+    let after_sorted = match &keyset {
+        Some(cursor) if sort != ArtifactSort::DEFAULT => {
+            Some(sorted_cursor_position(sort, cursor)?)
+        }
+        // A path cursor has an empty second part; a sorted one carries a row
+        // id. Replaying a sorted cursor without its order would page from a
+        // made-up path, so it is refused like the reverse case.
+        Some((_, id)) if !id.is_empty() => {
+            return Err(AppError::Validation(
+                "invalid `cursor` parameter for this `sort_by` / `sort_order`: pass the \
+                 `next_cursor` of a previous response with the same order"
+                    .to_string(),
+            ))
+        }
+        _ => None,
+    };
+    let offset = if keyset.is_some() { 0 } else { offset };
     let fetch = i64::from(per_page) + 1;
     // Where the page landed decides whether it needs the COUNT (#5255).
     let page_at = |rows: usize| ListingPage {
         offset,
-        keyset: after_path.is_some(),
+        keyset: keyset.is_some(),
         returned: rows.min(per_page as usize),
         has_more: rows > per_page as usize,
     };
@@ -8847,6 +8918,13 @@ pub async fn list_artifacts(
             })
             .map(|m| m.id)
             .collect();
+        // Sorting the de-duplicated union of several members reads every
+        // member's rows on every page, no index can serve it. Counted after
+        // the visibility filter so the refusal does not reveal a hidden
+        // member.
+        if member_ids.len() > 1 {
+            path_order_only("A Virtual repository with more than one member")?;
+        }
 
         member_ids
     } else {
@@ -8859,6 +8937,9 @@ pub async fn list_artifacts(
     // is served, on every page.
     let mut mcp_gate = super::mcp::GenericArtifactGate::new(&state, auth.as_ref());
     let mcp_reader = repo.format == RepositoryFormat::Mcp && !mcp_gate.holds_all(&scope_ids).await;
+    if mcp_reader {
+        path_order_only("This MCP registry listing")?;
+    }
 
     let (artifacts, has_more, next_cursor, total, total_is_exact) = if mcp_reader {
         let rows = artifact_service
@@ -8880,63 +8961,60 @@ pub async fn list_artifacts(
             page.exact,
         )
     } else {
-        let (mut artifacts, exact_total) = if repo.repo_type == RepositoryType::Virtual {
-            let page_rows = artifact_service
-                .list_for_repos_page(
-                    &scope_ids,
-                    query.path_prefix.as_deref(),
-                    query.q.as_deref(),
-                    after_path,
-                    offset,
-                    fetch,
-                )
-                .await?;
-            let exact = if page_at(page_rows.len()).needs_count(flat_count_mode) {
-                Some(
+        let is_virtual = repo.repo_type == RepositoryType::Virtual;
+        let prefix = query.path_prefix.as_deref();
+        let q = query.q.as_deref();
+        let mut artifacts = if sort != ArtifactSort::DEFAULT {
+            let after = after_sorted
+                .as_ref()
+                .map(|(value, id)| (value.as_str(), *id));
+            match scope_ids.as_slice() {
+                [] => Vec::new(),
+                [repo_id] => {
                     artifact_service
-                        .count_for_repos(
-                            &scope_ids,
-                            query.path_prefix.as_deref(),
-                            query.q.as_deref(),
-                        )
-                        .await?,
-                )
-            } else {
-                None
-            };
-            (page_rows, exact)
+                        .list_sorted_page(*repo_id, prefix, q, sort, after, offset, fetch)
+                        .await?
+                }
+                // Refused above. Sorting one member of several would drop the
+                // others' rows from the listing.
+                _ => {
+                    path_order_only("A Virtual repository with more than one member")?;
+                    Vec::new()
+                }
+            }
+        } else if is_virtual {
+            artifact_service
+                .list_for_repos_page(&scope_ids, prefix, q, after_path, offset, fetch)
+                .await?
         } else {
-            let page_rows = artifact_service
-                .list_page(
-                    repo.id,
-                    query.path_prefix.as_deref(),
-                    query.q.as_deref(),
-                    after_path,
-                    offset,
-                    fetch,
-                )
-                .await?;
-            let exact = if page_at(page_rows.len()).needs_count(flat_count_mode) {
-                Some(
-                    artifact_service
-                        .count(repo.id, query.path_prefix.as_deref(), query.q.as_deref())
-                        .await?,
-                )
-            } else {
-                None
-            };
-            (page_rows, exact)
+            artifact_service
+                .list_page(repo.id, prefix, q, after_path, offset, fetch)
+                .await?
+        };
+        let exact_total = if !page_at(artifacts.len()).needs_count(flat_count_mode) {
+            None
+        } else if is_virtual {
+            Some(
+                artifact_service
+                    .count_for_repos(&scope_ids, prefix, q)
+                    .await?,
+            )
+        } else {
+            Some(artifact_service.count(repo.id, prefix, q).await?)
         };
         let at = page_at(artifacts.len());
         let has_more = at.has_more;
         artifacts.truncate(per_page as usize);
-        let next_cursor = if has_more {
+        let next_cursor = match artifacts.last() {
+            Some(a) if has_more && sort != ArtifactSort::DEFAULT => Some(encode_keyset_cursor(
+                &format!("{}:{}", sort.tag(), sort.cursor_value(a)),
+                &a.id.to_string(),
+            )),
             // Single-key (`path`) cursor; the shared two-part codec is reused
             // with an empty second component so all listing cursors stay one
             // opaque format (see `list_remote_cached_from_catalog`).
-            artifacts.last().map(|a| encode_keyset_cursor(&a.path, ""))
-        } else {
-            None
+            Some(a) if has_more => Some(encode_keyset_cursor(&a.path, "")),
+            _ => None,
         };
         let (total, total_is_exact) = listing_total(exact_total, at);
         (artifacts, has_more, next_cursor, total, total_is_exact)
@@ -10650,6 +10728,27 @@ fn decode_keyset_cursor(cursor: &str) -> Option<(String, String)> {
             Some((first, second))
         }
         _ => None,
+    }
+}
+
+/// The `(sort value, id)` a sorted listing continues after, from a decoded
+/// cursor whose first part is `<sort tag>:<value>` and second the row id. A
+/// cursor from another order, or one whose value the order cannot bind, is a
+/// 400 (#5040).
+fn sorted_cursor_position(sort: ArtifactSort, cursor: &(String, String)) -> Result<(String, Uuid)> {
+    let position = cursor
+        .0
+        .strip_prefix(sort.tag())
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|value| sort.cursor_bind_value(value))
+        .zip(Uuid::parse_str(&cursor.1).ok());
+    match position {
+        Some((value, id)) => Ok((value, id)),
+        None => Err(AppError::Validation(
+            "invalid `cursor` parameter for this `sort_by` / `sort_order`: pass the `next_cursor` \
+             of a previous response with the same order"
+                .to_string(),
+        )),
     }
 }
 
@@ -12928,18 +13027,18 @@ fn derive_generic_path_coordinate(
     is_npm_format: bool,
     fallback_name: String,
 ) -> (String, Option<String>) {
-    let segments: Vec<&str> = path.split('/').collect();
-    let npm_scoped = is_npm_format && segments.first().is_some_and(|s| s.starts_with('@'));
-    if npm_scoped && segments.len() >= 4 {
-        (
-            format!("{}/{}", segments[0], segments[1]),
-            Some(segments[2].to_string()),
-        )
-    } else if segments.len() >= 3 {
-        (segments[0].to_string(), Some(segments[1].to_string()))
-    } else {
-        (fallback_name, None)
+    if let Some((scope, rest)) = path
+        .split_once('/')
+        .filter(|(scope, _)| is_npm_format && scope.starts_with('@'))
+    {
+        if let Some((name, version)) = crate::formats::generic::path_coordinates(rest) {
+            return (format!("{scope}/{name}"), Some(version.to_owned()));
+        }
     }
+    crate::formats::generic::path_coordinates(path)
+        .map_or((fallback_name, None), |(name, version)| {
+            (name.to_owned(), Some(version.to_owned()))
+        })
 }
 
 /// After verifying declared checksums and running any WASM format plugin,
@@ -15003,18 +15102,18 @@ pub async fn download_artifact(
                 // #4323: a member whose stored bytes failed verification is
                 // answered as such (502), not as a miss.
                 Err(resp) if crate::storage::verify::is_integrity_failure(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 // #5504: no member served and one could not answer: the
                 // walk's retryable 503, not a 404 the client caches.
                 Err(resp) if proxy_helpers::is_member_unavailable_response(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 // #5619: a member's download gate refused the artifact (a
                 // hold, a rejection, the scan policy): the refusal the hosted
                 // route answers, not a miss.
                 Err(resp) if proxy_helpers::is_member_policy_block_response(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 Err(_) => return Err(not_found()),
             };
@@ -17243,6 +17342,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         PypiTrackResponse,
         PypiTracksListResponse,
         ListArtifactsQuery,
+        ArtifactSortBy,
+        ArtifactSortOrder,
         ArtifactResponse,
         ArtifactListResponse,
         ArtifactVersionQuery,
@@ -44120,6 +44221,37 @@ mod virtual_member_visibility_tests {
         );
     }
 
+    /// A sorted listing of a virtual whose second member the caller cannot
+    /// see sorts the one visible member, a 400 would reveal the hidden one.
+    #[tokio::test]
+    async fn sorted_virtual_listing_counts_only_visible_members_5040() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        seed_artifact_row(&pool, fx.private_id, "priv/secret.bin", "secret", "1.0.0").await;
+        seed_artifact_row(&pool, fx.public_id, "pub/open.bin", "open", "1.0.0").await;
+
+        let uri = format!("/{}/artifacts?sort_by=size&sort_order=desc", fx.virt_key);
+        let (viewer_status, viewer_body) = fx.get_as(uri.clone(), fx.session(&fx.viewer)).await;
+        let (insider_status, _) = fx.get_as(uri, fx.session(&fx.insider)).await;
+        fx.cleanup().await;
+
+        assert_eq!(viewer_status, StatusCode::OK, "{viewer_body}");
+        let names: Vec<&str> = viewer_body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(names, ["open"]);
+        assert_eq!(
+            insider_status,
+            StatusCode::BAD_REQUEST,
+            "a caller who sees both members is still refused"
+        );
+    }
+
     /// #3163 site 2 (Maven-grouped): the `group_by=maven_component` variant
     /// resolves member ids through the same unfiltered `fetch_virtual_members`
     /// call and feeds them to the package-catalog keyset query, leaking the
@@ -46449,5 +46581,411 @@ mod replication_peer_identity_5455_tests {
         assert_eq!(audit.details["server"], "com.peer/echo");
         assert_eq!(audit.details["version"], "1.0.0");
         assert_eq!(audit.details["replicated"], true);
+    }
+}
+
+/// #5040: the artifact list sorts the whole listing on the server before
+/// paging. Sorting used to happen in the browser over the current page only,
+/// so "largest first" showed the largest of 20 rows, not of the repository.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod artifact_sort_5040_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    async fn seed(pool: &PgPool, repo: Uuid, path: &str, size: i64, hours_ago: i32) {
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, created_at) \
+             VALUES ($1, $2, $2, $3, repeat('0', 64), 'application/octet-stream', $4, \
+             NOW() - make_interval(hours => $5))",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(size)
+        .bind(format!("k/{}", Uuid::new_v4()))
+        .bind(hours_ago)
+        .execute(pool)
+        .await
+        .expect("seed artifact");
+    }
+
+    async fn list(fx: &tdh::Fixture, key: &str, query: &str) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth(
+            super::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (status, body) = tdh::send(app, tdh::get(format!("/{key}/artifacts?{query}"))).await;
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// Every path of a cursor walk, two rows a page.
+    async fn walk(fx: &tdh::Fixture, key: &str, sort: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let after = cursor.map(|c| format!("&cursor={c}")).unwrap_or_default();
+            let (status, page) = list(fx, key, &format!("per_page=2&{sort}{after}")).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for item in page["items"].as_array().expect("items") {
+                paths.push(item["path"].as_str().unwrap().to_string());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                return paths;
+            }
+        }
+        panic!("the walk never ended: {paths:?}");
+    }
+
+    /// The rows in `(key, id)` order, the order the listing must produce.
+    async fn expected(pool: &PgPool, repo: Uuid, by_size: bool, descending: bool) -> Vec<String> {
+        let mut rows: Vec<(String, i64, chrono::DateTime<chrono::Utc>, Uuid)> = sqlx::query_as(
+            "SELECT path, size_bytes, created_at, id FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.sort_by(|a, b| {
+            let key = if by_size {
+                a.1.cmp(&b.1)
+            } else {
+                a.2.cmp(&b.2)
+            };
+            key.then(a.3.cmp(&b.3))
+        });
+        if descending {
+            rows.reverse();
+        }
+        rows.into_iter().map(|r| r.0).collect()
+    }
+
+    #[tokio::test]
+    async fn flat_listing_sorts_before_paging_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // path order is the reverse of size order, two sizes tie
+        for (path, size, hours_ago) in [
+            ("a.bin", 50, 3),
+            ("b.bin", 40, 1),
+            ("c.bin", 30, 5),
+            ("d.bin", 30, 2),
+            ("e.bin", 10, 4),
+        ] {
+            seed(&fx.pool, fx.repo_id, path, size, hours_ago).await;
+        }
+        let key = fx.repo_key.clone();
+
+        let (_, first) = list(&fx, &key, "per_page=2&sort_by=size&sort_order=asc").await;
+        let first: Vec<&str> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            first[0], "e.bin",
+            "smallest of the repository, not of the page"
+        );
+
+        for (sort, by_size, descending) in [
+            ("sort_by=size&sort_order=desc", true, true),
+            ("sort_by=size", true, false),
+            ("sort_by=created_at&sort_order=desc", false, true),
+            ("sort_by=created_at", false, false),
+        ] {
+            assert_eq!(
+                walk(&fx, &key, sort).await,
+                expected(&fx.pool, fx.repo_id, by_size, descending).await,
+                "{sort}"
+            );
+        }
+        let mut by_path_desc = walk(&fx, &key, "sort_by=path&sort_order=desc").await;
+        by_path_desc.reverse();
+        assert_eq!(by_path_desc, walk(&fx, &key, "sort_by=path").await);
+        fx.teardown().await;
+    }
+
+    async fn add_member(pool: &PgPool, virtual_repo: Uuid, member: Uuid, priority: i32) {
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(virtual_repo)
+        .bind(member)
+        .bind(priority)
+        .execute(pool)
+        .await
+        .expect("add virtual member");
+    }
+
+    #[tokio::test]
+    async fn one_member_virtual_sorts_its_member_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (member, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, member, 1).await;
+        // path order is the reverse of the expected size order
+        seed(&fx.pool, member, "a-small.bin", 1, 1).await;
+        seed(&fx.pool, member, "b-mid.bin", 50, 1).await;
+        seed(&fx.pool, member, "c-big.bin", 100, 1).await;
+
+        assert_eq!(
+            walk(&fx, &fx.repo_key.clone(), "sort_by=size&sort_order=desc").await,
+            ["c-big.bin", "b-mid.bin", "a-small.bin"]
+        );
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_member_virtual_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, first, 1).await;
+        add_member(&fx.pool, fx.repo_id, second, 2).await;
+        seed(&fx.pool, first, "a.bin", 1, 1).await;
+        seed(&fx.pool, second, "b.bin", 2, 1).await;
+        let key = fx.repo_key.clone();
+
+        for query in ["sort_by=size", "sort_by=created_at&sort_order=desc"] {
+            let (status, body) = list(&fx, &key, query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+        assert_eq!(
+            walk(&fx, &key, "sort_by=path").await,
+            ["a.bin", "b.bin"],
+            "the default order still lists the union"
+        );
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn listings_that_cannot_sort_say_so_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let (_, remote_key, _) = tdh::create_repo(&fx.pool, "remote", "generic").await;
+        seed(&fx.pool, fx.repo_id, "a.bin", 1, 1).await;
+        seed(&fx.pool, fx.repo_id, "b.bin", 2, 1).await;
+        seed(&fx.pool, fx.repo_id, "c.bin", 3, 1).await;
+        let key = fx.repo_key.clone();
+        let (_, by_path) = list(&fx, &key, "per_page=1").await;
+        let path_cursor = by_path["next_cursor"]
+            .as_str()
+            .expect("path cursor")
+            .to_string();
+        let (_, by_size) = list(&fx, &key, "per_page=1&sort_by=size").await;
+        let size_cursor = by_size["next_cursor"]
+            .as_str()
+            .expect("size cursor")
+            .to_string();
+
+        for (repo, query) in [
+            (key.as_str(), "sort_by=name".to_string()),
+            (key.as_str(), "sort_by=size&sort_order=up".to_string()),
+            (
+                key.as_str(),
+                "sort_by=size&group_by=maven_component".to_string(),
+            ),
+            (remote_key.as_str(), "sort_by=created_at".to_string()),
+            (key.as_str(), format!("sort_by=size&cursor={path_cursor}")),
+            (
+                key.as_str(),
+                format!("sort_by=size&sort_order=desc&cursor={size_cursor}"),
+            ),
+            // A sorted cursor replayed under the default path order.
+            (key.as_str(), format!("cursor={size_cursor}")),
+        ] {
+            let (status, body) = list(&fx, repo, &query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+        fx.teardown().await;
+    }
+
+    /// A forged `created_at` cursor chrono reads but Postgres cannot cast
+    /// (year 0) is a 400, not a 500, and the earliest year it can is served.
+    #[tokio::test]
+    async fn forged_created_at_cursor_is_a_400_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        seed(&fx.pool, fx.repo_id, "a.bin", 1, 1).await;
+        let key = fx.repo_key.clone();
+        let id = Uuid::new_v4().to_string();
+        let cursor = |at: &str| super::encode_keyset_cursor(&format!("created_at:asc:{at}"), &id);
+
+        for at in ["0000-01-01T00:00:00Z", "0001-01-01T00:30:00+01:00"] {
+            let (status, body) = list(
+                &fx,
+                &key,
+                &format!("sort_by=created_at&cursor={}", cursor(at)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{at}: {body}");
+        }
+        let (status, body) = list(
+            &fx,
+            &key,
+            &format!(
+                "sort_by=created_at&cursor={}",
+                cursor("0001-01-01T00:00:00Z")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["path"], "a.bin");
+        fx.teardown().await;
+    }
+
+    /// Rows sharing one `created_at` across a page boundary: the
+    /// timestamptz cursor round-trips to the microsecond and the id breaks
+    /// the tie, in both directions.
+    #[tokio::test]
+    async fn created_at_tie_across_a_page_boundary_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        for path in ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin"] {
+            seed(&fx.pool, fx.repo_id, path, 1, 1).await;
+        }
+        sqlx::query(
+            "UPDATE artifacts SET created_at = '2026-01-02 03:04:05.123456+00' \
+             WHERE repository_id = $1 AND path IN ('b.bin', 'c.bin', 'd.bin')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("tie created_at");
+        let key = fx.repo_key.clone();
+        for (sort, descending) in [
+            ("sort_by=created_at", false),
+            ("sort_by=created_at&sort_order=desc", true),
+        ] {
+            let walked = walk(&fx, &key, sort).await;
+            assert_eq!(walked.len(), 5, "{sort}: {walked:?}");
+            assert_eq!(
+                walked,
+                expected(&fx.pool, fx.repo_id, false, descending).await,
+                "{sort}"
+            );
+        }
+        fx.teardown().await;
+    }
+
+    fn statuses_400(results: &[(String, StatusCode, serde_json::Value)]) {
+        for (query, status, body) in results {
+            assert_eq!(*status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+    }
+
+    async fn all(
+        fx: &tdh::Fixture,
+        key: &str,
+        queries: &[String],
+    ) -> Vec<(String, StatusCode, serde_json::Value)> {
+        let mut out = Vec::new();
+        for query in queries {
+            let (status, body) = list(fx, key, query).await;
+            out.push((query.clone(), status, body));
+        }
+        out
+    }
+
+    /// A virtual that gains a second member while a sorted cursor is out
+    /// refuses the next page, and a descending path order or a sorted cursor
+    /// replayed under the default order is refused like `sort_by`.
+    #[tokio::test]
+    async fn multi_member_virtual_refuses_every_sorted_read_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, first, 1).await;
+        for (path, size) in [("a.bin", 3), ("b.bin", 2), ("c.bin", 1)] {
+            seed(&fx.pool, first, path, size, 1).await;
+        }
+        let key = fx.repo_key.clone();
+        let (status, page) = list(&fx, &key, "per_page=1&sort_by=size").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"][0]["path"], "c.bin", "one member sorts");
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("sorted cursor")
+            .to_string();
+
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, second, 2).await;
+        seed(&fx.pool, second, "d.bin", 0, 1).await;
+
+        let results = all(
+            &fx,
+            &key,
+            &[
+                format!("per_page=1&sort_by=size&cursor={cursor}"),
+                format!("per_page=1&cursor={cursor}"),
+                "sort_order=desc".to_string(),
+                "sort_by=path&sort_order=desc".to_string(),
+                "sort_by=created_at".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
+    }
+
+    /// A virtual whose only member is a virtual with two leaves reads both
+    /// leaves, so it is refused like a two-member virtual.
+    #[tokio::test]
+    async fn nested_virtual_with_two_leaves_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (inner, _, _) = tdh::create_repo(&fx.pool, "virtual", "generic").await;
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, inner, first, 1).await;
+        add_member(&fx.pool, inner, second, 2).await;
+        add_member(&fx.pool, fx.repo_id, inner, 1).await;
+        seed(&fx.pool, first, "a.bin", 2, 1).await;
+        seed(&fx.pool, second, "b.bin", 1, 1).await;
+
+        let results = all(
+            &fx,
+            &fx.repo_key.clone(),
+            &[
+                "sort_by=size".to_string(),
+                "sort_by=size&sort_order=desc".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn docker_tag_grouping_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let results = all(
+            &fx,
+            &fx.repo_key.clone(),
+            &[
+                "group_by=docker_tag&sort_by=size".to_string(),
+                "group_by=docker_tag&sort_order=desc".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
     }
 }

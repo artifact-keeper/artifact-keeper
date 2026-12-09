@@ -875,6 +875,7 @@ async fn maven_local_fetch_snapshot(
         // maven-snapshot member download is recorded exactly once (#2260).
         artifact_id: Some(resolved.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
