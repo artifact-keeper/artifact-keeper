@@ -9,6 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.12.7] - 2026-12-09
+
+**1.12.7 is a security patch release on 1.12: the four security fixes with GitHub security advisories that 1.13.0 shipped (GHSA-r9h6-3vp3-mpx9, high; GHSA-755g-4f83-vxj7 and GHSA-m5cg-2v6v-hf7w, medium; GHSA-cq62-w9h8-9q63, low), backported to this line. No migrations, no API removals.** Upgrade from 1.12.6 directly. Three of the fixes refuse or change requests that 1.12.6 accepted: API tokens without `read:artifacts` or `write:artifacts` stop reading `internal` and `private` repositories (#6960, #6897); a cross-site mutation authenticated with HTTP `Basic` answers `403` (#6958, #6901); and HTML, SVG and XML artifacts download as attachments under a `sandbox` Content-Security-Policy (#6957, #6904), which blanks the PDF preview in web builds older than 1.12.2, so upgrade the web UI to 1.12.2 with this release. Read the upgrade notes in the release before upgrading.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Thank You
+
+Thanks to the external contributors and issue reporters who shaped this release.
+
+**Reported the issues this release closes**
+
+- **[@fgrangeard](https://github.com/fgrangeard)**: SBOM and CVE overviews showing repositories the caller cannot read (GHSA-m5cg-2v6v-hf7w).
+
+### Security
+
+- **An API token with no artifact read or write scope reads only what an anonymous caller reads** (#6960, #6897, GHSA-cq62-w9h8-9q63). Read decisions looked only at the token's owner (role grants, the admin flag, the repository restriction) and never at the token's action scopes, so a token minted for curation sync (`trigger:sync`), promotion (`promote:artifacts`) or repository administration read every `internal` repository, and every `private` repository its owner can read, on the native format routes, the REST API, listings and search. A token's scopes are now its read ceiling: `read:artifacts` reads, and so does `write:artifacts`, because publishing includes reading. Repository configuration (the repository record and list, settings, virtual membership, routing rules, labels, curation and promotion rules, signing configuration) still accepts `read:repositories` or `write:repositories`, and promoting, rejecting and requesting approval still accept `promote:artifacts`.
+
+  Behaviour changes for operators:
+
+  - **Stored tokens that stop reading non-public repositories.** Any token whose scopes include neither `read:artifacts` nor `write:artifacts` (nor a wildcard: `*`, `admin`, or the bare `read` or `write`), for example `trigger:sync`, `promote:artifacts`, `read:repositories`, `write:repositories` or `delete:artifacts` alone, and any token stored with an empty scope list. Such a token now gets the anonymous answer for artifact reads on `internal` and `private` repositories, and a refused write there answers 404 as an unknown key does. Mint a replacement token that adds `read:artifacts` where it needs to read. Public repositories, interactive sessions and download tickets are unchanged.
+  - **Minting a token with an empty scope list is refused** with 400.
+  - **OCI:** the `/v2` pull path still requires `read:artifacts` itself (#3408), so a `write:artifacts`-only token pushes but does not pull, and its cross-repository blob mount from a non-public source falls back to a normal upload.
+
+- **SBOM and CVE overviews follow repository access** (#6959, #6899, GHSA-m5cg-2v6v-hf7w). The SBOM listing, CVE history by CVE id and the CVE trends overview now include only the repositories the caller can read and the API token is scoped to, and they withhold MCP server versions that are not served to the caller, as the per-artifact SBOM routes already did. Trends for one repository the caller cannot read answer 404. Administrators with an unscoped credential see the whole instance as before.
+
+- **A state-changing request authenticated with HTTP `Basic` is refused when the browser marks it as sent from another origin** (#6958, #6901, GHSA-755g-4f83-vxj7). The format routes answer an unauthenticated request with a `Basic` challenge, so a browser keeps credentials typed into its login prompt and re-sends them on later requests to the instance, including ones another site starts. The CSRF check exempted every `Authorization` header, so such a request was accepted. A `POST`, `PUT`, `PATCH` or `DELETE` authenticated with `Basic` now answers `403` when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`, or when `Sec-Fetch-Site` is absent or `none` and `Origin` is not the request's own origin (`Origin: null` counts as another origin). The check runs on the format routes, `/api/v1` and `/v2`. Native clients (pip, twine, npm, Maven, Gradle, Helm, Docker, Cargo, Go, NuGet, conda, curl) send neither header and are unaffected, and so is the web UI, which uses the session cookie.
+
+  Behaviour changes for operators:
+
+  - **A cross-origin web application that sets `Authorization: Basic` from JavaScript on mutations now gets `403`.** Use an API token (`Bearer`), which this check never refuses.
+  - **Behind a reverse proxy that rewrites `Host` without preserving it, on a plain-HTTP deployment**, a browser's same-origin `Basic`-authenticated mutation no longer matches its `Origin` and is refused. `X-Forwarded-Host` is not read. Configure the proxy to preserve `Host`, or use an API token.
+
+- **Stored and proxied artifact bytes are never served as active content in the instance origin** (#6957, #6904, GHSA-r9h6-3vp3-mpx9). The backend answers on the same origin as the web UI, and routes that return artifact bytes sent them with the uploader's or upstream's type, often inline, so a browser could render an artifact as a page of the instance. Every response except the pages the backend renders for browsers (the device approval page and Swagger UI) now carries a `sandbox` Content-Security-Policy (`sandbox; default-src 'none'; frame-ancestors 'none'` by default, or a strict `sandbox` policy added beside a route's own), is sent as an attachment when its type can carry script (HTML, XHTML, SVG and XML, including any `+xml` type), and has a JavaScript type replaced by `text/plain`. The bytes themselves are unchanged, and the web UI preview is unaffected. The PyPI simple index still renders inline in a browser, sandboxed.
+
+  Behaviour changes for operators:
+
+  - **HTML, SVG and XML files in Generic repositories (hosted documentation, coverage reports) now download instead of rendering in the browser.** Serve such sites from a separate origin if they must render.
+  - **Every response outside the device page and Swagger UI carries a `sandbox` CSP,** so some browsers (Chrome among them) may refuse to show a PDF inline; download it instead.
+  - **JavaScript files are served as `text/plain`, without a `charset` parameter.** Package managers read the bytes and are unaffected; a page that loads a script from the instance with `<script src>` no longer runs it.
+
 ## [1.12.6] - 2026-12-07
 
 **1.12.6 is a security patch release on 1.12 with one fix: serde_json 1.0.157 for RUSTSEC-2026-0650 and RUSTSEC-2026-0649. No migrations, no behaviour changes, no API removals.** Upgrade from 1.12.5 directly; upgrading is recommended for every 1.12 install, and no configuration change is needed.
