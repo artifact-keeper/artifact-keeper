@@ -5807,6 +5807,7 @@ mod tests {
 
     fn make_test_config() -> Arc<Config> {
         Arc::new(Config {
+            download_decision: Default::default(),
             scan_worker_enabled: true,
             scan_queue_enabled: false,
             scan_worker_concurrency: None,

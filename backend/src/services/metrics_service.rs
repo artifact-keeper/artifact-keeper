@@ -16,6 +16,16 @@ use std::sync::{Mutex, OnceLock};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 
+/// Count external download decisions with a fixed, bounded outcome label.
+pub fn record_download_decision(outcome: &'static str) {
+    counter!("ak_download_decisions_total", "outcome" => outcome).increment(1);
+}
+
+/// Endpoint latency, including receiving the bounded response body.
+pub fn record_download_decision_latency(elapsed: std::time::Duration) {
+    histogram!("ak_download_decision_duration_seconds").record(elapsed.as_secs_f64());
+}
+
 /// The OpenTelemetry recorder handed over by `telemetry::init_tracing`, waiting
 /// for [`init_metrics`] to install it beside the Prometheus recorder.
 static PENDING_OTEL_RECORDER: Mutex<Option<Box<dyn metrics::Recorder + Send + Sync>>> =

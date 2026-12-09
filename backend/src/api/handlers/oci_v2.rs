@@ -874,6 +874,14 @@ async fn authenticate_oci_with_scopes(
     // line's `user` field all the same (#4674).
     if let Ok((claims, _, _)) = &result {
         crate::api::middleware::request_span::record_user(&claims.username);
+        if crate::services::download_decision_service::enabled() {
+            crate::util::request_context::record_principal(Some(
+                crate::util::request_context::RequestPrincipal {
+                    id: claims.sub,
+                    username: claims.username.clone(),
+                },
+            ));
+        }
     }
     result
 }
@@ -7442,6 +7450,11 @@ async fn handle_head_blob(
             };
             match storage.exists(&b.storage_key).await {
                 Ok(true) => {
+                    crate::services::download_decision_service::note_oci_blob_download(
+                        &repo.key,
+                        &repo.image,
+                        &lookup_digest,
+                    );
                     tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "HEAD blob: serving from migrated oci_blobs (CAS hit)");
                     return Response::builder()
                         .status(StatusCode::OK)
@@ -7498,6 +7511,11 @@ async fn handle_head_blob(
                     storage_key,
                     member,
                 } => {
+                    crate::services::download_decision_service::note_oci_blob_download(
+                        &member.key,
+                        &repo.image,
+                        &lookup_digest,
+                    );
                     let storage = match state.storage_for_repo(&member.storage_location()) {
                         Ok(s) => s,
                         Err(e) => {
@@ -8226,6 +8244,11 @@ async fn handle_get_blob(
 
     match blob {
         Ok(Some(b)) => {
+            crate::services::download_decision_service::note_oci_blob_download(
+                &repo.key,
+                &repo.image,
+                &lookup_digest,
+            );
             let blob_id = b.id;
             let size_bytes = b.size_bytes;
             let storage_key = b.storage_key;
@@ -8330,6 +8353,11 @@ async fn handle_get_blob(
                     storage_key,
                     member,
                 } => {
+                    crate::services::download_decision_service::note_oci_blob_download(
+                        &member.key,
+                        &repo.image,
+                        &lookup_digest,
+                    );
                     let storage = match state.storage_for_repo(&member.storage_location()) {
                         Ok(s) => s,
                         Err(e) => {

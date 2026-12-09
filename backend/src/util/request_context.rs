@@ -12,6 +12,7 @@
 //! is the core crate. The middleware modules re-export everything here, so
 //! the old paths keep working.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,6 +126,39 @@ pub async fn with_correlation_scope<F: std::future::Future>(
     fut: F,
 ) -> F::Output {
     CURRENT_CORRELATION.scope(id, fut).await
+}
+
+/// Authenticated identity established by HTTP authentication middleware.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct RequestPrincipal {
+    pub id: Uuid,
+    pub username: String,
+}
+
+tokio::task_local! {
+    static CURRENT_PRINCIPAL: RefCell<Option<RequestPrincipal>>;
+}
+
+/// Current authenticated principal; anonymous and detached tasks return None.
+pub fn current_principal() -> Option<RequestPrincipal> {
+    CURRENT_PRINCIPAL
+        .try_with(|principal| principal.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// Record identity for protocols that authenticate inside their handler,
+/// within the request scope established by the download middleware.
+pub fn record_principal(principal: Option<RequestPrincipal>) {
+    let _ = CURRENT_PRINCIPAL.try_with(|current| *current.borrow_mut() = principal);
+}
+
+/// Scope the authenticated principal around the downstream request future.
+pub async fn with_principal_scope<F: Future>(
+    principal: Option<RequestPrincipal>,
+    fut: F,
+) -> F::Output {
+    CURRENT_PRINCIPAL.scope(RefCell::new(principal), fut).await
 }
 
 /// The two trust grades of resolved client address; see the module docs.
