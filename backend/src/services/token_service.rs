@@ -114,7 +114,14 @@ pub(crate) const ALLOWED_SCOPES: &[&str] = &[
 
 /// Validate token scopes against the allowed scope list.
 /// Returns Ok(()) if all scopes are valid, Err(message) otherwise.
+///
+/// An empty list is refused (GHSA-cq62-w9h8-9q63): a token's scopes are its
+/// ceiling, so a token with none can do nothing an anonymous caller cannot,
+/// and minting one is a mistake worth a 400 rather than a silent dud.
 pub(crate) fn validate_scopes_pure(scopes: &[String]) -> std::result::Result<(), String> {
+    if scopes.is_empty() {
+        return Err("A token needs at least one scope".to_string());
+    }
     for scope in scopes {
         if !ALLOWED_SCOPES.contains(&scope.as_str()) {
             return Err(format!(
@@ -859,9 +866,12 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_scopes_empty() {
+    fn test_validate_scopes_empty_is_refused() {
         let scopes: Vec<String> = vec![];
-        assert!(validate_scopes_pure(&scopes).is_ok());
+        assert_eq!(
+            validate_scopes_pure(&scopes),
+            Err("A token needs at least one scope".to_string())
+        );
     }
 
     #[test]

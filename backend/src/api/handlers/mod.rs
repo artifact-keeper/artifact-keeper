@@ -587,6 +587,19 @@ mod virtual_members_notice_tests;
 #[cfg(test)]
 mod repo_read_existence_tests;
 
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod read_scope_ceiling_tests;
+
+/// Router-level tests that stored HTML, SVG, XML and JavaScript are sandboxed
+/// and never rendered or loaded as active content in the instance origin.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod active_content_headers_tests;
+
 /// #4570: router-level tests that a Git LFS batch download action can be
 /// followed on a private repository.
 #[cfg(ak_test_shard = "router")]
@@ -3487,3 +3500,11 @@ mod replication_peer_identity_gate_5455 {
         );
     }
 }
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod csrf_router_tests;
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod basic_csrf_router_tests;

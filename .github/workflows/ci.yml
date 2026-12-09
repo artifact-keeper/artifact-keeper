@@ -45,12 +45,19 @@ permissions:
 
 # Concurrency: keyed by `event_name` + `ref` so push, pull_request,
 # merge_group and workflow_dispatch are isolated from each other.
-# `cancel-in-progress` is only true for push / pull_request; a manual run
-# (`workflow_dispatch`) is never cancelled by a subsequent push, and a
-# merge-group run has a ref of its own that the queue itself retires.
+# `cancel-in-progress` is only true for pull requests and for pushes to
+# branches other than main and release/*; a manual run (`workflow_dispatch`)
+# is never cancelled by a subsequent push, and a merge-group run has a ref of
+# its own that the queue itself retires.
+#
+# Pushes to main and release/* are keyed by commit as well and never
+# cancelled (#6171): 63% of main push runs used to be cancelled by the next
+# merge, so only about a third of main commits got a CI verdict, and a
+# cancelled run saves no cache either. Keyed by ref alone, a third push
+# would still replace the second's PENDING run, so the sha is in the key.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/')) }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -606,6 +613,11 @@ jobs:
     # separately.
     timeout-minutes: 45
     needs: [changes, release-bump]
+    # pull-requests: read lets the layering ratchet see whether the pull
+    # requests a pending entry covers have merged (#6740).
+    permissions:
+      contents: read
+      pull-requests: read
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
     # `!= 'true'` fail open if either gate itself failed.
@@ -711,18 +723,6 @@ jobs:
       - name: Check migration-ledger divergence
         run: ./scripts/ci/check-migration-ledger.sh
 
-      # Unit-test shard gates. Errors: a test outside any test module (it
-      # would run in every leg), a gate naming a shard that does not exist
-      # (it would never run), and the shard list disagreeing across
-      # scripts/ci/test-shards.py, backend/Cargo.toml, backend/build.rs and
-      # the unit-test matrix below. A test module with NO gate -- what a PR
-      # written before the gates existed adds -- is only a ::warning:: with
-      # the one-command fix: the unit-test legs' `test-shards.py filter`
-      # runs its tests in exactly one leg anyway, so the PR stays green
-      # without a maintainer push. Pure text, ~1s.
-      - name: Check unit-test shard gates
-        run: python3 scripts/ci/test-shards.py check
-
       # The one heavy rustc this job runs fills the hosted VM: 15 GiB of RAM
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
       # main's tip the lib-test rustc's peak RSS is 14.3-14.7 GiB in every
@@ -804,6 +804,15 @@ jobs:
         # command, so the lint coverage is exactly what it was -- finds all
         # of that fresh and runs only the lib-test and bin-test rustcs.
         #
+        # Between them, the library once more with `--features profiling`
+        # (the heap and CPU profile routes, compiled only with it). That was
+        # a `cargo check` step of its own after clippy (106-241 s, #6737); as
+        # a clippy pass it is linted with -D warnings too, and it runs under
+        # the same memory cap and timeout. It cannot share pass 1's rustc:
+        # cargo checks a crate in one feature set per invocation, and pass 1
+        # must lint the default one (health.rs has non-profiling stubs). It
+        # runs alone, so the two library rustcs never overlap either.
+        #
         # A STALL LEAVES EVIDENCE. Clippy gets 30 of the job's 45 minutes;
         # past that it is stopped here, and the sampler's summary, the top
         # processes and any kernel OOM lines are printed while the runner
@@ -812,6 +821,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
+          MEMCAP_METRICS: ${{ runner.temp }}/leg-metrics.jsonl
+          MEMCAP_LABEL: clippy
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
@@ -829,6 +840,9 @@ jobs:
             echo "::group::clippy pass 1: lib, bins, example, integration tests"
             cargo clippy --locked --workspace --lib --bins --examples --test "*" -- -D warnings
             echo "::endgroup::"
+            echo "::group::clippy pass 1b: the library with --features profiling"
+            cargo clippy --locked -p artifact-keeper-backend --lib --features profiling -- -D warnings
+            echo "::endgroup::"
             echo "clippy pass 2: the unit-test targets (all targets; the rest is fresh)"
             cargo clippy --locked --workspace --all-targets -- -D warnings
           ' || rc=$?
@@ -840,6 +854,128 @@ jobs:
             sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom|killed process|hung_task' | tail -20 || true
           fi
           exit "$rc"
+
+      # Unit-test shard gates. Errors: a test outside any test module (it
+      # would run in every leg), a gate naming a shard that does not exist
+      # (it would never run), and the shard list disagreeing across
+      # scripts/ci/test-shards.py, backend/Cargo.toml, backend/build.rs and
+      # the unit-test matrix below. A test module with NO gate -- what a PR
+      # written before the gates existed adds -- is only a ::warning:: with
+      # the one-command fix: the unit-test legs' `test-shards.py filter`
+      # runs its tests in exactly one leg anyway, so the PR stays green
+      # without a maintainer push. Pure text, ~1s, after clippy so a red
+      # check here never skips it.
+      - name: Check unit-test shard gates
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/test-shards.py check
+
+      # The flaky-test quarantine (#6172): every entry has an issue, an
+      # owner and an expiry inside the lifetime cap, and names a test that
+      # still exists. Pure text, ~1s, after clippy too.
+      - name: Check the test quarantine
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/quarantine.py check
+
+      # Layering ratchet (#6740): the lower layers (core, migrations,
+      # domain) may not reference a higher one (domain -> web: services ->
+      # api) more often than scripts/ci/layering-baseline.json allows, per
+      # file and target. The coarse crate split needs these at zero. After
+      # clippy and run whatever clippy did, so one red step never hides the
+      # other's findings. Pure text, ~2s; AK_LAYERING_CHECK_PRS asks gh
+      # whether the pull requests a pending entry covers are still open.
+      - name: Check the layering ratchet
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        env:
+          AK_LAYERING_CHECK_PRS: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/layering.py check
+
+      # A pull request that raises a baseline count says so on the pull
+      # request (annotation and step summary), not only in the JSON diff.
+      - name: Report layering baseline raises
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::warning title=Layering raises not checked::could not fetch $BASE_REF"
+          elif git show FETCH_HEAD:scripts/ci/layering-baseline.json > "$RUNNER_TEMP/layering-base.json"; then
+            python3 scripts/ci/layering.py raises "$RUNNER_TEMP/layering-base.json"
+          else
+            echo "the base branch has no layering baseline yet"
+          fi
+
+      # Fail-open ratchet (#6824): catch-all arms that allow and swallowed
+      # errors in the download gate modules, and raw SQL copies of the
+      # quarantine status rule outside the blessed macros, may not grow past
+      # scripts/ci/fail-open-baseline.json. Pure text, ~4s.
+      - name: Check the fail-open ratchet
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: python3 scripts/ci/check-fail-open.py check
+
+      # The fail-open baseline only goes down, and a pull request cannot
+      # change what is counted to hide a site. Against the base branch:
+      # `raises` fails when this baseline raises any count, and the base
+      # branch's own copy of the checker (with its layering.py and
+      # test-shards.py, its GATE_FILES, BLESSED_MACROS and SQL_EXEMPT) counts
+      # this tree against the base baseline. A deliberate change to the
+      # checker's scope that the base copy cannot count needs the label
+      # fail-open-baseline-change (re-run the job after adding it); a raise
+      # never passes. Fails when the base cannot be fetched or read; passes
+      # only while the base branch has no checker yet (the pull request that
+      # adds it).
+      - name: Check the fail-open baseline only shrinks
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          SCOPE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'fail-open-baseline-change') }}
+        run: |
+          set -euo pipefail
+          if ! git fetch --no-tags --depth=1 origin "$BASE_REF"; then
+            echo "::error title=Fail-open baseline not checked::could not fetch $BASE_REF"
+            exit 1
+          fi
+          if ! git cat-file -e FETCH_HEAD:scripts/ci/check-fail-open.py 2>/dev/null; then
+            echo "::notice title=Fail-open ratchet::the base branch has no fail-open checker yet"
+            exit 0
+          fi
+          base="$RUNNER_TEMP/fail-open-base"
+          mkdir -p "$base/scripts/ci"
+          for f in check-fail-open.py fail-open-baseline.json layering.py test-shards.py; do
+            git show "FETCH_HEAD:scripts/ci/$f" > "$base/scripts/ci/$f"
+          done
+          python3 scripts/ci/check-fail-open.py raises "$base/scripts/ci/fail-open-baseline.json"
+          rc=0
+          AK_FAIL_OPEN_SRC="$PWD/backend/src" \
+            AK_FAIL_OPEN_BASELINE="$base/scripts/ci/fail-open-baseline.json" \
+            python3 "$base/scripts/ci/check-fail-open.py" check || rc=$?
+          if [ "$rc" != 0 ]; then
+            if [ "$SCOPE_LABEL" = true ]; then
+              echo "::warning title=Fail-open scope changed::the base branch's checker counts more than its baseline allows; accepted by the label fail-open-baseline-change"
+            else
+              echo "::error title=Fail-open ratchet (base rules)::the base branch's checker counts more in this tree than the base baseline allows. Remove the new site; a deliberate scope change needs the label fail-open-baseline-change."
+              exit 1
+            fi
+          fi
+
+      # A pull request that quarantines a test, or extends a quarantine,
+      # says so on the pull request, and warns when it also edits
+      # backend/src.
+      - name: Report test quarantine changes
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          # The base the merge commit was built on, not the branch's tip now:
+          # a newer tip (a rerun days later) would count main's own
+          # backend/src changes as this pull request's.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            echo "::warning title=Test quarantine changes not checked::could not fetch $BASE_SHA"
+          else
+            python3 scripts/ci/quarantine.py report --base FETCH_HEAD
+          fi
 
       # Memory and disk headroom on the hosted VM, recorded on every run so
       # a drift toward the 16 GB / free-disk ceilings shows before it fails
@@ -863,12 +999,21 @@ jobs:
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
 
-      # The heap and CPU profile routes are compiled only with `profiling`,
-      # which is not in any default clippy or test-shard build. Check the
-      # feature here so a change to those admin-only handlers cannot rot
-      # unnoticed until an operator builds it.
-      - name: Check profiling feature
-        run: cargo check -p artifact-keeper-backend --lib --features profiling
+      # Clippy's wall and memory, as the unit legs record theirs (#6739).
+      - name: Record build metrics
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci/leg-metrics.py emit "$RUNNER_TEMP/leg-metrics.jsonl" check-rust build-metrics.json
+
+      - name: Upload build metrics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-metrics-check-rust
+          path: build-metrics.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # WINDOWS CROSS-CHECK (#6022). Every other Rust job here compiles for
   # Linux only, so code that needs a Unix-only API without a cfg guard
@@ -1036,9 +1181,16 @@ jobs:
       # `coverage-gates` needs all of them anyway.
       fail-fast: false
       matrix:
-        # Must equal `SHARDS` in scripts/ci/test-shards.py (its `check`
-        # compares them, and it runs in Check Rust).
-        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router]
+        # Must equal `LEGS` in scripts/ci/test-shards.py: every shard, then
+        # `bins` (its `check` compares them, and it runs in Check Rust).
+        #
+        # `bins` builds and runs only the bin-target tests (main.rs, bin/**).
+        # They used to ride on the router leg, which then compiled twice (the
+        # lib-test target, then the non-test library and main.rs's harness)
+        # and was the PR critical path: build step p50 993 s against 317-454 s
+        # on the other legs (29 runs, 2026-12-02/03, #6737). The bins leg
+        # compiles no lib-test target, so it never needs the 14-16 GiB rustc.
+        shard: [handlers-1, handlers-2, handlers-3, services-1, services-2, router, bins]
     env:
       # Debuginfo off: coverage mapping comes from the instrumentation
       # (`__llvm_covmap`), not DWARF, and debuginfo is the largest peak-RSS
@@ -1051,9 +1203,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_NET_RETRY: "10"
       SQLX_OFFLINE: true
-      # The shard whose leg also builds and runs the bin-target tests
-      # (main.rs and bin/**; their test modules are gated to it, #6133).
-      # test-shards.py `check` fails if this is not the shard they carry.
+      # The shard the bin-target test modules (main.rs and bin/**) are
+      # gated to (#6133). The `bins` leg builds `--bins` with this shard's
+      # feature, so their test modules compile; every other leg builds
+      # `--lib` only. test-shards.py `check` fails if this is not the shard
+      # they carry.
       BIN_SHARD: router
     services:
       # DB-backed lib tests need it; one fresh database per leg also means
@@ -1197,12 +1351,13 @@ jobs:
       - name: Start the memory sampler
         run: ./scripts/ci/memory-watch.sh start "$RUNNER_TEMP/memory-watch.tsv" 5
 
-      # Only the BIN_SHARD leg has bin-target tests, so only it pays for the
-      # bins pass (the non-test library, instrumented, then main.rs's test
-      # harness). run-measured-build.sh records each pass's peak RSS in the
-      # job summary and retries only a SIGKILL, once (#3856); without sccache
-      # on this runner every rustc is a child of cargo, so the number it
-      # records is the compiler's own.
+      # One pass per leg. A shard leg builds its lib-test target; the `bins`
+      # leg builds the bin-target tests (the non-test library, instrumented,
+      # then main.rs's test harness) and no lib-test target (#6737).
+      # run-measured-build.sh records the pass's peak RSS in the job summary
+      # and retries only a SIGKILL, once (#3856); without sccache on this
+      # runner every rustc is a child of cargo, so the number it records is
+      # the compiler's own.
       #
       # UNDER A MEMORY CAP (#6242). Measured in a 16 GiB, 4-CPU, no-swap
       # container with these flags, the handlers-1 lib-test rustc needs
@@ -1218,21 +1373,28 @@ jobs:
       # cgroup with memory.high = MemTotal minus 2.75 GiB, so the kernel
       # swaps the compiler's pages, not the agent's or Postgres's.
       #
-      # 30 minutes (5-19 normally, the router leg's lib + bins the longest):
+      # 30 minutes (5-10 normally; 14-21 while the router leg also built
+      # the bins, before #6737):
       # a compile that the cap throttles into a crawl fails here with its
       # log, instead of running into the 60-minute job ceiling.
       - name: Build instrumented test binaries
         id: build
         timeout-minutes: 30
+        # memory-cap.sh appends this step's wall time, memory.peak and
+        # memory.swap.peak to the leg's metrics file (#6739).
+        env:
+          MEMCAP_METRICS: ${{ runner.temp }}/leg-metrics.jsonl
+          MEMCAP_LABEL: build
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
           ok=true
-          ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
-            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          if [ "$ok" = true ] && [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
+          if [ "${{ matrix.shard }}" = bins ]; then
             ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
-              cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
+              cargo nextest run --workspace --bins --no-run --features "test-shard-${BIN_SHARD}" || ok=false
+          else
+            ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
+              cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
           fi
           if [ "$ok" != true ]; then
             echo "::error title=Test BUILD failed — no test ran (shard ${{ matrix.shard }})::cargo could not build this shard's instrumented test binaries, so none of its tests or coverage ran. A genuine compile error also fails Check Rust on this commit. If the log shows 'signal: 9 (SIGKILL)', the build ran out of memory and was ALREADY retried once (#3856): read the peak RSS in the job summary."
@@ -1253,9 +1415,10 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           source <(cargo llvm-cov show-env --sh)
-          out="$(cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
-          if [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            out+=$'\n'"$(cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
+          if [ "${{ matrix.shard }}" = bins ]; then
+            out="$(cargo nextest run --workspace --bins --no-run --features "test-shard-${BIN_SHARD}" 2>&1)"
+          else
+            out="$(cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" 2>&1)"
           fi
           if grep -qE '^warning: `artifact-keeper[^`]*` \(.*\) generated [0-9]+ warnings?' <<<"$out"; then
             printf '%s\n' "$out" | grep -vE '^ *(Compiling|Finished|Executable|Blocking|Downloaded|Fresh) '
@@ -1293,12 +1456,17 @@ jobs:
         run: |
           source <(cargo llvm-cov show-env --sh)
           export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE%/*}/%32m.profraw"
-          filter="$(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")"
-          echo "nextest filter for this leg: ${filter}"
-          if [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            cargo nextest run --workspace --lib --bins --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
+          metrics=(python3 scripts/ci/leg-metrics.py time "$RUNNER_TEMP/leg-metrics.jsonl" test --)
+          # Quarantined tests (.config/quarantine.toml, #6172) leave the
+          # blocking run; the step after the coverage report runs them.
+          quarantine="$(python3 scripts/ci/quarantine.py exclude)"
+          if [ "${{ matrix.shard }}" = bins ]; then
+            # No shard filter: every bin-target test runs here and nowhere else.
+            "${metrics[@]}" cargo nextest run --workspace --bins --features "test-shard-${BIN_SHARD}" -E "$quarantine" --no-tests=fail --test-threads 8 --no-fail-fast --profile ci
           else
-            cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
+            filter="($(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")) & (${quarantine})"
+            echo "nextest filter for this leg: ${filter}"
+            "${metrics[@]}" cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "$filter" --test-threads 8 --no-fail-fast --profile ci
           fi
 
       # Report only: lists the leg's failed and flaky tests in the job
@@ -1341,8 +1509,51 @@ jobs:
           path: coverage/
           if-no-files-found: error
 
+      # The quarantined tests of this leg (#6172), after the coverage report
+      # so they add nothing to it, with the `nightly` profile's retries so a
+      # pass-after-retry is reported as flaky. Never fails the job.
+      - name: Run quarantined tests (non-blocking)
+        id: quarantine
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+          AK_TESTS_REQUIRE_DB: "1"
+          AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
+          AK_TESTS_REQUIRE_NPM: ${{ matrix.shard == 'handlers-3' && '1' || '' }}
+          JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
+        run: |
+          include="$(python3 scripts/ci/quarantine.py include)"
+          if [ "$include" = "none()" ]; then
+            echo "no quarantined tests"
+            exit 0
+          fi
+          source <(cargo llvm-cov show-env --sh)
+          if [ "${{ matrix.shard }}" = bins ]; then
+            cargo nextest run --workspace --bins --features "test-shard-${BIN_SHARD}" -E "$include" --no-tests=pass --no-fail-fast --profile nightly
+          else
+            cargo nextest run --workspace --lib --features "test-shard-${{ matrix.shard }}" -E "($(python3 scripts/ci/test-shards.py filter "${{ matrix.shard }}")) & (${include})" --no-tests=pass --no-fail-fast --profile nightly
+          fi
+
+      # What the quarantined tests did, flaky (passed on a retry) or failed,
+      # in the job summary and as a JUnit artifact: report only.
+      - name: Summarise quarantined tests
+        if: ${{ !cancelled() && steps.quarantine.outcome != 'skipped' && hashFiles('target/nextest/nightly/junit.xml') != '' }}
+        continue-on-error: true
+        run: python3 scripts/ci/nextest-junit-summary.py "Quarantined tests (${{ matrix.shard }})" target/nextest/nightly/junit.xml >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload quarantined tests JUnit report
+        if: ${{ !cancelled() && hashFiles('target/nextest/nightly/junit.xml') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-quarantine-${{ matrix.shard }}
+          path: target/nextest/nightly/junit.xml
+          retention-days: 7
+
       # A hosted runner has ~14 GB free; measured locally the instrumented
-      # target directory is ~3.5 GB per leg (4.3 GB on the BIN_SHARD leg).
+      # target directory is ~3.5 GB per leg (more on the bins leg, which also builds the non-test library).
       # Printed so a change in that margin is visible before it bites.
       - name: Disk usage
         if: always()
@@ -1353,6 +1564,25 @@ jobs:
           swapon --show
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
+
+      # Per-leg build and test metrics (#6739): the build and test walls, the
+      # build cgroup's memory.peak / memory.swap.peak and the job's. Report
+      # only; scheduled build-metrics.yml reads the API timings, and this
+      # artifact holds what the API does not (memory).
+      - name: Record build metrics
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci/leg-metrics.py emit "$RUNNER_TEMP/leg-metrics.jsonl" "${{ matrix.shard }}" build-metrics.json
+
+      - name: Upload build metrics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-metrics-${{ matrix.shard }}
+          path: build-metrics.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # INTEGRATION SUITES (backend/tests/), GitHub-hosted.
   #
@@ -1529,12 +1759,33 @@ jobs:
       # own so a BUILD failure is visibly distinct from a test failure (#3154)
       # and the peak RSS lands in the job summary (#3856). This also builds
       # the library they link, which the Tier 2 pass below reuses.
+      # The unit legs' protection against the hosted VM's 16 GB (#6242), now
+      # here too: this step links ten test binaries against the backend
+      # library, and twice in a week (main 46356445982, PR #6743's runs
+      # 47046116598 and 47059747553) the runner was lost inside it with no
+      # log, the job then sitting until its 60-minute ceiling. A 12 GiB
+      # swapfile, the build in a memory.high cgroup, and a 30-minute step
+      # timeout turn that into a slow step or a red step with a log.
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
       - name: Build pure integration targets
         id: build
+        timeout-minutes: 30
         env:
           SQLX_OFFLINE: true
         run: |
-          if ! ./scripts/ci/run-measured-build.sh integration-tier1 \
+          if ! ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh integration-tier1 \
               cargo nextest run --workspace --no-run \
               --test workflow_scan_gate_tests \
               --test security_tests \
@@ -1673,10 +1924,11 @@ jobs:
       - name: Build integration test binaries
         id: integration-build
         if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.backend != 'false') }}
+        timeout-minutes: 30
         env:
           SQLX_OFFLINE: true
         run: |
-          ./scripts/ci/run-measured-build.sh integration \
+          ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh integration \
           cargo nextest run --workspace --no-run \
             --test lifecycle_policy_tests \
             --test api_token_cache_flush_tests \
@@ -2075,8 +2327,10 @@ jobs:
     # critical path so it does not gate cargo jobs.
     # Cap wall-clock so a hung mock HTTP server (Python BaseHTTPRequestHandler
     # blocking in serve_forever) cannot pin a Tier 1 required check for the
-    # 6h GitHub default. The whole script runs in well under a minute.
-    timeout-minutes: 5
+    # 6h GitHub default. The job takes about 3-4 minutes (it runs some 90
+    # self-tests, among them the pre-push hook and scripts/dev/t against the
+    # real tree); 10 leaves room for a slow runner without hiding a hang.
+    timeout-minutes: 10
     steps:
       # `fetch-depth: 0` for the CHANGELOG-placement gate below (#3797): it
       # compares the bullets this branch ADDS against
@@ -2345,6 +2599,13 @@ jobs:
       # name. Stubs `gh`; offline.
       - name: Check the stale Docker Publish run finder
         run: bash scripts/ci/test-find-stale-docker-publish-runs.sh
+
+      # #6948: the weekly triage report (triage-report.yml) counts and lists
+      # what it must, leaves pull requests, bots and its own issues out,
+      # never writes a live @mention, and edits the week's issue instead of
+      # opening a second one. Stubs `gh`; offline.
+      - name: Check the weekly triage report
+        run: bash scripts/ci/test-triage-report.sh
       - name: Check the branch floating-tag guard
         run: bash scripts/ci/test-decide-branch-floating-tags.sh
 
@@ -2548,6 +2809,25 @@ jobs:
       # able to pass on a clean checkout, which is what #5182 was.
       - name: Check the pre-push hook runs what it documents
         run: bash scripts/ci/test-pre-push-hook.sh
+
+      # scripts/dev/t (#6738) maps changed files to the shard that owns their
+      # tests. A wrong map runs no tests or the wrong ones and still exits 0.
+      - name: Check the local test loop picks the right shard and tests
+        run: bash scripts/ci/test-dev-t.sh
+
+      # The build-time measurement (#6739): the nightly report's 1.10x /
+      # 1.25x gate, fork separation, and the per-leg metrics JSON.
+      - name: Check the build metrics report and per-leg metrics
+        run: bash scripts/ci/test-build-metrics.sh
+
+      - name: Check the test quarantine refuses what it must
+        run: bash scripts/ci/test-quarantine.sh
+
+      - name: Check the layering ratchet counts what it must
+        run: bash scripts/ci/test-layering.sh
+
+      - name: Check the fail-open ratchet fails on each rule
+        run: bash scripts/ci/test-check-fail-open.sh
 
       # Six STEP-level `continue-on-error: true` on `Generate artifact
       # attestation` and `Attach VEX attestations` meant a failed provenance
@@ -3103,7 +3383,7 @@ jobs:
           set -euo pipefail
           missing=""
           reports=()
-          for shard in $(python3 scripts/ci/test-shards.py shards); do
+          for shard in $(python3 scripts/ci/test-shards.py legs); do
             f="coverage-shards/lcov-shard-${shard}/lcov.info"
             if [ -s "$f" ]; then
               reports+=("$f")

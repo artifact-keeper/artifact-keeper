@@ -1622,6 +1622,47 @@ impl SbomService {
         ))
     }
 
+    /// [`Self::get_cve_trends`] over a set of repositories: the instance-wide
+    /// trends of a caller who may read only some of them
+    /// (GHSA-m5cg-2v6v-hf7w). The repository-scoped statements with the one
+    /// `a.repository_id = $1` predicate widened to `= ANY($1)`, so the
+    /// definitions cannot drift. An empty set counts nothing.
+    pub async fn get_cve_trends_in(&self, repository_ids: &[Uuid]) -> Result<CveTrends> {
+        use crate::services::open_findings::{severity_counts_sql, FindingScope, SeverityCounts};
+        let any = |sql: &str| {
+            let widened = sql.replace("a.repository_id = $1", "a.repository_id = ANY($1)");
+            debug_assert_ne!(widened, sql, "repository predicate not found");
+            widened
+        };
+        let ids = repository_ids.to_vec();
+        let counts_sql = any(&severity_counts_sql(FindingScope::Repository(Uuid::nil())));
+        let counts: SeverityCounts = sqlx::query_as(sqlx::AssertSqlSafe(counts_sql))
+            .bind(&ids)
+            .fetch_one(&self.db)
+            .await?;
+        let timeline_rows: Vec<ScanFindingCveRow> =
+            sqlx::query_as(sqlx::AssertSqlSafe(any(CVE_TRENDS_TIMELINE_REPO_SQL)))
+                .bind(&ids)
+                .fetch_all(&self.db)
+                .await?;
+        let fixed_cves: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(any(FIXED_CVES_COUNT_REPO_SQL)))
+                .bind(&ids)
+                .fetch_one(&self.db)
+                .await?;
+        Ok(cve_trends_from_aggregates(
+            counts.total(),
+            counts.open,
+            counts.acknowledged,
+            counts.critical,
+            counts.high,
+            counts.medium,
+            counts.low,
+            fixed_cves,
+            project_timeline_rows(&timeline_rows, Utc::now()),
+        ))
+    }
+
     /// Page the CVEs a dashboard tile counted.
     pub async fn list_cve_findings(
         &self,

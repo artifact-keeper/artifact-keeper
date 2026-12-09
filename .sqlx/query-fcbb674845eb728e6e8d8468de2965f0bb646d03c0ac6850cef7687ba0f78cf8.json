@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT name, version\n        FROM artifacts\n        WHERE repository_id = $1\n          AND is_deleted = false\n          AND left(md5(name), 3) = $2\n          AND (\n            quarantine_status IS NULL\n            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')\n            OR (\n              quarantine_status = 'quarantined'\n              AND quarantine_until IS NOT NULL\n              AND quarantine_until <= NOW()\n            )\n          )\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "fcbb674845eb728e6e8d8468de2965f0bb646d03c0ac6850cef7687ba0f78cf8"
+}

@@ -10,6 +10,13 @@ pub mod routes;
 pub mod serve;
 pub mod validation;
 
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod app_state_builder_tests;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod route_inventory;
+
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
 use crate::services::dependency_track_service::DependencyTrackService;
@@ -366,7 +373,10 @@ impl AppState {
         }
     }
 
-    /// Create state with WASM plugin support
+    /// Create state with WASM plugin support: [`Self::new`] plus the plugin
+    /// registry and runtime. There is one builder (#6740), so a component
+    /// added to `new` cannot be missing or built differently on the plugin
+    /// path, which is the one production uses when plugins are enabled.
     pub fn with_wasm_plugins(
         config: Config,
         db: PgPool,
@@ -375,51 +385,10 @@ impl AppState {
         plugin_registry: Arc<PluginRegistry>,
         wasm_plugin_service: Arc<WasmPluginService>,
     ) -> Self {
-        let permission_service = Arc::new(PermissionService::new(db.clone()));
-        let auth_semaphore = build_auth_semaphore(config.auth_max_concurrency);
-        crate::services::auth_service::install_global_auth_semaphore(auth_semaphore.clone());
-        if config.auth_max_concurrency == 0 {
-            tracing::warn!(
-                "AUTH_MAX_CONCURRENCY=0: bcrypt-bound auth runs without a process-wide cap"
-            );
-        }
-        let npm_packument_cache = NpmPackumentCache::from_config(&config);
-        let npm_attestation_cache = NpmAttestationCache::from_config(&config);
-        let guest_access_policy = build_guest_access_policy(&db, &config);
-        let transfer_meter = build_quota_state(&db, &config);
-        Self {
-            config,
-            db,
-            probe_pool: None,
-            storage,
-            storage_registry,
-            plugin_registry: Some(plugin_registry),
-            wasm_plugin_service: Some(wasm_plugin_service),
-            scanner_service: None,
-            quality_check_service: None,
-            search_service: None,
-            dependency_track: None,
-            permission_service,
-            proxy_service: None,
-            age_gate_service: None,
-            smtp_service: None,
-            metrics_handle: None,
-            setup_required: Arc::new(AtomicBool::new(false)),
-            event_bus: Arc::new(EventBus::new(1024)),
-            repo_cache: Arc::new(RwLock::new(HashMap::new())),
-            repo_miss_cache: Arc::new(RwLock::new(HashMap::new())),
-            index_cache: Arc::new(RwLock::new(HashMap::new())),
-            npm_packument_cache,
-            npm_attestation_cache,
-            upstream_feed_status: Arc::default(),
-            signed_release_cache: Arc::new(RwLock::new(HashMap::new())),
-            signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
-            rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
-            auth_semaphore,
-            guest_access_policy,
-            transfer_meter,
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
-        }
+        let mut state = Self::new(config, db, storage, storage_registry);
+        state.plugin_registry = Some(plugin_registry);
+        state.wasm_plugin_service = Some(wasm_plugin_service);
+        state
     }
 
     /// The pool health and readiness probes query: the dedicated probe pool

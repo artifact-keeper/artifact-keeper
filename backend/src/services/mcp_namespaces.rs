@@ -409,7 +409,7 @@ async fn applicable_rules(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<V
            {}",
         crate::services::permission_service::cidr_condition_sql("p", "$3::text")
     );
-    let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+    let client_ip = crate::util::request_context::current_verified_client_ip();
     let rows: Vec<(Vec<String>, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(user_id)
         .bind(repo_id)

@@ -73,8 +73,13 @@ fn build_mutation_allowed(is_admin: bool, caller: Uuid, owner: Option<Uuid>) -> 
 /// applies to writes, minus the `write:artifacts` scope: a read-only token of
 /// the creator still sees its own build. Anyone else gets the build without
 /// those fields, and only the artifacts in repositories it can read.
+///
+/// The admin arm is [`mutate_as_admin`], as on the write path: a
+/// repository-restricted admin token is not an administrator here, so it sees
+/// another creator's build filtered to the artifacts its scope can read
+/// (token scope binds ahead of admin, #3901).
 fn build_details_visible(auth: &AuthExtension, owner: Option<Uuid>) -> bool {
-    build_mutation_allowed(auth.is_admin, auth.user_id, owner)
+    build_mutation_allowed(mutate_as_admin(auth), auth.user_id, owner)
 }
 
 /// Most artifacts `GET /api/v1/builds/{id}` returns for one build (#6240).
@@ -1171,6 +1176,23 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+
+    /// A repository-restricted admin token is not an administrator for build
+    /// details: another creator's build is filtered to the artifacts its scope
+    /// can read, as on the write path (`mutate_as_admin`; #3901).
+    #[test]
+    fn scoped_admin_token_does_not_see_other_builds_details() {
+        let caller = Uuid::new_v4();
+        let mut auth = crate::api::handlers::test_db_helpers::admin_auth(caller, "a");
+        assert!(build_details_visible(&auth, None));
+        assert!(build_details_visible(&auth, Some(Uuid::new_v4())));
+        auth.is_api_token = true;
+        auth.scopes = Some(vec!["admin".to_string()]);
+        auth.allowed_repo_ids = AccessScope::Restricted(vec![Uuid::new_v4()]);
+        assert!(!build_details_visible(&auth, None));
+        assert!(!build_details_visible(&auth, Some(Uuid::new_v4())));
+        assert!(build_details_visible(&auth, Some(caller)), "its own build");
+    }
 
     // -----------------------------------------------------------------------
     // CreateBuildRequest — NUL in a bound text field (#3713)

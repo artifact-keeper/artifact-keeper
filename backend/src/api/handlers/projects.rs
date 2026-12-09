@@ -138,42 +138,45 @@ pub(crate) fn validate_member_grant(principal_type: &str, actions: &[String]) ->
 /// written for project admins.
 pub const PROJECT_ADMIN_ACTIONS: [&str; 4] = ["admin", "read", "write", "delete"];
 
-/// Pure project-admin decision (#2473): a global admin always passes; anyone
-/// else needs an `admin` grant on the project AND a credential that is not
-/// restricted to a repository allowlist (a repo-scoped API token must not
-/// be able to rewrite project-wide membership that reaches beyond the
-/// repositories it was minted for).
+/// Pure project-admin decision (#2473): the credential must not be restricted
+/// to a repository allowlist (a repo-scoped API token must not be able to
+/// rewrite project-wide membership that reaches beyond the repositories it was
+/// minted for); within that, a global admin passes and anyone else needs an
+/// `admin` grant on the project.
+///
+/// The restriction is tested BEFORE the admin arm: token scope binds ahead of
+/// admin (#3901). An admin-owned token carrying the `admin` scope keeps
+/// `is_admin`, so with the admin arm first a repository-restricted admin token
+/// administered every project (GHSA-8jr5-m466-gr96).
 pub(crate) fn project_admin_allowed(auth: &AuthExtension, has_project_admin_grant: bool) -> bool {
-    auth.is_admin
-        || (has_project_admin_grant
-            && matches!(
-                auth.access_scope(),
-                crate::models::access_scope::AccessScope::Admin
-            ))
+    matches!(
+        auth.access_scope(),
+        crate::models::access_scope::AccessScope::Admin
+    ) && (auth.is_admin || has_project_admin_grant)
 }
 
-/// Gate for the per-project management endpoints (#2473): `is_admin` OR an
-/// `admin` grant on `project_id` (direct, service-account or via a group).
+/// Gate for the per-project management endpoints (#2473): an unrestricted
+/// credential that is `is_admin` OR holds an `admin` grant on `project_id`
+/// (direct, service-account or via a group).
 ///
 /// The grant lookup is bound to the path id, so a project admin of P is
 /// denied on project Q. A non-existent project yields 403 for a non-admin
-/// (never a 404 that would confirm the id), and the global-admin bypass runs
-/// before any DB work.
+/// (never a 404 that would confirm the id). Every decision goes through
+/// [`project_admin_allowed`]; the lookup is skipped where it cannot change it.
 pub(crate) async fn require_project_admin(
     state: &SharedState,
     auth: &AuthExtension,
     project_id: Uuid,
 ) -> Result<()> {
-    if auth.is_admin {
-        return Ok(());
-    }
-    // Skip the lookup entirely for a repo-restricted credential: it can never
-    // pass `project_admin_allowed`, whatever grants its principal holds.
+    // Skip the lookup for a repo-restricted credential (it can never pass,
+    // admin or not, whatever grants its principal holds) and for an admin (it
+    // passes without one).
     let scope_ok = matches!(
         auth.access_scope(),
         crate::models::access_scope::AccessScope::Admin
     );
     let has_grant = scope_ok
+        && !auth.is_admin
         && state
             .permission_service
             .check_permission(auth.user_id, "project", project_id, "admin", false)
@@ -196,11 +199,19 @@ pub(crate) fn update_needs_global_admin(payload: &UpdateProjectRequest) -> bool 
 
 /// Does the caller hold repository-provisioning authority instance-wide?
 /// A global admin, or a holder of `admin` on the system sentinel (the
-/// pre-P2 gate for creating repositories anywhere).
+/// pre-P2 gate for creating repositories anywhere). Instance-wide authority
+/// is never wielded through a repository-restricted credential, admin or not
+/// (#3901), so such a credential is refused before either arm.
 pub(crate) async fn has_system_repo_admin(
     state: &SharedState,
     auth: &AuthExtension,
 ) -> Result<bool> {
+    if !matches!(
+        auth.access_scope(),
+        crate::models::access_scope::AccessScope::Admin
+    ) {
+        return Ok(false);
+    }
     if auth.is_admin {
         return Ok(true);
     }
@@ -390,7 +401,7 @@ pub async fn list_projects(
     Extension(auth): Extension<Option<AuthExtension>>,
 ) -> Result<Json<ProjectListResponse>> {
     let auth = require_auth(auth)?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("the project list")?;
 
     let items: Vec<Project> = sqlx::query_as(
         "SELECT id, key, name, description, quota_bytes, created_at, updated_at \
@@ -428,7 +439,7 @@ pub async fn create_project(
     // an unauthorized caller gets the canonical 401/403, never a body-shape error.
     let auth = require_auth(auth)?;
     auth.require_scope("write")?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("project creation")?;
 
     let payload: CreateProjectRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::Validation(format!("Invalid project payload: {}", e)))?;
@@ -576,7 +587,7 @@ pub async fn delete_project(
 ) -> Result<()> {
     let auth = require_auth(auth)?;
     auth.require_scope("delete")?;
-    auth.require_admin()?;
+    auth.require_unscoped_admin("project deletion")?;
 
     // One tx: grants + project row go together, so a failure never leaves
     // orphaned project grants that a recreated project id could never match
@@ -1043,6 +1054,26 @@ mod tests {
             ..non_admin_auth()
         };
         assert!(!project_admin_allowed(&restricted, true));
+    }
+
+    /// GHSA-8jr5-m466-gr96. Formal model
+    /// `formal/ArtifactKeeper/Auth/RepoMutationGates.lean`,
+    /// `project_admin_scope_confined`: the repository restriction that refuses
+    /// a scoped non-admin binds a scoped admin too (#3901), with or without a
+    /// project grant.
+    #[test]
+    fn scoped_admin_token_is_not_project_admin() {
+        let scoped_admin = AuthExtension {
+            is_admin: true,
+            is_api_token: true,
+            scopes: Some(vec!["admin".to_string()]),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                Uuid::new_v4(),
+            ]),
+            ..non_admin_auth()
+        };
+        assert!(!project_admin_allowed(&scoped_admin, false));
+        assert!(!project_admin_allowed(&scoped_admin, true));
     }
 
     #[test]
@@ -2917,5 +2948,101 @@ mod tests {
             tdh::cleanup_user(&f.pool, repo_admin).await;
             tdh::cleanup_user(&f.pool, global_id).await;
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    /// `require_project_admin` itself, through the router: a
+    /// repository-restricted admin principal is refused a project's member
+    /// list, while an unrestricted admin reads it. Guards the handler gate,
+    /// not only `project_admin_allowed` (an admin early return ahead of the
+    /// scope check would let it through).
+    #[tokio::test]
+    async fn scoped_admin_is_refused_project_members_through_the_router() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let key = format!("sa-proj-{}", Uuid::new_v4().simple());
+        let project: Uuid =
+            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                .bind(&key)
+                .fetch_one(&pool)
+                .await
+                .expect("create project");
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let uri = format!("/{project}/members");
+        let scoped = tdh::send(
+            tdh::router_with_auth(router(), state.clone(), scoped_admin()),
+            tdh::get(uri.clone()),
+        )
+        .await;
+        let open = tdh::send(
+            tdh::router_with_auth(
+                router(),
+                state,
+                tdh::admin_auth(Uuid::new_v4(), "open-admin"),
+            ),
+            tdh::get(uri),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            .bind(project)
+            .execute(&pool)
+            .await;
+        assert!(
+            matches!(
+                scoped.0,
+                axum::http::StatusCode::FORBIDDEN | axum::http::StatusCode::NOT_FOUND
+            ),
+            "scoped admin reads project members: {}",
+            scoped.0
+        );
+        assert_eq!(open.0, axum::http::StatusCode::OK, "unrestricted admin");
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_list_create_or_delete_projects() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool, "/tmp");
+        let list = list_projects(State(state.clone()), Extension(Some(scoped_admin()))).await;
+        let create = create_project(
+            State(state.clone()),
+            Extension(Some(scoped_admin())),
+            Bytes::from_static(br#"{"key":"scoped-admin-p","name":"p"}"#),
+        )
+        .await;
+        let delete = delete_project(
+            State(state),
+            Extension(Some(scoped_admin())),
+            Path(Uuid::new_v4()),
+        )
+        .await;
+        assert!(forbidden(&list), "list: {:?}", list.map(|_| ()));
+        assert!(forbidden(&create), "create: {:?}", create.map(|_| ()));
+        assert!(forbidden(&delete), "delete: {delete:?}");
     }
 }

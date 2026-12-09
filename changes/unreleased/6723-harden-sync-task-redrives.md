@@ -1,5 +1,0 @@
----
-section: Fixed
-issues: [#6723, #6457]
----
-- **A re-driven peer delete is not sent once a newer push of the same path has reached that peer** (#6723, #6457). Just before a re-driven delete (#6457) goes out, the sync worker checks whether a push of the same path to the same peer has completed since the delete was queued. If one has, the delete completes without contacting the peer, so a copy re-published in the meantime is never removed. This closes a window left by the re-drive's own checks. Deletes that are not re-drives are always sent, including one queued again because a sync policy dropped the peer from a live artifact's scope, and every re-queue of a sync task now resets its re-drive state. If that check fails on this side, the delete goes back to pending without charging the peer. A transfer that cannot reach the peer, or a task the replication filter skips, also clears any scheduled re-drive. `SYNC_TASK_REDRIVE_BASE_SECS` and `SYNC_TASK_REDRIVE_MAX_SECS` are capped at 30 days.

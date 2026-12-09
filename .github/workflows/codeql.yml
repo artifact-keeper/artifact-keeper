@@ -1,5 +1,28 @@
 name: CodeQL
 
+# The single CodeQL configuration for this repository (#6825). It replaces
+# GitHub's CodeQL default setup, which must be switched off for these uploads
+# to be accepted: code scanning rejects results from an advanced workflow
+# while default setup is on.
+#
+#   actions, python,       every trigger, pull requests included (a few
+#   go, javascript-        minutes each). go covers docker/scanner-adapter,
+#   typescript             javascript-typescript covers scripts/.
+#   rust                   push to main, weekly and manual dispatch only.
+#                          Extraction of the backend takes about 25 minutes,
+#                          and pull-request annotations are public, so new
+#                          Rust results are triaged privately first (epic
+#                          #6821, disclosure rules).
+#
+# Build modes: go uses autobuild (the Go extractor has to build); every other
+# language uses build-mode none, so nothing is compiled and no database, sqlx
+# cache or system libraries are needed. The cost is Rust coverage: code
+# generated into OUT_DIR by build scripts (prost/tonic protobuf code) and some
+# macro-expanded code are not analysed.
+#
+# Concurrency is per language, so the long Rust leg never holds back or
+# replaces the other languages' runs for a commit.
+
 on:
   push:
     branches: [main]
@@ -7,23 +30,65 @@ on:
     branches: [main]
   schedule:
     - cron: '0 6 * * 1' # Weekly on Monday
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload results to code scanning (off = analyse and time only)
+        type: boolean
+        default: true
+
+permissions: {}
 
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.language == 'rust' && 90 || 30 }}
     permissions:
-      security-events: write
       contents: read
+      security-events: write
+    concurrency:
+      group: codeql-${{ github.ref }}-${{ matrix.language }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions","python","go","javascript-typescript"]' || '["actions","python","go","javascript-typescript","rust"]') }}
 
     steps:
+      # Never re-run this workflow (the Rust leg above all) with debug logging
+      # or ACTIONS_STEP_DEBUG. On a public repository codeql-action's debug
+      # mode uploads the CodeQL database and the full SARIF as a downloadable
+      # artifact, which breaks the disclosure rule of epic #6821. Debug in the
+      # private validation mirror instead. codeql-action has no input that
+      # turns the debug artifacts off once runner debug is on (its `debug`
+      # input is forced on by step debug logging), so this step refuses to run.
+      - name: Refuse to run with runner debug logging
+        if: runner.debug == '1'
+        run: |
+          echo "::error::CodeQL must not run with debug logging here: debug mode publishes the database and SARIF as an artifact. Debug in the private mirror."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the compiler; rustup installs it here. The
+      # standard library sources let the extractor resolve std types.
+      - name: Install the pinned Rust toolchain and std sources
+        if: matrix.language == 'rust'
+        run: rustup component add rust-src
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          languages: actions
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ (github.event_name != 'workflow_dispatch' || inputs.upload) && 'always' || 'never' }}

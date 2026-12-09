@@ -16,16 +16,18 @@ use crate::error::AppError;
 
 use super::handlers;
 use super::middleware::auth::{
-    admin_middleware, auth_middleware, csrf_middleware, optional_auth_middleware,
-    repo_visibility_middleware, repository_download_auth_middleware, RepoVisibilityState,
+    admin_middleware, auth_middleware, basic_csrf_middleware, csrf_middleware,
+    optional_auth_middleware, repo_visibility_middleware, repository_download_auth_middleware,
+    RepoVisibilityState,
 };
 use super::middleware::client_ip::{self, client_ip_context_middleware};
 use super::middleware::demo::demo_guard;
 use super::middleware::guest_access::{guest_access_guard, GuestAccessState};
 use super::middleware::nul_path::nul_path_guard;
 use super::middleware::rate_limit::{
-    login_rate_limit_middleware, rate_limit_by_ip_middleware, rate_limit_middleware, CidrRange,
-    LoginRateLimitAudit, LoginRateLimitState, RateLimitExemptions, RateLimitState, RateLimiter,
+    login_rate_limit_middleware, rate_limit_by_ip_middleware, rate_limit_middleware,
+    registry_rate_limit_middleware, CidrRange, LoginRateLimitAudit, LoginRateLimitState,
+    RateLimitExemptions, RateLimitState, RateLimiter, RegistryRateLimitState,
 };
 use super::middleware::setup::setup_guard;
 use super::middleware::tracing::correlation_id_with_proxies_middleware;
@@ -34,6 +36,39 @@ use super::middleware::upload_guard::{
 };
 use super::SharedState;
 use crate::services::auth_service::AuthService;
+
+/// Periodically drop expired keys from a limiter's in-memory map.
+fn spawn_rate_limiter_cleanup(limiters: Vec<Arc<RateLimiter>>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            for limiter in &limiters {
+                limiter.cleanup_expired().await;
+            }
+        }
+    });
+}
+
+/// Warn at startup when the registry per-IP bucket is on without trusted
+/// proxy CIDRs (#6401). Behind an ingress or load balancer every request then
+/// carries the proxy's address, so ALL anonymous registry traffic shares one
+/// IP bucket deployment-wide and one anonymous client can exhaust it for
+/// everyone else's anonymous pulls. Authenticated callers are not charged to
+/// the IP bucket in that setup, only to their own principal bucket.
+fn warn_if_registry_ip_bucket_is_shared(config: &crate::config::Config) {
+    if config.rate_limit_enabled && config.rate_limit_trusted_proxy_cidrs.is_empty() {
+        tracing::warn!(
+            per_ip_per_window = config.rate_limit_registry_per_ip_per_window,
+            window_secs = config.rate_limit_window_secs,
+            "Registry rate limiting is enabled but RATE_LIMIT_TRUSTED_PROXY_CIDRS is empty: \
+             behind a reverse proxy or load balancer every anonymous package/OCI request \
+             is charged to one shared per-IP bucket (RATE_LIMIT_REGISTRY_PER_IP_PER_MIN). \
+             Set RATE_LIMIT_TRUSTED_PROXY_CIDRS to your proxy ranges so clients are \
+             attributed by X-Forwarded-For."
+        );
+    }
+}
 
 /// Create the main API router
 pub fn create_router(state: SharedState) -> Router {
@@ -75,6 +110,79 @@ pub fn create_router(state: SharedState) -> Router {
     // One in-flight upload budget per principal, shared by every upload
     // surface below (GHSA-9f9r-c4w8-rjv9).
     let upload_admission = UploadAdmission::new(state.config.upload_max_in_flight_per_principal);
+
+    // Rate-limit policy pieces are built before the format router so its
+    // limiter can share the exemption set and trusted-proxy policy with the
+    // management API and `/v2/token` (#6401). The OCI content limiter reuses
+    // the same policy from the router assembly below.
+    let rate_limit_exemptions = Arc::new(RateLimitExemptions::with_cidrs(
+        state.config.rate_limit_exempt_usernames.clone(),
+        state.config.rate_limit_exempt_service_accounts,
+        state.config.rate_limit_trusted_cidrs.clone(),
+    ));
+    let rate_limit_trusted_proxies = Arc::new(state.config.rate_limit_trusted_proxy_cidrs.clone());
+    let client_ip_config = Arc::new(client_ip::ClientIpConfig {
+        trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
+        xff_trusted_for_authz: state.config.xff_trusted_for_authz,
+    });
+    let mut login_rate_limit_state = build_login_rate_limit_state(
+        &state.config,
+        &rate_limit_exemptions,
+        &rate_limit_trusted_proxies,
+    );
+    // #4677: a refused login leaves a `LOGIN_RATE_LIMITED` audit row (once
+    // per source IP per window) instead of no trace at all.
+    login_rate_limit_state.audit = Some(Arc::new(LoginRateLimitAudit::new(state.db.clone())));
+
+    // The `/v2/token` state has the larger per-(username, IP) bucket package
+    // clients need, and shares the login limiter's global backstop. LDAP
+    // Basic-auth passthrough (#3830) draws from THIS state: a directory bind
+    // must spend the same budget as the OCI credential exchange, and the
+    // format routes had no login budget before the passthrough.
+    let token_exchange_rate_limit_state =
+        build_token_exchange_rate_limit_state(&login_rate_limit_state, &state.config);
+    crate::services::ldap_basic_auth::install_rate_limit(token_exchange_rate_limit_state.clone());
+    // HTTP Basic `username:password` on the format routes and the management
+    // API (#5485): failed verifications are budgeted per (username, IP), and
+    // the timing pad draws on the login endpoint's per-IP failure budget.
+    crate::api::middleware::rate_limit::install_basic_password_budget(
+        build_basic_password_rate_limit_state(&login_rate_limit_state, &state.config),
+    );
+
+    // Dedicated request-rate buckets for native package routes and OCI (#6401).
+    // They are separate from the `/api/v1` bucket so a package-client burst
+    // cannot spend the management API budget, and from each other's limiter
+    // names so refusals remain attributable in the rejection metric.
+    let registry_principal_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_registry_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("registry_principal"),
+    );
+    let registry_ip_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_registry_per_ip_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("registry_ip"),
+    );
+    let registry_rate_limit_state = RegistryRateLimitState {
+        principal: Arc::clone(&registry_principal_limiter),
+        ip: Arc::clone(&registry_ip_limiter),
+        exemptions: Arc::clone(&rate_limit_exemptions),
+        enabled: state.config.rate_limit_enabled,
+        trusted_proxies: Arc::clone(&rate_limit_trusted_proxies),
+    };
+    let oci_registry_rate_limit_state = handlers::oci_v2::OciRegistryRateLimitState {
+        registry: registry_rate_limit_state.clone(),
+        shared: state.clone(),
+    };
+    warn_if_registry_ip_bucket_is_shared(&state.config);
+    spawn_rate_limiter_cleanup(vec![
+        Arc::clone(&registry_principal_limiter),
+        Arc::clone(&registry_ip_limiter),
+    ]);
 
     let format_routes = Router::new()
         .nest("/general", handlers::general::router())
@@ -161,6 +269,13 @@ pub fn create_router(state: SharedState) -> Router {
             upload_admission.clone(),
             per_principal_upload_admission,
         ))
+        // Registry request-rate limiter (#6401). Applied INSIDE the visibility
+        // layer (which is last/outermost) so the auth extension it populates is
+        // already present and authenticated callers key by principal.
+        .layer(middleware::from_fn_with_state(
+            registry_rate_limit_state.clone(),
+            registry_rate_limit_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             vis_state,
             repo_visibility_middleware,
@@ -203,45 +318,6 @@ pub fn create_router(state: SharedState) -> Router {
         router = router.merge(SwaggerUi::new("/swagger-ui").url("/api/v1/openapi.json", openapi));
     }
 
-    // Rate-limit policy pieces hoisted above the route assembly so the login
-    // limiter state can be shared with the OCI `/v2/token` credential
-    // exchange (#4020), which is mounted outside `api_v1_routes`: both
-    // surfaces verify user passwords, so they draw from the SAME limiter
-    // instances — a guess against one endpoint spends the other's budget too.
-    let rate_limit_exemptions = Arc::new(RateLimitExemptions::with_cidrs(
-        state.config.rate_limit_exempt_usernames.clone(),
-        state.config.rate_limit_exempt_service_accounts,
-        state.config.rate_limit_trusted_cidrs.clone(),
-    ));
-    let rate_limit_trusted_proxies = Arc::new(state.config.rate_limit_trusted_proxy_cidrs.clone());
-    let client_ip_config = Arc::new(client_ip::ClientIpConfig {
-        trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
-        xff_trusted_for_authz: state.config.xff_trusted_for_authz,
-    });
-    let mut login_rate_limit_state = build_login_rate_limit_state(
-        &state.config,
-        &rate_limit_exemptions,
-        &rate_limit_trusted_proxies,
-    );
-    // #4677: a refused login leaves a `LOGIN_RATE_LIMITED` audit row (once
-    // per source IP per window) instead of no trace at all.
-    login_rate_limit_state.audit = Some(Arc::new(LoginRateLimitAudit::new(state.db.clone())));
-
-    // The `/v2/token` state has the larger per-(username, IP) bucket package
-    // clients need, and shares the login limiter's global backstop. LDAP
-    // Basic-auth passthrough (#3830) draws from THIS state: a directory bind
-    // must spend the same budget as the OCI credential exchange, and the
-    // format routes had no login budget before the passthrough.
-    let token_exchange_rate_limit_state =
-        build_token_exchange_rate_limit_state(&login_rate_limit_state, &state.config);
-    crate::services::ldap_basic_auth::install_rate_limit(token_exchange_rate_limit_state.clone());
-    // HTTP Basic `username:password` on the format routes and the management
-    // API (#5485): failed verifications are budgeted per (username, IP), and
-    // the timing pad draws on the login endpoint's per-IP failure budget.
-    crate::api::middleware::rate_limit::install_basic_password_budget(
-        build_basic_password_rate_limit_state(&login_rate_limit_state, &state.config),
-    );
-
     let mut router = router
         // API v1 routes
         .nest(
@@ -263,6 +339,8 @@ pub fn create_router(state: SharedState) -> Router {
             )),
         )
         // Docker Registry V2 API (OCI Distribution Spec)
+        // The version ping is not behind the content limiter (#6401): see
+        // `oci_rate_limit_bypassed`.
         .route("/v2/", handlers::oci_v2::version_check_handler())
         // `/v2/token` shares the login limiter's global backstop and failed-
         // verify pad budget (#4020) but has its own, larger per-(username, IP)
@@ -272,6 +350,13 @@ pub fn create_router(state: SharedState) -> Router {
         .nest(
             "/v2",
             handlers::oci_v2::router(Some(token_exchange_rate_limit_state))
+                // Inner rate-limit layer so the quota pre-check's verified OCI
+                // credential can be reused instead of verifying a Basic
+                // password twice (#6401, #5485).
+                .layer(middleware::from_fn_with_state(
+                    oci_registry_rate_limit_state,
+                    handlers::oci_v2::oci_registry_rate_limit_middleware,
+                ))
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
                     crate::services::quota::http::upload_admission,
@@ -279,7 +364,12 @@ pub fn create_router(state: SharedState) -> Router {
                 .layer(middleware::from_fn_with_state(
                     state.transfer_meter.clone(),
                     crate::services::quota::http::transfer_meter,
-                )),
+                ))
+                // Outermost: a cross-site mutation riding the `Basic`
+                // credential a browser cached is refused before any quota or
+                // rate-limit work (GHSA-755g-4f83-vxj7). `/v2` sits outside
+                // both CSRF layers and reads `Basic` itself.
+                .layer(middleware::from_fn(basic_csrf_middleware)),
         )
         // #5253: the MCP registry's credential exchange (`/mcp/{repo}/v0/auth/*`);
         // the OIDC assertion in the body is the credential, so it sits outside
@@ -2000,6 +2090,8 @@ mod tests {
         for name in [
             "auth",
             "api",
+            "registry_principal",
+            "registry_ip",
             "search",
             "presign",
             "password_change",
@@ -2015,6 +2107,155 @@ mod tests {
     }
 
     const ROUTES_RS_SRC: &str = include_str!("routes.rs");
+
+    /// The source text following the first occurrence of `marker`, which
+    /// must occur exactly once so the ordering checks below cannot anchor on
+    /// an import, a doc comment or a different route.
+    fn after_unique_marker<'a>(src: &'a str, marker: &str) -> &'a str {
+        let first = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("`{marker}` not found in routes.rs"));
+        assert!(
+            src[first + marker.len()..].find(marker).is_none(),
+            "`{marker}` must occur exactly once in routes.rs"
+        );
+        &src[first + marker.len()..]
+    }
+
+    /// The call named by the `.layer(` that follows `src`'s start, i.e. the
+    /// next layer applied outside the one just matched.
+    fn next_layer_call(src: &str) -> &str {
+        let next = src
+            .find(".layer(")
+            .expect("another .layer( must follow the limiter");
+        let rest = &src[next..];
+        &rest[..rest.find("\n        ))").unwrap_or(rest.len())]
+    }
+
+    /// The registry limiter must sit inside the visibility/auth layer:
+    /// Tower applies the last `.layer()` first, so a source-order regression
+    /// would key package routes by IP and collapse all users behind one egress
+    /// address (#6401). Anchored on the layer call itself; the next `.layer(`
+    /// in source order is the one that wraps it.
+    #[test]
+    fn registry_limiter_runs_after_visibility_auth() {
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "            registry_rate_limit_state.clone(),\n",
+                "            registry_rate_limit_middleware,\n",
+                "        ))",
+            ),
+        );
+        let wrapper = next_layer_call(after);
+        assert!(
+            wrapper.contains("repo_visibility_middleware"),
+            "the layer right outside the registry limiter must be the visibility \
+             middleware, found: {wrapper}"
+        );
+    }
+
+    /// The OCI limiter must sit inside the quota pre-check so the credential
+    /// the pre-check verified can be reused by both limiter and handler (#6401).
+    #[test]
+    fn oci_registry_limiter_runs_inside_quota_precheck() {
+        let after = after_unique_marker(
+            ROUTES_RS_SRC,
+            concat!(
+                ".layer(middleware::from_fn_with_state(\n",
+                "                    oci_registry_rate_limit_state,\n",
+                "                    handlers::oci_v2::oci_registry_rate_limit_middleware,\n",
+                "                ))",
+            ),
+        );
+        let next = after
+            .find(".layer(")
+            .expect("another .layer( must follow the OCI limiter");
+        let rest = &after[next..];
+        let wrapper = &rest[..rest.find("\n                ))").unwrap_or(rest.len())];
+        assert!(
+            wrapper.contains("crate::services::quota::http::upload_admission"),
+            "the layer right outside the OCI limiter must be the quota pre-check, \
+             found: {wrapper}"
+        );
+    }
+
+    /// The registry limiters through the production router (#6401): with a
+    /// 1/min budget the second anonymous request to a native format route and
+    /// to an OCI blob is refused, while the `/v2/` ping stays unlimited so a
+    /// spent shared IP bucket cannot fail `docker login`. Fails if either
+    /// limiter layer is dropped from `create_router`.
+    #[tokio::test]
+    async fn registry_limiters_refuse_through_the_production_router_6401() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let limited = |pool: sqlx::PgPool| {
+            tdh::build_state_with(pool, "/tmp/registry-rate-limit-6401", |c| {
+                c.rate_limit_enabled = true;
+                c.rate_limit_registry_per_window = 1;
+                c.rate_limit_registry_per_ip_per_window = 1;
+                c.rate_limit_trusted_proxy_cidrs = Vec::new();
+                c.rate_limit_trusted_cidrs = Vec::new();
+            })
+        };
+        let anon = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("x-forwarded-for", "203.0.113.61")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Native format route: a public PyPI repository, so the visibility
+        // layer lets the anonymous caller through to the limiter.
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "pypi").await;
+        tdh::publish_repo(&pool, repo_id).await;
+        let app = super::create_router(limited(pool.clone()));
+        let pypi = format!("/pypi/{key}/simple/");
+        let (first, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let (second, _) = tdh::send(app.clone(), anon(&pypi)).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first PyPI request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second PyPI request must be refused by the registry limiter"
+        );
+
+        // OCI content route. The handler's own answer (401 challenge, 404)
+        // does not matter; only the limiter in front of it does.
+        let app = super::create_router(limited(pool.clone()));
+        let blob = "/v2/ratelimit-6401/blobs/sha256:\
+                    0000000000000000000000000000000000000000000000000000000000000000";
+        let (first, _) = tdh::send(app.clone(), anon(blob)).await;
+        let (second, body) = tdh::send(app.clone(), anon(blob)).await;
+        assert_ne!(first, StatusCode::TOO_MANY_REQUESTS, "first blob request");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the second blob request must be refused by the OCI limiter"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("OCI error body");
+        assert_eq!(json["errors"][0]["code"], "TOOMANYREQUESTS");
+
+        // The IP bucket is spent; the version ping must still answer.
+        for _ in 0..3 {
+            let (status, _) = tdh::send(app.clone(), anon("/v2/")).await;
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "the /v2/ ping must not be charged to the content limiter"
+            );
+        }
+    }
 
     fn plugin_test_state(plugins_enabled: bool) -> SharedState {
         let pool = PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")

@@ -496,7 +496,7 @@ where
                 correlation_id = tracing::field::Empty,
             );
             span.follows_from(tracing::Span::current());
-            if let Some(id) = crate::api::middleware::tracing::current_correlation_id() {
+            if let Some(id) = crate::util::request_context::current_correlation_id() {
                 span.record("correlation_id", tracing::field::display(&id));
             }
             // Spawned before the first await, so the fill starts even if the

@@ -1586,27 +1586,86 @@ fn validate_archived_location(
     Ok(())
 }
 
+const RESTORE_LAYOUT_LOCK_TIMEOUT: &str = "5s";
+
+/// SQLSTATE 55P03 (lock_not_available) is raised when `lock_timeout` fires;
+/// 57014 (query_canceled) when a session or role `statement_timeout` fires
+/// first. Both mean the layout lock stayed held, so both map to Conflict.
+fn is_lock_wait_cancelled_code(code: &str) -> bool {
+    matches!(code, "55P03" | "57014")
+}
+
+fn is_lock_wait_cancelled(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| is_lock_wait_cancelled_code(&c))
+}
+
 async fn validate_restore_layouts(
     conn: &mut sqlx::PgConnection,
     layouts: &std::collections::BTreeMap<Uuid, u32>,
     lock: bool,
 ) -> Result<()> {
-    if lock {
-        for id in layouts.keys() {
-            let acquired: bool = sqlx::query_scalar(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended('rpm-depth:' || $1::text, 0))",
-            )
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if !acquired {
-                return Err(AppError::Conflict(
-                    "Repository layout is being changed; retry the operation".into(),
-                ));
-            }
-        }
-    }
+    validate_restore_layouts_with_timeout(conn, layouts, lock, RESTORE_LAYOUT_LOCK_TIMEOUT).await
+}
+
+async fn validate_restore_layouts_with_timeout(
+    conn: &mut sqlx::PgConnection,
+    layouts: &std::collections::BTreeMap<Uuid, u32>,
+    lock: bool,
+    lock_timeout: &str,
+) -> Result<()> {
+    // `layouts` is a BTreeMap, so its keys already yield repository IDs in
+    // sorted order; concurrent strict restores take locks in that order to
+    // avoid deadlocks.
     let ids: Vec<Uuid> = layouts.keys().copied().collect();
+    if lock {
+        // Take the layout locks before this transaction owns any rows, so a
+        // short-lived artifact writer can finish instead of failing the restore.
+        // Bound the wait: a writer holding a long-lived or idle-in-transaction
+        // shared lock would otherwise pin a pool connection indefinitely. While
+        // this exclusive request is queued, new artifact writes to that
+        // repository do not block: their shared try-locks conflict with the
+        // queued request, so they fail immediately with AK_RPM_DEPTH_BUSY.
+        let previous_lock_timeout: String =
+            sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+                .fetch_one(&mut *conn)
+                .await?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(lock_timeout)
+            .execute(&mut *conn)
+            .await?;
+        let lock_result: Result<()> = async {
+            for id in &ids {
+                let locked = sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('rpm-depth:' || $1::text, 0))",
+                )
+                .bind(id)
+                .execute(&mut *conn)
+                .await;
+                match locked {
+                    Ok(_) => {}
+                    Err(e) if is_lock_wait_cancelled(&e) => {
+                        return Err(AppError::Conflict(
+                            "Repository layout is being changed; retry the operation".into(),
+                        ));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // A lock timeout aborts the transaction (SQLSTATE 25P02 on later
+        // commands), so reset lock_timeout only on the success path and let
+        // the caller roll back the aborted transaction on error. SET LOCAL
+        // also ends with the transaction anyway.
+        lock_result?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(previous_lock_timeout)
+            .execute(&mut *conn)
+            .await?;
+    }
     let existing: Vec<(Uuid, i32)> =
         sqlx::query_as("SELECT id, ak_rpm_repodata_depth(id) FROM repositories WHERE id=ANY($1)")
             .bind(ids)
@@ -3066,13 +3125,16 @@ impl BackupService {
                 // rolls back every table (#4216).
                 //
                 // That one transaction writes every archived repository's
-                // artifacts, so the usage-ledger triggers lock their
-                // `repository_usage_ledger` rows in archive order, and it can
-                // deadlock against another multi-repository write taking them
-                // in another order (#5084). Postgres aborts the whole
-                // transaction, so the whole unit is retried, each attempt
-                // reporting into a fresh result; the objects were already
-                // written above and are not touched again.
+                // artifacts. Since migration 446 the usage-ledger triggers
+                // take its `repository_usage_ledger` rows at commit, in
+                // repository-id order, so it cannot cycle on those rows with
+                // another trigger-only writer (#5084). A quota admission
+                // still locks a ledger row in statement order, so a deadlock
+                // against one (or any other lock cycle) remains possible.
+                // Postgres aborts the whole transaction, so the whole unit is
+                // retried, each attempt reporting into a fresh result; the
+                // objects were already written above and are not touched
+                // again.
                 let (db, entries, layouts) = (&self.db, &entries, &layouts);
                 let anchor = result.integrity_anchor;
                 let tables = crate::db::retry_on_deadlock("strict backup restore", || async move {

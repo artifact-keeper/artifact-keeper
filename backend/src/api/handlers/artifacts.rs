@@ -88,7 +88,15 @@ pub(crate) async fn check_artifact_visibility(
         return Err(AppError::NotFound("Artifact not found".to_string()));
     }
 
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a READ by a credential that may not read
+    // artifacts is decided as an anonymous one. A mutating caller keeps its
+    // principal; its own action check decides it.
+    let caller = if action == "read" {
+        crate::api::middleware::auth::read_principal(auth.as_ref())
+    } else {
+        auth.as_ref()
+    };
+    match caller {
         Some(ext) => {
             // #3704: a public repository confers a read baseline that the token
             // repository-scope ceiling must not take away, since the `None` arm

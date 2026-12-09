@@ -1747,6 +1747,21 @@ pub struct Config {
     pub rate_limit_enabled: bool,
     pub rate_limit_auth_per_window: u32,
     pub rate_limit_api_per_window: u32,
+    /// Per-principal request cap for native package-format routes and the OCI
+    /// registry, keyed by the authenticated user or API token owner. Anonymous
+    /// callers are covered by [`Self::rate_limit_registry_per_ip_per_window`]
+    /// instead. Deliberately generous by default so build fleets and CI caches
+    /// keep working; tune it to bound one token's request rate. Env var:
+    /// `RATE_LIMIT_REGISTRY_PER_MIN`. Default: 100000.
+    pub rate_limit_registry_per_window: u32,
+    /// Per-client-IP request cap for native package-format routes and the OCI
+    /// registry. Anonymous callers are always charged against this bucket.
+    /// Authenticated callers are charged against it only when
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS` is configured, so a shared ingress or
+    /// NAT without trusted proxy attribution does not collapse every caller
+    /// into one IP bucket. Env var: `RATE_LIMIT_REGISTRY_PER_IP_PER_MIN`.
+    /// Default: 50000.
+    pub rate_limit_registry_per_ip_per_window: u32,
     pub rate_limit_search_per_window: u32,
     /// Per-IP requests-per-window cap on endpoints that mint presigned
     /// download URLs. Stricter than the API bucket because the presign
@@ -1953,6 +1968,12 @@ pub struct Config {
     /// Default: true. Set `DOWNLOAD_VERIFY_CHECKSUMS=false` to skip the
     /// per-download hash (integrity is then the client's responsibility).
     pub download_verify_checksums: bool,
+
+    /// Interval between presigned OCI blob background integrity checks
+    /// (#5217), in seconds. A presigned redirect cannot verify bytes inline,
+    /// so a Remote blob is hashed in the background at most once per interval
+    /// and repaired from upstream on mismatch. Default: 86400 (24h).
+    pub oci_presign_repair_check_interval_secs: u64,
 
     /// Interval between scheduled storage scrub passes (#3910), in seconds.
     /// `0` (default) disables the scheduled scrub; the admin endpoint
@@ -2263,6 +2284,8 @@ redacted_debug!(Config {
     show rate_limit_enabled,
     show rate_limit_auth_per_window,
     show rate_limit_api_per_window,
+    show rate_limit_registry_per_window,
+    show rate_limit_registry_per_ip_per_window,
     show rate_limit_search_per_window,
     show rate_limit_login_global_per_window,
     show rate_limit_login_per_window,
@@ -2292,6 +2315,7 @@ redacted_debug!(Config {
     show presigned_downloads_enabled,
     show presigned_download_expiry_secs,
     show download_verify_checksums,
+    show oci_presign_repair_check_interval_secs,
     show storage_scrub_interval_secs,
     show storage_scrub_max_objects,
     show storage_scrub_max_bytes,
@@ -2439,6 +2463,8 @@ impl Default for Config {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 10000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
             rate_limit_login_global_per_window: 8192,
@@ -2472,6 +2498,7 @@ impl Default for Config {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -2888,6 +2915,11 @@ impl Config {
             rate_limit_enabled: parse_opt_out_flag(env::var("RATE_LIMIT_ENABLED").ok().as_deref()),
             rate_limit_auth_per_window: env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
             rate_limit_api_per_window: env_parse("RATE_LIMIT_API_PER_MIN", 10000),
+            rate_limit_registry_per_window: env_parse("RATE_LIMIT_REGISTRY_PER_MIN", 100000),
+            rate_limit_registry_per_ip_per_window: env_parse(
+                "RATE_LIMIT_REGISTRY_PER_IP_PER_MIN",
+                50000,
+            ),
             rate_limit_search_per_window: env_parse("RATE_LIMIT_SEARCH_PER_MIN", 300),
             rate_limit_presign_per_window: env_parse("RATE_LIMIT_PRESIGN_PER_MIN", 30),
             rate_limit_login_global_per_window: env_parse(
@@ -2987,6 +3019,10 @@ impl Config {
             download_verify_checksums: !matches!(
                 env::var("DOWNLOAD_VERIFY_CHECKSUMS").as_deref(),
                 Ok("false" | "0")
+            ),
+            oci_presign_repair_check_interval_secs: env_parse(
+                "OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS",
+                24 * 60 * 60,
             ),
             proxy_singleflight_advisory_locks_enabled: matches!(
                 env::var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED").as_deref(),
@@ -3755,6 +3791,26 @@ mod tests {
             config.rate_limit_login_window_secs, 600,
             "RATE_LIMIT_LOGIN_WINDOW_SECS must override the login window length"
         );
+    }
+
+    #[test]
+    fn test_config_registry_rate_limit_env_override() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_jwt = env::var("JWT_SECRET").ok();
+        let saved_principal = env::var("RATE_LIMIT_REGISTRY_PER_MIN").ok();
+        let saved_ip = env::var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN").ok();
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+        env::set_var("RATE_LIMIT_REGISTRY_PER_MIN", "17");
+        env::set_var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", "5");
+        let config = Config::from_env().expect("config should load");
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("JWT_SECRET", saved_jwt);
+        restore_env("RATE_LIMIT_REGISTRY_PER_MIN", saved_principal);
+        restore_env("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", saved_ip);
+        assert_eq!(config.rate_limit_registry_per_window, 17);
+        assert_eq!(config.rate_limit_registry_per_ip_per_window, 5);
     }
 
     #[test]

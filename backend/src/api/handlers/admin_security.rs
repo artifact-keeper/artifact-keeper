@@ -468,14 +468,14 @@ pub struct BlastRadiusResponse {
 
 fn require_admin(auth: &AuthExtension) -> Result<()> {
     // Defense-in-depth: the `/admin` nest already enforces admin_middleware,
-    // but never rely on a single gate for sensitive download attribution.
-    if auth.is_admin {
-        Ok(())
-    } else {
-        Err(AppError::Authorization(
+    // but never rely on a single gate for sensitive download attribution. A
+    // repository-restricted credential is refused too (#3901).
+    if !auth.is_admin {
+        return Err(AppError::Authorization(
             "Admin privileges required".to_string(),
-        ))
+        ));
     }
+    auth.require_unscoped_admin("instance-wide security reports")
 }
 
 fn db_err(e: sqlx::Error) -> AppError {

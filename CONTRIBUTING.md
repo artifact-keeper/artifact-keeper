@@ -14,20 +14,38 @@ Thanks for your interest in contributing! Here's how to get started.
 8. Commit and push to your fork
 9. Open a Pull Request against `main`, referencing an issue (`Closes #N`)
 
+## Layering ratchet
+
+The backend is being split into layered crates (#6736). Until then,
+`scripts/ci/layering.py check` keeps lower layers (core, migrations, domain:
+`config`, `error`, `util`, `models`, `services`, `storage`, `formats`, ...)
+from gaining references to higher ones (`api`, `grpc`, `cli`, `main`). If it
+fails on your change, move the item you need down a layer or pass it in as an
+argument; do not raise `scripts/ci/layering-baseline.json` to make it pass.
+The one sanctioned raise is absorbing a merged `pending` delta when `check`
+asks for it (`python3 scripts/ci/layering.py write`, never deleting the entry
+by hand); `pending` is otherwise frozen. CLAUDE.md, "Layering ratchet", has
+the details.
+
 ## Git hooks
 
 Run `./scripts/setup-hooks.sh` once after cloning (or `./scripts/dev.sh setup`). It points
-git at the version-controlled hooks in `.githooks/`, which require only git and cargo, no
-extra tooling to install:
+git at the version-controlled hooks in `.githooks/`, which need git, cargo and python3 (without
+python3 the pre-push hook falls back to a plain `cargo check`), no extra tooling to install:
 
 - **pre-commit** runs `cargo fmt --all -- --check` when Rust files are staged (instant).
-- **pre-push** runs `cargo check --workspace --all-targets` with `SQLX_OFFLINE=true`, so
-  compile errors are caught before they reach a red PR. It needs no database, and it does not
-  run the tests. CI runs them on every PR.
+- **pre-push** runs `scripts/dev/t --check --lib-only` with `SQLX_OFFLINE=true`: the layering
+  ratchet and `cargo check` of the library and bins. Compile errors are caught before they reach
+  a red PR. It needs cargo and python3, no database, and it does not compile or run the tests
+  (one shard's test build peaks at 16-19 GiB). CI runs them on every PR.
 
-To run the unit tests before a push as well, set `AK_PRE_PUSH_TESTS=1`. The hook then runs
-`cargo nextest run --workspace --lib --test-threads 8`, the runner CI uses, and stops with a
-message if either of these is missing:
+To test while you work, run `scripts/dev/t` (see "The local test loop" in
+[TESTING.md](TESTING.md)): it runs the tests of the files you changed, one shard at a time.
+
+To run the touched tests before a push as well, set `AK_PRE_PUSH_TESTS=1`. The hook then runs
+`scripts/dev/t` on the pushed commits, which uses `cargo nextest run`, the runner CI uses
+(`cargo nextest run --workspace --lib` per shard), and stops with a message if either of these
+is missing:
 
 - [cargo-nextest](https://nexte.st): `cargo install cargo-nextest --locked`. Many tests rely on
   its one process per test, so plain `cargo test` fails on a clean tree (#3479).
@@ -80,9 +98,9 @@ related workflows) enforces, in order of how fast you can reproduce each locally
 | Formatting | `cargo fmt --all -- --check` | `cargo fmt --all -- --check` (pre-commit hook) |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | same command |
 | Migration slots | migration files must have unique numeric prefixes | `ls backend/migrations/ \| tail` |
-| Unit tests | `cargo nextest run --workspace --lib --bins`, split into test shards (one instrumented build per shard, GitHub-hosted matrix; see TESTING.md "Test shards") | `cargo nextest run --workspace --lib --test-threads 8` (see CLAUDE.md); one shard: add `--features test-shard-<name>` |
+| Unit tests | `cargo nextest run --workspace --lib` per test shard, plus a `bins` leg for `--bins` (one instrumented build per leg, GitHub-hosted matrix; see TESTING.md "Test shards") | `scripts/dev/t` (the tests of what you changed) or `scripts/dev/t --shard <name>` (one whole leg). Not the unsharded `--lib` run: it builds all ~23k tests in one rustc and does not fit 32 GB |
 | Shell tests | `scripts/ci/test-*.sh`, the CHANGELOG/workflow gates, dtrack-init | `for t in scripts/ci/test-*.sh; do bash "$t"; done` |
-| Coverage floor | 50% of lines, read from the shards' merged `lcov.info` in the hosted `coverage-gates` job (PRs only, advisory) | `cargo llvm-cov --workspace --lib --summary-only` |
+| Coverage floor | 50% of lines, read from the shards' merged `lcov.info` in the hosted `coverage-gates` job (PRs only, advisory) | per shard: `cargo llvm-cov nextest --workspace --lib --features test-shard-<name> -E "$(python3 scripts/ci/test-shards.py filter <name>)" --summary-only`; the whole floor needs every shard, so read it from CI |
 | New-code coverage | new/changed lines must be >= 70% covered (skipped under 10 new lines) | add tests for the lines you changed |
 | Duplication | jscpd over changed `.rs` files, <= 3% | `jscpd --min-lines 10 --threshold 3 --format rust <files>` |
 | Integration tests | `#[ignore]`d `backend/tests/*` suites, run in Backend Integration Tests on pushes and backend-touching PRs | `./scripts/dev.sh start` then `cargo nextest run --workspace --run-ignored ignored-only --test <name>` |
@@ -123,7 +141,8 @@ fragment.
 
 ### Prerequisites
 
-- Rust 1.75+
+- Rust: the toolchain pinned in `rust-toolchain.toml` (rustup installs it on first use)
+- Python 3.11+ (the CI scripts; `quarantine.py` needs `tomllib`)
 - PostgreSQL 16
 - Docker & Docker Compose (for integration tests)
 
@@ -136,8 +155,8 @@ docker compose up -d postgres opensearch
 # Run the backend
 cargo run
 
-# Run tests
-cargo nextest run --workspace --lib --test-threads 8
+# Run the tests of what you changed (one shard; see TESTING.md, "The local test loop")
+scripts/dev/t
 ```
 
 ## What to Contribute
