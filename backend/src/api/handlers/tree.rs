@@ -107,6 +107,9 @@ async fn authorize_tree_read(
     repo_key: &str,
 ) -> Result<()> {
     let not_found = || AppError::NotFound(format!("Repository '{}' not found", repo_key));
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts browses
+    // what an anonymous caller browses.
+    let auth = &crate::api::middleware::auth::read_principal(auth.as_ref()).cloned();
 
     let is_admin = auth.as_ref().map(|a| a.is_admin).unwrap_or(false);
     let is_authed = auth.is_some();

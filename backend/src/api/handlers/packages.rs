@@ -36,7 +36,9 @@ use crate::services::repository_service::{
 /// repositories' packages with it. Token scope is confinement, not a
 /// privilege boundary, so it narrows admins too.
 fn repo_visibility_for(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts lists
+    // what an anonymous caller lists.
+    match crate::api::middleware::auth::read_principal(auth) {
         None => RepoVisibility::PublicOnly,
         // Repo-scoped token: restrict strictly to the token's allowed set,
         // whether its owner is an admin or not (#3901).
@@ -145,9 +147,9 @@ async fn resolve_package_filter(
         Err(AppError::NotFound(_)) => return Ok(ResolvedRepoFilter::empty()),
         Err(error) => return Err(error),
     }
-    if auth.is_some_and(|a| !a.has_scope("read:artifacts")) {
-        return Ok(ResolvedRepoFilter::empty());
-    }
+    // The token's read ceiling (GHSA-cq62-w9h8-9q63) is enforced by
+    // `require_visible` above and by the member visibility below: a credential
+    // that may not read artifacts is the anonymous caller there.
 
     // Expand the virtual repo to its leaf members through the same recursive
     // walk as `fetch_virtual_members` (#3840): nested virtuals contribute
@@ -1621,22 +1623,34 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn virtual_context_keeps_token_action_ceilings_and_denies_write_only_member_grants() {
+        async fn virtual_context_write_scope_reads_other_action_scopes_do_not_and_write_only_grants_are_denied(
+        ) {
             let Some(f) = VirtualCatalog::setup().await else {
                 return;
             };
-            let mut auth = f.auth();
-            auth.scopes = Some(vec!["write:artifacts".to_string()]);
-            for suffix in ["", "/versions"] {
-                let (status, _) = tdh::send(
-                    app_for(&f.fixture, Some(auth.clone())),
-                    tdh::get(format!(
-                        "/{}{suffix}?repository_key={}",
-                        f.package_id, f.fixture.repo_key
-                    )),
-                )
-                .await;
-                assert_eq!(status, StatusCode::NOT_FOUND);
+            // Publishing includes reading (GHSA-cq62-w9h8-9q63): a
+            // `write:artifacts` token reads the catalog its owner may read; a
+            // token with no artifact read or write scope is the anonymous
+            // caller and gets the unknown-package 404.
+            for (scope, expected) in [
+                ("write:artifacts", StatusCode::OK),
+                ("promote:artifacts", StatusCode::NOT_FOUND),
+                ("trigger:sync", StatusCode::NOT_FOUND),
+            ] {
+                let mut auth = f.auth();
+                auth.is_api_token = true;
+                auth.scopes = Some(vec![scope.to_string()]);
+                for suffix in ["", "/versions"] {
+                    let (status, _) = tdh::send(
+                        app_for(&f.fixture, Some(auth.clone())),
+                        tdh::get(format!(
+                            "/{}{suffix}?repository_key={}",
+                            f.package_id, f.fixture.repo_key
+                        )),
+                    )
+                    .await;
+                    assert_eq!(status, expected, "{scope}{suffix}");
+                }
             }
             sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
                 .bind(f.fixture.user_id)

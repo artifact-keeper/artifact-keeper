@@ -580,6 +580,13 @@ mod virtual_token_scope_tests;
 #[cfg(test)]
 mod virtual_members_notice_tests;
 
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod read_scope_ceiling_tests;
+
 /// #4498: router-level tests that an unreadable repository answers exactly
 /// like a missing one on the REST read endpoints.
 #[cfg(ak_test_shard = "router")]

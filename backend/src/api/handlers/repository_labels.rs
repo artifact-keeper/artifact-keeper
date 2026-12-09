@@ -10,8 +10,8 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::api::handlers::repositories::{
-    hide_write_denial_from_non_readers, require_repo_action, require_repo_write_access,
-    require_visible,
+    hide_write_denial_from_non_readers, require_config_visible, require_repo_action,
+    require_repo_write_access,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -174,7 +174,7 @@ async fn list_labels(
     // The /repositories nest is not gated by repo_visibility_middleware, so the
     // read must enforce the canonical visibility gate (is_public + per-repo
     // role-assignment membership) itself to avoid leaking a private repo's labels.
-    require_visible(&repo, &Some(auth), &repo_service).await?;
+    require_config_visible(&repo, &Some(auth), &repo_service).await?;
 
     let label_service = RepositoryLabelService::new(state.db.clone());
     let labels = label_service.get_labels(repo.id).await?;
@@ -344,8 +344,8 @@ mod tests {
         let rest = &source[start..];
         let end = rest.find("\nasync fn ").unwrap_or(rest.len());
         assert!(
-            rest[..end].contains("require_visible("),
-            "list_labels must call require_visible (xtenant)"
+            rest[..end].contains("require_config_visible("),
+            "list_labels must call require_config_visible (xtenant)"
         );
     }
 

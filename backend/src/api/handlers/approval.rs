@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::api::dto::Pagination;
 use crate::api::handlers::promotion::validate_promotion_repos;
 use crate::api::handlers::repositories::{
-    require_repo_admin, require_repo_id_visible, require_visible,
+    require_repo_admin, require_repo_id_visible, require_visible, require_visible_for_action,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -547,7 +547,18 @@ pub async fn request_approval(
     // write a promotion_approvals row referencing it. require_visible derives the
     // gate from is_public + per-repo role-assignment membership (NotFound on a
     // private repo the caller cannot see), so the denial happens BEFORE the probe.
-    require_visible(&source_repo, &Some(auth.clone()), &repo_service).await?;
+    //
+    // GHSA-cq62-w9h8-9q63: filing a request is the first half of a promotion,
+    // so `promote:artifacts` stands in for `read:artifacts` here, as it does
+    // for promoting and rejecting: a CI token that promotes into an
+    // approval-required repository holds that scope alone.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
 
     // Filing a request WRITES a promotion_approvals row (and holds the single
     // pending slot for this artifact/source/target), so the read baseline that
@@ -1745,9 +1756,11 @@ mod tests {
         let rest = &source[start..];
         let end = rest.find("\npub async fn ").unwrap_or(rest.len());
         let body = &rest[..end];
+        // GHSA-cq62-w9h8-9q63: the visibility gate is the action form, which
+        // lets `promote:artifacts` stand in for `read:artifacts`.
         let gate = body
-            .find("require_visible(")
-            .expect("request_approval must call require_visible on the source repo (xtenant)");
+            .find("require_visible_for_action(")
+            .expect("request_approval must gate the source repo's visibility (xtenant)");
         let probe = body
             .find("SELECT id FROM artifacts WHERE id = $1")
             .expect("artifact existence probe not found");

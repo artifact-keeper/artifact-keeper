@@ -1,5 +1,6 @@
 import ArtifactKeeper.Oracle.CsrfContract
 import ArtifactKeeper.Oracle.QuarantineDownloadGate
+import ArtifactKeeper.Oracle.ReadBaseline
 
 /-!
 `ak-oracle`: the formal models as an executable, so Rust tests can be checked
@@ -17,7 +18,8 @@ open ArtifactKeeper.Oracle
 /-- Each model: its name, the answer function, and the cases to emit. -/
 def models : List (String × (List String → String) × List String) :=
   [("quarantine_download_gate", QuarantineDownloadGate.answer, QuarantineDownloadGate.cases),
-   ("csrf_contract", CsrfContract.answer, CsrfContract.cases)]
+   ("csrf_contract", CsrfContract.answer, CsrfContract.cases),
+   ("read_baseline", ReadBaseline.answer, ReadBaseline.cases)]
 
 def main (args : List String) : IO UInt32 := do
   let stdout ← IO.getStdout

@@ -2220,6 +2220,12 @@ async fn require_repo_visibility(
     // Token-scope + existence (the pure, unit-tested decision).
     require_repo_access(auth, repo.map(|(id, _)| id), missing_msg)?;
     let (repo_id, visibility) = repo.expect("require_repo_access rejects None repo");
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts reads
+    // what an anonymous caller reads, which past a public repository is
+    // nothing.
+    if !auth.reads_artifacts() && !visibility.allows_anonymous_read() {
+        return Err(AppError::NotFound(missing_msg.into()));
+    }
     if !visibility.allows_authenticated_read() && !auth.is_admin {
         let repo_service = crate::services::repository_service::RepositoryService::new(db.clone());
         if !repo_service

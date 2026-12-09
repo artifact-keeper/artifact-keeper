@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::handlers::repositories::{
-    hide_write_denial_from_non_readers, require_repo_admin, require_repo_write_access,
-    require_visible,
+    hide_write_denial_from_non_readers, require_config_visible, require_repo_admin,
+    require_repo_write_access,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -111,7 +111,10 @@ async fn readable_repo(state: &SharedState, auth: &AuthExtension, key: &str) -> 
     auth.require_scope("read:repositories")?;
     let service = RepositoryService::new(state.db.clone());
     let model = service.get_by_key(key).await?;
-    require_visible(&model, &Some(auth.clone()), &service).await?;
+    // The catalog's documented read scope is `read:repositories`
+    // (docs/mcp-registry.md), so that scope sees the repository
+    // (GHSA-cq62-w9h8-9q63).
+    require_config_visible(&model, &Some(auth.clone()), &service).await?;
     remote_info(state, key).await
 }
 
@@ -548,7 +551,7 @@ pub async fn pending_summary(
         let Ok(model) = service.get_by_key(&key).await else {
             continue;
         };
-        if require_visible(&model, &Some(auth.clone()), &service)
+        if require_config_visible(&model, &Some(auth.clone()), &service)
             .await
             .is_ok()
         {
