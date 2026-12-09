@@ -6,6 +6,22 @@ that fixes reach the branch by cherry-pick from `main` first (see
 "Release Branch Strategy" in [CLAUDE.md](CLAUDE.md) and the
 release-branch-gate workflow).
 
+## Supported lines and backports
+
+The three newest minor lines are supported (#6951, replacing the 30-day
+window first set in D3 of #6183). When `X.Y.0` ships, `release/X.(Y-3).x`
+reaches end of life.
+
+- **Newest line:** every fix, released from `main`.
+- **The two older lines:** security fixes and S1/S2 bug fixes only, by
+  cherry-pick from `main`. No `feat` commits (#6179).
+- **Every security fix goes to all three lines.** When the advisory is
+  published, its patched versions list one release per supported line. If a
+  fix cannot be backported safely to a line, record why on the tracking issue
+  and say in the advisory that upgrading is the fix for that line.
+- Keep `SECURITY.md` and the site's Support Policy page in step with this
+  section when a minor ships.
+
 Throughout, `X.Y.Z` is the version being released and the git tag is
 `vX.Y.Z` (Docker tags drop the `v`).
 
