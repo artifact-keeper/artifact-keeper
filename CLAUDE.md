@@ -410,12 +410,17 @@ Long-lived `release/X.Y.x` branches exist for shipping bug fixes to older releas
 ---
 section: Fixed            # Added | Changed | Deprecated | Removed | Fixed | Security
 issues: [#4145, #4129]
+risk: low                 # none | low | behavior-change | breaking
+migration: none           # none | online | one-way
+affects: [conda_native]   # keys in scripts/ci/fragment-affects-keys.txt, or []
+action_required: false    # true | false
 ---
 - **Bold lead sentence saying what changed for the user** (#4145, #4129). The why and the what, exactly as the bullet would read in CHANGELOG.md; further paragraphs indented two spaces.
 ```
 
 - Lead with the issue the PR closes: release preflight check 5 reconciles each entry by the first `#N` on its `- ` line.
 - One fragment per user-facing change; CI-only / workflow-only changes need none.
+- `risk`, `migration`, `affects` and `action_required` are required in Changed, Removed, Security and Deprecated fragments (optional elsewhere, defaults `none`, `none`, `[]`, `false`); they feed the website's "Should I Upgrade" page through the `.github/release-notes/X.Y.Z.changes.json` sidecar the release prep writes. Fill them in honestly. (The `#` comments above are for this page only; a fragment's front matter takes bare values.)
 - `python3 scripts/ci/changelog-fragments.py validate` checks every fragment; CI runs it in `check-changelog-unreleased.sh`.
 - The release prep renders the fragments into `## [X.Y.Z] - <date>` with `scripts/release/assemble-changelog.sh` and deletes them (RELEASING.md step 3). A bullet added under `## [Unreleased]` still passes CI during the transition and is merged at the cut, but it conflicts with every other PR doing the same, which is why fragments replaced it.
 

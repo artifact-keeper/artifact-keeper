@@ -19,6 +19,10 @@
 # that rule, so dropping the rule turns its case red; the transition case
 # (bullets still under `[Unreleased]` next to fragments) must stay green.
 #
+# Cases 26-34 cover the upgrade-risk fields (#6953): required in Changed,
+# Removed, Security and Deprecated, optional with defaults elsewhere, every
+# value checked, and an unknown `affects` key named along with the valid list.
+#
 # Usage: bash scripts/ci/test-check-changelog-unreleased.sh
 set -uo pipefail
 
@@ -321,6 +325,70 @@ if [ "$got" = "2" ] && printf '%s\n' "$out" | grep -qF "INFRA"; then
 else
   fail "fragments but no validator: expected exit 2 with INFRA, got $got"
   printf '%s\n' "$out" | sed 's/^/        /' >&2
+fi
+
+# ── upgrade-risk fields (#6953) ───────────────────────────────────────────
+RISK_OK=$'risk: behavior-change\nmigration: one-way\naffects: [maven, conda_native, s3]\naction_required: true\n'
+FRAG_CHANGED=$'---\nsection: Changed\nissues: [#4145]\n'"$RISK_OK"$'---\n- **A change** (#4145). Why and what.\n'
+
+# 26. A Changed fragment carrying all four fields, format and feature keys.
+frag_case "Changed fragment with all upgrade-risk fields -> clean" 0 "1 CHANGELOG fragment(s) valid" \
+  "4145-x.md" "$FRAG_CHANGED"
+
+# 27. A required section without the fields: the site would have no risk for
+#     exactly the entries that need one.
+frag_case "Security fragment without upgrade-risk fields -> fail" 1 \
+  "missing 'risk:', 'migration:', 'affects:', 'action_required:'" \
+  "4145-x.md" $'---\nsection: Security\nissues: [#4145]\n---\n- **A fix** (#4145). Why.\n'
+
+# 28. ...and with only some of them, the missing ones are named.
+frag_case "Changed fragment missing one field -> fail naming it" 1 "missing 'action_required:'" \
+  "4145-x.md" "${FRAG_CHANGED/action_required: true
+/}"
+
+# 29. Values outside each field's set.
+frag_case "bad risk value -> fail" 1 "risk 'medium' is not one of none | low | behavior-change | breaking" \
+  "4145-x.md" "${FRAG_CHANGED/risk: behavior-change/risk: medium}"
+frag_case "bad migration value -> fail" 1 "migration 'offline' is not one of none | online | one-way" \
+  "4145-x.md" "${FRAG_CHANGED/migration: one-way/migration: offline}"
+frag_case "bad action_required value -> fail" 1 "action_required 'yes' is not one of true | false" \
+  "4145-x.md" "${FRAG_CHANGED/action_required: true/action_required: yes}"
+frag_case "affects not a list -> fail" 1 "affects must be a list" \
+  "4145-x.md" "${FRAG_CHANGED/affects: \[maven, conda_native, s3\]/affects: maven}"
+
+# 30. An unknown affects key fails and the message lists the valid keys, so
+#     the author can fix the typo without opening another file.
+frag_case "unknown affects key -> fail" 1 "affects key(s) 'conda' not known" \
+  "4145-x.md" "${FRAG_CHANGED/conda_native/conda}"
+frag_case "unknown affects key -> message lists the valid keys" 1 "conda_native, protobuf, docker" \
+  "4145-x.md" "${FRAG_CHANGED/conda_native/conda}"
+
+# 31. `all` already means everything.
+frag_case "affects 'all' with other keys -> fail" 1 "list it alone" \
+  "4145-x.md" "${FRAG_CHANGED/\[maven, conda_native, s3\]/[all, maven]}"
+
+# 32. Optional elsewhere: a Fixed fragment without the fields is valid (case
+#     14), and one that sets them is validated just the same.
+frag_case "Added fragment with valid optional fields -> clean" 0 "1 CHANGELOG fragment(s) valid" \
+  "4145-x.md" "${FRAG_CHANGED/section: Changed/section: Added}"
+frag_case "Fixed fragment with a bad optional value -> fail" 1 "risk 'meh' is not one of" \
+  "4145-x.md" $'---\nsection: Fixed\nissues: [#4145]\nrisk: meh\n---\n- **A fix** (#4145).\n'
+
+# 33. A key outside the six still fails, and the message names the new ones.
+frag_case "unknown front-matter key -> fail listing the known keys" 1 "'action_required' are read" \
+  "4145-x.md" "${FRAG_CHANGED/risk: behavior-change/severity: high}"
+
+# 34. The key list itself: no duplicates, and the site's format keys and the
+#     feature keys are both there.
+KEYS_FILE="$(dirname "$SCRIPT")/fragment-affects-keys.txt"
+keys="$(grep -v '^[[:space:]]*#' "$KEYS_FILE" | grep -v '^[[:space:]]*$')"
+if [ -z "$(printf '%s\n' "$keys" | sort | uniq -d)" ] \
+  && printf '%s\n' "$keys" | grep -qx conda_native \
+  && printf '%s\n' "$keys" | grep -qx helm-chart \
+  && printf '%s\n' "$keys" | grep -qx all; then
+  pass "fragment-affects-keys.txt has no duplicates and holds format and feature keys"
+else
+  fail "fragment-affects-keys.txt: duplicates or missing keys"
 fi
 
 # 7. Missing file is INFRA (exit 2), not a pass.

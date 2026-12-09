@@ -1,0 +1,81 @@
+# Valid keys for the `affects:` field of a CHANGELOG fragment
+# (changes/unreleased/*.md), read by scripts/ci/changelog-fragments.py.
+#
+# The format keys MIRROR `key:` in src/data/formats.ts of
+# artifact-keeper/artifact-keeper-site, in that file's order, so the site's
+# "Should I Upgrade" page can match an entry to a format without a mapping
+# table. When the site adds or renames a format, change it here too:
+#
+#   gh api repos/artifact-keeper/artifact-keeper-site/contents/src/data/formats.ts \
+#     -H 'Accept: application/vnd.github.raw' | grep -o "key: '[^']*'"
+#
+# The feature keys after them are owned here. `helm` is the Helm chart
+# repository format; `helm-chart` is this project's own deployment chart.
+# `all` means the change reaches every user of the server and must stand alone.
+#
+# One key per line; blank lines and lines starting with '#' are ignored.
+
+# formats (artifact-keeper-site src/data/formats.ts)
+maven
+npm
+pypi
+nuget
+cargo
+go
+rubygems
+composer
+hex
+pub
+swift
+cocoapods
+cran
+sbt
+conda_native
+protobuf
+docker
+incus
+helm
+terraform
+vagrant
+chef
+puppet
+ansible
+debian
+rpm
+alpine
+opkg
+conan
+bazel
+huggingface
+mlmodel
+vscode
+jetbrains
+agentplugins
+mcp
+gitlfs
+p2
+generic
+
+# features
+sso
+ldap
+saml
+oidc
+tokens
+storage
+s3
+azure
+gcs
+replication
+remote
+virtual
+scanning
+quarantine
+webhooks
+metrics
+database
+helm-chart
+web-ui
+api
+cli
+all
