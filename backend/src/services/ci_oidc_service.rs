@@ -317,12 +317,9 @@ impl CompiledClaimFilter {
             serde_json::Value::String(pattern) => {
                 CompiledClaimString::compile(pattern).map(Self::String)
             }
-            serde_json::Value::Array(allowed) => allowed
-                .iter()
-                .map(Self::compile_array_element)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map(Self::Array),
-            other => Ok(Self::Exact(other.clone())),
+            // Nested arrays are compared exactly, so only the outer array
+            // level has any-of semantics.
+            _ => Ok(Self::Exact(expected.clone())),
         }
     }
 
@@ -395,12 +392,7 @@ fn validate_claim_filter_array_element(key: &str, expected: &serde_json::Value) 
             })?;
             Ok(())
         }
-        serde_json::Value::Array(allowed) => {
-            for candidate in allowed {
-                validate_claim_filter_array_element(key, candidate)?;
-            }
-            Ok(())
-        }
+        // Nested arrays/objects are compared exactly.
         _ => Ok(()),
     }
 }
@@ -2906,6 +2898,12 @@ mod tests {
             ),
             "a run of stars must not cross an @ boundary inside a ref"
         );
+    }
+
+    #[test]
+    fn nested_arrays_in_claim_filters_compare_exactly() {
+        assert!(claim_filter_matches(json!([["a", "b"]]), json!(["a", "b"])));
+        assert!(!claim_filter_matches(json!([["a", "b"]]), json!("a")));
     }
 
     #[test]
