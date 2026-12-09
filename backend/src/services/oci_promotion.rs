@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -178,7 +179,6 @@ pub(crate) async fn prepare(
         .fetch_optional(db)
         .await?;
 
-        copy_object_if_missing(source, target, &key, Some(body.clone())).await?;
         manifests.push(WalkedManifest {
             digest,
             content_type,
@@ -186,6 +186,22 @@ pub(crate) async fn prepare(
             body,
             source_row,
         });
+    }
+
+    // A hold on any alias (tag or digest path, or a migrated source-layout
+    // row) of any manifest the copy carries holds the image: the root under
+    // another tag, or a child an index names, would otherwise reach the
+    // target with no hold. Checked before the first object is written.
+    enforce_manifest_hold_gate(db, source_repo_id, &manifest_digests_of(&manifests)).await?;
+
+    for m in &manifests {
+        copy_object_if_missing(
+            source,
+            target,
+            &manifest_storage_key(&m.digest),
+            Some(m.body.clone()),
+        )
+        .await?;
     }
 
     let rows: Vec<(String, i64, String)> = sqlx::query_as(
@@ -223,6 +239,52 @@ pub(crate) async fn prepare(
     }))
 }
 
+/// Every manifest digest of `manifests`, and each child an index among them
+/// names. Sorted, each once. Pure.
+fn manifest_digests_of(manifests: &[WalkedManifest]) -> Vec<String> {
+    let mut digests: Vec<String> = Vec::new();
+    for m in manifests {
+        digests.push(m.digest.clone());
+        if matches!(m.class, ManifestClass::Index) {
+            digests.extend(extract_child_digests(&m.body));
+        }
+    }
+    digests.sort();
+    digests.dedup();
+    digests
+}
+
+/// Refuse, with the download gate's answers (409 held, 403 rejected), an
+/// image any live manifest-shaped row of whose `digests` in `source_repo_id`
+/// is held or rejected. Rejected rows are read first so the refusal is the
+/// strongest one.
+async fn enforce_manifest_hold_gate(
+    db: &PgPool,
+    source_repo_id: Uuid,
+    digests: &[String],
+) -> Result<()> {
+    let hexes: Vec<&str> = digests
+        .iter()
+        .map(|d| d.split_once(':').map_or(d.as_str(), |(_, h)| h))
+        .collect();
+    let rows: Vec<(Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(concat!(
+        "SELECT a.quarantine_status, a.quarantine_until FROM artifacts a \
+          WHERE a.repository_id = $1 AND a.is_deleted = false \
+            AND a.checksum_sha256 = ANY($2::bpchar[]) AND ",
+        crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+        " ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
+                 WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
+    ))
+    .bind(source_repo_id)
+    .bind(&hexes)
+    .fetch_all(db)
+    .await?;
+    crate::services::quarantine_service::enforce_hold_gate_rows(
+        rows.iter()
+            .map(|(status, until)| (status.as_deref(), *until)),
+    )
+}
+
 /// Copy one content-addressed object unless the target already holds it. On a
 /// shared cloud backend the source and target keys are the same object, so
 /// the existence check also stops a read and a write of one key at once.
@@ -246,6 +308,12 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Every manifest digest the image carries: each manifest, and each
+    /// child an index among them names. Sorted, each once. Pure.
+    pub(crate) fn manifest_digests(&self) -> Vec<String> {
+        manifest_digests_of(&self.manifests)
+    }
+
     /// Record the image for `target_repo_id` inside the caller's transaction:
     /// the `oci_blobs` rows, then every manifest through
     /// [`persist_tag_and_refs_in_tx`] (the same tag, reference and
