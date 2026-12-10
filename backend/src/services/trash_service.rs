@@ -319,7 +319,7 @@ impl TrashService {
     ) -> Result<TrashPage> {
         let paging = clamp_trash_paging(page, per_page);
         let limit = i64::from(paging.per_page());
-        let offset = i64::from(paging.page() - 1) * limit;
+        let offset = ak_gates::bounds::offset_for(paging.page(), paging.per_page());
         let allowed: Option<&[Uuid]> = match scope {
             AccessScope::Admin => None,
             AccessScope::Restricted(ids) => Some(ids),

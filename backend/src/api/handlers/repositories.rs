@@ -4895,7 +4895,7 @@ pub async fn list_repositories(
 ) -> Result<Json<RepositoryListResponse>> {
     let page = query.page.unwrap_or(1).max(1);
     let per_page = clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     let format_filter = query.format.as_ref().map(|f| parse_format(f)).transpose()?;
     let type_filter = query
@@ -8690,14 +8690,13 @@ pub async fn list_artifacts(
     Path(key): Path<String>,
     Query(query): Query<ListArtifactsQuery>,
 ) -> Result<Json<ArtifactListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
     // Clamp per_page to [1, 100]: a `per_page=0` query previously slipped past
     // the `.min(100)` upper bound and reached the `total_pages` divisions
     // below as a divide-by-zero, saturating `total_pages` to u32::MAX for any
     // non-empty repo (#1571). The lower bound makes both the DB and the
     // proxy-cache listing branches well-defined.
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 1, 100);
 
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
@@ -10191,7 +10190,7 @@ async fn list_artifacts_grouped_by_maven_component(
         let offset = if keyset.is_some() {
             0
         } else {
-            i64::from(page - 1) * i64::from(per_page)
+            ak_gates::bounds::offset_for(page, per_page)
         };
         let format = repo.format.as_key().to_string();
         let mut components = maven_components_from_catalog(
@@ -10299,7 +10298,7 @@ async fn list_artifacts_grouped_by_maven_component(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     let mut keys = maven_component_keys_from_catalog(
@@ -11117,7 +11116,7 @@ async fn list_artifacts_grouped_by_docker_tag(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     // A virtual repository owns no `oci_tags`/`artifacts` rows of its own —

@@ -25,15 +25,39 @@ pub fn security_score(critical: i32, high: i32, medium: i32, low: i32) -> i32 {
     score as i32
 }
 
+/// The OFFSET of a page: `(page - 1) * per_page`, computed in `i64`. Page 0
+/// is read as page 1. The product of two large `u32` values can pass
+/// `i64::MAX`, so it saturates there; with a page size capped below 2^31 it
+/// is always exact.
+pub fn offset_for(page: u32, per_page: u32) -> i64 {
+    i64::from(page.saturating_sub(1)).saturating_mul(i64::from(per_page))
+}
+
+/// Clamp raw `page` / `per_page` query values for an OFFSET listing whose
+/// page size has its own default and bounds: `page >= 1`, and `per_page` is
+/// raised to `min_per_page` and then capped at `max_per_page`. Returns
+/// `(page, per_page, offset)`.
+pub fn page_offset_within(
+    page: Option<u32>,
+    per_page: Option<u32>,
+    default_per_page: u32,
+    min_per_page: u32,
+    max_per_page: u32,
+) -> (u32, u32, i64) {
+    let page = page.unwrap_or(1).max(1);
+    let per_page = per_page
+        .unwrap_or(default_per_page)
+        .max(min_per_page)
+        .min(max_per_page);
+    (page, per_page, offset_for(page, per_page))
+}
+
 /// Clamp raw `page` / `per_page` query values for an OFFSET listing:
 /// `page >= 1`, `per_page` defaults to 20 and is clamped to `1..=100`.
 /// Returns `(page, per_page, offset)`; the offset is computed in `i64` and
 /// cannot overflow.
 pub fn page_offset(page: Option<u32>, per_page: Option<u32>) -> (u32, u32, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(20).clamp(1, 100);
-    let offset = i64::from(page - 1) * i64::from(per_page);
-    (page, per_page, offset)
+    page_offset_within(page, per_page, 20, 1, 100)
 }
 
 /// The same for handlers whose query type is signed: a zero or negative
@@ -214,6 +238,64 @@ mod proofs {
         kani::cover!(page == Some(u32::MAX) && per_page == Some(u32::MAX));
         kani::cover!(page == Some(0) && per_page == Some(0));
         kani::cover!(per_page.is_none() && pp == 20);
+    }
+
+    /// With any default and bounds: the page is at least 1, the page size
+    /// never passes the cap, is at least the floor when the floor is within
+    /// the cap, and the offset is exactly `(page - 1) * per_page` for any cap
+    /// below 2^31 (saturating at `i64::MAX` above that).
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn the_bounded_offset_is_exact() {
+        let page: Option<u32> = kani::any();
+        let per_page: Option<u32> = kani::any();
+        let default: u32 = kani::any();
+        let min: u32 = kani::any();
+        let max: u32 = kani::any();
+        let (p, pp, offset) = page_offset_within(page, per_page, default, min, max);
+        assert!(p >= 1);
+        assert!(pp <= max);
+        if min <= max {
+            assert!(pp >= min);
+        }
+        if let Some(asked) = per_page {
+            if min <= asked && asked <= max {
+                assert_eq!(pp, asked);
+            }
+        }
+        assert!(offset >= 0);
+        let exact = (p as i128 - 1) * pp as i128;
+        if max <= i32::MAX as u32 {
+            assert_eq!(offset as i128, exact);
+        } else {
+            assert_eq!(offset as i128, exact.min(i64::MAX as i128));
+        }
+        kani::cover!(page == Some(u32::MAX) && pp == u32::MAX, "saturates");
+        kani::cover!(min > max);
+        kani::cover!(
+            per_page == Some(0) && pp == 0,
+            "a floor of 0 keeps an empty page"
+        );
+    }
+
+    /// The bare offset: never negative, 0 for pages 0 and 1, and otherwise
+    /// `(page - 1) * per_page`, saturating at `i64::MAX`.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn the_offset_of_a_page_is_exact() {
+        let page: u32 = kani::any();
+        let per_page: u32 = kani::any();
+        let offset = offset_for(page, per_page);
+        assert!(offset >= 0);
+        if page <= 1 {
+            assert_eq!(offset, 0);
+        } else {
+            let exact = (page as i128 - 1) * per_page as i128;
+            assert_eq!(offset as i128, exact.min(i64::MAX as i128));
+        }
+        kani::cover!(page == u32::MAX && per_page == u32::MAX, "saturates");
+        kani::cover!(page > 1 && per_page > 0 && offset < i64::MAX);
+        kani::cover!(page == 0);
     }
 
     /// The signed variant: every `i64` page and page size gives a page of at

@@ -512,6 +512,30 @@ MUTANTS = [
         "the_offset_is_never_negative",
     ),
     (
+        # The page-size cap is dropped.
+        "page-size-cap-dropped",
+        "bounds.rs",
+        "        .max(min_per_page)\n        .min(max_per_page);",
+        "        .max(min_per_page);",
+        "the_bounded_offset_is_exact",
+    ),
+    (
+        # The floor is applied after the cap, so it can lift a size past it.
+        "page-size-floor-after-cap",
+        "bounds.rs",
+        "        .max(min_per_page)\n        .min(max_per_page);",
+        "        .min(max_per_page)\n        .max(min_per_page);",
+        "the_bounded_offset_is_exact",
+    ),
+    (
+        # The offset is multiplied in u32 and widened afterwards.
+        "offset-multiplied-in-u32",
+        "bounds.rs",
+        "    i64::from(page.saturating_sub(1)).saturating_mul(i64::from(per_page))",
+        "    i64::from(page.saturating_sub(1).wrapping_mul(per_page))",
+        "the_offset_of_a_page_is_exact",
+    ),
+    (
         # The signed offset multiplies without saturating.
         "signed-offset-overflows",
         "bounds.rs",
