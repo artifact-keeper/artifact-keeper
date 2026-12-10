@@ -1383,6 +1383,110 @@ pub(crate) mod tests {
         assert!(!sidecar_left, "the .sha1 sidecar goes with its jar");
     }
 
+    /// #6987 (G2): a purge whose transaction rolls back deletes no bytes.
+    /// The purge is held on its Maven attribution-row delete (the last step
+    /// before its commit, after where it used to delete the object) by a lock
+    /// on `maven_flat_object_owner`, and that statement is then cancelled.
+    #[tokio::test]
+    async fn rolled_back_purge_keeps_the_object_6987() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let key = format!(
+            "maven/com/acme/rb-{0}/1.0/rb-{0}-1.0.jar",
+            Uuid::new_v4().simple()
+        );
+        put_object(&fx, &key).await;
+        let id = seed_row(&fx, &key["maven/".len()..], &key, true).await;
+
+        let mut gate = fx.pool.begin().await.expect("begin gate");
+        sqlx::query("LOCK TABLE maven_flat_object_owner IN EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await
+            .expect("lock maven_flat_object_owner");
+        let svc = service(&fx, 0);
+        let purge = tokio::spawn(async move { svc.purge(id).await });
+        let mut cancelled = false;
+        for _ in 0..500 {
+            cancelled = sqlx::query_scalar(
+                "SELECT COALESCE(bool_or(pg_cancel_backend(pid)), false) \
+                 FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' \
+                   AND query LIKE 'DELETE FROM maven_flat_object_owner%'",
+            )
+            .fetch_one(&fx.pool)
+            .await
+            .expect("cancel purge");
+            if cancelled {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let purged = purge.await.expect("join purge");
+        gate.rollback().await.expect("release gate");
+        let row_left = row_exists(&fx, id).await;
+        let object_left = object_exists(&fx, &key).await;
+        fx.teardown().await;
+
+        assert!(cancelled, "the purge reached the gate");
+        assert!(purged.is_err(), "{purged:?}");
+        assert!(row_left, "the rolled-back purge keeps the row");
+        assert!(object_left, "the rolled-back purge keeps the row's bytes");
+    }
+
+    /// #6987 (G5): the purge's finish drops its journal row only under the
+    /// lease it stamped. A row GC re-leased meanwhile is GC's to drop.
+    #[tokio::test]
+    async fn purge_finish_keeps_a_journal_row_gc_re_leased_6987() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let key = format!("generic/lease-{}", Uuid::new_v4().simple());
+        put_object(&fx, &key).await;
+        let location =
+            tdh::make_repo_info(fx.repo_id, &fx.repo_key, &fx.storage_dir, "local", None)
+                .storage_location();
+
+        let mut tx = fx.pool.begin().await.expect("begin");
+        let claim = TrashPurgeClaim::journal(&mut tx, storage(&fx), &location, &key)
+            .await
+            .expect("journal");
+        tx.commit().await.expect("commit");
+        // GC takes the slot over: a new lease stamp on the same row.
+        let relased = sqlx::query(
+            "UPDATE oci_gc_candidates \
+             SET leased_at = COALESCE(leased_at, NOW()) + INTERVAL '1 second' \
+             WHERE storage_key = $1",
+        )
+        .bind(&key)
+        .execute(&fx.pool)
+        .await
+        .expect("re-lease")
+        .rows_affected();
+        StorageGcService::new(fx.pool.clone(), fx.state.storage_registry.clone())
+            .finish_trash_purge(claim)
+            .await;
+        let slot_left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates WHERE storage_key = $1)",
+        )
+        .bind(&key)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("slot");
+        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(&key)
+            .execute(&fx.pool)
+            .await
+            .expect("cleanup slot");
+        fx.teardown().await;
+
+        assert_eq!(relased, 1);
+        assert!(
+            slot_left,
+            "a re-leased journal row is not the purge's to drop"
+        );
+    }
+
     #[tokio::test]
     async fn purge_refuses_live_rows_and_oci_content() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
