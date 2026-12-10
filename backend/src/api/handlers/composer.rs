@@ -1991,7 +1991,8 @@ async fn search_hosted(
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
     let search_pattern = format!("%{}%", super::escape_like_literal(params.query));
-    let offset = (params.page - 1) * params.per_page;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_i64(params.page, params.per_page, 1, 100);
 
     let refused = crate::services::quarantine_service::held_listing_ids(db, repo_ids, None)
         .await
@@ -2018,7 +2019,7 @@ async fn search_hosted(
     .bind(repo_ids)
     .bind(&search_pattern)
     .bind(params.type_filter)
-    .bind(params.per_page)
+    .bind(per_page)
     .bind(offset)
     .bind(&refused)
     .fetch_all(db)
@@ -2058,11 +2059,11 @@ async fn search_hosted(
             search_hit(url_repo_key, name, description)
         })
         .collect();
-    let total_pages = ((total as f64) / (params.per_page as f64)).ceil() as i64;
+    let total_pages = ((total as f64) / (per_page as f64)).ceil() as i64;
     Ok(SearchPage {
         results,
         total,
-        has_next: params.page < total_pages,
+        has_next: page < total_pages,
     })
 }
 

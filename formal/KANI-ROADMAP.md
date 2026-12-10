@@ -83,7 +83,7 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 - [x] `compute_security_score`, now computed without overflow (branch `kani/bounds`)
 - [ ] `Grade::from_score`, `Severity::meets_threshold`
 - [x] `Pagination::clamp_offset` (branch `kani/bounds`)
-- [ ] The roughly thirty handlers that compute `(page - 1) * per_page` by hand moved onto `page_offset` or `page_offset_i64` [backend-touch]
+- [x] Every production handler that computed `(page - 1) * per_page` by hand moved onto `offset_for`, `page_offset_within` or `page_offset_i64` (branch `kani/paging`, #7004)
 - [ ] Timing: `apply_jitter`, `webhook_endpoint_backoff_base_secs`, `CircuitSettings::open_period`, `rescan_cooldown_remaining`
 
 ### K4: proxy and lifecycle decisions

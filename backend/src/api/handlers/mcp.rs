@@ -5101,13 +5101,26 @@ mod tests {
             }
             assert_eq!((s, b, h), (ms, mb, mh), "{uri} must read as a missing one");
         }
-        // A page below 1 is not answered with an empty list, so an early one
-        // for the held version would show.
-        for (route, sep) in [
-            ("/artifacts/{id}/scans", '?'),
-            ("/scans?artifact_id={id}", '&'),
+        // An unknown filter value is refused, not answered with an empty list,
+        // so an early empty list for the held version would show. `page=0` is
+        // page 1 for both.
+        for (route, sep, query, status) in [
+            (
+                "/artifacts/{id}/scans",
+                '?',
+                "scan_type=no-such-type",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/scans?artifact_id={id}",
+                '&',
+                "scan_type=no-such-type",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/artifacts/{id}/scans", '?', "page=0", StatusCode::OK),
+            ("/scans?artifact_id={id}", '&', "page=0", StatusCode::OK),
         ] {
-            let uri = |id: Uuid| format!("{}{sep}page=0", route.replace("{id}", &id.to_string()));
+            let uri = |id: Uuid| format!("{}{sep}{query}", route.replace("{id}", &id.to_string()));
             let held = call(
                 as_caller(&env, &reader, security()),
                 "GET",
@@ -5122,7 +5135,8 @@ mod tests {
                 None,
             )
             .await;
-            assert_eq!(held, absent, "{route} with page=0");
+            assert_eq!(absent.0, status, "{route} with {query}");
+            assert_eq!(held, absent, "{route} with {query}");
         }
         for uri in [
             format!("/artifacts/{held_id}/scans"),

@@ -290,9 +290,8 @@ pub async fn list_permissions(
     auth.require_admin()?;
     let _ = auth;
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     // Check if permissions table exists first
     let table_exists: bool = sqlx::query_scalar(

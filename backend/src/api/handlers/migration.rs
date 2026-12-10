@@ -1143,9 +1143,14 @@ async fn list_migrations(
         }));
     }
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20);
-    let offset = (page - 1) * per_page;
+    // No cap on the page size here (none before either); the floor of 1
+    // keeps `total_pages` below from dividing by zero.
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(20),
+        1,
+        i64::MAX,
+    );
 
     let (jobs, total) = fetch_migration_jobs(
         &state.db,
@@ -1163,9 +1168,15 @@ async fn list_migrations(
             page,
             per_page,
             total,
-            total_pages: (total + per_page - 1) / per_page,
+            total_pages: total_pages(total, per_page),
         }),
     }))
+}
+
+/// Pages of `per_page` (at least 1) that hold `total` rows, rounded up. The
+/// page size has no cap here, so nothing is added to it: that could overflow.
+fn total_pages(total: i64, per_page: i64) -> i64 {
+    total / per_page + i64::from(total % per_page != 0)
 }
 
 /// One page of migration jobs plus the total matching row count.
@@ -1675,9 +1686,14 @@ async fn list_migration_items(
     // Items are scoped to their parent job; gate on the job's owner.
     load_job_owned(&state, &auth, id).await?;
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50);
-    let offset = (page - 1) * per_page;
+    // No cap on the page size here (none before either); the floor of 1
+    // keeps `total_pages` below from dividing by zero.
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(50),
+        1,
+        i64::MAX,
+    );
 
     let (items, total) = fetch_migration_items(
         &state.db,
@@ -1695,7 +1711,7 @@ async fn list_migration_items(
             page,
             per_page,
             total,
-            total_pages: (total + per_page - 1) / per_page,
+            total_pages: total_pages(total, per_page),
         }),
     }))
 }
@@ -2315,24 +2331,29 @@ mod tests {
     fn test_pagination_calculation() {
         let total = 57i64;
         let per_page = 20i64;
-        let total_pages = (total + per_page - 1) / per_page;
-        assert_eq!(total_pages, 3);
+        assert_eq!(total_pages(total, per_page), 3);
     }
 
     #[test]
     fn test_pagination_calculation_exact() {
         let total = 40i64;
         let per_page = 20i64;
-        let total_pages = (total + per_page - 1) / per_page;
-        assert_eq!(total_pages, 2);
+        assert_eq!(total_pages(total, per_page), 2);
+    }
+
+    #[test]
+    fn test_pagination_calculation_huge_per_page() {
+        assert_eq!(total_pages(0, i64::MAX), 0);
+        assert_eq!(total_pages(2, i64::MAX), 1);
+        assert_eq!(total_pages(i64::MAX, i64::MAX), 1);
+        assert_eq!(total_pages(i64::MAX, 1), i64::MAX);
     }
 
     #[test]
     fn test_pagination_calculation_zero() {
         let total = 0i64;
         let per_page = 20i64;
-        let total_pages = (total + per_page - 1) / per_page;
-        assert_eq!(total_pages, 0);
+        assert_eq!(total_pages(total, per_page), 0);
     }
 
     // -----------------------------------------------------------------------
