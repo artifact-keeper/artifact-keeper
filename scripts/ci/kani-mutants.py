@@ -317,6 +317,70 @@ MUTANTS = [
     ),
     # --- access.rs -------------------------------------------------------
     (
+        # A stored value that is not a boolean falls to the default.
+        "malformed-guest-setting-uses-default",
+        "policy.rs",
+        "        (None, StoredValue::Invalid) => (false, GuestSource::Invalid),",
+        "        (None, StoredValue::Invalid) => (default_enabled, GuestSource::Invalid),",
+        "a_malformed_setting_never_admits_guests",
+    ),
+    (
+        # The stored value outranks the environment pin.
+        "stored-guest-setting-outranks-pin",
+        "policy.rs",
+        "        (Some(pinned), _) => (pinned, GuestSource::Environment),",
+        "        (Some(pinned), StoredValue::Value(db)) => (pinned || db, GuestSource::Environment),\n        (Some(pinned), _) => (pinned, GuestSource::Environment),",
+        "a_malformed_setting_never_admits_guests",
+    ),
+    (
+        # A failed read with nothing cached admits guests.
+        "failed-read-admits-guests",
+        "policy.rs",
+        "    previous.unwrap_or(GuestAccess {\n        enabled: false,",
+        "    previous.unwrap_or(GuestAccess {\n        enabled: true,",
+        "a_failed_read_never_admits_guests_on_its_own",
+    ),
+    (
+        # An enforced policy lets a request above the maximum through.
+        "expiry-maximum-not-enforced",
+        "policy.rs",
+        "        Some(d) if d < rule.min_days || d > rule.max_days => ExpiryDecision::RejectedOutOfRange(d),",
+        "        Some(d) if d < rule.min_days => ExpiryDecision::RejectedOutOfRange(d),",
+        "an_enforced_policy_never_mints_outside_its_range",
+    ),
+    (
+        # An enforced policy with no default mints a token that never expires.
+        "missing-expiry-left-unconstrained",
+        "policy.rs",
+        "            None => ExpiryDecision::RejectedMissing,",
+        "            None => ExpiryDecision::Unconstrained(None),",
+        "an_enforced_policy_never_mints_outside_its_range",
+    ),
+    (
+        # A policy covering service accounts is skipped for them.
+        "service-accounts-always-exempt",
+        "policy.rs",
+        "    if !rule.require_expiration || (is_service_account && !rule.apply_to_service_accounts) {",
+        "    if !rule.require_expiration || is_service_account {",
+        "an_enforced_policy_never_mints_outside_its_range",
+    ),
+    (
+        # The ten-year ceiling on a policy maximum is not checked.
+        "expiry-ceiling-not-checked",
+        "policy.rs",
+        "    if rule.max_days > ABSOLUTE_MAX_EXPIRY_DAYS {",
+        "    if rule.max_days > i64::MAX - 1 {",
+        "a_valid_policy_is_within_the_ceiling",
+    ),
+    (
+        # An exchanged token takes the later of the two expiries.
+        "exchanged-token-outlives-credential",
+        "policy.rs",
+        "        Some(cap) if cap < base => cap,",
+        "        Some(cap) if cap > base => cap,",
+        "an_exchanged_token_never_outlives_its_credential",
+    ),
+    (
         # An empty restriction is read as no restriction.
         "empty-restriction-grants-everything",
         "scope.rs",

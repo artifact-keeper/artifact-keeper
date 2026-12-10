@@ -29,6 +29,7 @@ pub mod access;
 pub mod age_gate;
 pub mod bounds;
 pub mod net;
+pub mod policy;
 pub mod quarantine;
 pub mod scan;
 pub mod scope;
