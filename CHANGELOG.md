@@ -9,6 +9,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.11.15] - 2026-12-10
+
+**1.11.15 is a security patch release on 1.11: the eight security fixes with GitHub security advisories that 1.12.5, 1.12.6, 1.12.7 and 1.13.0 shipped (GHSA-r9h6-3vp3-mpx9, GHSA-8jr5-m466-gr96 and GHSA-rx87-r8rh-f9wf, high; GHSA-755g-4f83-vxj7, GHSA-m5cg-2v6v-hf7w and GHSA-jx5x-9mjr-9hfj, medium; GHSA-cq62-w9h8-9q63 and GHSA-w5vm-m86f-xwmj, low), backported to this line in #6966 (tracking issue #6965), with the RustSec dependency updates 1.12 carried since 1.11.14. No migrations, no API removals.** Upgrade from 1.11.14 directly. Seven of the fixes refuse or change requests that 1.11.14 accepted: session-cookie mutations need a same-origin proof (#6885); a repository-restricted API token of an administrator loses admin (#6886); promoting a held or rejected artifact answers `409` or `403` (#6884); API tokens without `read:artifacts` or `write:artifacts` stop reading `internal` and `private` repositories (#6897); a cross-site mutation authenticated with HTTP `Basic` answers `403` (#6901); SBOM and CVE overviews follow repository access (#6899); and HTML, SVG and XML artifacts download as attachments under a `sandbox` Content-Security-Policy (#6904), which blanks the PDF preview in the 1.11 web UI. Read the upgrade notes in the release before upgrading.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Thank You
+
+Thanks to the external contributors and issue reporters who shaped this release.
+
+**Reported the issues this release closes**
+
+- **[@fgrangeard](https://github.com/fgrangeard)**: SBOM and CVE overviews showing repositories the caller cannot read (GHSA-m5cg-2v6v-hf7w).
+
+### Security
+
+- **Stored and proxied artifact bytes are never served as active content in the instance origin** (#6904, #6905, #6966, GHSA-r9h6-3vp3-mpx9). The backend answers on the same origin as the web UI, and routes that return artifact bytes sent them with the uploader's or upstream's type, often inline, so a browser could render an artifact as a page of the instance. Every response except the pages the backend renders for browsers (the device approval page and Swagger UI) now carries a `sandbox` Content-Security-Policy (`sandbox; default-src 'none'; frame-ancestors 'none'` by default, or a strict `sandbox` policy added beside a route's own), is sent as an attachment when its type can carry script (HTML, XHTML, SVG and XML, including any `+xml` type), and has a JavaScript type replaced by `text/plain`. The bytes themselves are unchanged. The 1.11 web UI embeds the download URL in its PDF preview, so that preview renders blank under this policy; use the download link instead. The PyPI simple index still renders inline in a browser, sandboxed.
+
+  Behaviour changes for operators:
+
+  - **HTML, SVG and XML files in Generic repositories (hosted documentation, coverage reports) now download instead of rendering in the browser.** Serve such sites from a separate origin if they must render.
+  - **Every response outside the device page and Swagger UI carries a `sandbox` CSP,** so some browsers (Chrome among them) may refuse to show a PDF inline; download it instead.
+  - **JavaScript files are served as `text/plain`, without a `charset` parameter.** Package managers read the bytes and are unaffected; a page that loads a script from the instance with `<script src>` no longer runs it.
+
+- **A repository-restricted API token is never treated as an administrator, even when its owner is one** (#6886, #6889, #6966, GHSA-8jr5-m466-gr96). The admin flag was taken from the token owner without consulting the token's repository restriction, so a token an administrator restricted to some repositories could browse, curate and administer repositories outside its restriction and perform instance-wide admin actions. A repository-restricted credential now acts only through its owner's repository roles and grants, and only inside its restriction; instance-wide admin routes and the OCI `/v2` admin bypasses refuse it.
+
+  Behaviour changes for operators:
+
+  - **Restricted admin tokens lose admin-only actions, even inside their scope.** This covers triggering security scans, signing and signing configuration, evaluating quality gates, quarantine actions, curation rules and packages, webhook administration (including secret rotation), storage garbage collection, project creation, listing and deletion, repository creation, admin-only deletes and purges (for example the direct-delete escape hatch on promotion-only repositories, over both the REST API and OCI `/v2`), and the instance-wide admin and security reports. Automation that relied on this should use an unrestricted admin token, or grant the token owner a role on the repository (repository owner or admin) and keep the restricted token.
+  - **Restricted admin tokens can no longer mint service-account tokens.** Mint service-account tokens with an unrestricted admin credential.
+  - **Admin API tokens need the current password to change their owner's password.** Any API token, or any repository-restricted credential, now has to supply `current_password` on `POST /api/v1/users/me/password`, as a non-admin already did. An admin changing another user's password from an interactive session is unchanged.
+
+- **serde_json moves to 1.0.157** (#6931, #6932, #6966, GHSA-rx87-r8rh-f9wf). 1.0.154 is affected by two RustSec advisories published on 2026-12-06: RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack) and RUSTSEC-2026-0649 (deserializing a `RawValue` from a `Map` skips JSON validation). 1.0.157 is the patched release; only the lockfile changes, and no configuration change is needed.
+
+- **A state-changing request authenticated with HTTP `Basic` is refused when the browser marks it as sent from another origin** (#6901, #6902, #6966, GHSA-755g-4f83-vxj7). The format routes answer an unauthenticated request with a `Basic` challenge, so a browser keeps credentials typed into its login prompt and re-sends them on later requests to the instance, including ones another site starts. The CSRF check exempted every `Authorization` header, so such a request was accepted. A `POST`, `PUT`, `PATCH` or `DELETE` authenticated with `Basic` now answers `403` when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`, or when `Sec-Fetch-Site` is absent or `none` and `Origin` is not the request's own origin (`Origin: null` counts as another origin). The check runs on the format routes, `/api/v1` and `/v2`. Native clients (pip, twine, npm, Maven, Gradle, Helm, Docker, Cargo, Go, NuGet, conda, curl) send neither header and are unaffected, and so is the web UI, which uses the session cookie.
+
+  Behaviour changes for operators:
+
+  - **A cross-origin web application that sets `Authorization: Basic` from JavaScript on mutations now gets `403`.** Use an API token (`Bearer`), which this check never refuses.
+  - **Behind a reverse proxy that rewrites `Host` without preserving it, on a plain-HTTP deployment**, a browser's same-origin `Basic`-authenticated mutation no longer matches its `Origin` and is refused. `X-Forwarded-Host` is not read. Configure the proxy to preserve `Host`, or use an API token.
+
+- **SBOM and CVE overviews follow repository access** (#6899, #6900, #6966, GHSA-m5cg-2v6v-hf7w). The SBOM listing, CVE history by CVE id and the CVE trends overview now include only the repositories the caller can read and the API token is scoped to, the rule the per-artifact SBOM routes already apply. Trends for one repository the caller cannot read answer 404. Administrators with an unscoped credential see the whole instance as before.
+
+- **Promotion, promotion approval and the virtual member walk honour quarantine holds and rejections** (#6884, #6887, #6966, GHSA-jx5x-9mjr-9hfj). Promotion did not check the source artifact's quarantine state, so a held or rejected artifact could be promoted into a repository where it downloaded normally. Promotion (single, bulk and approval) now applies the download gate's hold check to the source row, every alias of an OCI manifest and every child manifest of an index, before it copies anything and again inside the transaction that records the copy: a held source answers `409` and a rejected one `403`, and `skip_policy_check` does not override a hold. Approve and reject now claim a pending request with one guarded update, so a request is decided once and a concurrent second decision answers `409`; an approval is spent only by the promotion that records its copy. In a virtual repository, the OCI virtual blob and manifest walks now end with a Remote member's hold (`409`/`403`) when that member's cached copy is held, instead of serving a lower member's copy; the other virtual walks already answered such a hold.
+
+- **An API token with no artifact read or write scope reads only what an anonymous caller reads** (#6897, #6898, #6966, GHSA-cq62-w9h8-9q63). Read decisions looked only at the token's owner (role grants, the admin flag, the repository restriction) and never at the token's action scopes, so a token minted for curation sync (`trigger:sync`), promotion (`promote:artifacts`) or repository administration read every `internal` repository, and every `private` repository its owner can read, on the native format routes, the REST API, listings and search. A token's scopes are now its read ceiling: `read:artifacts` reads, and so does `write:artifacts`, because publishing includes reading. Repository configuration (the repository record and list, virtual membership, labels, the release link, curation and promotion rules, signing configuration) still accepts `read:repositories` or `write:repositories`, and promoting, rejecting and requesting approval still accept `promote:artifacts`.
+
+  Behaviour changes for operators:
+
+  - **Stored tokens that stop reading non-public repositories.** Any token whose scopes include neither `read:artifacts` nor `write:artifacts` (nor a wildcard: `*`, `admin`, or the bare `read` or `write`), for example `trigger:sync`, `promote:artifacts`, `read:repositories`, `write:repositories` or `delete:artifacts` alone, and any token stored with an empty scope list. Such a token now gets the anonymous answer for artifact reads on `internal` and `private` repositories. Mint a replacement token that adds `read:artifacts` where it needs to read. Public repositories, interactive sessions and download tickets are unchanged.
+  - **Minting a token with an empty scope list is refused** with 400.
+  - **OCI:** the `/v2` pull path still requires `read:artifacts` itself (#3408), so a `write:artifacts`-only token pushes but does not pull, and its cross-repository blob mount from a non-public source falls back to a normal upload.
+
+- **A state-changing request authenticated by the session cookie needs a same-origin proof whether or not it looks like a browser request** (#6885, #6888, #6966, GHSA-w5vm-m86f-xwmj). The CSRF check applied only when the request carried Fetch Metadata or asked for `text/html`, and browsers send no Fetch Metadata to a plain-HTTP origin. A cookie-authenticated mutation without `X-Requested-With` (or `Sec-Fetch-Site: same-origin` or `none`) is now refused with `403` when `Sec-Fetch-Site` names any other site, and, when `Sec-Fetch-Site` is absent, when it is a CORS-simple request (a `POST` with no `Content-Type` or a form, multipart or `text/plain` body). The check also runs on the format routes that accept the session cookie (`/pypi`, `/ext` and others); the SAML ACS form post is the one exemption. Whether a request is exempt as header-authenticated is now decided by the credential that actually authenticated it, so an unreadable `X-API-Key` no longer exempts a cookie-authenticated request. Clients using `Authorization` or `X-API-Key` are unaffected, and the web UI already sends `X-Requested-With`; scripts that call the API with the session cookie need to send it too.
+
+- **The WASM plugin runtime moves to wasmtime 36.0.24** (#6843, #6844, #6966). wasmtime 36.0.22 is affected by 9 RustSec advisories published on 2026-12-05 (RUSTSEC-2026-0633, 0634, 0637 to 0640, 0642, 0646 and 0648), including memory corruption, guest stack overflow and host segfault issues reachable from guest code. 36.0.24 is the patched release in the same line; no API or behaviour change for plugins.
+
+- **`url` 2.5.9 and `cookie` 0.18.3 for RustSec advisories** (#6583, #6584, #6434, #6464, #6966). RUSTSEC-2026-0592 (`url`) and RUSTSEC-2026-0594 (`cookie`) are fixed by the dependency updates. RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3) is ignored in `cargo audit`: the affected AVX-512 backend is only selected on a nightly toolchain, and release builds use stable. No behaviour change.
+
+- **wasmtime and wasmtime-wasi are bumped to 36.0.22 for RUSTSEC-2026-0587** (#6356, #6357, #6966). The advisory is a WASI filesystem sandbox escape on Windows through a drive-prefixed path component. Artifact Keeper's plugin runtime gives plugins a WASI context with standard I/O only and preopens no directories, so no known path reaches it, on Windows or elsewhere. The bump stays within the 36.x line.
+
+- **The WASM plugin runtime moves to wasmtime 36.0.21** (#6273, #6275, #6966). It fixes RUSTSEC-2026-0566 (wasmtime-wasi: host memory grows without bound on empty writes to `AsyncWriteStream`), RUSTSEC-2026-0569 (panic in `Caller::get_module_export`) and RUSTSEC-2026-0571 (wasmtime-wasi-http: heap use grows without bound on empty HTTP/2 body writes). The same batch also lists RUSTSEC-2026-0573 and RUSTSEC-2026-0567, which are fixed only in wasmtime 48 and later. Neither can be reached here: upstream scopes them to wasmtime 47+ and 39+, and they need the Wasm GC proposal with a fixed GC heap or memory reservation, or a build without the `threads` feature, and the plugin engine uses none of these. Both are ignored in `.cargo/audit.toml`, with that reasoning written next to each ignore.
+
+- **lettre moves to 0.11.24 for RUSTSEC-2026-0560 to 0565** (#6205, #6206, #6966). The SMTP client no longer reads forged replies sent before the STARTTLS handshake, dot-stuffs bodies with bare CR or LF line endings, keeps a quoted local part in the envelope address, bounds SMTP reply buffering and no longer panics on a blank `EHLO` line or a CR or LF in a display name.
+
+- **libz-sys moves to 1.1.33 for RUSTSEC-2026-0544** (#6156, #6157, #6966). The two zip advisories of the same batch (RUSTSEC-2026-0545, 0548) only hit the zip 2.4.2 that utoipa-swagger-ui uses at build time, through code paths it never calls, and are ignored next to the existing zip 2.4.2 entries until the utoipa 6 move (#5176).
+
 ## [1.11.14] - 2026-11-17
 
 ### Sponsors
