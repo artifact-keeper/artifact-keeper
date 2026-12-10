@@ -50,7 +50,7 @@ formal/
 | `Proxy/MemberWalk.lean` | `classify_cache_probe`, `classify_streaming_cache_probe`, `classify_local_fetch_failure`, `classify_streaming_local`, `classify_stream_upstream`, `classify_streaming_upstream`, `upstream_candidate_indices`, `resolve_members_two_phase` (`backend/src/api/handlers/proxy_helpers.rs`) | A member that stops the walk makes every member below it irrelevant; a Local policy block and a Remote's held cache entry always stop it, whatever the member's breaker and deadline; the streaming and buffered classifiers agree on every upstream error and every probe whose headers build. As first written a held cache entry went to Pass 2, where an open download breaker or a missed deadline answered `Unavailable` and the default walk served a lower member's copy (counterexample kept); with the hold terminal but the held member still behind its breaker, an outage answered 503 instead of the hold (counterexample kept). The held member is now asked without its breaker or deadline, so the hold answers (proved). |
 | `Proxy/OriginGateMemo.lean` | `gate_through_memo` and its by-id and by-key callers (`backend/src/services/proxy_service.rs`), scoped in `maven_remote_stream` (`backend/src/api/handlers/maven.rs`) | Holds over the gate calls in one memo scope, with policies that may change part-way: a caller by id is allowed only by its own evaluation or an earlier one for the same Remote; nothing is allowed when no evaluation allows; the memo never evaluates more often; with steady policies callers by id get their own answers. For the Maven jar GET's scope, what is served is decided by the content fetch's own evaluation, and the sidecar read can differ only on an allowed jar. Records both differences: a deny written mid-scope, and the key re-pointed to another Remote, which change only the checksum header there. Liveness is not modelled. |
 | `Quarantine/DownloadGate.lean` | `download_decision` and `admin_quarantine_allowed` (`backend/crates/ak-gates/src/quarantine.rs`), which `download_gate` and `check_download_allowed` (`backend/src/services/quarantine_service.rs`) turn into HTTP answers. Every theorem also has a Kani harness on the Rust itself: see [Kani proofs](#kani-proofs). | A rejection never downloads; a hold with no expiry never lapses; a timed hold blocks for exactly its window and, once lapsed, stays lapsed; quarantine-now always blocks and is refused on a rejection. An unrecognised status (`QuarantineStatus::Unknown`) is refused with a 409, whatever its expiry: an artifact downloads only when its status is NULL, carries no hold, or is a timed hold that has lapsed. |
-| `Scan/ScanState.lean` | `classify_scan_state` and `ScanState::is_unscanned` (`backend/src/services/scan_state.rs`) | The original fall-through passes a row with an unrecognised status (counterexample included). With the fall-through closed, the gate is passed exactly when a scan completed or every row is "not applicable". |
+| `Scan/ScanState.lean` | `classify_scan_state` and `ScanState::is_unscanned` (`backend/src/services/scan_state.rs`) | The original fall-through passes a row with an unrecognised status (counterexample included). With the fall-through closed, the gate is passed exactly when a scan completed or every row is "not applicable". Covers only this classifier, not the refusals for what a completed scan could not grade (`Inconclusive`, `ArchiveUnread`). |
 
 ## Kani proofs
 
@@ -115,6 +115,31 @@ Harnesses are in the `proofs` module of the file named.
 | `Quarantine.DownloadGate.admin_quarantine_refused_on_rejection` | `quarantine::proofs::admin_quarantine_refused_exactly_on_rejection` | Stronger: refused on a rejection and on nothing else. |
 | `Quarantine.DownloadGate.admin_quarantine_always_blocks` | `quarantine::proofs::admin_quarantine_always_blocks` | The row quarantine-now writes (`quarantined`, no expiry) is modelled in the harness, as it is in the Lean; the SQL that writes it is not checked by either. |
 | (none: the model starts from a decoded status) | `quarantine::proofs::parse_is_exact`, `quarantine::proofs::known_statuses_round_trip` | Decoding the column is exact and fails closed. `parse_is_exact` is bounded: every string of up to 12 bytes. |
+
+### Guarantees with no Lean model
+
+These rules were never modelled in Lean; the harness is the proof (#6863).
+
+| Function (`backend/crates/ak-gates/src/`) | Guarantee | Harnesses |
+|---|---|---|
+| `quarantine::status_after_scan` with `download_decision` | For an artifact under a timed hold: the status findings leave never downloads, whatever the clock or a stale expiry says; the one a clean scan leaves always does. Without a timed hold findings leave `flagged`, which downloads. | `quarantine::proofs::scan_verdict_decides_the_download` |
+| `scan::classify_scan_state` | The precedence table, both directions. An artifact counts as scanned only on a completed row or on rows that all say the scanner does not apply; no rows, a crash, a scan in flight or a row status this build does not recognise never do. | `scan::proofs::classification_follows_the_precedence_table`, `scanned_only_on_evidence`, `unrecognised_row_status_is_not_vetting`, `does_not_apply_never_hides_a_crash_or_a_running_scan` |
+| `scan::any_scanner_failed` | Exactly: some scanner's latest row is a crash, or a row reopened for a retry after one (#5942). Nothing else in the set masks it (#3142). | `scan::proofs::scanner_failure_is_exact`, `a_crash_is_never_masked`, `a_row_is_never_both_inapplicable_and_failed` |
+| `scan::block_unscanned_violated`, `scan::cve_rule_blocks_on_scan_state` | Fire on exactly `InProgress`, `Failed`, `NeverScanned`, `Inconclusive` and `ArchiveUnread` (#1649); from rows, the gate passes only vetted artifacts. | `scan::proofs::block_unscanned_fires_exactly_on_unscanned`, `block_unscanned_passes_only_vetted_artifacts` |
+| `scan::block_uncataloged_violated`, `scan::post_scan_gates` | The severity check runs whenever there is something to grade, and a failed scanner never switches it off. | `scan::proofs::block_uncataloged_is_a_conjunction`, `severity_is_graded_whenever_there_is_something_to_grade` |
+| `age_gate::decide_age_gate_check` | A rejection always blocks. A version below the threshold is served only on a manual approval recorded under the current policy identity (or a pre-identity one); an automatic approval or one from another identity is voided. Ageing never blocks a version that was being served. | `age_gate::proofs::a_rejection_always_blocks`, `too_new_is_served_only_on_a_standing_manual_approval`, `an_automatic_approval_is_never_sticky`, `an_approval_under_another_identity_does_not_carry_over`, `writes_follow_from_the_row`, `ageing_never_blocks_a_served_version` |
+| `age_gate::may_relax_review`, `age_gate::policy_is_relaxed` | Only an instance administrator approves or reopens a review an instance administrator decided (#4238). Disabling the gate, lowering the age and switching the mode are relaxations; an unchanged policy and a higher age are not. | `age_gate::proofs::only_an_instance_admin_relaxes_a_locked_review`, `policy_relaxation_is_exact` |
+
+The slice proofs (`classify_scan_state`, `any_scanner_failed`) are bounded at
+four rows. Both functions fold per-row facts with no counting, so four rows
+reach every combination the rules distinguish; that argument is made by hand,
+not by Kani.
+
+The backend reduces each database row to the typed facts these functions
+read: `ScanStateRow::facts` (`backend/src/services/scan_state.rs`) decodes the
+status and matches the two error-text markers, and `decide_age_gate_check`
+(`backend/src/services/age_gate_service.rs`) decodes the review status. Those
+reductions are plain string matches covered by unit tests, not by Kani.
 
 What the harnesses assume and do not prove: timestamps are `i64` in the
 proofs and `chrono::DateTime<Utc>` in the backend, and the gate uses only

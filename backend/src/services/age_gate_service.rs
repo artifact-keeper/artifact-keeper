@@ -299,20 +299,10 @@ impl AgeGateReviewStatus {
 }
 
 /// How an existing review row's recorded basis identity relates to the
-/// repository's current policy (mode + normalized upstream fingerprint).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReviewIdentityMatch {
-    /// Recorded under exactly the current (mode, upstream) identity.
-    Matches,
-    /// Recorded under a different mode or upstream. A basis or decision from
-    /// a different identity must never satisfy the current policy.
-    Differs,
-    /// Pre-identity row (both columns NULL, written before migration 191).
-    /// Manual decisions from that era keep their effect — administrators made
-    /// them and there is no recorded identity to contradict; automatic
-    /// approvals do not, because they are recomputable bookkeeping.
-    Legacy,
-}
+/// repository's current policy (`Matches`, `Differs`, or a pre-identity
+/// `Legacy` row), and the gate's possible outcomes. Defined in
+/// `ak_gates::age_gate`, next to the proofs of the state machine.
+pub(crate) use ak_gates::age_gate::{AgeGateCheckAction, ReviewIdentityMatch};
 
 /// Policy-relevant view of an existing review row, decoupled from the row
 /// shape so [`decide_age_gate_check`] stays a pure function.
@@ -320,9 +310,11 @@ pub(crate) enum ReviewIdentityMatch {
 pub(crate) struct ReviewPolicyView {
     pub status: String,
     /// `reviewed_by IS NULL`: approved by the automatic threshold machinery
-    /// (request path or background sweep), not an administrator. Automatic
-    /// approvals are never sticky — they are re-derived from the current
-    /// basis, threshold, and upstream on every decision.
+    /// (request path or background sweep), not an administrator. Also true
+    /// for a manual approval that predates the file being decided on
+    /// ([`approval_predates_file`]). Such approvals are never sticky — they
+    /// are re-derived from the current basis, threshold, and upstream on
+    /// every decision.
     pub is_automatic: bool,
     pub identity: ReviewIdentityMatch,
 }
@@ -343,21 +335,6 @@ pub(crate) fn review_identity_match(
     }
 }
 
-/// Side-effect-free outcome of evaluating a single-version age gate check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AgeGateCheckAction {
-    Allow,
-    BlockRejected,
-    AllowAndAutoApprovePending,
-    AllowAlreadyApproved,
-    BlockAndRequestReview,
-    /// The row carries a decision the current policy must not honor (an
-    /// automatic approval, or a manual approval bound to a different
-    /// identity): void it back to pending under the current basis and
-    /// identity, and block.
-    BlockAndResetReview,
-}
-
 /// Pure state machine for [`AgeGateService::check`]: maps the existing review
 /// row (if any) and whether the version meets the age threshold *on the
 /// current clock* to the action the impure wrapper should take (DB writes,
@@ -372,38 +349,28 @@ pub(crate) enum AgeGateCheckAction {
 /// * a version that meets the threshold on the current basis is allowed —
 ///   the basis passed in was resolved under the current policy, so this is
 ///   the authoritative recomputation that makes automatic approvals inert as
-///   status (a pending row is retired to `approved` on the way through);
+///   status (a pending row may be retired to `approved` on the way through,
+///   see [`pending_review_may_auto_approve`]);
 /// * below the threshold, only a *manual* approval whose identity matches the
 ///   current policy (or a pre-identity legacy manual approval) still allows;
 /// * a manual approval under a different identity, or any automatic
 ///   approval that no longer holds (raised threshold, switched mode,
 ///   repointed upstream, legacy row), is voided back to pending and blocks;
+///   a manual approval that only predates the file blocks without being
+///   voided ([`AgeGateService::record_files_newer_than_approval`]);
 /// * anything else blocks and records/bumps the pending review.
 pub(crate) fn decide_age_gate_check(
     existing: Option<&ReviewPolicyView>,
     meets_threshold: bool,
 ) -> AgeGateCheckAction {
-    if let Some(review) = existing {
-        if review.status == AgeGateReviewStatus::Rejected.as_str() {
-            return AgeGateCheckAction::BlockRejected;
-        }
-    }
-    if meets_threshold {
-        if existing.is_some_and(|r| r.status == AgeGateReviewStatus::Pending.as_str()) {
-            return AgeGateCheckAction::AllowAndAutoApprovePending;
-        }
-        return AgeGateCheckAction::Allow;
-    }
-    match existing {
-        Some(review) if review.status == AgeGateReviewStatus::Approved.as_str() => {
-            if !review.is_automatic && review.identity != ReviewIdentityMatch::Differs {
-                AgeGateCheckAction::AllowAlreadyApproved
-            } else {
-                AgeGateCheckAction::BlockAndResetReview
-            }
-        }
-        _ => AgeGateCheckAction::BlockAndRequestReview,
-    }
+    // The rules are `ak_gates::age_gate::decide_age_gate_check`, where they
+    // are proved; this reduces the row to what they read.
+    let review = existing.map(|r| ak_gates::age_gate::Review {
+        status: ak_gates::age_gate::ReviewStatus::parse(&r.status),
+        is_automatic: r.is_automatic,
+        identity: r.identity,
+    });
+    ak_gates::age_gate::decide_age_gate_check(review, meets_threshold)
 }
 
 /// What a gated Remote's upstream says about one version on the download path.
@@ -796,31 +763,14 @@ impl AgeGateReview {
     }
 }
 
-/// Which tier of administrator is acting on the age gate (#4238).
+/// Which tier of administrator is acting on the age gate (#4238): `Instance`
+/// or `Repository`, from the caller's effective instance-admin bit
+/// (`ActorTier::of`).
 ///
 /// Since #4238 a repository's own admins operate its gate alongside instance
 /// admins. The tier decides whether an action may RELAX something an instance
 /// admin decided: only an instance admin may.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActorTier {
-    Instance,
-    Repository,
-}
-
-impl ActorTier {
-    /// The tier of a caller, from its effective instance-admin bit.
-    pub fn of(is_instance_admin: bool) -> Self {
-        if is_instance_admin {
-            Self::Instance
-        } else {
-            Self::Repository
-        }
-    }
-
-    fn is_instance(self) -> bool {
-        self == Self::Instance
-    }
-}
+pub use ak_gates::age_gate::ActorTier;
 
 /// Refuse a repository-tier approve or reopen of a review an instance admin
 /// has decided (#4238). Rejecting stays allowed: it can only tighten.
@@ -830,7 +780,7 @@ impl ActorTier {
 /// the threshold — so an instance admin's decision could otherwise be
 /// overturned by any administrator of the repository.
 pub fn require_may_relax_review(tier: ActorTier, instance_locked: bool) -> Result<()> {
-    if instance_locked && tier == ActorTier::Repository {
+    if !ak_gates::age_gate::may_relax_review(tier, instance_locked) {
         return Err(AppError::Authorization(
             "This review was decided by an instance administrator. A repository \
              administrator can reject it, but only an instance administrator can \
@@ -879,8 +829,13 @@ impl AgeGatePolicy {
     /// a tightening. A disabled gate cannot be weakened further, so any change
     /// from one is allowed.
     pub fn is_relaxed_by(self, next: AgeGatePolicy) -> bool {
-        self.enabled
-            && (!next.enabled || next.min_age_days < self.min_age_days || next.mode != self.mode)
+        ak_gates::age_gate::policy_is_relaxed(
+            self.enabled,
+            self.min_age_days,
+            next.enabled,
+            next.min_age_days,
+            next.mode != self.mode,
+        )
     }
 }
 
