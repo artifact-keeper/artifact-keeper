@@ -43,10 +43,10 @@ jobs:
   kani:
     name: Kani proofs of the gate decisions
     runs-on: ubuntu-24.04
-    # The proofs take a few minutes. The mutants run a few at a time, each on
-    # its own copy of the crate, and take a few minutes more. Well past 30
-    # minutes, something is unwinding without a bound.
-    timeout-minutes: 30
+    # The proofs and the mutants each run four at a time and take a few
+    # minutes each. Well past 20 minutes, something is unwinding without a
+    # bound or a harness has become too hard for the solver.
+    timeout-minutes: 20
     env:
       # Bump together with the version in formal/README.md. A new Kani can
       # change which checks it generates, so an upgrade is a reviewed change.
@@ -66,7 +66,7 @@ jobs:
         uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
           kani-version: ${{ env.KANI_VERSION }}
-          args: -p ak-gates --output-format=terse
+          args: -p ak-gates --output-format=terse -j 4
 
       - name: Every broken gate is caught
         run: python3 scripts/ci/kani-mutants.py

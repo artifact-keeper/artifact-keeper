@@ -137,17 +137,25 @@ MUTANTS = [
         # The duration multiplied without the clamp: overflows for a large setting.
         "hold-window-not-clamped",
         "quarantine.rs",
-        "duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000",
-        "duration_minutes * 60_000",
+        "    clamp_hold_minutes(duration_minutes) * 60_000",
+        "    duration_minutes * 60_000",
         "no_configured_duration_overflows",
     ),
     (
         # Wrapping arithmetic: a huge duration becomes a short or negative window.
         "hold-window-wraps",
         "quarantine.rs",
-        "duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000",
-        "duration_minutes.wrapping_mul(60_000)",
+        "    clamp_hold_minutes(duration_minutes) * 60_000",
+        "    duration_minutes.wrapping_mul(60_000)",
         "a_longer_duration_is_never_a_shorter_window",
+    ),
+    (
+        # The clamp is one-sided: a huge negative duration is not held back.
+        "hold-clamp-one-sided",
+        "quarantine.rs",
+        "    duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES)",
+        "    duration_minutes.min(MAX_HOLD_MINUTES)",
+        "no_configured_duration_overflows",
     ),
     # --- scan.rs ---------------------------------------------------------
     (

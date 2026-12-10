@@ -277,7 +277,12 @@ pub const MAX_HOLD_MINUTES: i64 = 100 * 365 * 24 * 60;
 /// one hundred years either way before the multiplication, so no value
 /// overflows here or pushes a present-day timestamp out of range.
 pub fn hold_window_millis(duration_minutes: i64) -> i64 {
-    duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000
+    clamp_hold_minutes(duration_minutes) * 60_000
+}
+
+/// A configured hold duration held to one hundred years either way.
+pub fn clamp_hold_minutes(duration_minutes: i64) -> i64 {
+    duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES)
 }
 
 /// Kani proofs of the gate. Each harness names the theorem of
@@ -574,19 +579,31 @@ mod proofs {
         kani::cover!(minutes == 60);
     }
 
-    /// A longer configured duration never gives a shorter window.
+    /// A longer configured duration never gives a shorter window. Checked
+    /// here: the clamp keeps the order of any two durations, and a duration
+    /// has the window of its clamped value. `no_configured_duration_overflows`
+    /// shows that window is exactly 60,000 times the clamped minutes, a
+    /// positive factor, which keeps the order too.
+    ///
+    /// Split this way because the direct form, comparing two 64-bit
+    /// products, took the solver over nine minutes.
     #[kani::proof]
     #[kani::unwind(1)]
     fn a_longer_duration_is_never_a_shorter_window() {
         let a: i64 = kani::any();
         let b: i64 = kani::any();
-        // The hypothesis: `b` is the longer duration.
-        kani::assume(a <= b);
-        assert!(hold_window_millis(a) <= hold_window_millis(b));
+        if a <= b {
+            assert!(clamp_hold_minutes(a) <= clamp_hold_minutes(b));
+        }
+        let clamped = clamp_hold_minutes(a);
+        assert!((-MAX_HOLD_MINUTES..=MAX_HOLD_MINUTES).contains(&clamped));
+        assert_eq!(hold_window_millis(a), hold_window_millis(clamped));
+        kani::cover!(a > MAX_HOLD_MINUTES, "capped above");
+        kani::cover!(a < -MAX_HOLD_MINUTES, "capped below");
         kani::cover!(
-            a < b && hold_window_millis(a) == hold_window_millis(b),
+            a < b && clamp_hold_minutes(a) == clamp_hold_minutes(b),
             "both capped"
         );
-        kani::cover!(hold_window_millis(a) < hold_window_millis(b));
+        kani::cover!(a < b && clamp_hold_minutes(a) < clamp_hold_minutes(b));
     }
 }
