@@ -1370,7 +1370,8 @@ fn session_not_found() -> Response {
 /// The token scope and the random session id were the only things between
 /// two writers of one repository. Another user's session answers exactly as
 /// an unknown one does, the #1317 rule for a session in another repository,
-/// so a caller cannot tell a live session id from a wrong one.
+/// so these three methods do not tell a caller whether a session id is live.
+/// The progress `GET` still answers for any live id (#7025).
 async fn get_owned_session(
     db: &PgPool,
     session_id: Uuid,
@@ -2429,7 +2430,8 @@ async fn cancel_chunked_upload(
     // Only the client that started the upload may cancel it. Defence in depth
     // behind the token scope + random session id. #6992: another user's
     // session answers 404 like an unknown one, as chunk and complete do; it
-    // answered 403 before, which told the caller the id was live.
+    // answered 403 before, which told the caller the id was live. The
+    // progress GET still does (#7025).
     let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
 
     // Cancel is claim-aware like every other transition on this row. A
