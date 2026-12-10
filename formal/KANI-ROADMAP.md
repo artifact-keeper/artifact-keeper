@@ -81,7 +81,8 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 - [x] `safetensors_header_len` (branch `kani/bounds`)
 - [ ] `layout_issue`, `ByteBudget::permits_for`, `metadata_sub_budget_bytes`
 - [x] `compute_security_score`, now computed without overflow (branch `kani/bounds`)
-- [ ] `Grade::from_score`, `Severity::meets_threshold`
+- [x] `Grade::from_score`, proved together with the score: a critical finding never grades A (branch `kani/grades`)
+- [ ] `Severity::meets_threshold`, once `Severity` can live in `ak-gates` without serde
 - [x] `Pagination::clamp_offset` (branch `kani/bounds`)
 - [x] Every production handler that computed `(page - 1) * per_page` by hand moved onto `offset_for`, `page_offset_within` or `page_offset_i64` (branch `kani/paging`, #7004)
 - [ ] Timing: `apply_jitter`, `webhook_endpoint_backoff_base_secs`, `CircuitSettings::open_period`, `rescan_cooldown_remaining`
