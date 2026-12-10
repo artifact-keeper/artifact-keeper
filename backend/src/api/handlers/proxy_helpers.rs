@@ -9485,7 +9485,7 @@ pub(crate) fn maven_gav_like_pattern(group_id: &str, artifact_id: &str, version:
 /// `path LIKE` against `artifacts.path`. Every segment is escaped to
 /// neutralise `%` / `_` / `\` so a crafted artifactId or version cannot
 /// widen the match. Uses the `(repository_id, path)` btree
-/// (`idx_artifacts_repo_path`).
+/// (`artifacts_repository_id_path_key`).
 ///
 /// Fails closed on DB error (matches `virtual_non_remote_owns_name`).
 #[allow(clippy::result_large_err)]
