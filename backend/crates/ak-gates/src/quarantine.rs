@@ -196,6 +196,90 @@ pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
     }
 }
 
+/// Where an active hold came from (`artifacts.quarantine_source`, #4510).
+/// Recorded next to `quarantine_status = 'quarantined'`, so the download
+/// gate can answer a scan-policy hold with the policy 403 instead of the
+/// quarantine 409 without matching on the free-text reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum HoldSource {
+    /// The upload-time quarantine period; always timed.
+    Upload,
+    /// An administrator's quarantine-now.
+    Admin,
+    /// A scan policy refused the artifact after a scan.
+    ScanPolicy,
+}
+
+impl HoldSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Admin => "admin",
+            Self::ScanPolicy => "scan_policy",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "upload" => Some(Self::Upload),
+            "admin" => Some(Self::Admin),
+            "scan_policy" => Some(Self::ScanPolicy),
+            _ => None,
+        }
+    }
+}
+
+/// How the download gate answers an ACTIVE `quarantined` hold (#4510).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldAnswer {
+    /// 409: held pending review (upload period, administrator).
+    Quarantine,
+    /// 403: the repository's scan policy refuses the artifact.
+    ScanPolicy,
+    /// The recorded source does not settle it (no source, a source this
+    /// build does not recognise, or one that contradicts the row): ask the
+    /// scan policy, the same evaluation the gate's policy half runs.
+    AskPolicy,
+}
+
+/// Classify an active hold by its recorded source (#4510). `source` is
+/// `None` for a NULL column and for a value this build does not recognise.
+///
+/// An `upload` source is only trusted on a timed hold: upload holds always
+/// carry an expiry, and a scanner write that turns a released upload hold
+/// into a permanent policy hold does not rewrite the source, so `upload`
+/// with no expiry is a stale label, not an upload hold.
+pub fn classify_hold_source(source: Option<HoldSource>, timed: bool) -> HoldAnswer {
+    let Some(source) = source else {
+        return HoldAnswer::AskPolicy;
+    };
+    match source {
+        HoldSource::ScanPolicy => HoldAnswer::ScanPolicy,
+        HoldSource::Admin => HoldAnswer::Quarantine,
+        HoldSource::Upload => {
+            if timed {
+                HoldAnswer::Quarantine
+            } else {
+                HoldAnswer::AskPolicy
+            }
+        }
+    }
+}
+
+/// The longest hold window, in minutes: one hundred years. A configured
+/// duration beyond it is treated as this.
+pub const MAX_HOLD_MINUTES: i64 = 100 * 365 * 24 * 60;
+
+/// A configured hold duration in milliseconds, for adding to a timestamp.
+///
+/// The duration is a number an administrator typed. It is clamped to
+/// one hundred years either way before the multiplication, so no value
+/// overflows here or pushes a present-day timestamp out of range.
+pub fn hold_window_millis(duration_minutes: i64) -> i64 {
+    duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000
+}
+
 /// Kani proofs of the gate. Each harness names the theorem of
 /// `formal/ArtifactKeeper/Quarantine/DownloadGate.lean` it replaces; the Lean
 /// model proves these about a hand-written copy, the harnesses prove them
@@ -442,5 +526,67 @@ mod proofs {
             "findings, with a hold window already past"
         );
         kani::cover!(!has_findings, "clean scan");
+    }
+
+    /// A hold answers as a scan-policy refusal only when a scan policy
+    /// recorded it, and as a plain quarantine only when an administrator
+    /// did or it is a timed upload hold. Anything else (no source, or an
+    /// `upload` label on a hold with no expiry) asks the policy.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_hold_is_answered_by_its_source() {
+        let source: Option<HoldSource> = kani::any();
+        let timed: bool = kani::any();
+        let answer = classify_hold_source(source, timed);
+        assert_eq!(
+            answer == HoldAnswer::ScanPolicy,
+            source == Some(HoldSource::ScanPolicy)
+        );
+        assert_eq!(
+            answer == HoldAnswer::Quarantine,
+            source == Some(HoldSource::Admin) || (source == Some(HoldSource::Upload) && timed)
+        );
+        if source.is_none() {
+            assert_eq!(answer, HoldAnswer::AskPolicy);
+        }
+        kani::cover!(source == Some(HoldSource::Upload) && !timed, "stale label");
+        kani::cover!(answer == HoldAnswer::ScanPolicy && timed);
+        kani::cover!(source.is_none());
+    }
+
+    /// No configured duration overflows: the window is within one hundred
+    /// years either way for every `i64`, is exact inside that range, and
+    /// keeps the sign of what was configured.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn no_configured_duration_overflows() {
+        let minutes: i64 = kani::any();
+        let millis = hold_window_millis(minutes);
+        let cap = MAX_HOLD_MINUTES as i128 * 60_000;
+        assert!((millis as i128) <= cap && (millis as i128) >= -cap);
+        if minutes >= -MAX_HOLD_MINUTES && minutes <= MAX_HOLD_MINUTES {
+            assert_eq!(millis as i128, minutes as i128 * 60_000);
+        }
+        assert_eq!(millis > 0, minutes > 0);
+        assert_eq!(millis < 0, minutes < 0);
+        kani::cover!(minutes == i64::MAX);
+        kani::cover!(minutes == i64::MIN);
+        kani::cover!(minutes == 60);
+    }
+
+    /// A longer configured duration never gives a shorter window.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_longer_duration_is_never_a_shorter_window() {
+        let a: i64 = kani::any();
+        let b: i64 = kani::any();
+        // The hypothesis: `b` is the longer duration.
+        kani::assume(a <= b);
+        assert!(hold_window_millis(a) <= hold_window_millis(b));
+        kani::cover!(
+            a < b && hold_window_millis(a) == hold_window_millis(b),
+            "both capped"
+        );
+        kani::cover!(hold_window_millis(a) < hold_window_millis(b));
     }
 }

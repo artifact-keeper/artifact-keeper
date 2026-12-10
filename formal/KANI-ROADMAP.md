@@ -60,8 +60,8 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 - [x] `decide_age_gate_check` over a typed review status
 - [x] `AgeGatePolicy::is_relaxed_by`, `require_may_relax_review`
 - [ ] `review_identity_match`, and the copy of the age-gate rule in `classify_versions_for_metadata_listing`: one rule [backend-touch]
-- [ ] `classify_hold_source`: typed hold source [backend-touch]
-- [ ] `quarantine_until`, `quarantine_until_from_release`: time as an integer; no panic for any duration the settings API accepts [backend-touch]
+- [x] `classify_hold_source` over a typed hold source (branch `kani/holds`)
+- [x] `quarantine_until`, `quarantine_until_from_release`: no overflow for any configured duration (branch `kani/holds`)
 
 ### K2: access decisions (branch `kani/access-gates`)
 - [x] `read_baseline`; `tree_access_allowed` proved equal to it; `should_allow_repo_access`

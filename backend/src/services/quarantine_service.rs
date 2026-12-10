@@ -107,48 +107,17 @@ const DEFAULT_DURATION_MINUTES: i64 = 60;
 /// answer a scan-policy hold with the policy 403 instead of the quarantine
 /// 409 without matching on the free-text reason (an administrator can type
 /// `Policy '...'` too).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldSource {
-    /// The upload-time quarantine period ([`apply_upload_hold`]); always timed.
-    Upload,
-    /// An administrator's quarantine-now ([`quarantine_now`]).
-    Admin,
-    /// A scan policy refused the artifact after a scan.
-    ScanPolicy,
-}
-
-impl HoldSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Upload => "upload",
-            Self::Admin => "admin",
-            Self::ScanPolicy => "scan_policy",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "upload" => Some(Self::Upload),
-            "admin" => Some(Self::Admin),
-            "scan_policy" => Some(Self::ScanPolicy),
-            _ => None,
-        }
-    }
-}
-
-/// How the download gate answers an ACTIVE `quarantined` hold (#4510).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldAnswer {
-    /// 409: held pending review (upload period, administrator).
-    Quarantine,
-    /// 403: the repository's scan policy refuses the artifact.
-    ScanPolicy,
-    /// The recorded source does not settle it (no source: a hold written by
-    /// a scanner before #5153, by a 1.11 replica during a rolling upgrade, or
-    /// before migration 299; or a source that contradicts the row): ask the scan
-    /// policy, the same evaluation the gate's policy half runs.
-    AskPolicy,
-}
+///
+/// `HoldSource` is `Upload` (the upload-time quarantine period,
+/// [`apply_upload_hold`]; always timed), `Admin` (an administrator's
+/// quarantine-now, [`quarantine_now`]) or `ScanPolicy`. `HoldAnswer` is how
+/// the gate answers an active hold: `Quarantine` (409), `ScanPolicy` (403) or
+/// `AskPolicy` when the recorded source does not settle it (no source: a hold
+/// written by a scanner before #5153, by a 1.11 replica during a rolling
+/// upgrade, or before migration 299; or a source that contradicts the row).
+/// Both are defined in `ak_gates::quarantine`, next to the proof of
+/// `classify_hold_source`.
+pub use ak_gates::quarantine::{HoldAnswer, HoldSource};
 
 /// Pure classification of an active hold by its recorded source (#4510).
 ///
@@ -157,17 +126,7 @@ pub enum HoldAnswer {
 /// hold into a permanent policy hold does not rewrite the source, so
 /// `upload` with no expiry is a stale label, not an upload hold.
 pub fn classify_hold_source(source: Option<&str>, until: Option<DateTime<Utc>>) -> HoldAnswer {
-    // The lint denied in this module does not look inside `Option`, so the
-    // match is over the bare enum.
-    let Some(source) = source.and_then(HoldSource::parse) else {
-        return HoldAnswer::AskPolicy;
-    };
-    match source {
-        HoldSource::ScanPolicy => HoldAnswer::ScanPolicy,
-        HoldSource::Admin => HoldAnswer::Quarantine,
-        HoldSource::Upload if until.is_some() => HoldAnswer::Quarantine,
-        HoldSource::Upload => HoldAnswer::AskPolicy,
-    }
+    ak_gates::quarantine::classify_hold_source(source.and_then(HoldSource::parse), until.is_some())
 }
 
 /// The 403 a scan-policy refusal answers, shared by the policy half of the
@@ -230,7 +189,17 @@ pub fn supports_quarantine(repo_type: &RepositoryType) -> bool {
 
 /// Calculate the quarantine expiry timestamp from now.
 pub fn quarantine_until(config: &QuarantineConfig, now: DateTime<Utc>) -> DateTime<Utc> {
-    now + Duration::minutes(config.duration_minutes)
+    add_hold_window(now, config.duration_minutes)
+}
+
+/// `from` plus a configured hold duration. The duration is a number an
+/// administrator typed: `ak_gates::quarantine::hold_window_millis` clamps it
+/// to one hundred years, so the addition cannot overflow for any setting
+/// (the unbounded `now + Duration::minutes(..)` it replaces could).
+fn add_hold_window(from: DateTime<Utc>, duration_minutes: i64) -> DateTime<Utc> {
+    let window = Duration::milliseconds(ak_gates::quarantine::hold_window_millis(duration_minutes));
+    from.checked_add_signed(window)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Calculate the quarantine expiry from the upstream release date.
@@ -246,7 +215,7 @@ pub fn quarantine_until_from_release(
     release_date: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    release_date.unwrap_or(now) + Duration::minutes(config.duration_minutes)
+    add_hold_window(release_date.unwrap_or(now), config.duration_minutes)
 }
 
 /// Leave out of an npm packument the versions whose files the policy still

@@ -117,6 +117,31 @@ MUTANTS = [
         "    if has_findings {\n        QuarantineStatus::Quarantined",
         "scan_verdict_decides_the_download",
     ),
+    (
+        # #4510: an upload label on a hold with no expiry is trusted, so a
+        # scan-policy hold that kept the old label answers as a quarantine.
+        "stale-upload-label-trusted",
+        "quarantine.rs",
+        "            if timed {\n                HoldAnswer::Quarantine\n            } else {\n                HoldAnswer::AskPolicy",
+        "            if timed {\n                HoldAnswer::Quarantine\n            } else {\n                HoldAnswer::Quarantine",
+        "a_hold_is_answered_by_its_source",
+    ),
+    (
+        # The duration multiplied without the clamp: overflows for a large setting.
+        "hold-window-not-clamped",
+        "quarantine.rs",
+        "duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000",
+        "duration_minutes * 60_000",
+        "no_configured_duration_overflows",
+    ),
+    (
+        # Wrapping arithmetic: a huge duration becomes a short or negative window.
+        "hold-window-wraps",
+        "quarantine.rs",
+        "duration_minutes.clamp(-MAX_HOLD_MINUTES, MAX_HOLD_MINUTES) * 60_000",
+        "duration_minutes.wrapping_mul(60_000)",
+        "a_longer_duration_is_never_a_shorter_window",
+    ),
     # --- scan.rs ---------------------------------------------------------
     (
         # The #6819 shape for scan rows: a status this build does not
