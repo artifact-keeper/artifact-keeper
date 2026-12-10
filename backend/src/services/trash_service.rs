@@ -54,6 +54,7 @@ use crate::api::dto::{Pagination, PaginationQuery};
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::peer_instance_service::{PeerInstanceService, PublishedArtifact};
+use crate::services::storage_gc_service::{StorageGcService, TrashPurgeClaim};
 use crate::storage::{StorageLocation, StorageRegistry};
 
 /// Largest `per_page` the list endpoint honours.
@@ -491,6 +492,22 @@ impl TrashService {
             .bind(&candidate.storage_path)
             .fetch_all(&mut *tx)
             .await?;
+        // #6968: the object goes the way GC deletes one. Its slot is leased
+        // here, before the reference check, so a same-bytes upload either
+        // committed already (the check sees its row) or finds the lease and
+        // does not trust the object; the delete itself runs after the commit.
+        let is_cache_object =
+            crate::services::proxy_service::ProxyService::is_proxy_cache_key(&storage_key);
+        let location = StorageLocation {
+            backend: candidate.storage_backend.clone(),
+            path: candidate.storage_path.clone(),
+        };
+        let mut claim = if is_cache_object {
+            None
+        } else {
+            let storage = self.storage_registry.backend_for(&location)?;
+            Some(TrashPurgeClaim::journal(&mut tx, storage, &location, &storage_key).await?)
+        };
         let still_referenced: bool = sqlx::query_scalar(KEY_STILL_REFERENCED_SQL)
             .bind(&storage_key)
             .bind(&candidate.storage_backend)
@@ -534,28 +551,21 @@ impl TrashService {
             );
         }
 
-        let is_cache_object =
-            crate::services::proxy_service::ProxyService::is_proxy_cache_key(&storage_key);
-        let storage_reclaimed = !still_referenced && !is_cache_object;
-        if storage_reclaimed {
-            let storage = self.storage_registry.backend_for(&StorageLocation {
-                backend: candidate.storage_backend.clone(),
-                path: candidate.storage_path.clone(),
-            })?;
-            // Deleted under the row locks, as GC does; an absent object is fine.
-            match storage.delete(&storage_key).await {
-                Ok(()) | Err(AppError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
-            crate::services::storage_gc_service::reclaim_maven_sidecars(
-                &mut tx,
-                storage.as_ref(),
-                &storage_key,
-                &candidate.storage_backend,
-            )
-            .await?;
+        if let Some(claim) = claim.as_mut().filter(|_| !still_referenced) {
+            claim.with_sidecars(&mut tx, &location).await?;
         }
         tx.commit().await?;
+
+        // Re-checked, deleted and the slot dropped with no transaction open;
+        // a failed delete stays journaled for GC.
+        let storage_reclaimed = match claim {
+            Some(claim) => {
+                StorageGcService::new(self.db.clone(), self.storage_registry.clone())
+                    .finish_trash_purge(claim)
+                    .await
+            }
+            None => false,
+        };
 
         Ok(candidate.row.into_purged(storage_reclaimed))
     }
@@ -1289,6 +1299,66 @@ pub(crate) mod tests {
         );
         assert!(live_peer_left);
         assert!(object_left, "a shared object is left for GC");
+    }
+
+    /// #6968 (G1): a live row for the same bytes that commits after the
+    /// purge checked for references, but before its object delete, keeps the
+    /// object. The purge is held right after its check by a lock on
+    /// `promotion_approvals`, the next table it writes.
+    #[tokio::test]
+    async fn purge_keeps_an_object_a_row_committed_after_its_check_6968() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let uid = Uuid::new_v4().simple().to_string();
+        let key = format!("generic/race-{uid}");
+        put_object(&fx, &key).await;
+        let target = seed_row(&fx, &format!("generic/a-{uid}"), &key, true).await;
+
+        let mut gate = fx.pool.begin().await.expect("begin gate");
+        sqlx::query("LOCK TABLE promotion_approvals IN EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await
+            .expect("lock promotion_approvals");
+        let svc = service(&fx, 30);
+        let purge = tokio::spawn(async move { svc.purge(target).await });
+        let mut held = false;
+        for _ in 0..500 {
+            held = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' \
+                   AND query LIKE 'DELETE FROM promotion_approvals%')",
+            )
+            .fetch_one(&fx.pool)
+            .await
+            .expect("poll purge");
+            if held {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The same bytes uploaded at another path commit now.
+        let live = seed_row(&fx, &format!("generic/b-{uid}"), &key, false).await;
+        gate.rollback().await.expect("release gate");
+        let purged = purge.await.expect("join purge");
+        let target_left = row_exists(&fx, target).await;
+        let live_left = row_exists(&fx, live).await;
+        let object_left = object_exists(&fx, &key).await;
+        let slot_left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates WHERE storage_key = $1)",
+        )
+        .bind(&key)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("slot");
+        fx.teardown().await;
+
+        assert!(held, "the purge reached the gate");
+        assert!(!purged.expect("purge").storage_reclaimed);
+        assert!(!target_left);
+        assert!(live_left);
+        assert!(object_left, "a live row's bytes survive the purge");
+        assert!(!slot_left, "the purge drops the slot it leased");
     }
 
     #[tokio::test]
