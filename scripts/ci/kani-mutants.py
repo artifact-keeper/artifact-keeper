@@ -317,6 +317,46 @@ MUTANTS = [
     ),
     # --- access.rs -------------------------------------------------------
     (
+        # An empty restriction is read as no restriction.
+        "empty-restriction-grants-everything",
+        "scope.rs",
+        "        Some(ids) => ids.contains(id),",
+        "        Some(ids) => ids.is_empty() || ids.contains(id),",
+        "an_empty_restriction_grants_nothing",
+    ),
+    (
+        # An unfiltered view is left unfiltered under a restricted token (#1803).
+        "restricted-token-sees-unfiltered-view",
+        "scope.rs",
+        "            None => Some(scope.to_vec()),",
+        "            None => None,",
+        "a_token_never_widens_what_is_visible",
+    ),
+    (
+        # The token's list replaces the visible set instead of narrowing it.
+        "token-list-replaces-visible-set",
+        "scope.rs",
+        "            Some(ids) => Some(ids.into_iter().filter(|id| scope.contains(id)).collect()),",
+        "            Some(_) => Some(scope.to_vec()),",
+        "a_token_never_widens_what_is_visible",
+    ),
+    (
+        # A credential whose restriction matches nothing mints an unrestricted token.
+        "empty-restriction-mints-unrestricted",
+        "scope.rs",
+        "        Some(0) => MintCeiling::RefusedEmpty,",
+        "        Some(0) => MintCeiling::Unrestricted,",
+        "a_restricted_credential_never_mints_unrestricted",
+    ),
+    (
+        # A restricted credential may name its own restriction.
+        "restricted-credential-names-restriction",
+        "scope.rs",
+        "        Some(_) if requests_restriction => MintCeiling::RefusedNamesRestriction,",
+        "        Some(_) if requests_restriction => MintCeiling::Unrestricted,",
+        "a_restricted_credential_never_mints_unrestricted",
+    ),
+    (
         # A repository-restricted admin token keeps admin (GHSA-8jr5-m466-gr96).
         "restricted-token-keeps-admin",
         "access.rs",
