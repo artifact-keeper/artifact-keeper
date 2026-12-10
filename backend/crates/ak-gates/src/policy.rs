@@ -16,7 +16,7 @@ impl StoredValue {
     pub fn as_bool(self) -> Option<bool> {
         match self {
             StoredValue::Value(b) => Some(b),
-            _ => None,
+            StoredValue::Absent | StoredValue::Invalid => None,
         }
     }
 }
