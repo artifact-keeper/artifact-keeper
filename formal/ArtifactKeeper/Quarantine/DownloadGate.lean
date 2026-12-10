@@ -1,8 +1,13 @@
 /-!
 # Quarantine download gate
 
-A model of `check_download_allowed`, `admin_quarantine_allowed` and
-`status_after_scan` (`backend/src/services/quarantine_service.rs`).
+A model of `download_decision` and `admin_quarantine_allowed`
+(`backend/crates/ak-gates/src/quarantine.rs`), which `download_gate` and
+`check_download_allowed` (`backend/src/services/quarantine_service.rs`) turn
+into HTTP answers, and of `status_after_scan` in that file.
+
+Every theorem here also has a Kani harness that proves it on the Rust itself
+(`formal/README.md`, "Theorems and their harnesses").
 
 The gate reads `artifacts.quarantine_status` and `quarantine_until`. This file
 proves what the gate guarantees about each kind of hold as time passes, and

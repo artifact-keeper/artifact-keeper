@@ -46,6 +46,9 @@ test-shard-router = []
 [dependencies]
 # Commit, version and Debian Release Date floor (#6181)
 ak-build-info = { path = "crates/ak-build-info" }
+# The pure security decisions, model-checked with Kani (#6830). `sqlx` turns on
+# the column decoders for the types it defines.
+ak-gates = { path = "crates/ak-gates", features = ["sqlx"] }
 openssl = { workspace = true, optional = true }
 # Async runtime
 tokio.workspace = true

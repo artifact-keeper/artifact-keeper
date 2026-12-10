@@ -109,6 +109,13 @@ name = "ak-build-info"
 version = "1.13.0"
 
 [[package]]
+name = "ak-gates"
+version = "1.13.0"
+dependencies = [
+ "sqlx",
+]
+
+[[package]]
 name = "aligned-vec"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,6 +273,7 @@ version = "1.13.0"
 dependencies = [
  "aes-gcm",
  "ak-build-info",
+ "ak-gates",
  "anyhow",
  "async-stream",
  "async-trait",
