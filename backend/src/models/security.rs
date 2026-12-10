@@ -57,10 +57,10 @@ impl Severity {
     /// Penalty weight used in security score calculation.
     pub fn penalty_weight(self) -> i32 {
         match self {
-            Severity::Critical => 25,
-            Severity::High => 10,
-            Severity::Medium => 3,
-            Severity::Low => 1,
+            Severity::Critical => ak_gates::bounds::CRITICAL_PENALTY,
+            Severity::High => ak_gates::bounds::HIGH_PENALTY,
+            Severity::Medium => ak_gates::bounds::MEDIUM_PENALTY,
+            Severity::Low => ak_gates::bounds::LOW_PENALTY,
             Severity::Info => 0,
         }
     }

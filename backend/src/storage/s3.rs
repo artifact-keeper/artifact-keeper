@@ -460,9 +460,10 @@ impl Drop for MultipartAbortGuard {
 fn copy_part_ranges(size: u64, part_size: u64) -> Vec<(u64, u64)> {
     let mut ranges = Vec::new();
     let mut start = 0u64;
-    while start < size {
-        let end = (start + part_size).min(size) - 1;
-        ranges.push((start, end));
+    // `part_range` is proved to stay inside the object and to advance for
+    // every size and part size, so `end + 1` cannot overflow: `end < size`.
+    while let Some((part_start, end)) = ak_gates::bounds::part_range(start, size, part_size) {
+        ranges.push((part_start, end));
         start = end + 1;
     }
     ranges

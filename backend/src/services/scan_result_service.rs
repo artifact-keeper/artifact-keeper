@@ -216,6 +216,12 @@ impl InventoryStatus {
 // Pure helper functions (no DB, testable in isolation)
 // ---------------------------------------------------------------------------
 
+/// A finding count as `i32`: one past `i32::MAX` stays there, so a very large
+/// count is never scored as a small or negative one.
+pub(crate) fn count_as_i32(count: i64) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
 /// Compute a security score from severity counts using the penalty weight model.
 ///
 /// Returns `(score, grade)` where score is clamped to `[0, 100]`.
@@ -225,11 +231,9 @@ pub(crate) fn compute_security_score(
     medium: i32,
     low: i32,
 ) -> (i32, Grade) {
-    let penalty = critical * Severity::Critical.penalty_weight()
-        + high * Severity::High.penalty_weight()
-        + medium * Severity::Medium.penalty_weight()
-        + low * Severity::Low.penalty_weight();
-    let score = (100 - penalty).clamp(0, 100);
+    // `ak_gates::bounds::security_score`: the weights of
+    // `Severity::penalty_weight`, summed without overflow.
+    let score = ak_gates::bounds::security_score(critical, high, medium, low);
     let grade = Grade::from_score(score);
     (score, grade)
 }
@@ -3488,14 +3492,14 @@ impl ScanResultService {
         )
         .await?;
 
-        let critical = counts.critical as i32;
-        let high = counts.high as i32;
-        let medium = counts.medium as i32;
-        let low = counts.low as i32;
-        let acknowledged = counts.acknowledged as i32;
+        let critical = count_as_i32(counts.critical);
+        let high = count_as_i32(counts.high);
+        let medium = count_as_i32(counts.medium);
+        let low = count_as_i32(counts.low);
+        let acknowledged = count_as_i32(counts.acknowledged);
         // Open vulnerabilities of every severity: what the dashboard's
         // "Open Findings" tile counts across all repositories.
-        let total = counts.open as i32;
+        let total = count_as_i32(counts.open);
 
         let (score, grade) = compute_security_score(critical, high, medium, low);
 
@@ -4449,6 +4453,16 @@ mod tests {
         let (score, grade) = compute_security_score(0, 0, 0, 0);
         assert_eq!(score, 100);
         assert_eq!(grade, Grade::A);
+    }
+
+    #[test]
+    fn test_count_past_i32_still_costs() {
+        assert_eq!(count_as_i32(7), 7);
+        assert_eq!(count_as_i32(i64::from(i32::MAX)), i32::MAX);
+        for critical in [1i64 << 31, 1 << 32, i64::MAX] {
+            let (score, grade) = compute_security_score(count_as_i32(critical), 0, 0, 0);
+            assert_eq!((score, grade), (0, Grade::F), "{critical}");
+        }
     }
 
     #[test]
