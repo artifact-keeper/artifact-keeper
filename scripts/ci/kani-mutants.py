@@ -453,6 +453,95 @@ MUTANTS = [
         "    if prefix > 128 {\n        return true;",
         "ipv6_prefix_membership_is_exact",
     ),
+    # --- bounds.rs -------------------------------------------------------
+    (
+        # The score as first written: 32-bit arithmetic that overflows.
+        "score-in-wrapping-32-bit",
+        "bounds.rs",
+        "    let penalty = i64::from(critical) * i64::from(CRITICAL_PENALTY)",
+        "    let penalty = i64::from(critical.wrapping_mul(CRITICAL_PENALTY))",
+        "findings_always_cost",
+    ),
+    (
+        # No lower clamp: a negative score.
+        "score-not-clamped",
+        "bounds.rs",
+        "let score = (100 - penalty).clamp(0, 100);",
+        "let score = (100 - penalty).clamp(-100, 100);",
+        "the_score_stays_in_range",
+    ),
+    (
+        # A finding that improves the score.
+        "low-findings-raise-the-score",
+        "bounds.rs",
+        "        + i64::from(low) * i64::from(LOW_PENALTY);",
+        "        - i64::from(low) * i64::from(LOW_PENALTY);",
+        "another_finding_never_raises_the_score",
+    ),
+    (
+        # Page 0 is not lifted to page 1: `page - 1` underflows.
+        "page-zero-not-clamped",
+        "bounds.rs",
+        "let page = page.unwrap_or(1).max(1);",
+        "let page = page.unwrap_or(1);",
+        "the_offset_is_never_negative",
+    ),
+    (
+        # The signed offset multiplies without saturating.
+        "signed-offset-overflows",
+        "bounds.rs",
+        "let offset = (page - 1).saturating_mul(per_page);",
+        "let offset = (page - 1).wrapping_mul(per_page);",
+        "the_signed_offset_is_never_negative",
+    ),
+    (
+        # A session already past its cap is given the whole cap again.
+        "session-cap-ignores-what-it-holds",
+        "bounds.rs",
+        "        .saturating_sub(existing_bytes)\n        .try_into()",
+        "        .saturating_sub(0)\n        .try_into()",
+        "a_session_never_passes_its_cap",
+    ),
+    (
+        # A corrupt negative stored size admits an unlimited body.
+        "negative-session-size-is-unlimited",
+        "bounds.rs",
+        "        Err(_) => return 0,",
+        "        Err(_) => return usize::MAX,",
+        "a_session_never_passes_its_cap",
+    ),
+    (
+        # The part walk as first written: the end overflows near u64::MAX.
+        "part-end-overflows",
+        "bounds.rs",
+        "let end = start.saturating_add(part_size.max(1)).min(size) - 1;",
+        "let end = (start + part_size.max(1)).min(size) - 1;",
+        "a_part_stays_inside_the_object",
+    ),
+    (
+        # Parts overlap by one byte.
+        "parts-one-byte-long",
+        "bounds.rs",
+        "let end = start.saturating_add(part_size.max(1)).min(size) - 1;",
+        "let end = start.saturating_add(1).min(size) - 1;",
+        "the_parts_tile_the_object",
+    ),
+    (
+        # The 8-byte prefix is not counted: the header runs past the file.
+        "header-ignores-its-prefix",
+        "bounds.rs",
+        "if declared > file_size.saturating_sub(8) {",
+        "if declared > file_size {",
+        "an_accepted_header_fits_the_file",
+    ),
+    (
+        # The limit check is skipped for a header that fits the file.
+        "header-limit-reported-as-file",
+        "bounds.rs",
+        "        return Err(HeaderLenError::OverLimit);",
+        "        return Err(HeaderLenError::OverFile);",
+        "a_refused_header_names_its_reason",
+    ),
 ]
 
 

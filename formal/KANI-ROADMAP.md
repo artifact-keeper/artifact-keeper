@@ -75,11 +75,15 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 ### K3: numeric and bounds logic (#6836)
 - [x] Outbound-address checks: `is_blocked_ipv4`, `is_blocked_ipv6` as a classification with the allow decision passed in; `ipv4_in_prefix`, `ipv6_in_prefix` (on branch `kani/access-gates`)
 - [ ] `CidrRange::contains`
-- [ ] Upload and range arithmetic: `upload_session_body_limit`, `download_range_header`, S3 `byte_range`, `copy_part_ranges`, `adaptive_part_size`, GCS `content_range`
+- [x] `upload_session_body_limit`, `copy_part_ranges` (branch `kani/bounds`)
+- [ ] `download_range_header`, S3 `byte_range`, `adaptive_part_size`, GCS `content_range`
 - [ ] The window logic of both `parse_byte_range` functions, split from the number parsing [backend-touch]
-- [ ] Untrusted sizes: `safetensors_header_len`, `layout_issue`, `ByteBudget::permits_for`, `metadata_sub_budget_bytes`
-- [ ] `compute_security_score`, `Grade::from_score`, `Severity::meets_threshold`
-- [ ] Paging: `Pagination::clamp_offset`, and the handlers that compute an offset by hand moved onto it [backend-touch]
+- [x] `safetensors_header_len` (branch `kani/bounds`)
+- [ ] `layout_issue`, `ByteBudget::permits_for`, `metadata_sub_budget_bytes`
+- [x] `compute_security_score`, now computed without overflow (branch `kani/bounds`)
+- [ ] `Grade::from_score`, `Severity::meets_threshold`
+- [x] `Pagination::clamp_offset` (branch `kani/bounds`)
+- [ ] The roughly thirty handlers that compute `(page - 1) * per_page` by hand moved onto `page_offset` or `page_offset_i64` [backend-touch]
 - [ ] Timing: `apply_jitter`, `webhook_endpoint_backoff_base_secs`, `CircuitSettings::open_period`, `rescan_cooldown_remaining`
 
 ### K4: proxy and lifecycle decisions
