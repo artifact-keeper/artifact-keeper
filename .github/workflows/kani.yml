@@ -1,0 +1,72 @@
+name: Kani Proofs
+
+# Model-checks the pure security decisions in backend/crates/ak-gates with
+# Kani (#6830). The Lean models under formal/ prove properties of hand-written
+# copies of these rules; these proofs are about the Rust that ships.
+#
+# Three checks, in the order of what they cost:
+#   1. the harness rules (every harness bounded, non-vacuous, its assumptions
+#      explained), a text check that needs no Kani;
+#   2. every harness verifies;
+#   3. every deliberate break of a decision function is caught by the harness
+#      that claims to cover it. A proof that passes says nothing until it has
+#      been seen to fail (#6821).
+#
+# ak-gates has no dependencies without its `sqlx` feature, so Kani compiles
+# that one crate and the job needs no build of the backend.
+
+on:
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - 'backend/crates/ak-gates/**'
+      - 'scripts/ci/check-kani-harnesses.py'
+      - 'scripts/ci/kani-mutants.py'
+      - '.github/workflows/kani.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'backend/crates/ak-gates/**'
+      - 'scripts/ci/check-kani-harnesses.py'
+      - 'scripts/ci/kani-mutants.py'
+      - '.github/workflows/kani.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    name: Kani proofs of the gate decisions
+    runs-on: ubuntu-24.04
+    # The proofs take under two minutes and the mutants about as long again;
+    # the rest is installing Kani. Well past that, something is unwinding
+    # without a bound.
+    timeout-minutes: 20
+    env:
+      # Bump together with the version in formal/README.md. A new Kani can
+      # change which checks it generates, so an upgrade is a reviewed change.
+      KANI_VERSION: 0.68.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Harness rules
+        run: |
+          python3 scripts/ci/check-kani-harnesses.py self-test
+          python3 scripts/ci/check-kani-harnesses.py check
+
+      - name: Verify every harness
+        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        with:
+          kani-version: ${{ env.KANI_VERSION }}
+          args: -p ak-gates --output-format=terse
+
+      - name: Every broken gate is caught
+        run: python3 scripts/ci/kani-mutants.py
