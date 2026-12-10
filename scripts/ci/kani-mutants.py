@@ -10,17 +10,24 @@ survives, a mutant whose `find` text is not in the file exactly once (the
 code moved on and the mutant is stale), and a run that fails for any other
 reason (it does not compile) all fail this script.
 
-The source file is restored after every mutant, and on exit however the
-script ends.
+Each mutant is applied to a private copy of the crate in a temporary
+directory, never to the checked-out source, so several run at once and a
+build of the real crate can go on beside them.
 
-    kani-mutants.py            run every mutant
-    kani-mutants.py <name>...  run the named mutants
-    kani-mutants.py --list     the mutants and the harness expected to kill each
+    kani-mutants.py                 run every mutant
+    kani-mutants.py <name>...       run the named mutants
+    kani-mutants.py --jobs N ...    N at a time (default: the CPU count, at most 4)
+    kani-mutants.py --list          the mutants and the harness expected to kill each
 """
 
+import concurrent.futures
 import os
+import queue
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 CRATE = "ak-gates"
@@ -802,53 +809,103 @@ MUTANTS = [
 ]
 
 
-def run_mutant(name, file, find, replace, harness):
-    path = os.path.join(REPO, SRC, file)
-    with open(path, encoding="utf-8") as f:
+def workspace_edition():
+    """The edition the crate inherits from the workspace manifest."""
+    with open(os.path.join(REPO, "Cargo.toml"), encoding="utf-8") as f:
+        match = re.search(r'^edition\s*=\s*"(\d+)"', f.read(), re.M)
+    return match.group(1) if match else "2021"
+
+
+def make_copy(root):
+    """A standalone copy of the crate under `root`: its sources and a manifest
+    with no workspace and no dependencies (Kani builds it without features)."""
+    shutil.copytree(os.path.join(REPO, SRC), os.path.join(root, "src"))
+    with open(os.path.join(root, "Cargo.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            f'[package]\nname = "{CRATE}"\nversion = "0.0.0"\n'
+            f'edition = "{workspace_edition()}"\npublish = false\n\n'
+            "[workspace]\n\n[lints.rust]\n"
+            "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(kani)'] }\n"
+        )
+    return root
+
+
+def run_mutant(copy, name, file, find, replace, harness):
+    """Run one mutant in the crate copy at `copy`. Returns (killed, report)."""
+    path = os.path.join(copy, "src", file)
+    with open(os.path.join(REPO, SRC, file), encoding="utf-8") as f:
         original = f.read()
     if original.count(find) != 1:
-        print(f"::error title=Kani mutants: stale mutant::{name}: the text to replace occurs "
-              f"{original.count(find)} times in {SRC}/{file}, expected exactly once. "
-              f"Update the mutant in scripts/ci/kani-mutants.py.")
-        return False
+        return False, (
+            f"::error title=Kani mutants: stale mutant::{name}: the text to replace occurs "
+            f"{original.count(find)} times in {SRC}/{file}, expected exactly once. "
+            f"Update the mutant in scripts/ci/kani-mutants.py.")
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(original.replace(find, replace))
         proc = subprocess.run(
             # --exact wants the full path; proofs live in `<module>::proofs`.
-            ["cargo", "kani", "-p", CRATE, "--harness",
+            ["cargo", "kani", "--harness",
              f"{os.path.splitext(file)[0]}::proofs::{harness}", "--exact",
              "--output-format=terse"],
-            cwd=REPO, capture_output=True, text=True)
+            cwd=copy, capture_output=True, text=True)
     finally:
         with open(path, "w", encoding="utf-8") as f:
             f.write(original)
     out = proc.stdout + proc.stderr
     if proc.returncode != 0 and "VERIFICATION:- FAILED" in out:
-        print(f"killed    {name}  (by {harness})")
-        return True
+        return True, f"killed    {name}  (by {harness})"
     if "VERIFICATION:- SUCCESSFUL" in out:
-        print(f"::error title=Kani mutants: survived::{name}: {harness} still verifies with the "
-              f"gate broken, so it does not check what it claims to.")
-    else:
-        print(f"::error title=Kani mutants: no verdict::{name}: Kani gave no verdict for "
-              f"{harness} (exit {proc.returncode}); the mutant may not compile.")
-        print(out[-3000:])
-    return False
+        return False, (
+            f"::error title=Kani mutants: survived::{name}: {harness} still verifies with the "
+            f"gate broken, so it does not check what it claims to.")
+    return False, (
+        f"::error title=Kani mutants: no verdict::{name}: Kani gave no verdict for "
+        f"{harness} (exit {proc.returncode}); the mutant may not compile.\n{out[-3000:]}")
 
 
 def main(argv):
-    if argv[1:] == ["--list"]:
+    args = argv[1:]
+    if args == ["--list"]:
         for name, _file, _find, _replace, harness in MUTANTS:
             print(f"{name}\t{harness}")
         return 0
-    wanted = set(argv[1:])
+    jobs = min(os.cpu_count() or 1, 4)
+    if "--jobs" in args:
+        at = args.index("--jobs")
+        try:
+            jobs = max(1, int(args[at + 1]))
+        except (IndexError, ValueError):
+            print("--jobs takes a number", file=sys.stderr)
+            return 2
+        del args[at:at + 2]
+    wanted = set(args)
     unknown = wanted - {m[0] for m in MUTANTS}
     if unknown:
         print(f"unknown mutant(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
     selected = [m for m in MUTANTS if not wanted or m[0] in wanted]
-    results = [run_mutant(*m) for m in selected]
+    jobs = min(jobs, len(selected)) or 1
+
+    with tempfile.TemporaryDirectory(prefix="kani-mutants-") as tmp:
+        # One crate copy per worker; a worker takes a copy, runs a mutant in
+        # it and puts it back, so no two mutants share a source tree.
+        copies = queue.Queue()
+        for n in range(jobs):
+            copies.put(make_copy(os.path.join(tmp, f"copy-{n}")))
+
+        def one(mutant):
+            copy = copies.get()
+            try:
+                return run_mutant(copy, *mutant)
+            finally:
+                copies.put(copy)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            results = []
+            for killed, report in pool.map(one, selected):
+                print(report, flush=True)
+                results.append(killed)
     print(f"{sum(results)} of {len(results)} mutants killed")
     return 0 if all(results) else 1
 

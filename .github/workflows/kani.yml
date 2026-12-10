@@ -43,12 +43,10 @@ jobs:
   kani:
     name: Kani proofs of the gate decisions
     runs-on: ubuntu-24.04
-    # The proofs take a few minutes. The mutants run one at a time, each a
-    # rebuild of the crate and one harness, and are most of the job: about 20
-    # minutes for 66 of them. Running them in parallel on copies of the crate
-    # is the way to bring that down. Well past 45 minutes, something is
-    # unwinding without a bound.
-    timeout-minutes: 45
+    # The proofs take a few minutes. The mutants run a few at a time, each on
+    # its own copy of the crate, and take a few minutes more. Well past 30
+    # minutes, something is unwinding without a bound.
+    timeout-minutes: 30
     env:
       # Bump together with the version in formal/README.md. A new Kani can
       # change which checks it generates, so an upgrade is a reviewed change.
