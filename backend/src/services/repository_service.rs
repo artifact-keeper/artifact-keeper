@@ -3282,27 +3282,46 @@ impl RepositoryService {
             });
         }
 
-        // Serialize same-repo admissions on the ledger row and read the
-        // maintained counters under that lock: a primary-key lookup, O(1) in
-        // repository size. The lock is held until the caller commits (after
-        // its artifact INSERT). Taken only when the repository itself has a
-        // finite quota; a project-only quota serializes on the project row.
+        // Serialize same-repo admissions on a transaction-scoped advisory
+        // lock keyed by repository id (#6745). The lock is held until commit,
+        // so concurrent admissions for the same repository cannot both pass.
+        //
+        // Migration 446 defers ledger row writes to a COMMIT-time flush that
+        // takes `repository_usage_ledger` rows in repository-id order. Taking
+        // a row lock here (the pre-446 shape) would deadlock against a raw
+        // writer that holds an artifact row while its commit flush waits for
+        // the same ledger row. The advisory lock uses the same repository-id
+        // key domain as the flush, so admission and flush cannot cycle.
+        //
+        // Bounded overshoot remains: a raw (non-admission) writer only takes
+        // the advisory/row locks at commit flush, so an admission running
+        // while that writer is in flight may not see its bytes yet. The ledger
+        // can exceed quota by at most the in-flight raw writers' bytes.
+        // Admission-vs-admission is unchanged because both take this lock
+        // before writing.
         let repo_total: Option<i64> = match repo_quota {
             Some(_) => {
-                let locked = sqlx::query!(
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
+                )
+                .bind(repo_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+                let locked: Option<(i64, i64, i64)> = sqlx::query_as(
                     "SELECT hosted_bytes, proxy_bytes, oci_bytes \
                        FROM repository_usage_ledger \
-                      WHERE repository_id = $1 FOR UPDATE",
-                    repo_id
+                      WHERE repository_id = $1",
                 )
+                .bind(repo_id)
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
                 Some(match locked {
-                    Some(row) => {
-                        row.hosted_bytes
-                            + row.proxy_bytes
-                            + row.oci_bytes
+                    Some((hosted_bytes, proxy_bytes, oci_bytes)) => {
+                        hosted_bytes
+                            + proxy_bytes
+                            + oci_bytes
                             // #5084: deltas queued by this transaction are
                             // applied to the ledger at COMMIT, so a second
                             // admission in the same transaction (helm chart
@@ -3311,16 +3330,17 @@ impl RepositoryService {
                             // peer's charge is already in the locked row.
                             + Self::pending_ledger_delta_in_tx(tx, repo_id).await?
                     }
-                    // Pre-ledger repository (no row yet): lazy-create it
-                    // seeded from the authoritative live sums, NOT from
-                    // column defaults — a zero-seeded row would admit
-                    // everything until the first reconcile pass. One-time
-                    // O(rows) for the first quota-checked upload; every later
-                    // admission takes the O(1) branch above. The helper locks
-                    // the row first and leaves it locked in `tx`.
+                    // Pre-ledger repository (no row yet): seed pending deltas
+                    // from live sums under the admission advisory lock without
+                    // taking a ledger row lock. Writing/updating the ledger row
+                    // here would deadlock with a raw writer's commit flush when
+                    // this transaction later waits on an artifact row (#6745).
+                    // Seeding pending preserves the historical lazy-seed
+                    // invariant for pre-ledger repos while keeping commit-time
+                    // flush as the only ledger-row writer.
                     None => {
                         let (hosted, proxy, oci) =
-                            Self::reconcile_usage_ledger_in_tx(tx, repo_id).await?;
+                            Self::seed_pending_usage_from_live_sums_in_tx(tx, repo_id).await?;
                         hosted + proxy + oci
                     }
                 })
@@ -3387,10 +3407,10 @@ impl RepositoryService {
             None => None,
         };
         // No manual charge here: the caller's artifact INSERT (same
-        // transaction, made while the row locks taken above are still held)
-        // fires migration 182's trigger, which queues the exact delta;
-        // migration 446 applies it to `hosted_bytes` at commit, before the
-        // admission's row lock is released (#5084).
+        // transaction) fires migration 182's trigger, which queues the exact
+        // delta; migration 446 applies it to `hosted_bytes` at commit. The
+        // admission advisory lock is held until commit, so a later admission
+        // observes the applied charge (#5084, #6745).
         Ok(QuotaAdmission {
             allowed: denied_by.is_none(),
             denied_by,
@@ -3503,11 +3523,26 @@ impl RepositoryService {
     /// reconciler did, unlocked on the pool) could overwrite a concurrent
     /// admission's just-committed charge with stale values.
     ///
+    /// The lock is the same transaction-scoped advisory lock used by quota
+    /// admission (#6745). It serializes with other admissions without taking a
+    /// `repository_usage_ledger` row lock that would deadlock against a raw
+    /// writer's commit-time flush.
+    ///
     /// Returns the reconciled `(hosted, proxy, oci)` components.
     async fn reconcile_usage_ledger_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         repo_id: Uuid,
     ) -> Result<(i64, i64, i64)> {
+        // #6745: serialize with quota admission using the same advisory
+        // lock key domain as the commit-time ledger flush, instead of taking
+        // a ledger row lock that can deadlock with a raw writer's flush.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
+        )
+        .bind(repo_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
         sqlx::query!(
             "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
              ON CONFLICT (repository_id) DO NOTHING",
@@ -3516,15 +3551,56 @@ impl RepositoryService {
         .execute(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        sqlx::query_scalar!(
-            "SELECT hosted_bytes FROM repository_usage_ledger \
-             WHERE repository_id = $1 FOR UPDATE",
-            repo_id
+
+        let (hosted, proxy, oci) =
+            Self::live_usage_sums_clearing_pending_in_tx(tx, repo_id).await?;
+
+        sqlx::query!(
+            "UPDATE repository_usage_ledger \
+                SET hosted_bytes = $2, proxy_bytes = $3, oci_bytes = $4, \
+                    updated_at = now() \
+              WHERE repository_id = $1",
+            repo_id,
+            hosted,
+            proxy,
+            oci
         )
-        .fetch_one(&mut **tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        Ok((hosted, proxy, oci))
+    }
+
+    /// Live usage sums for one repository, clearing this transaction's queued
+    /// ledger delta for it. The sums already include rows written by this
+    /// transaction, so leaving the queued delta would double-apply it at
+    /// commit (#5084). Unlike [`Self::reconcile_usage_ledger_in_tx`], this
+    /// does not create or update `repository_usage_ledger` and therefore takes
+    /// no ledger row lock (#6745).
+    async fn live_usage_sums_clearing_pending_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: Uuid,
+    ) -> Result<(i64, i64, i64)> {
+        let (hosted, proxy, oci) = Self::live_usage_sums_in_tx(tx, repo_id).await?;
+
+        sqlx::query(
+            "DELETE FROM repository_usage_ledger_pending \
+              WHERE backend_pid = pg_backend_pid() AND repository_id = $1",
+        )
+        .bind(repo_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok((hosted, proxy, oci))
+    }
+
+    /// Live usage sums for one repository from source tables.
+    async fn live_usage_sums_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: Uuid,
+    ) -> Result<(i64, i64, i64)> {
         // Migration 288's trigger rule (#4483 / #4545): OCI manifest rows
         // record the image size, whose bytes `oci_bytes` already carries.
         let hosted: i64 = sqlx::query_scalar(
@@ -3556,35 +3632,70 @@ impl RepositoryService {
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok((hosted, proxy, oci))
+    }
 
-        sqlx::query!(
-            "UPDATE repository_usage_ledger \
-                SET hosted_bytes = $2, proxy_bytes = $3, oci_bytes = $4, \
-                    updated_at = now() \
-              WHERE repository_id = $1",
-            repo_id,
-            hosted,
-            proxy,
-            oci
-        )
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // #5084: ledger deltas are queued per transaction and applied at
-        // commit. This function is an ABSOLUTE recompute, and the live sums
-        // above already include every row this transaction wrote, so a delta
-        // still queued for the same repository must not be applied on top of
-        // it at commit.
-        sqlx::query(
-            "DELETE FROM repository_usage_ledger_pending \
-              WHERE backend_pid = pg_backend_pid() AND repository_id = $1",
+    /// Seed queued ledger deltas for a pre-ledger repository from live sums.
+    ///
+    /// This preserves lazy-seed behavior for repositories missing a ledger row
+    /// without creating/updating `repository_usage_ledger` in the admission
+    /// transaction (#6745). The commit-time flush will create/apply the row.
+    async fn seed_pending_usage_from_live_sums_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: Uuid,
+    ) -> Result<(i64, i64, i64)> {
+        let (hosted, proxy, oci) = Self::live_usage_sums_in_tx(tx, repo_id).await?;
+        let pending: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT hosted_delta, proxy_delta, oci_delta                FROM repository_usage_ledger_pending               WHERE backend_pid = pg_backend_pid() AND repository_id = $1",
         )
         .bind(repo_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // Pending holds trigger deltas for rows written in this tx. Live sums
+        // include those same rows plus any pre-existing bytes. Seed only the
+        // pre-existing base so commit flush applies base + trigger deltas once.
+        let (base_hosted, base_proxy, base_oci) = if let Some((ph, pp, po)) = pending {
+            (hosted - ph, proxy - pp, oci - po)
+        } else {
+            (hosted, proxy, oci)
+        };
+
+        if base_hosted != 0 || base_proxy != 0 || base_oci != 0 {
+            sqlx::query(
+                "INSERT INTO repository_usage_ledger_flush (backend_pid) \
+                 VALUES (pg_backend_pid()) ON CONFLICT (backend_pid) DO NOTHING",
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO repository_usage_ledger_pending \
+                    (backend_pid, repository_id, hosted_delta, proxy_delta, oci_delta) \
+                 VALUES (pg_backend_pid(), $1, $2, $3, $4) \
+                 ON CONFLICT (backend_pid, repository_id) DO UPDATE SET \
+                    hosted_delta = repository_usage_ledger_pending.hosted_delta + EXCLUDED.hosted_delta, \
+                    proxy_delta = repository_usage_ledger_pending.proxy_delta + EXCLUDED.proxy_delta, \
+                    oci_delta = repository_usage_ledger_pending.oci_delta + EXCLUDED.oci_delta",
+            )
+            .bind(repo_id)
+            .bind(base_hosted)
+            .bind(base_proxy)
+            .bind(base_oci)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        } else if pending.is_some() {
+            // Pending already represents full live state for this tx.
+            sqlx::query(
+                "INSERT INTO repository_usage_ledger_flush (backend_pid) \
+                 VALUES (pg_backend_pid()) ON CONFLICT (backend_pid) DO NOTHING",
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
         Ok((hosted, proxy, oci))
     }
 
@@ -8728,6 +8839,98 @@ mod tests {
             cleanup_repo(&pool, repo_b.id).await;
         }
 
+        /// #6745: a quota admission racing a raw (non-admission) writer on
+        /// the same repository and path must not deadlock.
+        ///
+        /// Before this change admission took `repository_usage_ledger` FOR
+        /// UPDATE while a raw writer's commit flush also took that row lock.
+        /// With the same artifact path that formed an admission->artifact-row /
+        /// flush->ledger-row cycle (`40P01`). Admission now serializes on a
+        /// transaction advisory lock keyed by repository id, so the raw
+        /// writer's commit flush can apply its delta without waiting on a
+        /// ledger row lock held by admission.
+        #[tokio::test]
+        async fn test_usage_ledger_admission_does_not_deadlock_with_raw_writer_flush_6745() {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = crate::testing::try_pool_with(4).await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let suffix = format!("{}", uuid::Uuid::new_v4().simple());
+            let repo = service
+                .create(CreateRepositoryRequest {
+                    quota_bytes: Some(1_000),
+                    ..make_create_req(&suffix, RepositoryFormat::Generic)
+                })
+                .await
+                .expect("create repo");
+
+            // Raw writer inserts first and holds the transaction open, so it
+            // owns the artifact row lock but has not flushed its queued ledger
+            // delta yet (flush runs at COMMIT).
+            let mut raw_tx = pool.begin().await.expect("begin raw");
+            insert_artifact_in_tx(&mut raw_tx, repo.id, "deadlock-6745/same-path", 100)
+                .await
+                .expect("raw insert");
+
+            let pool2 = pool.clone();
+            let repo_id = repo.id;
+            let admission = tokio::spawn(async move {
+                let service2 = RepositoryService::new(pool2.clone());
+                let mut tx = pool2.begin().await.expect("begin admission");
+                let adm = service2
+                    .check_quota_locked(&mut tx, repo_id, "deadlock-6745/same-path", 20)
+                    .await
+                    .expect("admission check");
+                if !adm.allowed {
+                    let _ = tx.rollback().await;
+                    return Ok::<_, String>(false);
+                }
+                // Same path as the raw writer: this waits for the raw writer's
+                // artifact row lock until raw_tx commits.
+                let insert =
+                    insert_artifact_in_tx(&mut tx, repo_id, "deadlock-6745/same-path", 20).await;
+                match insert {
+                    Ok(()) => tx.commit().await.map_err(|e| e.to_string()).map(|_| true),
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        Err(e.to_string())
+                    }
+                }
+            });
+
+            // Give the admission task time to take admission lock and block on
+            // the artifact row.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            raw_tx.commit().await.expect("raw commit must not deadlock");
+
+            let admission_result = admission.await.expect("admission task");
+            // The raw writer committed first, so the admission's insert may
+            // fail with a unique conflict depending on timing; the bug was a
+            // deadlock (40P01) during raw commit / admission wait.
+            if let Err(err) = &admission_result {
+                assert!(
+                    !err.contains("40P01") && !err.to_lowercase().contains("deadlock"),
+                    "admission/raw-writer race must not deadlock: {err}"
+                );
+            }
+
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
+                 WHERE repository_id = $1 AND is_deleted = false",
+            )
+            .bind(repo.id)
+            .fetch_one(&pool)
+            .await
+            .expect("sum");
+            assert!(
+                total == 100 || total == 20,
+                "exactly one writer should own the path; got total {total}"
+            );
+
+            cleanup_repo(&pool, repo.id).await;
+        }
+
         /// #2992: in-place overwrites (the `ON CONFLICT (repository_id, path)
         /// DO UPDATE` upsert shape) charge the net size delta, and a
         /// reclassification to a proxy-cache storage key removes the row from
@@ -9913,8 +10116,13 @@ mod tests {
                  3-way aggregate under the admission lock (#2516 F1)"
             );
             assert!(
-                body.contains("repository_usage_ledger") && body.contains("FOR UPDATE"),
-                "admission must keep serializing on the locked ledger row"
+                body.contains("repository_usage_ledger") && body.contains("pg_advisory_xact_lock"),
+                "admission must keep serializing on the repository admission lock (#6745)"
+            );
+            assert!(
+                !body.contains("FROM repository_usage_ledger\n                       WHERE repository_id = $1 FOR UPDATE")
+                    && !body.contains("FROM repository_usage_ledger WHERE repository_id = $1 FOR UPDATE"),
+                "admission must not take a ledger row lock; that can deadlock with commit flush (#6745)"
             );
         }
     }
