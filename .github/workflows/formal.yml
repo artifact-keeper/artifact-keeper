@@ -1,8 +1,9 @@
 name: Formal Models
 
-# Checks the Lean 4 models under formal/ (#5717). They are not part of the
-# Rust build, so without this job a model is only checked when someone runs
-# Lake by hand, and a proof broken by an edit would go unnoticed.
+# Checks the Lean 4 models under formal/ (#5717) and model-checks the TLA+
+# models under formal/tla/ with TLC (#6981). Neither is part of the Rust
+# build, so without these jobs a model is only checked when someone runs it
+# by hand, and a proof or model broken by an edit would go unnoticed.
 
 on:
   pull_request:

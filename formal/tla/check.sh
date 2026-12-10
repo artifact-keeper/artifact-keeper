@@ -21,10 +21,21 @@ TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 JAR=".tools/tla2tools-${TLA_VERSION}.jar"
 if [[ ! -f "$JAR" ]]; then
   mkdir -p .tools
-  curl -fsSL -o "$JAR" \
+  # Download beside the final path and move it in only once its checksum
+  # holds, so a bad download never sticks in .tools/.
+  curl -fsSL -o "$JAR.part" \
     "https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
+  echo "${TLA_SHA256}  ${JAR}.part" | shasum -a 256 -c - >/dev/null
+  mv "$JAR.part" "$JAR"
 fi
 echo "${TLA_SHA256}  ${JAR}" | shasum -a 256 -c - >/dev/null
+
+# The temporal properties a config checks: the names after PROPERTY or
+# PROPERTIES, up to the next keyword.
+properties() {
+  awk '/^[A-Z]+([ \t]|$)/ { inprop = ($1 == "PROPERTY" || $1 == "PROPERTIES"); $1 = "" }
+       inprop { for (i = 1; i <= NF; i++) if ($i != "") print $i }' "$1"
+}
 
 deep=0
 [[ "${1:-}" == "--deep" ]] && deep=1
@@ -53,8 +64,21 @@ for cfg in *.cfg; do
       fail=1
     fi
   else
-    want="$(sed -E 's/.*Expected: ([A-Za-z]+) violated.*/\1/' <<<"$expected")"
-    if grep -Eq "(Invariant|Temporal property|Property) ${want} (is|was) violated|Temporal properties were violated" <<<"$out"; then
+    if ! want="$(sed -nE 's/.*Expected: ([A-Za-z]+) violated.*/\1/p' <<<"$expected")" || [[ -z "$want" ]]; then
+      printf 'FAIL  %-32s first line names neither "no error" nor "<Name> violated"\n' "$cfg"
+      fail=1
+      continue
+    fi
+    # TLC names a violated invariant but not a violated temporal property
+    # ("Temporal properties were violated"), so that message counts only when
+    # <Name> is the one temporal property the config checks.
+    named=0 temporal=0
+    grep -Eq "(Invariant|Temporal property|Property) ${want} (is|was) violated" <<<"$out" && named=1
+    if grep -q 'Temporal properties were violated' <<<"$out" \
+       && [[ "$(properties "$cfg" | sort -u | tr '\n' ' ')" == "${want} " ]]; then
+      temporal=1
+    fi
+    if [[ $named -eq 1 || $temporal -eq 1 ]]; then
       printf 'ok    %-32s %s violated, as expected\n' "$cfg" "$want"
     else
       printf 'FAIL  %-32s expected %s violated, got:\n' "$cfg" "$want"
