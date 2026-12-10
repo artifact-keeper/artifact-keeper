@@ -509,10 +509,10 @@ async fn require_source_grant_for_request(
     {
         return Ok(());
     }
-    Err(AppError::NotFound(format!(
-        "Repository '{}' not found",
-        source.key
-    )))
+    // The same words a missing key gets, so the two cannot be told apart.
+    Err(AppError::NotFound(
+        crate::api::handlers::repositories::REPOSITORY_NOT_FOUND.to_string(),
+    ))
 }
 
 /// Request approval for promoting an artifact from staging to release.
@@ -538,6 +538,10 @@ pub async fn request_approval(
     let repo_service = RepositoryService::new(state.db.clone());
     let source_repo = repo_service.get_by_key(&req.source_repository).await?;
     let target_repo = repo_service.get_by_key(&req.target_repository).await?;
+    // A restricted token naming a repository outside its allowlist gets the
+    // missing-key 404 before any other answer about it (GHSA-v5vh-rj82-h9p9).
+    crate::api::handlers::promotion::require_repo_in_scope_or_missing(&auth, source_repo.id)?;
+    crate::api::handlers::promotion::require_repo_in_scope_or_missing(&auth, target_repo.id)?;
     validate_promotion_repos(&source_repo, &target_repo)?;
 
     // Close the cross-tenant existence oracle. The /approval surface resolves the
@@ -728,9 +732,10 @@ pub async fn list_pending_approvals(
 
     // Cross-repo authorization (#2443): when filtered by source repository, gate
     // on that repo's visibility. The unfiltered form spans every repo, so it is
-    // admin-only (mirrors the health dashboard aggregate).
+    // admin-only (mirrors the health dashboard aggregate), and refuses a
+    // repository-scoped token (#4273, GHSA-v5vh-rj82-h9p9).
     if query.source_repository.is_none() {
-        auth.require_admin()?;
+        auth.require_unscoped_admin("approvals across all repositories")?;
     }
 
     let (rows, total, source_repo_id): (Vec<ApprovalRow>, i64, Option<Uuid>) = if let Some(
@@ -739,15 +744,7 @@ pub async fn list_pending_approvals(
         query.source_repository
     {
         let repo_service = RepositoryService::new(state.db.clone());
-        let source = repo_service
-            .get_by_key(source_key)
-            .await
-            .map_err(|e| match e {
-                AppError::NotFound(_) => {
-                    AppError::NotFound(format!("Repository '{}' not found", source_key))
-                }
-                other => other,
-            })?;
+        let source = repo_service.get_by_key(source_key).await?;
         require_visible(&source, &Some(auth.clone()), &repo_service).await?;
 
         let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
@@ -908,6 +905,14 @@ pub async fn approve_promotion(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Approval request not found".to_string()))?;
+
+    // Approving executes the copy; a restricted admin token may only do so
+    // for a pair inside its allowlist (GHSA-v5vh-rj82-h9p9).
+    crate::api::handlers::promotion::require_token_scope_for_pair(
+        &auth,
+        approval.source_repo_id,
+        approval.target_repo_id,
+    )?;
 
     check_reviewable(&approval.status).map_err(AppError::Conflict)?;
 
@@ -1421,6 +1426,48 @@ pub async fn reject_promotion(
         ));
     }
 
+    let current: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT source_repo_id, target_repo_id FROM promotion_approvals WHERE id = $1",
+    )
+    .bind(approval_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    match current {
+        None => return Err(AppError::NotFound("Approval request not found".to_string())),
+        Some((source_repo_id, target_repo_id)) => {
+            // GHSA-v5vh-rj82-h9p9: as on approve, the pair must be inside a
+            // restricted token's allowlist.
+            crate::api::handlers::promotion::require_token_scope_for_pair(
+                &auth,
+                source_repo_id,
+                target_repo_id,
+            )?;
+            // Tenant gate, as on approve: a tenant-scoped admin must not
+            // reject approvals for another tenant's repositories. It runs
+            // before the guarded update below, which is the status check, and
+            // answers like a missing approval, so another tenant's approval
+            // reveals neither its existence nor whether it is still pending.
+            let repo_service = RepositoryService::new(state.db.clone());
+            let source_repo = repo_service.get_by_id(source_repo_id).await?;
+            let target_repo = repo_service.get_by_id(target_repo_id).await?;
+            crate::api::handlers::promotion::require_promotion_tenant_access(
+                &repo_service,
+                auth.user_id,
+                &source_repo,
+                &target_repo,
+            )
+            .await
+            .map_err(|e| match e {
+                AppError::Authorization(_) => {
+                    AppError::NotFound("Approval request not found".to_string())
+                }
+                other => other,
+            })?;
+        }
+    }
+
     // One guarded statement, like the approve path's claim: a reject never
     // overwrites a request an approve has claimed or executed, and waits for
     // an approve still in flight to commit or roll back.
@@ -1506,9 +1553,11 @@ pub async fn list_approval_history(
 ) -> Result<Json<ApprovalListResponse>> {
     // Cross-repo authorization (#2443): the unfiltered history spans every repo,
     // so it is admin-only (mirrors the health dashboard aggregate); the
-    // per-source-repo form is gated on that repo's visibility below.
+    // per-source-repo form is gated on that repo's visibility below. A
+    // repository-scoped token is refused the unfiltered form (#4273,
+    // GHSA-v5vh-rj82-h9p9).
     if query.source_repository.is_none() {
-        auth.require_admin()?;
+        auth.require_unscoped_admin("approvals across all repositories")?;
     }
 
     let (page, per_page, offset) = normalize_approval_pagination(query.page, query.per_page);
@@ -1519,15 +1568,7 @@ pub async fn list_approval_history(
 
     let source_repo_id: Option<Uuid> = if let Some(ref source_key) = query.source_repository {
         let repo_service = RepositoryService::new(state.db.clone());
-        let repo = repo_service
-            .get_by_key(source_key)
-            .await
-            .map_err(|e| match e {
-                AppError::NotFound(_) => {
-                    AppError::NotFound(format!("Repository '{}' not found", source_key))
-                }
-                other => other,
-            })?;
+        let repo = repo_service.get_by_key(source_key).await?;
         require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
         Some(repo.id)
     } else {

@@ -97,7 +97,7 @@ fn require_public_visibility_allowed(requested: bool, guest_access_enabled: bool
 
 /// Check that the authenticated user can access a specific repository.
 /// If `allowed_repo_ids` is set on the token, the repo must be in that set.
-fn require_repo_access(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
+pub(crate) fn require_repo_access(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
     if auth.can_access_repo(repo_id) {
         Ok(())
     } else {
@@ -7256,9 +7256,12 @@ pub async fn update_repository(
         None => None,
         Some("") => Some(None),
         Some(release_key) => {
-            let release_repo = service.get_by_key(release_key).await.map_err(|_| {
-                AppError::Validation(format!("Release repository '{}' not found", release_key))
-            })?;
+            // The twin of `set_release_target` (GHSA-v5vh-rj82-h9p9): a key
+            // the caller cannot read or the token does not name answers like
+            // a missing one.
+            let release_repo =
+                super::promotion::resolve_linkable_release_repo(&service, &auth, release_key)
+                    .await?;
             super::promotion::validate_release_target_link(&existing, &release_repo)?;
             Some(Some(release_repo.id))
         }
