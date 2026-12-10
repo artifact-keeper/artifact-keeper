@@ -8364,7 +8364,7 @@ pub async fn local_fetch_or_redirect_by_suffix_for_walk(
 /// the reversed string so Postgres recognises it as an escape; doing
 /// it the other way puts the `\` on the wrong side and the special
 /// char would still be treated as a wildcard.
-fn reverse_suffix_for_like(path_suffix: &str) -> String {
+pub(super) fn reverse_suffix_for_like(path_suffix: &str) -> String {
     let mut with_slash = String::with_capacity(path_suffix.len() + 1);
     with_slash.push('/');
     with_slash.push_str(path_suffix);

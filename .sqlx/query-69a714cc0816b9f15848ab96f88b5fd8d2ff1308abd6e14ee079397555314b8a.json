@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, path, name, size_bytes, checksum_sha256, content_type, storage_key\n        FROM artifacts\n        WHERE repository_id = $1\n          AND is_deleted = false\n          AND path LIKE '%/' || $2 ESCAPE '\\'\n        LIMIT 1\n        ",
+  "query": "\n        SELECT id, path, name, size_bytes, checksum_sha256, content_type, storage_key\n        FROM artifacts\n        WHERE repository_id = $1\n          AND is_deleted = false\n          AND reverse(path) LIKE $2 || '%' ESCAPE '\\'\n        LIMIT 1\n        ",
   "describe": {
     "columns": [
       {
@@ -97,5 +97,5 @@
       false
     ]
   },
-  "hash": "4a5b8b10ee6c8245f0c85165d97de37fcbac4f805394077d9774d490e076f150"
+  "hash": "69a714cc0816b9f15848ab96f88b5fd8d2ff1308abd6e14ee079397555314b8a"
 }
