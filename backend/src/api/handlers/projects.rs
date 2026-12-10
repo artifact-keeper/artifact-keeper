@@ -149,10 +149,15 @@ pub const PROJECT_ADMIN_ACTIONS: [&str; 4] = ["admin", "read", "write", "delete"
 /// `is_admin`, so with the admin arm first a repository-restricted admin token
 /// administered every project (GHSA-8jr5-m466-gr96).
 pub(crate) fn project_admin_allowed(auth: &AuthExtension, has_project_admin_grant: bool) -> bool {
-    matches!(
+    let token_is_unrestricted = matches!(
         auth.access_scope(),
         crate::models::access_scope::AccessScope::Admin
-    ) && (auth.is_admin || has_project_admin_grant)
+    );
+    ak_gates::access::project_admin_allowed(
+        token_is_unrestricted,
+        auth.is_admin,
+        has_project_admin_grant,
+    )
 }
 
 /// Gate for the per-project management endpoints (#2473): an unrestricted

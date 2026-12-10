@@ -290,6 +290,169 @@ MUTANTS = [
         "next_min_age_days <= previous_min_age_days",
         "policy_relaxation_is_exact",
     ),
+    # --- access.rs -------------------------------------------------------
+    (
+        # GHSA-8jr5-m466-gr96: the admin arm ahead of the token's repository
+        # restriction, on the repository read gate.
+        "admin-reads-out-of-scope",
+        "access.rs",
+        "if !caller.in_scope {",
+        "if !caller.in_scope && !caller.is_admin {",
+        "a_restricted_token_reads_nothing_out_of_scope",
+    ),
+    (
+        # The same on the tree browser: it stops agreeing with the read gate.
+        "tree-admin-ahead-of-scope",
+        "access.rs",
+        "    if !token_allows {\n        return false;\n    }\n    if is_admin {\n        return true;\n    }",
+        "    if is_admin {\n        return true;\n    }\n    if !token_allows {\n        return false;\n    }",
+        "tree_read_agrees_with_the_repository_read",
+    ),
+    (
+        # An internal repository is served to anonymous callers.
+        "internal-is-anonymous",
+        "access.rs",
+        "Self::Public => true,\n            Self::Internal | Self::Private => false,",
+        "Self::Public | Self::Internal => true,\n            Self::Private => false,",
+        "internal_is_never_anonymous",
+    ),
+    (
+        # A private repository reads without a grant.
+        "private-needs-no-grant",
+        "access.rs",
+        "} else if visibility.allows_authenticated_read() || caller.is_admin {",
+        "} else if visibility.allows_authenticated_read() || caller.is_admin || caller.reads {",
+        "the_read_rule_is_exact",
+    ),
+    (
+        # A credential that may not read is hidden from a repository the
+        # anonymous caller could reach.
+        "unreading-credential-worse-than-anonymous",
+        "access.rs",
+        "if !caller.reads {\n        // A credential whose scopes",
+        "if !caller.reads && caller.in_scope {\n        // A credential whose scopes",
+        "a_credential_is_never_worse_than_none",
+    ),
+    (
+        # GHSA-8jr5-m466-gr96: the sync gate without the token's restriction.
+        "sync-ignores-the-token-restriction",
+        "access.rs",
+        "token_allows && (repo_is_public || has_repo_grant)",
+        "repo_is_public || has_repo_grant",
+        "a_restricted_token_administers_nothing_out_of_scope",
+    ),
+    (
+        # The admin arm ahead of the restriction on project administration.
+        "project-admin-ahead-of-restriction",
+        "access.rs",
+        "token_is_unrestricted && (is_admin || has_project_admin_grant)",
+        "is_admin || (token_is_unrestricted && has_project_admin_grant)",
+        "the_mutation_gates_are_exact",
+    ),
+    (
+        "coarse-gate-admits-anonymous-on-internal",
+        "access.rs",
+        "visibility.allows_anonymous_read() || has_auth",
+        "visibility.allows_authenticated_read() || has_auth",
+        "the_coarse_gate_refuses_only_anonymous_on_non_public",
+    ),
+    # --- net.rs ----------------------------------------------------------
+    (
+        # A metadata address drops off the hard-refusal list.
+        "metadata-address-misspelled",
+        "net.rs",
+        "[100, 100, 100, 200], // Alibaba Cloud",
+        "[100, 100, 100, 201], // Alibaba Cloud",
+        "ipv4_classes_are_the_documented_ranges",
+    ),
+    (
+        # 169.254.0.0/16 (AWS, GCP and Azure metadata) is open.
+        "link-local-is-open",
+        "net.rs",
+        "v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()",
+        "v4.is_loopback() || v4.is_unspecified()",
+        "the_allowlist_never_opens_a_refused_address",
+    ),
+    (
+        # Carrier-grade NAT is open without the allowlist.
+        "cgnat-is-open",
+        "net.rs",
+        "if v4.is_private() || is_cgnat_ipv4(v4) {",
+        "if v4.is_private() {",
+        "the_allowlist_never_opens_a_refused_address",
+    ),
+    (
+        # An IPv4 address behind the NAT64 prefix skips the IPv4 rules.
+        "nat64-skips-the-ipv4-rules",
+        "net.rs",
+        "        return classify_ipv4(v4);\n    }\n    // NAT64 local-use",
+        "        let _ = v4;\n        return Outbound::Open;\n    }\n    // NAT64 local-use",
+        "ipv4_inside_ipv6_gets_the_ipv4_answer",
+    ),
+    (
+        # IPv4-mapped and IPv4-compatible addresses skip the IPv4 rules.
+        "ipv4-in-ipv6-skips-the-ipv4-rules",
+        "net.rs",
+        "    if let Some(v4) = v6.to_ipv4() {\n        return classify_ipv4(v4);",
+        "    if let Some(v4) = v6.to_ipv4() {\n        let _ = v4;\n        return Outbound::Open;",
+        "ipv4_inside_ipv6_gets_the_ipv4_answer",
+    ),
+    (
+        # Only fe80::/16 of the link-local /10 is refused.
+        "ipv6-link-local-mask-too-narrow",
+        "net.rs",
+        "if segs[0] & 0xffc0 == 0xfe80 {",
+        "if segs[0] == 0xfe80 {",
+        "ipv6_own_ranges",
+    ),
+    (
+        # Unique-local is open without the allowlist.
+        "unique-local-is-open",
+        "net.rs",
+        "    if segs[0] & 0xfe00 == 0xfc00 {\n        return Outbound::Private(IpAddr::V6(v6));",
+        "    if segs[0] & 0xfe00 == 0xfc00 {\n        return Outbound::Open;",
+        "ipv6_own_ranges",
+    ),
+    (
+        # A rule that holds back far more than it names: an outage.
+        "nat64-local-use-rule-too-wide",
+        "net.rs",
+        "if segs[0] == 0x64 && segs[1] == 0xff9b && segs[2] == 1 {",
+        "if segs[0] == 0x64 {",
+        "ipv6_outside_the_named_ranges_is_open",
+    ),
+    (
+        # The allowlist compares against the unmasked address.
+        "cidr-address-not-masked",
+        "net.rs",
+        "(u32::from(net) & mask) == (u32::from(ip) & mask)",
+        "(u32::from(net) & mask) == u32::from(ip)",
+        "ipv4_prefix_membership_is_exact",
+    ),
+    (
+        # The mask covers the low bits instead of the high ones.
+        "cidr-mask-from-the-wrong-end",
+        "net.rs",
+        "let mask: u32 = u32::MAX << (32 - prefix as u32);",
+        "let mask: u32 = u32::MAX >> (32 - prefix as u32);",
+        "ipv4_prefix_membership_is_exact",
+    ),
+    (
+        # The widest prefix matches nothing while narrower ones still match.
+        "prefix-zero-matches-nothing",
+        "net.rs",
+        "    if prefix == 0 {\n        return true;\n    }\n    if prefix > 32 {",
+        "    if prefix == 0 {\n        return false;\n    }\n    if prefix > 32 {",
+        "a_shorter_prefix_contains_a_longer_one",
+    ),
+    (
+        # A malformed IPv6 prefix matches every address.
+        "oversized-ipv6-prefix-matches-all",
+        "net.rs",
+        "    if prefix > 128 {\n        return false;",
+        "    if prefix > 128 {\n        return true;",
+        "ipv6_prefix_membership_is_exact",
+    ),
 ]
 
 

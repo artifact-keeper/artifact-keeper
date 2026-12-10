@@ -665,61 +665,24 @@ pub(crate) async fn require_visible_for_action(
 /// (GHSA-cq62-w9h8-9q63). Mirrored, case for case, by the Lean model
 /// `formal/ArtifactKeeper/Auth/ReadBaseline.lean`, whose oracle vectors
 /// `read_baseline_matches_the_lean_vectors` replays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadBaseline {
-    /// Readable.
-    Allow,
-    /// Refused with the existence-hiding 404.
-    Hidden,
-    /// Readable when the caller holds a grant carrying `read`.
-    IfGranted,
-    /// Readable when an anonymous read rule (#1849) admits the request.
-    IfAnonymousRule,
-}
-
-/// The facts about an authenticated caller that [`read_baseline`] reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReadCaller {
-    /// The credential's scopes allow this read (`read:artifacts`, or for
-    /// [`require_config_visible`] a repositories scope). Sessions always do.
-    pub reads: bool,
-    /// The repository is inside the token's repository restriction.
-    pub in_scope: bool,
-    /// Global administrator.
-    pub is_admin: bool,
-}
+///
+/// `Allow`, `Hidden` (the existence-hiding 404), `IfGranted` (readable with a
+/// grant carrying `read`) or `IfAnonymousRule` (readable when an anonymous
+/// read rule, #1849, admits the request). Defined with [`ReadCaller`] in
+/// `ak_gates::access`, next to the Kani proofs of the rule.
+pub(crate) use ak_gates::access::{ReadBaseline, ReadCaller};
 
 /// The read decision of [`require_visible`], without the lookups.
 ///
 /// `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`,
 /// and a caller that may not read is the anonymous caller, whose only way
-/// past a non-public repository is an anonymous read rule.
+/// past a non-public repository is an anonymous read rule. The rule itself
+/// is `ak_gates::access::read_baseline`.
 pub(crate) fn read_baseline(
     caller: Option<ReadCaller>,
     visibility: crate::models::repository::RepositoryVisibility,
 ) -> ReadBaseline {
-    if visibility.allows_anonymous_read() {
-        return ReadBaseline::Allow;
-    }
-    match caller {
-        Some(c) if c.reads => {
-            // Repository-scoped API tokens must still allow this repo. This
-            // sits before the `internal` arm: an anonymous caller is refused
-            // an internal repository outright, so a repository-scoped token
-            // has no credential-free baseline to have fallen below.
-            if !c.in_scope {
-                ReadBaseline::Hidden
-            } else if visibility.allows_authenticated_read() || c.is_admin {
-                // `internal` is readable by any principal that may read, with
-                // no grant: the one respect in which it differs from `private`.
-                ReadBaseline::Allow
-            } else {
-                ReadBaseline::IfGranted
-            }
-        }
-        // Anonymous, or a credential whose scopes do not allow the read.
-        _ => ReadBaseline::IfAnonymousRule,
-    }
+    ak_gates::access::read_baseline(caller, visibility.into())
 }
 
 async fn require_visible_with(
@@ -843,9 +806,7 @@ pub(crate) async fn require_repo_id_config_visible(
 /// `repository:admin` action on the virtual parent. Mirrors the gate used by
 /// `update_repository` / `delete_repository`. Factored out so both branches are
 /// unit-testable without a database.
-fn member_mutation_admin_allowed(is_admin: bool, has_repo_admin: bool) -> bool {
-    is_admin || has_repo_admin
-}
+use ak_gates::access::member_mutation_admin_allowed;
 
 /// The gate every virtual-member ATTACH must pass on the MEMBER being attached
 /// (#3177).

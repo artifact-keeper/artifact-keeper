@@ -64,7 +64,7 @@ async fn require_build_owner(
 }
 
 fn build_mutation_allowed(is_admin: bool, caller: Uuid, owner: Option<Uuid>) -> bool {
-    is_admin || owner == Some(caller)
+    ak_gates::access::build_mutation_allowed(is_admin, owner == Some(caller))
 }
 
 /// Whether `auth` may see a build's `metadata`, its VCS fields (`vcs_url`,

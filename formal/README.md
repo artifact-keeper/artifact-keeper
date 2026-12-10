@@ -118,6 +118,19 @@ These rules were never modelled in Lean; the harness is the proof (#6863).
 | `age_gate::decide_age_gate_check` | A rejection always blocks. A version below the threshold is served only on a manual approval recorded under the current policy identity (or a pre-identity one); an automatic approval or one from another identity is voided. Ageing never blocks a version that was being served. | `age_gate::proofs::a_rejection_always_blocks`, `too_new_is_served_only_on_a_standing_manual_approval`, `an_automatic_approval_is_never_sticky`, `an_approval_under_another_identity_does_not_carry_over`, `writes_follow_from_the_row`, `ageing_never_blocks_a_served_version` |
 | `age_gate::may_relax_review`, `age_gate::policy_is_relaxed` | Only an instance administrator approves or reopens a review an instance administrator decided (#4238). Disabling the gate, lowering the age and switching the mode are relaxations; an unchanged policy and a higher age are not. | `age_gate::proofs::only_an_instance_admin_relaxes_a_locked_review`, `policy_relaxation_is_exact` |
 
+| `access::read_baseline`, `access::tree_access_allowed` | The read rule exactly: `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`. Token scope binds ahead of admin: outside its repository restriction a credential gets a non-public repository hidden, administrator included (GHSA-8jr5-m466-gr96). An internal repository is never anonymous. The tree browser and the repository read gate give the same answer on every input. | `access::proofs::the_read_rule_is_exact`, `a_restricted_token_reads_nothing_out_of_scope`, `internal_is_never_anonymous`, `a_credential_is_never_worse_than_none`, `tree_read_agrees_with_the_repository_read` |
+| `access::sync_tenant_access_allowed`, `project_admin_allowed`, `unscoped_admin_allowed`, `build_mutation_allowed`, `member_mutation_admin_allowed`, `should_allow_repo_access` | A credential restricted away from the target is refused by the sync, project and instance-wide gates whatever else it holds; each gate's rule exactly. | `access::proofs::a_restricted_token_administers_nothing_out_of_scope`, `the_mutation_gates_are_exact`, `the_coarse_gate_refuses_only_anonymous_on_non_public` |
+| `net::classify_ipv4` | Over all 2^32 addresses: loopback, link-local, `0.0.0.0`, broadcast and the metadata addresses are refused whatever the allowlist says; RFC 1918 and carrier-grade NAT are refused unless allowed; everything else is open. | `net::proofs::ipv4_classes_are_the_documented_ranges`, `the_allowlist_never_opens_a_refused_address` |
+| `net::classify_ipv6` | An IPv4 address written inside an IPv6 one (IPv4-mapped, NAT64 `64:ff9b::/96`, IPv4-compatible) gets the IPv4 answer, for every IPv4 address. Loopback, unspecified, `fe80::/10` and the metadata address are refused; `fc00::/7` and `64:ff9b:1::/48` need the allowlist; an address in none of the named ranges is open. | `net::proofs::ipv4_inside_ipv6_gets_the_ipv4_answer`, `ipv6_own_ranges`, `ipv6_outside_the_named_ranges_is_open` |
+| `net::ipv4_in_prefix`, `net::ipv6_in_prefix` | CIDR membership is "the top `prefix` bits agree", for every network, address and prefix byte, with no panic; a shorter prefix contains a longer one. | `net::proofs::ipv4_prefix_membership_is_exact`, `ipv6_prefix_membership_is_exact`, `a_shorter_prefix_contains_a_longer_one` |
+
+`access::read_baseline` also keeps its Lean model
+(`Auth/ReadBaseline.lean`) and the oracle vectors the backend replays; the
+harnesses add the cross-check against the tree browser, which the model does
+not have. `a_credential_is_never_worse_than_none` is stated for visibility
+only: a principal that may read is asked for a grant and is not offered an
+anonymous read rule (#1849), and the harness has a cover showing that case.
+
 The slice proofs (`classify_scan_state`, `any_scanner_failed`) are bounded at
 four rows. Both functions fold per-row facts with no counting, so four rows
 reach every combination the rules distinguish; that argument is made by hand,
@@ -128,6 +141,13 @@ read: `ScanStateRow::facts` (`backend/src/services/scan_state.rs`) decodes the
 status and matches the two error-text markers, and `decide_age_gate_check`
 (`backend/src/services/age_gate_service.rs`) decodes the review status. Those
 reductions are plain string matches covered by unit tests, not by Kani.
+
+The address proofs are about classification. Which addresses the operator
+has allowed (`private_ip_allowed_by`, the CIDR list parser) and the hostname
+blocklist are string and environment handling in
+`backend/src/api/validation.rs`, covered by its tests; and that the address
+checked is the address connected to is a property of the HTTP client's DNS
+pinning, not of these functions.
 
 What the harnesses assume and do not prove: timestamps are `i64` in the
 proofs and `chrono::DateTime<Utc>` in the backend, and the gate uses only
