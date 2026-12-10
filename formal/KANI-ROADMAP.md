@@ -76,7 +76,7 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 - [x] Outbound-address checks: `is_blocked_ipv4`, `is_blocked_ipv6` as a classification with the allow decision passed in; `ipv4_in_prefix`, `ipv6_in_prefix` (on branch `kani/access-gates`)
 - [ ] `CidrRange::contains`
 - [x] `upload_session_body_limit`, `copy_part_ranges` (branch `kani/bounds`)
-- [ ] `download_range_header`, S3 `byte_range`, `adaptive_part_size`, GCS `content_range`
+- [x] `download_range_header`, S3 `byte_range`, `adaptive_part_size`, GCS `content_range` (branch `kani/ranges`)
 - [ ] The window logic of both `parse_byte_range` functions, split from the number parsing [backend-touch]
 - [x] `safetensors_header_len` (branch `kani/bounds`)
 - [ ] `layout_issue`, `ByteBudget::permits_for`, `metadata_sub_budget_bytes`
