@@ -317,6 +317,38 @@ MUTANTS = [
     ),
     # --- access.rs -------------------------------------------------------
     (
+        # A repository-restricted admin token keeps admin (GHSA-8jr5-m466-gr96).
+        "restricted-token-keeps-admin",
+        "access.rs",
+        "    owner_is_admin && scope_grants_admin && !restricted_to_repos",
+        "    owner_is_admin && scope_grants_admin",
+        "a_restricted_credential_is_never_an_effective_admin",
+    ),
+    (
+        # An admin-owned token without the admin scope keeps admin (GHSA-vvc3).
+        "narrow-scope-keeps-admin",
+        "access.rs",
+        "    owner_is_admin && scope_grants_admin && !restricted_to_repos",
+        "    owner_is_admin && !restricted_to_repos",
+        "a_restricted_credential_is_never_an_effective_admin",
+    ),
+    (
+        # The listing asks about admin before the repository restriction (#3901).
+        "listing-admin-before-restriction",
+        "access.rs",
+        "    } else if restricted_to_repos {\n        ListVisibility::TokenSet\n    } else if is_admin {\n        ListVisibility::All",
+        "    } else if is_admin {\n        ListVisibility::All\n    } else if restricted_to_repos {\n        ListVisibility::TokenSet",
+        "only_an_effective_admin_lists_everything",
+    ),
+    (
+        # A credential that reads nothing lists like a signed-in user.
+        "unreading-credential-lists-own-grants",
+        "access.rs",
+        "    if !has_reading_credential {\n        ListVisibility::PublicOnly",
+        "    if !has_reading_credential {\n        ListVisibility::OwnGrants",
+        "only_an_effective_admin_lists_everything",
+    ),
+    (
         # GHSA-8jr5-m466-gr96: the admin arm ahead of the token's repository
         # restriction, on the repository read gate.
         "admin-reads-out-of-scope",

@@ -363,16 +363,21 @@ pub(crate) async fn require_repo_admin(
 pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibility {
     // GHSA-cq62-w9h8-9q63: a credential that may read neither artifacts nor
     // repository configuration lists what an anonymous caller lists.
-    match auth.filter(|a| reads_repository_config(a)) {
-        None => RepoVisibility::PublicOnly,
-        Some(a) if matches!(a.allowed_repo_ids, AccessScope::Restricted(_)) => RepoVisibility::Ids(
+    use ak_gates::access::ListVisibility;
+    let Some(a) = auth.filter(|a| reads_repository_config(a)) else {
+        return RepoVisibility::PublicOnly;
+    };
+    let restricted = matches!(a.allowed_repo_ids, AccessScope::Restricted(_));
+    match ak_gates::access::list_visibility(true, restricted, a.is_admin) {
+        ListVisibility::PublicOnly => RepoVisibility::PublicOnly,
+        ListVisibility::TokenSet => RepoVisibility::Ids(
             a.allowed_repo_ids
                 .as_allowed_repo_ids()
                 .unwrap_or_default()
                 .to_vec(),
         ),
-        Some(a) if a.is_admin => RepoVisibility::All,
-        Some(a) => RepoVisibility::User(a.user_id),
+        ListVisibility::All => RepoVisibility::All,
+        ListVisibility::OwnGrants => RepoVisibility::User(a.user_id),
     }
 }
 

@@ -955,7 +955,10 @@ pub const MAX_BULK_DELETE: usize = 100;
 /// name artifacts in any repository, so a repository-scoped token, even an
 /// administrator's, updates, attaches to and deletes only its own builds
 fn mutate_as_admin(auth: &AuthExtension) -> bool {
-    auth.is_admin && !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_))
+    ak_gates::access::unscoped_admin_allowed(
+        auth.is_admin,
+        !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_)),
+    )
 }
 
 /// Delete a build record (DELETE /api/v1/builds/:id)

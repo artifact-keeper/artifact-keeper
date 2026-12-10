@@ -66,7 +66,7 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 ### K2: access decisions (branch `kani/access-gates`)
 - [x] `read_baseline`; `tree_access_allowed` proved equal to it; `should_allow_repo_access`
 - [x] `sync_tenant_access_allowed`, `project_admin_allowed`, `require_unscoped_admin`, `build_mutation_allowed`, `member_mutation_admin_allowed`
-- [ ] One `effective_admin(is_admin, has_admin_scope, restricted)` in `ak-gates`, used by `with_scope_gated_admin`, `mutate_as_admin`, the project-admin helpers and `visibility_for_auth` [backend-touch]. Property: a repository-restricted credential is never an effective admin.
+- [x] One `effective_admin(owner_is_admin, scope_grants_admin, restricted)` in `ak-gates`, used by `with_scope_gated_admin`; `mutate_as_admin` on `unscoped_admin_allowed`; `visibility_for_auth` on `list_visibility` (branch `kani/effective-admin`). Proved: a repository-restricted credential is never an effective admin and never lists everything.
 - [ ] The remaining tenant gates and `require_public_visibility_allowed`
 - [ ] `AccessScope::grants`, `intersect_token_scope`, `mint_repo_ceiling` over a bounded list of repository ids
 - [ ] `guest_access_policy::resolve` and `fallback_after_read_failure`; `token_expiry_policy::resolve_expiry` and `cap_access_expiry`

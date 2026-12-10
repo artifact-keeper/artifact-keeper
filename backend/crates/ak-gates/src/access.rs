@@ -138,6 +138,52 @@ pub fn sync_tenant_access_allowed(
     token_allows && (repo_is_public || has_repo_grant)
 }
 
+/// Whether a credential acts as an administrator: its owner is an admin
+/// user, its scope ceiling grants `admin` (an interactive login has no
+/// ceiling and does), and it is not restricted to some repositories
+/// (GHSA-vvc3, #3901, GHSA-8jr5-m466-gr96). Every later `is_admin` read is
+/// this answer.
+pub fn effective_admin(
+    owner_is_admin: bool,
+    scope_grants_admin: bool,
+    restricted_to_repos: bool,
+) -> bool {
+    owner_is_admin && scope_grants_admin && !restricted_to_repos
+}
+
+/// Which repositories a principal may list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListVisibility {
+    /// What an anonymous caller lists.
+    PublicOnly,
+    /// Exactly the credential's allowed set.
+    TokenSet,
+    /// Every repository.
+    All,
+    /// Public repositories plus the caller's own grants.
+    OwnGrants,
+}
+
+/// The listing a principal gets. No credential that reads repositories
+/// lists like an anonymous caller (GHSA-cq62-w9h8-9q63); a repository
+/// restriction is checked before admin (#3901); then a global admin lists
+/// everything and anyone else their own grants.
+pub fn list_visibility(
+    has_reading_credential: bool,
+    restricted_to_repos: bool,
+    is_admin: bool,
+) -> ListVisibility {
+    if !has_reading_credential {
+        ListVisibility::PublicOnly
+    } else if restricted_to_repos {
+        ListVisibility::TokenSet
+    } else if is_admin {
+        ListVisibility::All
+    } else {
+        ListVisibility::OwnGrants
+    }
+}
+
 /// Project administration (#2473): the credential must not be restricted to
 /// a repository allowlist; within that, a global admin passes and anyone
 /// else needs an `admin` grant on the project.
@@ -169,6 +215,63 @@ pub fn member_mutation_admin_allowed(is_admin: bool, has_repo_admin: bool) -> bo
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// A repository-restricted credential is never an effective admin, nor
+    /// is one whose scope ceiling lacks `admin` or whose owner is not an
+    /// admin; an interactive admin login is. An effective admin passes every
+    /// other admin gate in this module.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_restricted_credential_is_never_an_effective_admin() {
+        let owner_is_admin: bool = kani::any();
+        let scope_grants_admin: bool = kani::any();
+        let restricted: bool = kani::any();
+        let admin = effective_admin(owner_is_admin, scope_grants_admin, restricted);
+        if restricted || !scope_grants_admin || !owner_is_admin {
+            assert!(!admin);
+        } else {
+            assert!(admin);
+        }
+        if admin {
+            assert!(unscoped_admin_allowed(admin, !restricted));
+            assert!(project_admin_allowed(!restricted, admin, false));
+            assert!(build_mutation_allowed(admin, false));
+        }
+        kani::cover!(admin);
+        kani::cover!(owner_is_admin && scope_grants_admin && !admin);
+        kani::cover!(owner_is_admin && !restricted && !admin);
+    }
+
+    /// The listing: everything only for an effective admin; a restricted
+    /// credential gets its token set whoever owns it; no reading credential
+    /// lists what an anonymous caller lists.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn only_an_effective_admin_lists_everything() {
+        let reads: bool = kani::any();
+        let owner_is_admin: bool = kani::any();
+        let scope_grants_admin: bool = kani::any();
+        let restricted: bool = kani::any();
+        let admin = effective_admin(owner_is_admin, scope_grants_admin, restricted);
+        let listing = list_visibility(reads, restricted, admin);
+        assert_eq!(
+            listing == ListVisibility::All,
+            reads && owner_is_admin && scope_grants_admin && !restricted
+        );
+        if !reads {
+            assert_eq!(listing, ListVisibility::PublicOnly);
+        } else if restricted {
+            assert_eq!(listing, ListVisibility::TokenSet);
+        }
+        // The same with any stored admin flag: a restriction is read first.
+        let raw_admin: bool = kani::any();
+        if restricted {
+            assert!(list_visibility(reads, restricted, raw_admin) != ListVisibility::All);
+        }
+        kani::cover!(listing == ListVisibility::All);
+        kani::cover!(listing == ListVisibility::OwnGrants && owner_is_admin);
+        kani::cover!(listing == ListVisibility::TokenSet && owner_is_admin);
+    }
 
     /// Whether the read goes through, given the answers to the two lookups
     /// [`read_baseline`] defers.

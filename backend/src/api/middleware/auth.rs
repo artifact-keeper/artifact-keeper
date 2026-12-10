@@ -353,9 +353,11 @@ impl AuthExtension {
     /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
     /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin
-            && self.has_scope("admin")
-            && matches!(self.allowed_repo_ids, AccessScope::Admin);
+        self.is_admin = ak_gates::access::effective_admin(
+            self.is_admin,
+            self.has_scope("admin"),
+            !matches!(self.allowed_repo_ids, AccessScope::Admin),
+        );
         self
     }
 
