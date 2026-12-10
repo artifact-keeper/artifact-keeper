@@ -3639,18 +3639,23 @@ async fn serve_file(
         repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
         &[filename],
     )?;
-    // Find artifact by filename (last path segment matches)
+    // Find artifact by filename (last path segment matches).
+    //
+    // #6989: the predicate is the reversed form of `path LIKE '%/' || $2`, the
+    // same rows, so that `idx_artifacts_repo_reverse_path` (migration 108)
+    // answers it. The leading wildcard could use no index: Postgres read every
+    // live row of the repository on each download, and all of them on a miss.
     let artifact = sqlx::query!(
         r#"
         SELECT id, path, name, size_bytes, checksum_sha256, content_type, storage_key
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
-          AND path LIKE '%/' || $2 ESCAPE '\'
+          AND reverse(path) LIKE $2 || '%' ESCAPE '\'
         LIMIT 1
         "#,
         repo.id,
-        super::escape_filename_for_like(filename)
+        proxy_helpers::reverse_suffix_for_like(filename.trim_start_matches('/'))
     )
     .fetch_optional(&state.db)
     .await
@@ -19664,6 +19669,41 @@ mod tests {
             "serve_file MUST resolve the real upstream URL via \
              fetch_from_pypi_remote_streaming on a miss, never via a presumed \
              download URL (#1555).",
+        );
+    }
+
+    #[test]
+    fn test_serve_file_resolves_filename_through_reverse_path_index_6989() {
+        // #6989: the distribution download found its row with
+        // `path LIKE '%/' || $2`. No index answers a leading wildcard, so each
+        // download read every live row of the repository (all of them on a
+        // miss). The reversed predicate matches the same rows through
+        // `idx_artifacts_repo_reverse_path` (migration 108).
+        let src = include_str!("pypi.rs");
+        let fn_start = src
+            .find("async fn serve_file(")
+            .expect("serve_file must exist");
+        let next = src[fn_start + 1..]
+            .find("\nasync fn ")
+            .map(|p| fn_start + 1 + p)
+            .unwrap_or(src.len());
+        let body = &src[fn_start..next];
+        // Comment lines quote the old predicate; only the code counts.
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            !code.contains("LIKE '%"),
+            "serve_file must not look a file up with a leading-wildcard LIKE (#6989)",
+        );
+        assert!(
+            code.contains("reverse(path) LIKE $2 || '%'")
+                && code.contains("proxy_helpers::reverse_suffix_for_like("),
+            "serve_file must resolve the filename with the reversed-suffix \
+             predicate idx_artifacts_repo_reverse_path serves (#6989)",
         );
     }
 
