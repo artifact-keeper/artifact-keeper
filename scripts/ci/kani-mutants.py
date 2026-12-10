@@ -109,6 +109,187 @@ MUTANTS = [
         '"clean" | "ok" => Self::Clean,',
         "parse_is_exact",
     ),
+    (
+        # Findings on a hold whose window has passed: the artifact downloads.
+        "findings-leave-a-lapsable-hold",
+        "quarantine.rs",
+        "    if has_findings {\n        QuarantineStatus::Rejected",
+        "    if has_findings {\n        QuarantineStatus::Quarantined",
+        "scan_verdict_decides_the_download",
+    ),
+    # --- scan.rs ---------------------------------------------------------
+    (
+        # The #6819 shape for scan rows: a status this build does not
+        # recognise reads as "the scanner does not apply".
+        "unknown-row-reads-as-not-applicable",
+        "scan.rs",
+        "rows.iter().all(|r| r.is_not_applicable())",
+        "rows.iter().all(|r| r.is_not_applicable() || r.status == ScanRowStatus::Unknown)",
+        "unrecognised_row_status_is_not_vetting",
+    ),
+    (
+        # One "does not apply" row is enough, whatever the others say.
+        "one-inapplicable-row-is-enough",
+        "scan.rs",
+        "rows.iter().all(|r| r.is_not_applicable())",
+        "rows.iter().any(|r| r.is_not_applicable())",
+        "block_unscanned_passes_only_vetted_artifacts",
+    ),
+    (
+        # An artifact with no scan rows counts as scanned.
+        "no-rows-is-scanned",
+        "scan.rs",
+        "return ScanState::NeverScanned;",
+        "return ScanState::NotApplicable;",
+        "scanned_only_on_evidence",
+    ),
+    (
+        # A scan still in flight reads as "does not apply".
+        "running-scan-reads-as-not-applicable",
+        "scan.rs",
+        "return ScanState::InProgress;",
+        "return ScanState::NotApplicable;",
+        "does_not_apply_never_hides_a_crash_or_a_running_scan",
+    ),
+    (
+        # A running row is not counted as in progress.
+        "running-row-ignored",
+        "scan.rs",
+        ".any(|r| r.status == ScanRowStatus::Pending || r.status == ScanRowStatus::Running)",
+        ".any(|r| r.status == ScanRowStatus::Pending)",
+        "classification_follows_the_precedence_table",
+    ),
+    (
+        # A crash without the marker reads as "does not apply".
+        "any-failed-row-is-inapplicable",
+        "scan.rs",
+        "ScanRowStatus::Failed => self.does_not_apply_marker,",
+        "ScanRowStatus::Failed => true,",
+        "a_row_is_never_both_inapplicable_and_failed",
+    ),
+    (
+        # No row is ever a genuine failure: block_on_fail goes quiet.
+        "crashes-are-not-failures",
+        "scan.rs",
+        "ScanRowStatus::Failed => !self.does_not_apply_marker,",
+        "ScanRowStatus::Failed => false,",
+        "scanner_failure_is_exact",
+    ),
+    (
+        # #5942: a row reopened for a retry stops counting as its failure.
+        "retry-clears-the-failure",
+        "scan.rs",
+        ".any(|r| r.is_genuine_failure() || r.is_retrying_after_failure())",
+        ".any(|r| r.is_genuine_failure())",
+        "a_crash_is_never_masked",
+    ),
+    (
+        # #1649: a crashed scan satisfies block_unscanned.
+        "failed-scan-passes-block-unscanned",
+        "scan.rs",
+        "ScanState::InProgress | ScanState::Failed | ScanState::NeverScanned => true,\n"
+        "            ScanState::Completed | ScanState::NotApplicable => false,",
+        "ScanState::InProgress | ScanState::NeverScanned => true,\n"
+        "            ScanState::Completed | ScanState::Failed | ScanState::NotApplicable => false,",
+        "block_unscanned_fires_exactly_on_unscanned",
+    ),
+    (
+        # The gate fires with the policy switched off.
+        "block-unscanned-ignores-the-policy",
+        "scan.rs",
+        "block_unscanned && scan_state.is_unscanned()",
+        "scan_state.is_unscanned()",
+        "block_unscanned_fires_exactly_on_unscanned",
+    ),
+    (
+        "block-uncataloged-ignores-the-artifact",
+        "scan.rs",
+        "block_uncataloged && uncataloged",
+        "block_uncataloged",
+        "block_uncataloged_is_a_conjunction",
+    ),
+    (
+        # Findings left by a scanner that died before completing are not graded.
+        "findings-without-a-completed-scan-ungraded",
+        "scan.rs",
+        "severity_applies: has_completed_scan || has_unacknowledged_findings,",
+        "severity_applies: has_completed_scan,",
+        "severity_is_graded_whenever_there_is_something_to_grade",
+    ),
+    # --- age_gate.rs -----------------------------------------------------
+    (
+        # A rejected version is served once it is old enough.
+        "rejection-lapses-with-age",
+        "age_gate.rs",
+        "if review.status == ReviewStatus::Rejected {",
+        "if review.status == ReviewStatus::Rejected && !meets_threshold {",
+        "a_rejection_always_blocks",
+    ),
+    (
+        "automatic-approval-sticks",
+        "age_gate.rs",
+        "if !review.is_automatic && review.identity != ReviewIdentityMatch::Differs {",
+        "if review.identity != ReviewIdentityMatch::Differs {",
+        "an_automatic_approval_is_never_sticky",
+    ),
+    (
+        # An approval survives a mode switch or an upstream repoint.
+        "approval-carries-across-identities",
+        "age_gate.rs",
+        "if !review.is_automatic && review.identity != ReviewIdentityMatch::Differs {",
+        "if !review.is_automatic {",
+        "an_approval_under_another_identity_does_not_carry_over",
+    ),
+    (
+        # A version awaiting review is served while still too new.
+        "pending-review-is-served",
+        "age_gate.rs",
+        "ReviewStatus::Pending | ReviewStatus::Rejected | ReviewStatus::Other => {\n"
+        "            AgeGateCheckAction::BlockAndRequestReview",
+        "ReviewStatus::Pending | ReviewStatus::Rejected | ReviewStatus::Other => {\n"
+        "            AgeGateCheckAction::Allow",
+        "too_new_is_served_only_on_a_standing_manual_approval",
+    ),
+    (
+        # The gate retires an approved row as if it were pending.
+        "wrong-row-auto-approved",
+        "age_gate.rs",
+        "if existing.is_some_and(|r| r.status == ReviewStatus::Pending) {",
+        "if existing.is_some_and(|r| r.status == ReviewStatus::Approved) {",
+        "writes_follow_from_the_row",
+    ),
+    (
+        # A version served on an approval is blocked once it ages.
+        "ageing-blocks",
+        "age_gate.rs",
+        "        return AgeGateCheckAction::Allow;\n    }\n    let Some(review)",
+        "        return AgeGateCheckAction::BlockAndRequestReview;\n    }\n    let Some(review)",
+        "ageing_never_blocks_a_served_version",
+    ),
+    (
+        # #4238: a repository admin overturns an instance admin's decision.
+        "repository-admin-relaxes-a-locked-review",
+        "age_gate.rs",
+        "ActorTier::Repository => !instance_locked,",
+        "ActorTier::Repository => true,",
+        "only_an_instance_admin_relaxes_a_locked_review",
+    ),
+    (
+        # A mode switch is not counted as relaxing the policy.
+        "mode-switch-is-not-a-relaxation",
+        "age_gate.rs",
+        "next_min_age_days < previous_min_age_days || mode_changed)",
+        "next_min_age_days < previous_min_age_days)",
+        "policy_relaxation_is_exact",
+    ),
+    (
+        # Saving an unchanged policy is refused as a relaxation.
+        "unchanged-policy-is-a-relaxation",
+        "age_gate.rs",
+        "next_min_age_days < previous_min_age_days",
+        "next_min_age_days <= previous_min_age_days",
+        "policy_relaxation_is_exact",
+    ),
 ]
 
 

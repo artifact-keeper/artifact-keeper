@@ -104,6 +104,31 @@ Harnesses are in the `proofs` module of the file named.
 | `Quarantine.DownloadGate.admin_quarantine_always_blocks` | `quarantine::proofs::admin_quarantine_always_blocks` | The row quarantine-now writes (`quarantined`, no expiry) is modelled in the harness, as it is in the Lean; the SQL that writes it is not checked by either. |
 | (none: the model starts from a decoded status) | `quarantine::proofs::parse_is_exact`, `quarantine::proofs::known_statuses_round_trip` | Decoding the column is exact and fails closed. `parse_is_exact` is bounded: every string of up to 12 bytes. |
 
+### Guarantees with no Lean model
+
+These rules were never modelled in Lean; the harness is the proof (#6863).
+
+| Function (`backend/crates/ak-gates/src/`) | Guarantee | Harnesses |
+|---|---|---|
+| `quarantine::status_after_scan` with `download_decision` | An artifact whose scan had findings never downloads afterwards, whatever the clock or a stale expiry says; a clean scan always does. | `quarantine::proofs::scan_verdict_decides_the_download` |
+| `scan::classify_scan_state` | The precedence table, both directions. An artifact counts as scanned only on a completed row or on rows that all say the scanner does not apply; no rows, a crash, a scan in flight or a row status this build does not recognise never do. | `scan::proofs::classification_follows_the_precedence_table`, `scanned_only_on_evidence`, `unrecognised_row_status_is_not_vetting`, `does_not_apply_never_hides_a_crash_or_a_running_scan` |
+| `scan::any_scanner_failed` | Exactly: some scanner's latest row is a crash, or a row reopened for a retry after one (#5942). Nothing else in the set masks it (#3142). | `scan::proofs::scanner_failure_is_exact`, `a_crash_is_never_masked`, `a_row_is_never_both_inapplicable_and_failed` |
+| `scan::block_unscanned_violated`, `scan::cve_rule_blocks_on_scan_state` | Fire on exactly `InProgress`, `Failed` and `NeverScanned` (#1649); from rows, the gate passes only vetted artifacts. | `scan::proofs::block_unscanned_fires_exactly_on_unscanned`, `block_unscanned_passes_only_vetted_artifacts` |
+| `scan::block_uncataloged_violated`, `scan::post_scan_gates` | The severity check runs whenever there is something to grade, and a failed scanner never switches it off. | `scan::proofs::block_uncataloged_is_a_conjunction`, `severity_is_graded_whenever_there_is_something_to_grade` |
+| `age_gate::decide_age_gate_check` | A rejection always blocks. A version below the threshold is served only on a manual approval recorded under the current policy identity (or a pre-identity one); an automatic approval or one from another identity is voided. Ageing never blocks a version that was being served. | `age_gate::proofs::a_rejection_always_blocks`, `too_new_is_served_only_on_a_standing_manual_approval`, `an_automatic_approval_is_never_sticky`, `an_approval_under_another_identity_does_not_carry_over`, `writes_follow_from_the_row`, `ageing_never_blocks_a_served_version` |
+| `age_gate::may_relax_review`, `age_gate::policy_is_relaxed` | Only an instance administrator approves or reopens a review an instance administrator decided (#4238). Disabling the gate, lowering the age and switching the mode are relaxations; an unchanged policy and a higher age are not. | `age_gate::proofs::only_an_instance_admin_relaxes_a_locked_review`, `policy_relaxation_is_exact` |
+
+The slice proofs (`classify_scan_state`, `any_scanner_failed`) are bounded at
+four rows. Both functions fold per-row facts with no counting, so four rows
+reach every combination the rules distinguish; that argument is made by hand,
+not by Kani.
+
+The backend reduces each database row to the typed facts these functions
+read: `ScanStateRow::facts` (`backend/src/services/scan_state.rs`) decodes the
+status and matches the two error-text markers, and `decide_age_gate_check`
+(`backend/src/services/age_gate_service.rs`) decodes the review status. Those
+reductions are plain string matches covered by unit tests, not by Kani.
+
 What the harnesses assume and do not prove: timestamps are `i64` in the
 proofs and `chrono::DateTime<Utc>` in the backend, and the gate uses only
 their order, so that `chrono` orders instants correctly is taken on trust;

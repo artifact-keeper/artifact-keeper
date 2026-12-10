@@ -1,4 +1,4 @@
-//! Pure security decision functions, checked with Kani (#6830).
+//! Pure security decision functions, checked with Kani (#6830, #6863).
 //!
 //! Each function here answers one security question from plain values: may
 //! this artifact download, may this hold land. The backend's services gather
@@ -25,4 +25,6 @@
     )
 )]
 
+pub mod age_gate;
 pub mod quarantine;
+pub mod scan;

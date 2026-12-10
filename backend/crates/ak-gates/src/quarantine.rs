@@ -186,6 +186,16 @@ pub fn admin_quarantine_allowed(current: Option<QuarantineStatus>) -> bool {
     }
 }
 
+/// The quarantine status a completed scan leaves: findings reject the
+/// artifact, a clean scan releases it.
+pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
+    if has_findings {
+        QuarantineStatus::Rejected
+    } else {
+        QuarantineStatus::Released
+    }
+}
+
 /// Kani proofs of the gate. Each harness names the theorem of
 /// `formal/ArtifactKeeper/Quarantine/DownloadGate.lean` it replaces; the Lean
 /// model proves these about a hand-written copy, the harnesses prove them
@@ -411,5 +421,26 @@ mod proofs {
         kani::assume(status != QuarantineStatus::Unknown);
         assert_eq!(QuarantineStatus::parse(status.as_str()), status);
         kani::cover!(status == QuarantineStatus::Rejected, "rejected");
+    }
+
+    /// A scan's verdict and the download gate agree: an artifact whose scan
+    /// had findings never downloads afterwards, whatever the clock or a
+    /// stale expiry says, and one whose scan was clean always does.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn scan_verdict_decides_the_download() {
+        let has_findings: bool = kani::any();
+        let until: Option<i64> = kani::any();
+        let now: i64 = kani::any();
+        let decision = download_decision(Some(status_after_scan(has_findings)), until, now);
+        assert_eq!(decision.is_allowed(), !has_findings);
+        if has_findings {
+            assert_eq!(decision, DownloadDecision::Rejected);
+        }
+        kani::cover!(
+            has_findings && until.is_some_and(|t| t <= now),
+            "findings, with a hold window already past"
+        );
+        kani::cover!(!has_findings, "clean scan");
     }
 }

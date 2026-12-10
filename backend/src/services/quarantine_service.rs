@@ -346,17 +346,9 @@ pub fn download_gate(
     }
 }
 
-/// Determine the new quarantine status after a scan completes.
-///
-/// `has_findings` indicates whether the scan found any issues (true = findings
-/// exist, false = clean scan).
-pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
-    if has_findings {
-        QuarantineStatus::Rejected
-    } else {
-        QuarantineStatus::Released
-    }
-}
+/// The quarantine status a completed scan leaves: findings reject the
+/// artifact, a clean scan releases it.
+pub use ak_gates::quarantine::status_after_scan;
 
 // ---------------------------------------------------------------------------
 // Database helpers (I/O layer)
