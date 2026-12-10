@@ -197,12 +197,13 @@ pub enum Grade {
 
 impl Grade {
     pub fn from_score(score: i32) -> Self {
-        match score {
-            90.. => Grade::A,
-            75..=89 => Grade::B,
-            50..=74 => Grade::C,
-            25..=49 => Grade::D,
-            _ => Grade::F,
+        use ak_gates::bounds::GradeBand;
+        match ak_gates::bounds::grade_band(score) {
+            GradeBand::A => Grade::A,
+            GradeBand::B => Grade::B,
+            GradeBand::C => Grade::C,
+            GradeBand::D => Grade::D,
+            GradeBand::F => Grade::F,
         }
     }
 

@@ -512,6 +512,30 @@ MUTANTS = [
         "the_offset_is_never_negative",
     ),
     (
+        # The A band starts five points early.
+        "grade-a-band-too-wide",
+        "bounds.rs",
+        "        90.. => GradeBand::A,\n        75..=89 => GradeBand::B,",
+        "        85.. => GradeBand::A,\n        75..=84 => GradeBand::B,",
+        "a_higher_score_never_grades_lower",
+    ),
+    (
+        # Two bands are swapped, so a better score can grade worse.
+        "grade-bands-swapped",
+        "bounds.rs",
+        "        50..=74 => GradeBand::C,\n        25..=49 => GradeBand::D,",
+        "        50..=74 => GradeBand::D,\n        25..=49 => GradeBand::C,",
+        "a_higher_score_never_grades_lower",
+    ),
+    (
+        # The A band reaches down to 75, the score of one critical finding.
+        "one-critical-grades-a",
+        "bounds.rs",
+        "        90.. => GradeBand::A,\n        75..=89 => GradeBand::B,",
+        "        75.. => GradeBand::A,\n        76..=89 => GradeBand::B,",
+        "a_critical_finding_never_grades_a",
+    ),
+    (
         # The page-size cap is dropped.
         "page-size-cap-dropped",
         "bounds.rs",

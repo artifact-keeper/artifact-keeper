@@ -25,6 +25,29 @@ pub fn security_score(critical: i32, high: i32, medium: i32, low: i32) -> i32 {
     score as i32
 }
 
+/// The letter band of a security score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum GradeBand {
+    F,
+    D,
+    C,
+    B,
+    A,
+}
+
+/// The band a score falls in: 90 and above is A, 75 to 89 B, 50 to 74 C,
+/// 25 to 49 D, anything lower (negative included) F.
+pub fn grade_band(score: i32) -> GradeBand {
+    match score {
+        90.. => GradeBand::A,
+        75..=89 => GradeBand::B,
+        50..=74 => GradeBand::C,
+        25..=49 => GradeBand::D,
+        _ => GradeBand::F,
+    }
+}
+
 /// The OFFSET of a page: `(page - 1) * per_page`, computed in `i64`. Page 0
 /// is read as page 1. The product of two large `u32` values can pass
 /// `i64::MAX`, so it saturates there; with a page size capped below 2^31 it
@@ -217,6 +240,51 @@ mod proofs {
         assert!(security_score(c, h, m, l + 1) <= before);
         kani::cover!(before == 100);
         kani::cover!(before > 0 && security_score(c, h, m, l + 1) < before);
+    }
+
+    /// The band never falls as the score rises, every band is reachable, and
+    /// the edges are where the documentation puts them.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_higher_score_never_grades_lower() {
+        let a: i32 = kani::any();
+        let b: i32 = kani::any();
+        if a <= b {
+            assert!(grade_band(a) <= grade_band(b));
+        }
+        assert_eq!(grade_band(a) == GradeBand::A, a >= 90);
+        assert_eq!(grade_band(a) == GradeBand::F, a < 25);
+        kani::cover!(grade_band(a) == GradeBand::B);
+        kani::cover!(grade_band(a) == GradeBand::C);
+        kani::cover!(grade_band(a) == GradeBand::D);
+        kani::cover!(a < 0);
+    }
+
+    /// Score and band together: a repository with a critical finding is never
+    /// better than B, an A means no critical and at most one high finding,
+    /// and four critical findings are an F.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_critical_finding_never_grades_a() {
+        let c: i32 = kani::any();
+        let h: i32 = kani::any();
+        let m: i32 = kani::any();
+        let l: i32 = kani::any();
+        // Counts of findings: a count is never negative.
+        kani::assume(c >= 0 && h >= 0 && m >= 0 && l >= 0);
+        let band = grade_band(security_score(c, h, m, l));
+        if c >= 1 {
+            assert!(band <= GradeBand::B);
+        }
+        if band == GradeBand::A {
+            assert!(c == 0 && h <= 1);
+        }
+        if c >= 4 {
+            assert_eq!(band, GradeBand::F);
+        }
+        kani::cover!(band == GradeBand::A && h == 1);
+        kani::cover!(c == 1 && band == GradeBand::B);
+        kani::cover!(band == GradeBand::F && c == 0);
     }
 
     /// Paging: the page is at least 1, the page size is `1..=100`, and the
