@@ -140,16 +140,18 @@ const S3_MULTIPART_MAX_PARTS: usize = 10_000;
 /// When the object size is known up front we target this many parts: 90 % of
 /// the part budget (9,000 at 10,000), comfortably under the cap so transient
 /// retries / off-by-one buffering never push us over the hard limit.
+#[cfg(test)]
 fn s3_target_parts(max_parts: usize) -> u64 {
-    (max_parts as u64 * 9 / 10).max(1)
+    ak_gates::bounds::target_parts(max_parts as u64)
 }
 
 /// Number of parts uploaded at each size tier before the part size doubles, used
 /// when the object length is unknown (pure streaming): a tenth of the part
 /// budget (1,000 at 10,000). The size doubles 5 MiB → 10 MiB → … across the ten
 /// tiers that fill the budget, whatever its size (see [`adaptive_part_size`]).
+#[cfg(test)]
 fn s3_parts_per_tier(max_parts: usize) -> u32 {
-    (max_parts / 10).max(1) as u32
+    ak_gates::bounds::parts_per_tier(max_parts as u64)
 }
 
 /// Largest object an unknown-length stream can store within `max_parts` parts:
@@ -196,27 +198,14 @@ fn approx_binary_size(bytes: u64) -> String {
 /// schedule covers ~4.88 TiB at 10,000 parts and ~500 GiB at 1,000
 /// ([`s3_streaming_capacity`]).
 fn adaptive_part_size(object_size: Option<u64>, part_index: u32, max_parts: usize) -> u64 {
-    const MIN_PART: u64 = S3_MULTIPART_CHUNK_SIZE as u64;
-    match object_size {
-        Some(size) => {
-            // ceil(size / TARGET_PARTS), then clamp into [MIN_PART, MAX_PART].
-            let target = size.div_ceil(s3_target_parts(max_parts));
-            target.clamp(MIN_PART, S3_MULTIPART_MAX_PART_SIZE)
-        }
-        None => {
-            let tier = part_index / s3_parts_per_tier(max_parts);
-            // 5 MiB << 10 == 5 GiB == MAX_PART, so any tier >= 10 is capped.
-            // Clamp the shift first to avoid u64 overflow wrapping to 0 for very
-            // large indices (`checked_shl` only guards shifts >= 64, not value
-            // overflow), then `min` keeps us at the 5 GiB per-part maximum.
-            const MAX_TIER: u32 = 10;
-            if tier >= MAX_TIER {
-                S3_MULTIPART_MAX_PART_SIZE
-            } else {
-                (MIN_PART << tier).min(S3_MULTIPART_MAX_PART_SIZE)
-            }
-        }
-    }
+    // 5 MiB << 10 == 5 GiB: the tenth doubling reaches the per-part maximum.
+    ak_gates::bounds::adaptive_part_size(
+        object_size,
+        part_index,
+        max_parts as u64,
+        S3_MULTIPART_CHUNK_SIZE as u64,
+        S3_MULTIPART_MAX_PART_SIZE,
+    )
 }
 
 type S3PartUploadResult = object_store::Result<(usize, PartId)>;
@@ -2487,7 +2476,7 @@ impl S3Backend {
                 length
             ))
         })?;
-        let end = offset.checked_add(length).ok_or_else(|| {
+        let end = ak_gates::bounds::exclusive_end(offset, length).ok_or_else(|| {
             AppError::Storage(format!(
                 "Requested range offset {} length {} overflows u64",
                 offset, length

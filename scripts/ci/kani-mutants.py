@@ -672,6 +672,54 @@ MUTANTS = [
         "a_critical_finding_never_grades_a",
     ),
     (
+        # The last byte of a range is one past the window.
+        "range-end-off-by-one",
+        "bounds.rs",
+        "    Ok((offset, end_exclusive - 1))",
+        "    Ok((offset, end_exclusive))",
+        "a_read_range_covers_exactly_its_length",
+    ),
+    (
+        # An empty read is sent as a range.
+        "empty-range-not-refused",
+        "bounds.rs",
+        "    if length == 0 {\n        return Err(RangeError::Empty);\n    }\n",
+        "",
+        "a_read_range_covers_exactly_its_length",
+    ),
+    (
+        # The last byte of a chunk wraps instead of saturating.
+        "chunk-end-wraps",
+        "bounds.rs",
+        "        Some(start.saturating_add(len - 1))",
+        "        Some(start.wrapping_add(len - 1))",
+        "a_chunk_never_ends_before_it_starts",
+    ),
+    (
+        # A known-size part is not capped at the per-part maximum.
+        "part-size-cap-dropped",
+        "bounds.rs",
+        "            .max(min_part)\n            .min(max_part),",
+        "            .max(min_part),",
+        "a_part_size_stays_within_its_bounds",
+    ),
+    (
+        # A part budget below ten gives zero parts per tier: division by zero.
+        "parts-per-tier-zero",
+        "bounds.rs",
+        "    u32::try_from(max_parts / 10).unwrap_or(u32::MAX).max(1)",
+        "    u32::try_from(max_parts / 10).unwrap_or(u32::MAX)",
+        "a_part_size_stays_within_its_bounds",
+    ),
+    (
+        # A streamed part doubles without the saturating multiply.
+        "streamed-part-wraps",
+        "bounds.rs",
+        "                min_part.saturating_mul(1 << tier).min(max_part)",
+        "                min_part.wrapping_mul(1 << tier).min(max_part)",
+        "a_part_size_stays_within_its_bounds",
+    ),
+    (
         # The page-size cap is dropped.
         "page-size-cap-dropped",
         "bounds.rs",

@@ -177,6 +177,87 @@ mod tests {
     }
 }
 
+/// Why a ranged read is refused before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeError {
+    /// A length of zero: an inclusive range cannot be empty.
+    Empty,
+    /// `offset + length` does not fit in `u64`.
+    Overflow,
+}
+
+/// The inclusive byte range `(first, last)` of a read of `length` bytes at
+/// `offset`, for an HTTP `Range: bytes=first-last` header.
+pub fn inclusive_range(offset: u64, length: u64) -> Result<(u64, u64), RangeError> {
+    if length == 0 {
+        return Err(RangeError::Empty);
+    }
+    let end_exclusive = offset.checked_add(length).ok_or(RangeError::Overflow)?;
+    Ok((offset, end_exclusive - 1))
+}
+
+/// The exclusive end of a read of `length` bytes at `offset`, or `None` when
+/// it does not fit in `u64`.
+pub fn exclusive_end(offset: u64, length: u64) -> Option<u64> {
+    offset.checked_add(length)
+}
+
+/// The last byte of an upload chunk of `len` bytes starting at `start`, for
+/// a `Content-Range` header; `None` for an empty chunk. Saturates instead of
+/// overflowing.
+pub fn chunk_last_byte(start: u64, len: u64) -> Option<u64> {
+    if len == 0 {
+        None
+    } else {
+        Some(start.saturating_add(len - 1))
+    }
+}
+
+/// How many parts a multipart upload of known size aims for: nine tenths of
+/// the part budget, at least 1.
+pub fn target_parts(max_parts: u64) -> u64 {
+    (max_parts.saturating_mul(9) / 10).max(1)
+}
+
+/// How many parts a stream of unknown size uploads at each size before the
+/// part size doubles: a tenth of the part budget, at least 1.
+pub fn parts_per_tier(max_parts: u64) -> u32 {
+    u32::try_from(max_parts / 10).unwrap_or(u32::MAX).max(1)
+}
+
+/// The number of doublings after which a streamed part is at its maximum.
+pub const MAX_PART_TIER: u32 = 10;
+
+/// The size of part `part_index` (0-based) of a multipart upload, between
+/// `min_part` and `max_part`.
+///
+/// Known size: one size for the whole object, `ceil(size / target_parts)`
+/// clamped into the bounds. Unknown size: `min_part`, doubling every
+/// `parts_per_tier` parts, capped at `max_part` and held there from tier
+/// [`MAX_PART_TIER`] on.
+pub fn adaptive_part_size(
+    object_size: Option<u64>,
+    part_index: u32,
+    max_parts: u64,
+    min_part: u64,
+    max_part: u64,
+) -> u64 {
+    match object_size {
+        Some(size) => size
+            .div_ceil(target_parts(max_parts))
+            .max(min_part)
+            .min(max_part),
+        None => {
+            let tier = part_index / parts_per_tier(max_parts);
+            if tier >= MAX_PART_TIER {
+                max_part
+            } else {
+                min_part.saturating_mul(1 << tier).min(max_part)
+            }
+        }
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -285,6 +366,87 @@ mod proofs {
         kani::cover!(band == GradeBand::A && h == 1);
         kani::cover!(c == 1 && band == GradeBand::B);
         kani::cover!(band == GradeBand::F && c == 0);
+    }
+
+    /// A ranged read: refused when empty or past `u64`, otherwise the range
+    /// starts at the offset, covers exactly `length` bytes and does not wrap.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_read_range_covers_exactly_its_length() {
+        let offset: u64 = kani::any();
+        let length: u64 = kani::any();
+        match inclusive_range(offset, length) {
+            Ok((first, last)) => {
+                assert_eq!(first, offset);
+                assert!(last >= first);
+                assert_eq!(last as u128 - first as u128 + 1, length as u128);
+                assert_eq!(exclusive_end(offset, length), Some(last + 1));
+            }
+            Err(RangeError::Empty) => assert_eq!(length, 0),
+            Err(RangeError::Overflow) => {
+                assert!(offset as u128 + length as u128 > u64::MAX as u128);
+                assert_eq!(exclusive_end(offset, length), None);
+            }
+        }
+        kani::cover!(inclusive_range(offset, length) == Ok((0, u64::MAX - 1)));
+        kani::cover!(inclusive_range(offset, length) == Err(RangeError::Overflow));
+        kani::cover!(length == 1 && offset == u64::MAX - 1);
+    }
+
+    /// An upload chunk: no last byte when empty, otherwise at or after its
+    /// first byte, exact whenever it fits.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_chunk_never_ends_before_it_starts() {
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        match chunk_last_byte(start, len) {
+            None => assert_eq!(len, 0),
+            Some(last) => {
+                assert!(last >= start);
+                let exact = start as u128 + len as u128 - 1;
+                assert_eq!(last as u128, exact.min(u64::MAX as u128));
+            }
+        }
+        kani::cover!(len == 0);
+        kani::cover!(start as u128 + len as u128 > u64::MAX as u128, "saturates");
+    }
+
+    /// The part size stays inside its bounds for every object size, part
+    /// index and part budget, with no division by zero and no overflow; a
+    /// streamed part never shrinks as the index climbs, and is at its
+    /// maximum from the tenth tier on.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_part_size_stays_within_its_bounds() {
+        let object_size: Option<u64> = kani::any();
+        let part_index: u32 = kani::any();
+        let max_parts: u64 = kani::any();
+        let min_part: u64 = kani::any();
+        let max_part: u64 = kani::any();
+        // The bounds are constants with the minimum below the maximum.
+        kani::assume(1 <= min_part && min_part <= max_part);
+        let size = adaptive_part_size(object_size, part_index, max_parts, min_part, max_part);
+        assert!(min_part <= size && size <= max_part);
+        assert!(target_parts(max_parts) >= 1);
+        assert!(parts_per_tier(max_parts) >= 1);
+        if object_size.is_none() {
+            let later: u32 = kani::any();
+            if later >= part_index {
+                let after = adaptive_part_size(None, later, max_parts, min_part, max_part);
+                assert!(after >= size);
+            }
+            if part_index / parts_per_tier(max_parts) >= MAX_PART_TIER {
+                assert_eq!(size, max_part);
+            }
+            if part_index < parts_per_tier(max_parts) {
+                assert_eq!(size, min_part);
+            }
+        }
+        kani::cover!(object_size.is_some() && min_part < size && size < max_part);
+        kani::cover!(object_size.is_none() && min_part < size && size < max_part);
+        kani::cover!(max_parts == 0);
+        kani::cover!(max_parts == u64::MAX);
     }
 
     /// Paging: the page is at least 1, the page size is `1..=100`, and the
