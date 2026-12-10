@@ -543,18 +543,7 @@ pub(crate) fn intersect_token_scope(
     visible: AccessScope,
     token_scope: &AccessScope,
 ) -> AccessScope {
-    match token_scope {
-        AccessScope::Admin => visible,
-        AccessScope::Restricted(scope) => match visible {
-            // Admin (no filter) restricted to the token's scoped repos.
-            AccessScope::Admin => AccessScope::Restricted(scope.clone()),
-            AccessScope::Restricted(ids) => AccessScope::Restricted(
-                ids.into_iter()
-                    .filter(|id| scope.contains(id))
-                    .collect::<Vec<_>>(),
-            ),
-        },
-    }
+    ak_gates::scope::intersect_scope(visible.into(), token_scope.as_allowed_repo_ids()).into()
 }
 
 async fn resolve_accessible_repos(

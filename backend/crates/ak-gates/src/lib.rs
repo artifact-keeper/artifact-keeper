@@ -31,3 +31,4 @@ pub mod bounds;
 pub mod net;
 pub mod quarantine;
 pub mod scan;
+pub mod scope;

@@ -1260,9 +1260,11 @@ fn enforce_token_repo_scope(
     claims: &crate::services::auth_service::Claims,
     repo_id: Uuid,
 ) -> Result<(), Response> {
-    match &claims.allowed_repo_ids {
-        Some(ids) if !ids.contains(&repo_id) => Err(oci_denied_repo_access()),
-        _ => Ok(()), // None = unrestricted; matches AccessScope::grants
+    // The rule is `ak_gates::scope::scope_grants`, as in `AccessScope::grants`.
+    if ak_gates::scope::scope_grants(claims.allowed_repo_ids.as_deref(), &repo_id) {
+        Ok(())
+    } else {
+        Err(oci_denied_repo_access())
     }
 }
 
