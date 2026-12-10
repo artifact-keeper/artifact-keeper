@@ -1,0 +1,22 @@
+-- no-transaction
+-- migration-safety: index-only, idx_artifacts_repo_path is a plain index with the same definition as the unique index artifacts_repository_id_path_key; no ON CONFLICT, query or hint names it
+-- 469_drop_duplicate_artifacts_repo_path_index.sql
+-- #6993: migration 004 created two indexes on `artifacts (repository_id,
+-- path)`: the one behind `UNIQUE(repository_id, path)`
+-- (`artifacts_repository_id_path_key`) and a plain
+-- `idx_artifacts_repo_path`. Same columns, same order, default operator
+-- class, no predicate. The unique index answers every query the plain one
+-- can, and it is the one `ON CONFLICT (repository_id, path)` infers, so the
+-- plain copy only costs disk and write time: about 110 MB per million
+-- artifacts, maintained on every insert and every non-HOT update.
+--
+-- Cost: a catalogue change plus a file unlink, independent of table size.
+-- CONCURRENTLY, so the drop waits for transactions already open on
+-- `artifacts` without taking ACCESS EXCLUSIVE and queueing every reader and
+-- writer behind it. Re-runnable: IF EXISTS, and a drop interrupted part-way
+-- leaves the index INVALID, which the same statement removes. The previous
+-- release keeps working on this schema: its plans fall to the unique index.
+-- Down path: build a plain index of the same name on `artifacts
+-- (repository_id, path)` again, concurrently; nothing depends on it for
+-- correctness.
+DROP INDEX CONCURRENTLY IF EXISTS idx_artifacts_repo_path;
