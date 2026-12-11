@@ -2593,9 +2593,6 @@ mod tests {
             );
         }
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE principal_type = 'anonymous'")
-            .execute(&pool)
-            .await;
         tdh::cleanup(&pool, repo_id, admin_id).await;
     }
 }
