@@ -449,6 +449,27 @@ async fn adapter_visible_registry_url(adapter_url: &str) -> Option<String> {
     build_adapter_registry_url(&host, local_ip, own_listen_port())
 }
 
+/// Steps 1 and 2 of [`ImageScanner::registry_url`]: the registry URL image
+/// scans send when an operator configured one, `None` otherwise. Filesystem
+/// uploads name their adapter client after it (#6635).
+pub(crate) fn configured_adapter_registry_url() -> Option<String> {
+    if let Some(explicit) = std::env::var("TRIVY_ADAPTER_REGISTRY_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(
+            if explicit.starts_with("http://") || explicit.starts_with("https://") {
+                explicit
+            } else {
+                format!("http://{}", explicit)
+            },
+        );
+    }
+    crate::services::grype_scanner::configured_registry_host()
+        .map(|host| format!("http://{}", host))
+}
+
 /// Container image scanner that delegates to a Harbor Pluggable Scanner API v1
 /// adapter (e.g. `harbor-scanner-trivy`) over HTTP.
 ///
@@ -577,20 +598,8 @@ impl ImageScanner {
     ///    backend's own address on the interface that routes toward the
     ///    adapter instead.
     async fn registry_url(&self) -> String {
-        if let Some(explicit) = std::env::var("TRIVY_ADAPTER_REGISTRY_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return if explicit.starts_with("http://") || explicit.starts_with("https://") {
-                explicit
-            } else {
-                format!("http://{}", explicit)
-            };
-        }
-
-        if let Some(host) = crate::services::grype_scanner::configured_registry_host() {
-            return format!("http://{}", host);
+        if let Some(url) = configured_adapter_registry_url() {
+            return url;
         }
 
         match adapter_visible_registry_url(&self.adapter_url).await {
@@ -2492,6 +2501,72 @@ mod tests {
         );
         let out = result.expect("positive control: a correctly-addressed scan completes");
         assert_eq!(out.findings.len(), 1);
+    }
+
+    /// #6635: a filesystem upload's `X-Scan-Client` is the adapter's client
+    /// key of the registry URL this backend's image scans send, so the
+    /// adapter counts both against one client. Nothing configured sends none.
+    #[tokio::test]
+    async fn test_fs_upload_scan_client_is_the_image_scan_registry_host() {
+        use crate::services::scanner_adapter_client::test_support::mount_fs_scan_success;
+        use crate::services::scanner_adapter_client::ScannerAdapterFsClient;
+
+        let _env = RegistryEnvGuard::new();
+        for (var, value, image_url, want) in [
+            (
+                Some("TRIVY_ADAPTER_REGISTRY_URL"),
+                "https://scan:pw@AK.Example:8443/",
+                "https://scan:pw@AK.Example:8443",
+                Some("ak.example:8443"),
+            ),
+            (
+                Some("AK_GRYPE_REGISTRY_HOST"),
+                "Registry.Internal:8080",
+                "http://Registry.Internal:8080",
+                Some("registry.internal:8080"),
+            ),
+            (None, "", "http://localhost:8080", None),
+        ] {
+            for k in RegistryEnvGuard::VARS {
+                std::env::remove_var(k);
+            }
+            if let Some(var) = var {
+                std::env::set_var(var, value);
+            }
+
+            let image_server = wiremock::MockServer::start().await;
+            let (body, _) =
+                run_scan_and_capture_request(&ImageScanner::new(image_server.uri()), &image_server)
+                    .await;
+            assert_eq!(body["registry"]["url"], image_url, "{var:?}");
+
+            let fs_server = wiremock::MockServer::start().await;
+            mount_fs_scan_success(&fs_server, "fs-client", serde_json::json!({"report": {}})).await;
+            ScannerAdapterFsClient::new(fs_server.uri())
+                .scan_workspace_tar(fs_tar())
+                .await
+                .expect("fs scan");
+            let requests = fs_server.received_requests().await.unwrap_or_default();
+            let upload = requests
+                .iter()
+                .find(|r| r.method == wiremock::http::Method::POST)
+                .expect("an upload");
+            assert_eq!(
+                upload
+                    .headers
+                    .get("x-scan-client")
+                    .and_then(|v| v.to_str().ok()),
+                want,
+                "{var:?}"
+            );
+        }
+    }
+
+    fn fs_tar() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("composer.lock"), b"{}").unwrap();
+        crate::services::scanner_adapter_client::tar_workspace_capped(dir.path(), 1024 * 1024)
+            .unwrap()
     }
 
     /// Same-netns control: with nothing configured and a LOOPBACK adapter

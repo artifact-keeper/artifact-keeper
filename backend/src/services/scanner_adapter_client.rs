@@ -876,6 +876,40 @@ pub(crate) struct ScannerAdapterFsClient {
     /// Redirects disabled so a `302 Found` "report not ready" is observed
     /// rather than followed.
     poll_http: reqwest::Client,
+    /// `X-Scan-Client` on uploads, see [`fs_scan_client_header`].
+    scan_client: Option<reqwest::header::HeaderValue>,
+}
+
+/// Header naming the adapter client of a filesystem upload (#5944).
+const SCAN_CLIENT_HEADER: &str = "X-Scan-Client";
+
+/// The adapter's client key for a registry URL, `clientKey` in
+/// `docker/scanner-adapter/sched.go`: trimmed, `http://` then `https://`
+/// dropped, trailing slashes dropped, everything up to the last `@` dropped,
+/// lowercased. `None` for a non-ASCII URL, where Go and Rust lowercasing may
+/// differ. Pinned to the adapter by `testdata/client_key_vectors.json`.
+fn adapter_client_key(registry_url: &str) -> Option<String> {
+    let host = registry_url.trim();
+    if !host.is_ascii() {
+        return None;
+    }
+    let host = host.strip_prefix("http://").unwrap_or(host);
+    let host = host.strip_prefix("https://").unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    Some(host.to_ascii_lowercase())
+}
+
+/// `X-Scan-Client` for filesystem uploads (#6635): the adapter's client key
+/// for the registry URL image scans send, so both count against one client
+/// in the adapter's limits file. Only a key the adapter maps back to itself
+/// is sent, otherwise nothing and the adapter keys the upload by remote IP.
+fn fs_scan_client_header(registry_url: &str) -> Option<String> {
+    let key = adapter_client_key(registry_url)?;
+    let sendable = !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_graphic())
+        && adapter_client_key(&key).as_deref() == Some(key.as_str());
+    sendable.then_some(key)
 }
 
 impl ScannerAdapterFsClient {
@@ -887,7 +921,17 @@ impl ScannerAdapterFsClient {
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub fn new(adapter_url: String) -> Self {
+        let registry_url = crate::services::image_scanner::configured_adapter_registry_url();
         Self::with_auth(adapter_url, AdapterAuth::from_env())
+            .with_scan_client(registry_url.as_deref())
+    }
+
+    /// Name uploads after `registry_url`, the one image scans send (#6635).
+    fn with_scan_client(mut self, registry_url: Option<&str>) -> Self {
+        self.scan_client = registry_url
+            .and_then(fs_scan_client_header)
+            .and_then(|key| reqwest::header::HeaderValue::from_str(&key).ok());
+        self
     }
 
     /// Build a client that authenticates with `auth` (#5948).
@@ -909,6 +953,7 @@ impl ScannerAdapterFsClient {
                 .build()
                 .unwrap_or_default(),
             auth,
+            scan_client: None,
         }
     }
 
@@ -1012,6 +1057,9 @@ impl ScannerAdapterFsClient {
         if crate::services::scan_queue::in_background_band() {
             let (name, value) = crate::services::scan_queue::BACKGROUND_PRIORITY_HEADER;
             req = req.header(name, value);
+        }
+        if let Some(client) = &self.scan_client {
+            req = req.header(SCAN_CLIENT_HEADER, client.clone());
         }
         let resp = req
             .body(tar)
@@ -1758,6 +1806,67 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 background.then_some("background"),
                 "background={background}"
+            );
+        }
+    }
+
+    /// #6635: the key matches the adapter's `clientKey` byte for byte on
+    /// the vectors its Go tests read, and only a key it maps back to itself
+    /// goes out as `X-Scan-Client`.
+    #[test]
+    fn test_adapter_client_key_matches_the_adapter_vectors() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docker/scanner-adapter/testdata/client_key_vectors.json"
+        ))
+        .expect("vectors parse");
+        let vectors = file["vectors"].as_array().expect("vectors array");
+        assert!(!vectors.is_empty());
+        for v in vectors {
+            let url = v["url"].as_str().expect("url");
+            let key = v["key"].as_str().expect("key");
+            let header = v["header"].as_str();
+            match adapter_client_key(url) {
+                Some(got) => assert_eq!(got, key, "adapter_client_key({url:?})"),
+                None => assert!(!url.trim().is_ascii(), "{url:?} is ASCII, needs a key"),
+            }
+            assert_eq!(
+                fs_scan_client_header(url).as_deref(),
+                header,
+                "fs_scan_client_header({url:?})"
+            );
+        }
+    }
+
+    /// #6635: an upload names its client after the registry URL image scans
+    /// send, and sends no `X-Scan-Client` without one.
+    #[tokio::test]
+    async fn test_fs_upload_scan_client_header_follows_the_registry_url() {
+        let body = serde_json::json!({ "report": {"Results": []} });
+        for (registry_url, want) in [
+            (
+                Some("https://user:pw@AK.Example:8443/"),
+                Some("ak.example:8443"),
+            ),
+            (Some("HTTPS://AK.Example"), None),
+            (None, None),
+        ] {
+            let server = MockServer::start().await;
+            mount_fs_scan_success(&server, "fs-client", body.clone()).await;
+            let client = ScannerAdapterFsClient::with_auth(server.uri(), AdapterAuth::None)
+                .with_scan_client(registry_url);
+            client.scan_workspace_tar(tiny_tar()).await.expect("scan");
+            let requests = server.received_requests().await.unwrap_or_default();
+            let submit = requests
+                .iter()
+                .find(|r| r.method == wiremock::http::Method::POST)
+                .expect("an upload");
+            assert_eq!(
+                submit
+                    .headers
+                    .get("x-scan-client")
+                    .and_then(|v| v.to_str().ok()),
+                want,
+                "registry_url={registry_url:?}"
             );
         }
     }
