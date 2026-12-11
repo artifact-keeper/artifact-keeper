@@ -100,6 +100,7 @@ use sqlx::PgPool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::rate_limit::CidrRange;
+use crate::services::metrics_service::DB_POOL_ACQUIRE_WAIT_METRIC;
 
 /// Counter of requests the gate answered `503` without running them.
 pub const SHED_METRIC: &str = "ak_db_requests_shed_total";
@@ -194,6 +195,8 @@ pub struct DbAdmission {
     waiters: AtomicUsize,
     /// The credentialed ones among them.
     credentialed_waiters: AtomicUsize,
+    waiters_metric: metrics::Gauge,
+    acquire_wait_metric: metrics::Histogram,
     /// Requests shed with a `Retry-After` that has not run out yet: clients
     /// that will be back, and that a newcomer's prediction has to count, or
     /// the gate tells everyone to return at the same short interval and they
@@ -281,6 +284,8 @@ impl DbAdmission {
             let reserved = reserved_slots(concurrency, fairness.credentialed_reserve_percent);
             let general = concurrency - reserved;
             let client_share = client_share_slots(concurrency, fairness.client_share_percent);
+            let waiters_metric = metrics::gauge!("ak_db_pool_waiters", "stage" => "admission");
+            waiters_metric.increment(0.0);
             Arc::new(Self {
                 pool,
                 permits: Arc::new(Semaphore::new(general)),
@@ -291,6 +296,11 @@ impl DbAdmission {
                 wait: Duration::from_millis(wait_ms),
                 waiters: AtomicUsize::new(0),
                 credentialed_waiters: AtomicUsize::new(0),
+                waiters_metric,
+                acquire_wait_metric: metrics::histogram!(
+                    DB_POOL_ACQUIRE_WAIT_METRIC,
+                    "stage" => "admission"
+                ),
                 deferred: DeferredRing::default(),
                 last_warn: AtomicU64::new(u64::MAX),
                 avg_hold_us: AtomicU64::new(0),
@@ -441,13 +451,16 @@ impl DbAdmission {
         // whenever the request goes away (a reset stream or connection, the
         // request timeout, the upload progress deadline), and a hand-written
         // decrement after the `.await` would then never run.
+        let started = Instant::now();
         let acquired = {
-            let _queued = WaiterGuard::enter(&self.waiters);
+            let _queued = WaiterGuard::enter(&self.waiters, Some(&self.waiters_metric));
             let _credentialed = caller
                 .credentialed
-                .then(|| WaiterGuard::enter(&self.credentialed_waiters));
+                .then(|| WaiterGuard::enter(&self.credentialed_waiters, None));
             tokio::time::timeout(self.wait, self.acquire_permit(caller.credentialed)).await
         };
+        self.acquire_wait_metric
+            .record(started.elapsed().as_secs_f64());
         match acquired {
             Ok(Some(permit)) => Admission::Run(Some(self.slot(permit, client))),
             // Out of time: run it anyway if the pool has room by now.
@@ -617,18 +630,27 @@ impl DeferredRing {
 }
 
 /// Counts one request as queued for a slot for as long as it lives.
-struct WaiterGuard<'a>(&'a AtomicUsize);
+struct WaiterGuard<'a> {
+    waiters: &'a AtomicUsize,
+    metric: Option<&'a metrics::Gauge>,
+}
 
 impl<'a> WaiterGuard<'a> {
-    fn enter(waiters: &'a AtomicUsize) -> Self {
+    fn enter(waiters: &'a AtomicUsize, metric: Option<&'a metrics::Gauge>) -> Self {
         waiters.fetch_add(1, Ordering::Relaxed);
-        Self(waiters)
+        if let Some(metric) = metric {
+            metric.increment(1.0);
+        }
+        Self { waiters, metric }
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        if let Some(metric) = self.metric {
+            metric.decrement(1.0);
+        }
     }
 }
 
@@ -1116,6 +1138,70 @@ mod tests {
         drop(held_conn);
         let (status, _) = status_of(&router, "/work").await;
         assert_eq!(status, StatusCode::OK, "control: admitted after release");
+    }
+
+    #[tokio::test]
+    async fn saturated_pool_reports_connections_waiters_and_wait_duration() {
+        use crate::services::metrics_service::{prometheus_builder, set_db_pool_gauges};
+
+        let Some(pool) = db_or_skip(module_path!()).await else {
+            return;
+        };
+        let recorder = prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let gate = DbAdmission::new(pool.clone(), 5_000, 1, Fairness::OFF).unwrap();
+        let Admission::Run(Some(slot)) = gate.admit(Caller::default()).await else {
+            panic!("the first request takes the only slot");
+        };
+        let connection = pool.acquire().await.expect("hold the only connection");
+
+        let mut queued = Box::pin(gate.admit(Caller::default()));
+        let mut cancelled = Box::pin(gate.admit(Caller::default()));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        set_db_pool_gauges(&pool);
+        let saturated = handle.render();
+        assert!(saturated.contains("ak_db_pool_connections_active 1\n"));
+        assert!(saturated.contains("ak_db_pool_connections_idle 0\n"));
+        assert!(saturated.contains("ak_db_pool_connections_max 1\n"));
+        assert!(saturated.contains("ak_db_pool_connections_size 1\n"));
+        assert!(saturated.contains("ak_db_pool_waiters{stage=\"admission\"} 2\n"));
+
+        drop(cancelled);
+        assert!(handle
+            .render()
+            .contains("ak_db_pool_waiters{stage=\"admission\"} 1\n"));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(slot);
+        assert!(matches!(queued.await, Admission::Run(Some(_))));
+        drop(connection);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.num_idle() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connection returned to the pool");
+
+        set_db_pool_gauges(&pool);
+        let recovered = handle.render();
+        assert!(recovered.contains("ak_db_pool_connections_active 0\n"));
+        assert!(recovered.contains("ak_db_pool_connections_idle 1\n"));
+        assert!(recovered.contains("ak_db_pool_waiters{stage=\"admission\"} 0\n"));
+        assert!(recovered.contains("# TYPE ak_db_pool_acquire_wait_seconds histogram"));
+        assert!(
+            recovered.contains("ak_db_pool_acquire_wait_seconds_count{stage=\"admission\"} 1\n")
+        );
+        let wait_sum: f64 = recovered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ak_db_pool_acquire_wait_seconds_sum{stage=\"admission\"} ")
+            })
+            .expect("admission wait sum is exported")
+            .parse()
+            .unwrap();
+        assert!(wait_sum >= 0.025, "recorded queued wait was {wait_sum}s");
     }
 
     // ---- #6344: fairness between clients ----------------------------------

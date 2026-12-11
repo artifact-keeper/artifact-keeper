@@ -464,6 +464,21 @@ A database that stays down at startup fails the process after at most five
 connect attempts (each bounded by `DATABASE_ACQUIRE_TIMEOUT_SECS`) and no new
 attempt after about 60 s, roughly 40 s with the defaults.
 
+Each replica samples `ak_db_pool_connections_{active,idle,max,size}` every
+five seconds from the request pool's in-memory state. The artifact and other
+database-backed gauge queries stay on their five-minute interval.
+
+| Metric | What it measures |
+|---|---|
+| `ak_db_pool_waiters{stage="admission"}` | Requests currently queued for an admission slot. Cancelled requests leave the gauge immediately. |
+| `ak_db_pool_acquire_wait_seconds{stage="admission"}` | Histogram of completed admission waits, including waits that time out. It measures the queue before the handler acquires a SQLx connection. Immediate admissions, immediate sheds, and cancelled waits produce no sample. |
+
+This PromQL query shows fleet-wide p95 admission wait.
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(ak_db_pool_acquire_wait_seconds_bucket{stage="admission"}[5m])))
+```
+
 `ak_db_pool_connection_failures_total{stage}` counts pool connection
 failures:
 
