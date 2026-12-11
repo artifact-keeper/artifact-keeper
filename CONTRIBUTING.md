@@ -130,13 +130,25 @@ merging one PR does not put every other open PR into conflict:
 ---
 section: Fixed
 issues: [#1234]
+risk: low
+migration: none
+affects: [maven]
+action_required: false
 ---
 - **What changed, in one bold sentence** (#1234). Why it was wrong and what the fix does.
 ```
 
 `section` is one of `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`. The
 body is exactly the bullet as it would read in `CHANGELOG.md`, and it must cite the issues
-listed in `issues`. Full rules: [changes/README.md](changes/README.md). The maintainers
+listed in `issues`.
+
+The four upgrade-risk fields feed the website's "Should I Upgrade" page:
+`risk` (`none`, `low`, `behavior-change`, `breaking`), `migration` (`none`, `online`,
+`one-way`), `affects` (format and feature keys from
+[`scripts/ci/fragment-affects-keys.txt`](scripts/ci/fragment-affects-keys.txt), or `[]`) and
+`action_required` (`true`, `false`). They are required in `Changed`, `Removed`, `Security` and
+`Deprecated` fragments and default to `none`, `none`, `[]`, `false` elsewhere. CI rejects an
+unknown value or key and lists the valid ones. Full rules: [changes/README.md](changes/README.md). The maintainers
 assemble the fragments into `CHANGELOG.md` when a release is cut. CI-only changes need no
 fragment.
 
