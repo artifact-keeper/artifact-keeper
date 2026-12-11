@@ -305,6 +305,7 @@ Get running in 5 minutes with Docker Compose: **[Quickstart Guide](https://artif
 - **[Air-gapped deployments](docs/air-gapped.md)**: Seed-then-disconnect, low-side/high-side peer replication, offline Remote and scanner settings, the background jobs that reach out, and a verification checklist
 - **[Conda alias map](docs/security/conda-alias-map.md)**: How to load, inspect and refresh the explicit conda-to-PyPI mapping that gives conda content advisory coverage
 - **[Proxy cache freshness](docs/proxy-cache-freshness.md)** — How mutable metadata and immutable artifacts expire on different schedules, and why an upstream yank surfaces as a resolution failure while the artifact still serves
+- **[Custom CA rotation](docs/operations/custom-ca-rotation.md)** — Reload timing, mount requirements, and behavior of existing connections
 - **[CPU profiling](docs/operations/cpu-profiling.md)** — Build an opt-in profiling binary with symbols and capture a pprof-compatible CPU profile from the admin API
 
 ## Project Structure
