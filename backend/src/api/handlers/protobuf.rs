@@ -3587,6 +3587,65 @@ pub(crate) mod integrity_tests {
         assert!(res.unverifiable >= 1, "{res:?}");
         assert_eq!(findings, 0);
     }
+
+    /// GetLabels for `acme/integrity`, as the JSON codec answers it.
+    async fn get_labels(fx: &tdh::Fixture) -> serde_json::Value {
+        let body = serde_json::json!({
+            "labelRefs": [{ "owner": "acme", "module": "integrity" }],
+        });
+        let (status, resp) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::post(
+                format!(
+                    "/{}/buf.registry.module.v1.LabelService/GetLabels",
+                    fx.repo_key
+                ),
+                "application/json",
+                bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await;
+        assert!(status.is_success(), "GetLabels failed: {status}");
+        serde_json::from_slice(&resp).expect("GetLabels json")
+    }
+
+    /// #6782: a `max_versions` sweep keeps the module's `_labels` index and
+    /// does not count it as a version, so the kept commit keeps its label.
+    #[tokio::test]
+    async fn max_versions_sweep_keeps_the_label_index_6782() {
+        use crate::services::lifecycle_service::{CreateLifecyclePolicyRequest, LifecycleService};
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        let service = LifecycleService::new(fx.pool.clone());
+        let policy = service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(fx.repo_id),
+                name: format!("labels-6782-{}", fx.repo_id),
+                description: None,
+                policy_type: "max_versions".to_string(),
+                config: serde_json::json!({"keep": 1}),
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create policy");
+        let run = service.execute_policy(policy.id, false).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let labels = get_labels(&fx).await;
+        let _ = service.delete_policy(policy.id).await;
+        fx.teardown().await;
+
+        assert_eq!(run.expect("execute policy").artifacts_removed, 0);
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+        assert_eq!(labels["labels"][0]["name"], "main", "{labels}");
+    }
 }
 
 /// #5197: a `Download` naming a module but no commit or label means "latest
