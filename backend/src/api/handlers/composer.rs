@@ -1949,7 +1949,7 @@ async fn search_hosted(
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
     let search_pattern = format!("%{}%", super::escape_like_literal(params.query));
-    let offset = (params.page - 1) * params.per_page;
+    let offset = (params.page - 1).saturating_mul(params.per_page);
 
     // The `type` filter is applied in SQL (against the composer metadata) so
     // that pagination LIMIT/OFFSET and the total count both see the same

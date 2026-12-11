@@ -23,11 +23,15 @@
     )
 )]
 
+use ak_gates::scan::{ScanRow, ScanRowStatus};
+
 /// Terminal status persisted (#1470) when a scanner reports
 /// `is_applicable() == false` for an artifact (see
 /// `scanner_service::scan_artifact_inner`). A `not_applicable` row means the
 /// scanner genuinely does not apply to the artifact's format; it is NOT a
 /// failure and must NOT be treated as fail-open/unscanned for promotion gating.
+/// Decoded by `ScanRowStatus::parse`; the tests pin the two together.
+#[cfg(test)]
 const NOT_APPLICABLE_STATUS: &str = "not_applicable";
 
 /// Sentinel substring written into `scan_results.error_message` on the legacy
@@ -120,9 +124,12 @@ pub(crate) async fn any_latest_uncataloged(
 /// "not applicable" rather than duplicating the marker match in SQL.
 /// Pure / unit-testable.
 pub(crate) fn any_scanner_failed(latest_per_scan_type: &[ScanStateRow]) -> bool {
-    latest_per_scan_type
-        .iter()
-        .any(|r| (r.status == "failed" && !r.is_not_applicable()) || r.is_retrying_after_failure())
+    ak_gates::scan::any_scanner_failed(&facts_of(latest_per_scan_type))
+}
+
+/// Reduce rows to the facts the decisions in `ak_gates::scan` read.
+fn facts_of(rows: &[ScanStateRow]) -> Vec<ScanRow> {
+    rows.iter().map(ScanStateRow::facts).collect()
 }
 
 /// One `scan_results` row reduced to the only fields that matter for deciding
@@ -136,16 +143,26 @@ pub(crate) struct ScanStateRow {
 }
 
 impl ScanStateRow {
+    /// The row as the decisions in `ak_gates::scan` read it: its status, and
+    /// whether its error text carries either marker. The text matching is
+    /// here; every decision taken on the result is in `ak_gates::scan`,
+    /// where it is proved.
+    pub(crate) fn facts(&self) -> ScanRow {
+        let error = self.error_message.as_deref();
+        ScanRow {
+            status: ScanRowStatus::parse(&self.status),
+            does_not_apply_marker: error.is_some_and(|m| m.contains(NOT_APPLICABLE_MARKER)),
+            retry_marker: error.is_some_and(|m| m.starts_with(RETRYING_AFTER_FAILURE_PREFIX)),
+        }
+    }
+
     /// A row reopened for a retry after a recorded failure (#5942): `running`
     /// with [`RETRYING_AFTER_FAILURE_PREFIX`] on its error. It keeps counting
     /// as that failure, so `block_on_fail` does not let the artifact through,
     /// or release its hold, while the retry runs.
+    #[cfg(test)]
     pub(crate) fn is_retrying_after_failure(&self) -> bool {
-        self.status == "running"
-            && self
-                .error_message
-                .as_deref()
-                .is_some_and(|m| m.starts_with(RETRYING_AFTER_FAILURE_PREFIX))
+        self.facts().is_retrying_after_failure()
     }
 
     /// A row is "not applicable" (the scanner does not apply to this format,
@@ -157,110 +174,27 @@ impl ScanStateRow {
     ///   [`NOT_APPLICABLE_MARKER`] sentinel — historical rows written before the
     ///   dedicated status existed.
     pub(crate) fn is_not_applicable(&self) -> bool {
-        if self.status == NOT_APPLICABLE_STATUS {
-            return true;
-        }
-        self.status == "failed"
-            && self
-                .error_message
-                .as_deref()
-                .is_some_and(|m| m.contains(NOT_APPLICABLE_MARKER))
+        self.facts().is_not_applicable()
     }
 }
 
-/// Classification of an artifact's overall scan state for promotion gating.
-///
-/// Derived from the full set of `scan_results` rows (not just the latest), so a
-/// recent dependency scan does not mask the fact that a malware scan never
-/// completed. The ordering of the checks encodes precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScanState {
-    /// At least one scan completed. The artifact is vetted; CVE/threshold gates
-    /// (which read the latest completed scan) take over from here.
-    Completed,
-    /// No completed scan, but at least one scan is still pending/running. The
-    /// artifact is mid-vetting and must not be promoted as if it were clean.
-    InProgress,
-    /// No completed scan and at least one scanner crashed/errored (a `failed`
-    /// row that is NOT a "not applicable" marker).
-    Failed,
-    /// No `scan_results` rows at all -- the artifact was never scanned.
-    NeverScanned,
-    /// Scans exist but every one is a "not applicable" marker: no applicable
-    /// scanner produced a result. Scanning genuinely does not apply to this
-    /// artifact's format, so this is treated as scanned-OK (pass), never block.
-    NotApplicable,
-}
-
-impl ScanState {
-    /// True when the artifact is "genuinely unscanned" for gating purposes:
-    /// no completed scan exists and the reason is not "scanning does not apply".
-    /// [`ScanState::NotApplicable`] and [`ScanState::Completed`] both return
-    /// false (they must never be blocked by the `block_unscanned` gate).
-    pub(crate) fn is_unscanned(self) -> bool {
-        matches!(
-            self,
-            ScanState::InProgress | ScanState::Failed | ScanState::NeverScanned
-        )
-    }
-
-    /// A short, stable token describing the unscanned reason, for the violation
-    /// detail payload and the allowed-unscanned WARN log.
-    pub(crate) fn reason_token(self) -> &'static str {
-        match self {
-            ScanState::Completed => "completed",
-            ScanState::InProgress => "scan_in_progress",
-            ScanState::Failed => "scan_failed",
-            ScanState::NeverScanned => "never_scanned",
-            ScanState::NotApplicable => "not_applicable",
-        }
-    }
-}
+/// Classification of an artifact's overall scan state for promotion gating:
+/// `Completed`, `InProgress`, `Failed`, `NeverScanned` or `NotApplicable`.
+/// Defined in `ak_gates::scan`, next to the Kani proofs of how it is derived
+/// and of which states the gates block.
+pub(crate) use ak_gates::scan::ScanState;
 
 /// Classify an artifact's scan state from the full set of its `scan_results`
-/// rows. Pure (no DB) so the precedence rules are unit-testable.
+/// rows.
 ///
 /// Precedence: any completed scan -> `Completed`; else any in-progress
 /// (pending/running) -> `InProgress`; else any genuine failure -> `Failed`;
 /// else if rows exist and they are all "not applicable" markers ->
 /// `NotApplicable`; else (no rows) -> `NeverScanned`. A row with a status
 /// this build does not recognise counts as a failure, never as "not
-/// applicable".
+/// applicable". The rule itself is `ak_gates::scan::classify_scan_state`.
 pub(crate) fn classify_scan_state(rows: &[ScanStateRow]) -> ScanState {
-    if rows.iter().any(|r| r.status == "completed") {
-        return ScanState::Completed;
-    }
-    if rows
-        .iter()
-        .any(|r| r.status == "pending" || r.status == "running")
-    {
-        return ScanState::InProgress;
-    }
-    // Remaining rows are terminal-but-not-completed: either genuine failures or
-    // "not applicable" rows (the dedicated `not_applicable` status from #1470,
-    // or a legacy `failed` row carrying the does-not-apply marker). A genuine
-    // failure outranks not-applicable because a crashed scanner means the
-    // artifact is NOT vetted.
-    let has_genuine_failure = rows
-        .iter()
-        .any(|r| r.status == "failed" && !r.is_not_applicable());
-    if has_genuine_failure {
-        return ScanState::Failed;
-    }
-    if rows.is_empty() {
-        return ScanState::NeverScanned;
-    }
-    // Rows exist, none completed, none in-progress, none a genuine failure.
-    // Only when every one of them is a "not applicable" marker does scanning
-    // genuinely not apply. A row whose status this build does not recognise
-    // (a status added by a newer release, read by an older node during a
-    // rolling upgrade) proves nothing about the artifact, so it is not vetted:
-    // fail closed rather than fall through to "not applicable".
-    if rows.iter().all(ScanStateRow::is_not_applicable) {
-        ScanState::NotApplicable
-    } else {
-        ScanState::Failed
-    }
+    ak_gates::scan::classify_scan_state(&facts_of(rows))
 }
 
 #[cfg(ak_test_shard = "services-2")]
