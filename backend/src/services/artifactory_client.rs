@@ -103,10 +103,7 @@ impl Default for ArtifactoryClientConfig {
                 MIGRATION_SOURCE_READ_TIMEOUT_ENV,
                 DEFAULT_READ_TIMEOUT_SECS,
             ),
-            connect_timeout_secs: migration_timeout_secs_from_env(
-                MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV,
-                DEFAULT_CONNECT_TIMEOUT_SECS,
-            ),
+            connect_timeout_secs: migration_connect_timeout_secs(),
             buffered_timeout_secs: migration_timeout_secs_from_env(
                 MIGRATION_SOURCE_BUFFERED_TIMEOUT_ENV,
                 DEFAULT_BUFFERED_TIMEOUT_SECS,
@@ -130,6 +127,23 @@ pub(crate) const MIGRATION_SOURCE_READ_TIMEOUT_ENV: &str = "MIGRATION_SOURCE_REA
 /// Env override for the migration source clients' connect timeout (seconds).
 pub(crate) const MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV: &str =
     "MIGRATION_SOURCE_CONNECT_TIMEOUT_SECS";
+
+/// [`MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV`], warning once when it cuts off
+/// the environment proxy's destination check (#6578).
+pub(crate) fn migration_connect_timeout_secs() -> u64 {
+    let secs = migration_timeout_secs_from_env(
+        MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV,
+        DEFAULT_CONNECT_TIMEOUT_SECS,
+    );
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    WARN_ONCE.call_once(|| {
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            MIGRATION_SOURCE_CONNECT_TIMEOUT_ENV,
+            Duration::from_secs(secs),
+        );
+    });
+    secs
+}
 /// Env override for the buffered-request ceiling (seconds, `0` disables).
 pub(crate) const MIGRATION_SOURCE_BUFFERED_TIMEOUT_ENV: &str =
     "MIGRATION_SOURCE_BUFFERED_TIMEOUT_SECS";

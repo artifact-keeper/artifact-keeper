@@ -370,6 +370,10 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut tick = interval(Duration::from_secs(TICK_INTERVAL_SECS));
         let connect_timeout = peer_connect_timeout_secs();
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "SYNC_PEER_CONNECT_TIMEOUT_SECS",
+            Duration::from_secs(connect_timeout),
+        );
         // Heartbeat probes are GETs and may follow redirects; transfers use
         // the same settings without them (#6724).
         let client = crate::services::http_client::base_client_builder()

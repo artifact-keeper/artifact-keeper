@@ -603,6 +603,13 @@ pub fn proxy_client() -> reqwest::Client {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_PROXY_CONNECT_TIMEOUT_SECS);
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    WARN_ONCE.call_once(|| {
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "REMOTE_PROXY_CONNECT_TIMEOUT_SECS",
+            Duration::from_secs(connect_secs),
+        );
+    });
     let read_secs = std::env::var("REMOTE_PROXY_READ_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -723,6 +730,7 @@ fn ssrf_redirect_policy_with(
                 target: "security",
                 redirect_url = %attempt.url(),
                 reason = reason.metric_label(),
+                cause = reason.unresolved_cause().map(tracing::field::display),
                 "blocking redirect to disallowed address"
             );
             crate::services::metrics_service::record_outbound_url_blocked(
@@ -1568,8 +1576,8 @@ mod tests {
     }
 
     /// A pinned resolver: `rebound.example` answers loopback,
-    /// `unresolvable.example` fails, `empty.example` answers nothing, every
-    /// other name a public address.
+    /// `unresolvable.example` fails, `empty.example` answers nothing,
+    /// `slow.example` never answers, every other name a public address.
     fn pinned_lookup_5459() -> Lookup {
         std::sync::Arc::new(|host: String| {
             Box::pin(async move {
@@ -1577,6 +1585,7 @@ mod tests {
                     "rebound.example" => Ok(vec!["127.0.0.1".parse().unwrap()]),
                     "unresolvable.example" => Err(std::io::Error::other("SERVFAIL")),
                     "empty.example" => Ok(vec![]),
+                    "slow.example" => std::future::pending().await,
                     _ => Ok(vec!["93.184.216.34".parse().unwrap()]),
                 }
             })
@@ -1723,6 +1732,161 @@ mod tests {
                 "{host}: {got:?}"
             );
         }
+    }
+
+    /// A lookup that answers a public address after `delay`.
+    fn delayed_lookup_6578(delay: Duration) -> Lookup {
+        std::sync::Arc::new(move |_host: String| {
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        })
+    }
+
+    /// A refused lookup says why: the budget ran out, the resolver's error,
+    /// or an answer without an address (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_unresolved_refusal_carries_its_cause_6578() {
+        use crate::api::validation::UnresolvedCause;
+        let guard = guard_5459(
+            &[("HTTP_PROXY", "http://proxy.example:3128")],
+            pinned_lookup_5459(),
+        );
+        for (host, cause) in [
+            ("slow.example", UnresolvedCause::TimedOut),
+            (
+                "unresolvable.example",
+                UnresolvedCause::ResolverError("SERVFAIL".into()),
+            ),
+            ("empty.example", UnresolvedCause::NoAddresses),
+        ] {
+            let got = guard.check(host).await.unwrap_err();
+            assert_eq!(got.unresolved_cause(), Some(&cause), "{host}");
+            assert_eq!(got.metric_label(), "unresolved", "{host}");
+        }
+    }
+
+    /// Log output captured from a subscriber installed on this thread.
+    #[derive(Clone, Default)]
+    struct LogCapture6578(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for LogCapture6578 {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The refusal WARN of a proxied destination names the cause (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_refusal_warn_names_the_cause_6578() {
+        let guard = guard_5459(
+            &[("HTTP_PROXY", "http://proxy.example:3128")],
+            pinned_lookup_5459(),
+        );
+        let capture = LogCapture6578::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let refused = guard.check_url(&url_5459("http://slow.example/pkg")).await;
+        assert!(refused.is_err());
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("refusing to send a disallowed destination"),
+            "{log}"
+        );
+        assert!(log.contains("cause=lookup timed out"), "{log}");
+        assert!(log.contains("reason=\"unresolved\""), "{log}");
+    }
+
+    /// Through the production upstream client: a lookup that outlasts the
+    /// budget is refused as an SSRF refusal, inside the default connect
+    /// timeout, and the WARN names the cause (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_upstream_client_refuses_a_slow_lookup_with_its_cause_6578() {
+        let client = with_env_proxy_5459(&[("HTTP_PROXY", "http://proxy.example:3128")], || {
+            super::upstream_client_builder(Some(EnvProxyGuard::with_lookup(
+                OutboundUrlContext::Upstream,
+                pinned_lookup_5459(),
+            )))
+            .connect_timeout(Duration::from_secs(
+                crate::config::ProxyUpstreamSettings::default().connect_secs,
+            ))
+            .build()
+            .expect("build client")
+        });
+        let capture = LogCapture6578::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        assert_ssrf_refusal_5459(
+            client.get("http://slow.example/simple/").send().await,
+            "slow.example",
+        );
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("cause=lookup timed out"), "{log}");
+        assert!(log.contains("destination=http://slow.example"), "{log}");
+    }
+
+    /// One lost DNS answer is not a refusal: glibc retries a query after
+    /// 5 s (`RES_TIMEOUT`), and an answer to that retry still comes inside
+    /// the budget. A lookup that outlasts the budget is refused (#6578).
+    #[tokio::test(start_paused = true)]
+    async fn test_lookup_budget_outlasts_one_resolver_retry_6578() {
+        use crate::services::env_proxy_guard::LOOKUP_TIMEOUT;
+        let vars = [("HTTP_PROXY", "http://proxy.example:3128")];
+        let retried = guard_5459(&vars, delayed_lookup_6578(Duration::from_millis(5_500)));
+        assert_eq!(retried.check("registry.example").await, Ok(()));
+        let stuck = guard_5459(&vars, delayed_lookup_6578(LOOKUP_TIMEOUT * 2));
+        assert_eq!(
+            stuck
+                .check("registry.example")
+                .await
+                .unwrap_err()
+                .unresolved_cause(),
+            Some(&crate::api::validation::UnresolvedCause::TimedOut)
+        );
+        // The check and the proxy connect share the connect timeout.
+        assert!(
+            LOOKUP_TIMEOUT
+                < Duration::from_secs(crate::config::ProxyUpstreamSettings::default().connect_secs)
+        );
+        assert!(LOOKUP_TIMEOUT < Duration::from_secs(super::DEFAULT_PROXY_CONNECT_TIMEOUT_SECS));
+    }
+
+    /// A connect timeout at or below the lookup budget is reported at
+    /// startup while the environment proxy is in use, and only then (#6578).
+    #[test]
+    fn test_connect_timeout_at_the_lookup_budget_warns_6578() {
+        use crate::services::env_proxy_guard::{
+            warn_if_connect_timeout_cuts_lookup as warns, LOOKUP_TIMEOUT,
+        };
+        let proxied = [("HTTPS_PROXY", "http://proxy.example:3128")];
+        let var = "PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS";
+        assert!(with_env_proxy_5459(&proxied, || warns(var, LOOKUP_TIMEOUT)));
+        assert!(!with_env_proxy_5459(&proxied, || warns(
+            var,
+            LOOKUP_TIMEOUT + Duration::from_secs(1)
+        )));
+        assert!(!with_env_proxy_5459(&[], || warns(var, LOOKUP_TIMEOUT)));
+        let ignored = [
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ("AK_UPSTREAM_ENV_PROXY", "ignore"),
+        ];
+        assert!(!with_env_proxy_5459(&ignored, || warns(
+            var,
+            LOOKUP_TIMEOUT
+        )));
     }
 
     /// A `Basic` value decodes back to the credentials it carries.
