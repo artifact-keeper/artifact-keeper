@@ -2732,6 +2732,7 @@ pub fn make_repo_info(
         age_gate_mode: "upstream_publish_time".to_string(),
         curation_enabled: false,
         curation_default_action: "allow".to_string(),
+        allow_overwrite: false,
     }
 }
 
@@ -3489,6 +3490,7 @@ pub fn fresh_cache_sidecar_bytes() -> Bytes {
         upstream_commit_sha: None,
         size_bytes: 11,
         checksum_sha256: String::new(),
+        revalidate: false,
     };
     Bytes::from(serde_json::to_vec(&meta).expect("serialize fresh sidecar"))
 }
@@ -3553,6 +3555,7 @@ impl CacheRowRig {
         let now = chrono::Utc::now();
         let hour = chrono::Duration::hours(1);
         let meta = crate::services::proxy_service::CacheMetadata {
+            revalidate: false,
             cached_at: now,
             upstream_etag: None,
             storage_etag: None,
