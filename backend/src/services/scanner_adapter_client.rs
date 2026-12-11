@@ -999,7 +999,9 @@ impl ScannerAdapterFsClient {
 
     /// Gate on `/probe/ready`: three attempts, or within
     /// `SCANNER_ADAPTER_READY_TIMEOUT_SECS` when set (#5945). Any failure
-    /// here is an availability state, not a scan failure.
+    /// here is an availability state, not a scan failure. Every failed
+    /// attempt counts `ak_scanner_health_check_failures_total{scanner="trivy"}`
+    /// like the image path, so an autoscaler sees a refused fs scan (#6634).
     async fn ensure_ready(&self) -> Result<()> {
         if let Some(why) = self.auth.unusable() {
             return Err(self.unavailable(why));
@@ -1012,6 +1014,10 @@ impl ScannerAdapterFsClient {
             wait,
             |t| probe_adapter_ready(&self.http, &url, t),
             |attempt, kind, detail| {
+                crate::services::metrics_service::record_scanner_health_check_failure(
+                    "trivy",
+                    kind.metric_reason(),
+                );
                 if fixed {
                     tracing::warn!(
                         "scanner-adapter fs readiness attempt {}/{} failed: {} ({})",
@@ -1913,6 +1919,69 @@ mod tests {
             matches!(err, AppError::ScannerEngineUnavailable(_)),
             "a 503 readiness probe must be ScannerEngineUnavailable, got {err:?}"
         );
+    }
+
+    fn health_check_failures(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+        reason: &str,
+    ) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| {
+                key.key().name() == "ak_scanner_health_check_failures_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == reason)
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "scanner" && l.value() == "trivy")
+            })
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) => n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .unwrap_or(0)
+    }
+
+    /// An fs scan refused at the readiness gate moves the same counter as
+    /// the image path, once per failed attempt, so an autoscaler waking the
+    /// adapter from zero sees it (#6634).
+    #[tokio::test]
+    async fn test_fs_not_ready_counts_health_check_failures() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/probe/ready"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let err = ScannerAdapterFsClient::new(server.uri())
+            .with_ready_wait(AdapterReadyWait::Fixed)
+            .scan_workspace_tar(tiny_tar())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ScannerEngineUnavailable(_)));
+        assert_eq!(health_check_failures(&snapshotter, "unhealthy"), 3);
+        assert_eq!(health_check_failures(&snapshotter, "unreachable"), 0);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = ScannerAdapterFsClient::new(closed)
+            .with_ready_wait(AdapterReadyWait::Fixed)
+            .scan_workspace_tar(tiny_tar())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ScannerEngineUnavailable(_)));
+        assert_eq!(health_check_failures(&snapshotter, "unreachable"), 3);
     }
 
     /// A FAILED job (report 500) means the engine ran and broke: fail closed
