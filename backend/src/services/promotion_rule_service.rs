@@ -84,7 +84,7 @@ pub struct AutoPromotionResult {
 /// the unscanned branch in practice, but are handled defensively as passes so
 /// the deny-by-default applies ONLY to genuinely-unscanned artifacts.
 pub(crate) fn check_scan_state_for_cve_rule(state: ScanState) -> Option<String> {
-    if state.is_unscanned() {
+    if ak_gates::scan::cve_rule_blocks_on_scan_state(state) {
         Some(format!(
             "Artifact has no completed security scan (scan state: {}); \
              a CVE severity rule requires a completed scan before auto-promotion",
