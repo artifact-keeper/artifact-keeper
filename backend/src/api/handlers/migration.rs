@@ -1139,9 +1139,13 @@ async fn list_migrations(
         }));
     }
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20);
-    let offset = (page - 1) * per_page;
+    // No cap on the page size here (none before either); the floor of 1
+    // keeps `total_pages` below from dividing by zero.
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(20),
+        i64::MAX,
+    );
 
     let (jobs, total) = fetch_migration_jobs(
         &state.db,
@@ -1691,9 +1695,13 @@ async fn list_migration_items(
     // Items are scoped to their parent job; gate on the job's owner.
     load_job_owned(&state, &auth, id).await?;
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50);
-    let offset = (page - 1) * per_page;
+    // No cap on the page size here (none before either); the floor of 1
+    // keeps `total_pages` below from dividing by zero.
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(50),
+        i64::MAX,
+    );
 
     let (items, total) = fetch_migration_items(
         &state.db,

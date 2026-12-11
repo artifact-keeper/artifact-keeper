@@ -182,7 +182,7 @@ pub(crate) fn checks_page_bounds(page: Option<u32>, per_page: Option<u32>) -> (i
     let per_page = per_page
         .unwrap_or(CHECKS_DEFAULT_PER_PAGE)
         .clamp(1, CHECKS_MAX_PER_PAGE);
-    let offset = i64::from(page - 1) * i64::from(per_page);
+    let offset = ak_gates::bounds::offset_for(page, per_page);
     (offset, i64::from(per_page), page, per_page)
 }
 

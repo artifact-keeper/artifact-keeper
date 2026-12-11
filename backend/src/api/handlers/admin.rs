@@ -136,7 +136,7 @@ pub(crate) fn audit_page_bounds(page: Option<u32>, per_page: Option<u32>) -> (i6
     let per_page = per_page
         .unwrap_or(AUDIT_DEFAULT_PER_PAGE)
         .clamp(1, AUDIT_MAX_PER_PAGE);
-    let offset = i64::from(page - 1) * i64::from(per_page);
+    let offset = ak_gates::bounds::offset_for(page, per_page);
     (offset, i64::from(per_page), page, per_page)
 }
 
@@ -399,9 +399,8 @@ pub async fn list_backups(
     State(state): State<SharedState>,
     Query(query): Query<ListBackupsQuery>,
 ) -> Result<Json<BackupListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     let status = query.status.as_ref().and_then(|s| parse_backup_status(s));
     let backup_type = query
@@ -2288,9 +2287,8 @@ async fn query_downloads(
     db: &sqlx::PgPool,
     query: &ListDownloadsQuery,
 ) -> Result<DownloadListResponse> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 1, 100);
     let from = parse_rfc3339_bound(query.from.as_deref(), "from")?;
     let to = parse_rfc3339_bound(query.to.as_deref(), "to")?;
     validate_downloader_filter(query)?;
