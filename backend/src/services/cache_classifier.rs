@@ -715,6 +715,21 @@ fn classify_oci(lower: &str) -> Mutability {
     Mutability::mutable_default()
 }
 
+/// `.info`, `@v/list` and `@latest` are protocol documents, not module files.
+///
+/// `proxy.golang.org` sends no `Last-Modified` on them. The Package Age
+/// Policy would otherwise start a 14-day hold at the moment of the fetch,
+/// while the sibling `.mod` (which does carry `Last-Modified`) is already
+/// served. The `.mod` and `.zip` stay under that hold.
+pub fn is_go_protocol_metadata(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    if path.ends_with("/@v/list") || path.ends_with("/@latest") {
+        return true;
+    }
+    path.rsplit_once("/@v/")
+        .is_some_and(|(_, leaf)| !leaf.contains('/') && leaf.ends_with(".info"))
+}
+
 /// Go module proxy: `<module>/@v/<version>.{info,mod,zip}` is immutable only
 /// for a canonical `vMAJOR.MINOR.PATCH[-pre][+build]` version (pseudo-versions
 /// and `+incompatible` included). `@v/list`, `@latest` and a query such as
@@ -1272,6 +1287,25 @@ fn is_pypi_package_file(leaf: &str, pep658: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_protocol_metadata_is_not_held() {
+        assert!(is_go_protocol_metadata("github.com/magefile/mage/@v/list"));
+        assert!(is_go_protocol_metadata(
+            "github.com/magefile/mage/@v/v1.17.1.info"
+        ));
+        assert!(is_go_protocol_metadata("github.com/magefile/mage/@latest"));
+        assert!(is_go_protocol_metadata(
+            "/github.com/pelletier/go-toml/v2/@v/v2.2.3.info"
+        ));
+        assert!(!is_go_protocol_metadata(
+            "github.com/magefile/mage/@v/v1.17.1.mod"
+        ));
+        assert!(!is_go_protocol_metadata(
+            "github.com/magefile/mage/@v/v1.17.1.zip"
+        ));
+        assert!(!is_go_protocol_metadata("sumdb/sum.golang.org/latest"));
+    }
 
     #[test]
     fn version_listings_are_the_metadata_files_only() {
