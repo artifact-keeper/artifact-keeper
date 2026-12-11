@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryType;
 use crate::models::security::QuarantineStatus;
+use ak_gates::quarantine::{download_decision, DownloadDecision};
 
 // NOTE: `std::time::Duration` is referenced fully-qualified below to avoid
 // clashing with `chrono::Duration` imported above.
@@ -308,16 +309,16 @@ pub fn check_download_allowed(
 /// Returns `Ok(())` if the download is allowed, or `Err` with a 409 Conflict
 /// if the artifact is still quarantined.
 ///
-/// Fails closed: only NULL and the statuses that carry no hold (`released`,
+/// The decision is [`ak_gates::quarantine::download_decision`], which Kani
+/// checks (#6830); this function only turns each refusal into its HTTP error.
+/// It fails closed: only NULL and the statuses that carry no hold (`released`,
 /// `clean`, `unscanned`, `flagged`) download. A value this build does not
 /// recognise ([`QuarantineStatus::Unknown`]) blocks with 409, so a status a
 /// newer node writes during a rolling upgrade, or any value written with the
 /// column's CHECK constraint dropped, cannot turn into a download (the same
-/// rule as `classify_scan_state`, #5715). NULL is answered first; the match
-/// over the status names every variant (`clippy::wildcard_enum_match_arm` is
-/// denied in this module, and it applies to a match over the bare enum, not
-/// over an `Option` of it), so a variant added later does not pass clippy
-/// until it is given an answer here.
+/// rule as `classify_scan_state`, #5715). The match below names every
+/// decision (`clippy::wildcard_enum_match_arm` is denied in this module), so a
+/// decision added later does not pass clippy until it is given an answer here.
 ///
 /// Deliberately does **not** include `quarantine_reason` in the error message.
 /// Format download routes sit behind `repo_visibility_middleware`, which permits
@@ -331,33 +332,15 @@ pub fn download_gate(
     quarantine_until_ts: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    // NULL: never held. The match below is over the bare enum, not the
-    // `Option`, so the lint denied in this module applies to it.
-    let Some(status) = quarantine_status else {
-        return Ok(());
-    };
-    match status {
-        QuarantineStatus::Quarantined => {
-            // If the quarantine period has expired, allow the download.
-            // The background job or next scan will transition the status,
-            // but we should not block reads past the hold window.
-            if let Some(until) = quarantine_until_ts {
-                if now >= until {
-                    return Ok(());
-                }
-            }
-            Err(AppError::Conflict(
-                "Artifact is quarantined and pending security review".to_string(),
-            ))
-        }
-        QuarantineStatus::Rejected => Err(AppError::Authorization(
+    match download_decision(quarantine_status, quarantine_until_ts, now) {
+        DownloadDecision::Allow => Ok(()),
+        DownloadDecision::Held => Err(AppError::Conflict(
+            "Artifact is quarantined and pending security review".to_string(),
+        )),
+        DownloadDecision::Rejected => Err(AppError::Authorization(
             "Artifact was rejected during security review".to_string(),
         )),
-        QuarantineStatus::Released
-        | QuarantineStatus::Clean
-        | QuarantineStatus::Unscanned
-        | QuarantineStatus::Flagged => Ok(()),
-        QuarantineStatus::Unknown => Err(AppError::Conflict(
+        DownloadDecision::UnknownStatus => Err(AppError::Conflict(
             "Artifact has a quarantine status this server does not recognise".to_string(),
         )),
     }
@@ -903,23 +886,9 @@ pub async fn release_cleared_scan_policy_hold_bound(
     Ok(released)
 }
 
-/// Pure legality check for the admin quarantine-now action (#2912).
-/// Only a rejection refuses: a hold landing on any other status, an
-/// unrecognised one included, blocks the download, which is always safe.
-pub fn admin_quarantine_allowed(current: Option<QuarantineStatus>) -> bool {
-    let Some(current) = current else {
-        return true;
-    };
-    match current {
-        QuarantineStatus::Rejected => false,
-        QuarantineStatus::Unscanned
-        | QuarantineStatus::Clean
-        | QuarantineStatus::Flagged
-        | QuarantineStatus::Quarantined
-        | QuarantineStatus::Released
-        | QuarantineStatus::Unknown => true,
-    }
-}
+/// Pure legality check for the admin quarantine-now action (#2912): only a
+/// rejection refuses. Defined in `ak-gates`, where Kani checks it (#6830).
+pub use ak_gates::quarantine::admin_quarantine_allowed;
 
 /// Admin-initiated quarantine (#2912).
 ///

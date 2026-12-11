@@ -43,8 +43,79 @@ formal/
 | `Curation/RuleEvaluation.lean` | `CurationService::evaluate_rules` (`backend/src/services/curation_service.rs`) | First-match evaluation shared by PyPI, npm, conda and every curated format: the first applicable rule decides, rules below a matching block cannot unblock, and no applicable rule gives the default. States the cost of skipping undecidable rules: a constraint that blocks every version still admits a request that names no version. |
 | `Proxy/MemberWalk.lean` | `classify_cache_probe`, `classify_streaming_cache_probe`, `classify_local_fetch_failure`, `classify_streaming_local`, `classify_stream_upstream`, `classify_streaming_upstream`, `upstream_candidate_indices`, `resolve_members_two_phase` (`backend/src/api/handlers/proxy_helpers.rs`) | A member that stops the walk makes every member below it irrelevant; a Local policy block and a Remote's held cache entry always stop it, whatever the member's breaker and deadline; the streaming and buffered classifiers agree on every upstream error and every probe whose headers build. As first written a held cache entry went to Pass 2, where an open download breaker or a missed deadline answered `Unavailable` and the default walk served a lower member's copy (counterexample kept); with the hold terminal but the held member still behind its breaker, an outage answered 503 instead of the hold (counterexample kept). The held member is now asked without its breaker or deadline, so the hold answers (proved). |
 | `Proxy/OriginGateMemo.lean` | `gate_through_memo` and its by-id and by-key callers (`backend/src/services/proxy_service.rs`), scoped in `maven_remote_stream` (`backend/src/api/handlers/maven.rs`) | Holds over the gate calls in one memo scope, with policies that may change part-way: a caller by id is allowed only by its own evaluation or an earlier one for the same Remote; nothing is allowed when no evaluation allows; the memo never evaluates more often; with steady policies callers by id get their own answers. For the Maven jar GET's scope, what is served is decided by the content fetch's own evaluation, and the sidecar read can differ only on an allowed jar. Records both differences: a deny written mid-scope, and the key re-pointed to another Remote, which change only the checksum header there. Liveness is not modelled. |
-| `Quarantine/DownloadGate.lean` | `download_gate` (and `check_download_allowed`, which decodes the text column to it), `admin_quarantine_allowed` (`backend/src/services/quarantine_service.rs`) | A rejection never downloads; a hold with no expiry never lapses; a timed hold blocks for exactly its window and, once lapsed, stays lapsed; quarantine-now always blocks and is refused on a rejection. An unrecognised status (`QuarantineStatus::Unknown`) is refused with a 409, whatever its expiry: an artifact downloads only when its status is NULL, carries no hold, or is a timed hold that has lapsed. |
+| `Quarantine/DownloadGate.lean` | `download_decision` and `admin_quarantine_allowed` (`backend/crates/ak-gates/src/quarantine.rs`), which `download_gate` and `check_download_allowed` (`backend/src/services/quarantine_service.rs`) turn into HTTP answers. Every theorem also has a Kani harness on the Rust itself: see [Kani proofs](#kani-proofs). | A rejection never downloads; a hold with no expiry never lapses; a timed hold blocks for exactly its window and, once lapsed, stays lapsed; quarantine-now always blocks and is refused on a rejection. An unrecognised status (`QuarantineStatus::Unknown`) is refused with a 409, whatever its expiry: an artifact downloads only when its status is NULL, carries no hold, or is a timed hold that has lapsed. |
 | `Scan/ScanState.lean` | `classify_scan_state` and `ScanState::is_unscanned` (`backend/src/services/scan_state.rs`) | The original fall-through passes a row with an unrecognised status (counterexample included). With the fall-through closed, the gate is passed exactly when a scan completed or every row is "not applicable". |
+
+## Kani proofs
+
+A Lean model is a copy of a rule. [Kani](https://model-checking.github.io/kani/)
+is a model checker for Rust: a harness calls the real function with every
+possible input and asserts the guarantee, so there is no copy to drift
+(#6830). The functions it checks live in `backend/crates/ak-gates`, a crate
+with no dependencies, so a proof run compiles that crate and nothing else.
+
+```bash
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup   # once
+cargo kani -p ak-gates                       # every harness, about two minutes
+python3 scripts/ci/kani-mutants.py           # every deliberate break is caught
+python3 scripts/ci/check-kani-harnesses.py check
+```
+
+CI runs the same three in `.github/workflows/kani.yml` when the crate or the
+scripts change. The Kani version is pinned there; bump it here in the same
+change.
+
+### Which tool
+
+| The guarantee is about | Use |
+|---|---|
+| One pure function over enums, numbers, options and short fixed-size data | Kani, on the function itself |
+| A sequence of operations, a protocol, or an unbounded chain (a hold released and re-applied, a chain of token mints, an interleaving of two requests) | Lean (or the workflow specifications of #6834) |
+| Async code, or anything that needs the database | Neither: an integration test, with a model of the rule if it is subtle |
+| String-heavy matching (globs, version comparison, path normalisation) | Property and differential tests; Kani is slow on strings and proves them only up to a short length |
+
+No new Lean model is added for a rule Kani can check directly. A model is
+retired once each of its theorems has a named harness in the table below and
+its oracle vectors, if it has any, have been replaced by a checked-in decision
+table.
+
+### Harness rules
+
+`scripts/ci/check-kani-harnesses.py` enforces these:
+
+- every harness has `#[kani::unwind(N)]`, so a loop nobody expected fails
+  fast instead of running for minutes;
+- every harness has at least one `kani::cover!`. Kani reports a cover no
+  input reaches, which is how a proof that holds only because its assumptions
+  contradict each other is noticed;
+- every `kani::assume` has a comment saying why the restriction is sound.
+
+And one the script cannot check: a harness is added together with a mutant in
+`scripts/ci/kani-mutants.py` that it kills. A proof counts once it has been
+seen to fail (#6821).
+
+### Theorems and their harnesses
+
+Harnesses are in the `proofs` module of the file named.
+
+| Lean theorem | Kani harness | Notes |
+|---|---|---|
+| `Quarantine.DownloadGate.rejected_never_downloads` | `quarantine::proofs::rejected_never_downloads` | |
+| `Quarantine.DownloadGate.permanent_hold_never_lapses` | `quarantine::proofs::permanent_hold_never_lapses` | |
+| `Quarantine.DownloadGate.timed_hold_blocks_until_expiry` | `quarantine::proofs::timed_hold_blocks_until_expiry` | |
+| `Quarantine.DownloadGate.lapsed_hold_stays_lapsed` | `quarantine::proofs::lapsed_hold_stays_lapsed` | |
+| `Quarantine.DownloadGate.unrecognised_status_blocks` | `quarantine::proofs::unrecognised_status_blocks` | |
+| `Quarantine.DownloadGate.downloads_only_when_cleared_or_lapsed` | `quarantine::proofs::downloads_exactly_when_cleared_or_lapsed` | Stronger: both directions, and over the seven real statuses and NULL where the model has four classes. |
+| `Quarantine.DownloadGate.admin_quarantine_refused_on_rejection` | `quarantine::proofs::admin_quarantine_refused_exactly_on_rejection` | Stronger: refused on a rejection and on nothing else. |
+| `Quarantine.DownloadGate.admin_quarantine_always_blocks` | `quarantine::proofs::admin_quarantine_always_blocks` | The row quarantine-now writes (`quarantined`, no expiry) is modelled in the harness, as it is in the Lean; the SQL that writes it is not checked by either. |
+| (none: the model starts from a decoded status) | `quarantine::proofs::parse_is_exact`, `quarantine::proofs::known_statuses_round_trip` | Decoding the column is exact and fails closed. `parse_is_exact` is bounded: every string of up to 12 bytes. |
+
+What the harnesses assume and do not prove: timestamps are `i64` in the
+proofs and `chrono::DateTime<Utc>` in the backend, and the gate uses only
+their order, so that `chrono` orders instants correctly is taken on trust;
+and `download_gate`'s mapping of each decision to its HTTP error is a
+four-arm match with no catch-all, covered by the unit tests and the oracle
+vectors, not by Kani.
 
 ## Oracle vectors
 
