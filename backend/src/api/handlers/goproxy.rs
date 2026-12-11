@@ -752,27 +752,19 @@ async fn try_proxy_go_metadata(
     Err(None)
 }
 
-/// A cached `.mod` whose quarantine hold has elapsed means this server
-/// already serves that version. The age gate must not hide it again.
+/// A cached `.mod` releases the age gate only after a recorded quarantine hold
+/// expires. Entries cached with quarantine disabled still need age evaluation.
 fn cached_mod_releases_age_gate(
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
     negative_cached_until: Option<chrono::DateTime<chrono::Utc>>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     // A negative-cache marker, even an expired one, is not a served `.mod`.
-    if negative_cached_until.is_some() {
-        return false;
-    }
-    !quarantine_until.is_some_and(|until| until > now)
+    negative_cached_until.is_none() && quarantine_until.is_some_and(|until| until <= now)
 }
 
-/// Whether this repository already serves `module@version`'s `.mod`.
-///
-/// `go mod download` fetches `.mod` before `.zip`. When that `.mod` was
-/// served, its cache hold has elapsed (proxy.golang.org's `Last-Modified`
-/// is older than the quarantine window). The age gate must not start a
-/// fresh 14-day clock on the zip or drop the version from `@v/list`.
-async fn go_mod_already_served(
+/// Check the cached `.mod` hold for the same repository, module and version.
+async fn go_mod_hold_elapsed(
     state: &SharedState,
     repo_key: &str,
     module: &str,
@@ -1071,7 +1063,7 @@ async fn filter_go_version_list(
         .await
         .map_err(|e| e.into_response())?;
     for version in parse_version_list(body) {
-        if go_mod_already_served(state, &params.key, module, &version).await {
+        if go_mod_hold_elapsed(state, &params.key, module, &version).await {
             blocked.remove(&version);
         }
     }
@@ -1098,7 +1090,7 @@ async fn go_latest_version_is_blocked(
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
         return Ok(false);
     }
-    if go_mod_already_served(state, &params.key, module, version).await {
+    if go_mod_hold_elapsed(state, &params.key, module, version).await {
         return Ok(false);
     }
     let blocked = age_gate
@@ -1129,7 +1121,7 @@ async fn enforce_go_zip_age_gate(
     if !AgeGateService::gating_requested(&params) {
         return Ok(());
     }
-    if go_mod_already_served(state, &params.key, module, version).await {
+    if go_mod_hold_elapsed(state, &params.key, module, version).await {
         return Ok(());
     }
     AgeGateService::require_enforceable(&params).map_err(|e| e.into_response())?;
@@ -3075,19 +3067,20 @@ mod tests {
             None,
             now,
         ));
-        assert!(cached_mod_releases_age_gate(None, None, now));
+        assert!(cached_mod_releases_age_gate(Some(now), None, now));
+        assert!(!cached_mod_releases_age_gate(None, None, now));
         assert!(!cached_mod_releases_age_gate(
             Some(now + chrono::Duration::days(1)),
             None,
             now,
         ));
         assert!(!cached_mod_releases_age_gate(
-            None,
+            Some(now),
             Some(now + chrono::Duration::hours(1)),
             now,
         ));
         assert!(!cached_mod_releases_age_gate(
-            None,
+            Some(now),
             Some(now - chrono::Duration::hours(1)),
             now,
         ));
