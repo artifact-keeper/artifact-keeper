@@ -3238,6 +3238,61 @@ fn build_rejection_response(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn announced_pypi_and_cargo_copies_register_target_versions() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::artifact::Artifact;
+
+        for format in ["pypi", "cargo"] {
+            let Some(fixture) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            let target = RepositoryService::new(fixture.pool.clone())
+                .get_by_id(fixture.repo_id)
+                .await
+                .expect("load promotion target");
+            let checksum = "a".repeat(64);
+            let artifact = sqlx::query_as::<_, Artifact>(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, 'probe/1.2.3', 'probe', '1.2.3', 37, $2, \
+                         'application/octet-stream', 'probe/1.2.3') RETURNING *",
+            )
+            .bind(fixture.repo_id)
+            .bind(&checksum)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("insert committed promotion copy");
+
+            announce_promoted_copy(
+                &fixture.state,
+                artifact.id,
+                &target,
+                &artifact,
+                None,
+                fixture.user_id,
+            )
+            .await;
+
+            let version: Option<(String, i64, String)> = sqlx::query_as(
+                "SELECT pv.version, pv.size_bytes, pv.checksum_sha256 \
+                 FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
+                 WHERE p.repository_id = $1 AND p.name = 'probe'",
+            )
+            .bind(fixture.repo_id)
+            .fetch_optional(&fixture.pool)
+            .await
+            .expect("read destination catalog");
+            fixture.teardown().await;
+
+            assert_eq!(
+                version,
+                Some(("1.2.3".to_string(), 37, checksum)),
+                "{format}"
+            );
+        }
+    }
+
     /// #5435: a promotion into an MCP registry refuses a case-only twin of
     /// a recorded server name (`409 mcp_name_case_conflict`, nothing
     /// stored), as publish does; the recorded spelling itself still
