@@ -197,8 +197,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # runs. 15 minutes keeps ~3x headroom over the worst observed and still fails
 # a hung signing test well inside the 60-minute leg. Raise this (or move the
 # test here) rather than the default when a new test is legitimately slow.
+# Hex registry keys are RSA-4096 since #6814, about 30 s per keygen in that
+# build, so the hex handler tests and the tests that provision one join it.
 [[profile.default.overrides]]
-filter = 'test(/^services::signing_service::tests::/)'
+filter = 'test(/^services::signing_service::tests::/) | test(/^api::handlers::hex::/) | test(=api::handlers::repositories::tests::hosted_hex_repo_provisions_its_registry_key_at_creation_2641) | test(=api::handlers::signing::tests::revoking_the_hex_registry_key_provisions_its_replacement_6814)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
 # ── CI and nightly profiles (#6172, first slice) ─────────────────────────────

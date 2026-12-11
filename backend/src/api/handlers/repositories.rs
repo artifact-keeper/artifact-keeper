@@ -5628,7 +5628,7 @@ pub async fn create_repository(
     // so — unlike Debian's optional Release.gpg — there is no unsigned-but-
     // working mode and the key is not optional. Doing it here, at creation, is
     // what keeps it off the read path: registry fetches are anonymous on a
-    // public repo, and an RSA-2048 keygen is the kind of work that must never be
+    // public repo, and an RSA-4096 keygen is the kind of work that must never be
     // reachable by an unauthenticated GET. This is authenticated, happens once,
     // and races with nothing.
     //
@@ -40150,7 +40150,7 @@ mod tests {
     /// #2641: creating a hosted hex repository provisions its registry signing
     /// key right there, under the creator's authenticated request.
     ///
-    /// This is what keeps RSA-2048 keygen off the anonymous read path. A hex
+    /// This is what keeps RSA-4096 keygen off the anonymous read path. A hex
     /// registry is unusable unsigned (no "unsigned but working" mode, unlike
     /// Debian's optional `Release.gpg`), so the key cannot simply be optional —
     /// it has to be minted somewhere, and the only safe somewhere is an

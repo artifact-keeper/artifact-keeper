@@ -23,7 +23,7 @@ use crate::services::audit_service::{
 use crate::services::repository_service::RepositoryService;
 use crate::services::signing_service::{
     normalize_key_type, validate_key_spec, CreateKeyRequest, SigningKeyTrustChallenge,
-    SigningService, VerifyTrustAttestationRequest,
+    SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME,
 };
 
 /// Create signing key management routes.
@@ -350,6 +350,9 @@ async fn delete_key(
 }
 
 /// Revoke (deactivate) a signing key.
+///
+/// Revoking a hosted hex repository's registry key provisions its replacement
+/// here, so an anonymous registry read never generates one.
 #[utoipa::path(
     post,
     path = "/keys/{key_id}/revoke",
@@ -382,6 +385,16 @@ async fn revoke_key(
         serde_json::json!({}),
     )
     .await;
+    if let (HEX_REGISTRY_KEY_NAME, Some(repo_id)) = (key.name.as_str(), key.repository_id) {
+        // The registry read path still provisions a key when this fails
+        if let Err(e) = svc.provision_hex_registry_key(repo_id).await {
+            tracing::warn!(
+                repo_id = %repo_id,
+                error = %e,
+                "Failed to provision the replacement hex registry signing key"
+            );
+        }
+    }
     Ok(Json(serde_json::json!({"revoked": true})))
 }
 
@@ -1754,6 +1767,58 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, member).await;
         tdh::cleanup_user(&pool, outsider).await;
+    }
+
+    /// Revoking a hex registry key provisions its RSA-4096 replacement in the
+    /// authenticated request, before any registry read (#6814)
+    #[tokio::test]
+    async fn revoking_the_hex_registry_key_provisions_its_replacement_6814() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "hex").await;
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let mut admin = admin_jwt();
+        admin.user_id = user_id;
+        let sdir = std::env::temp_dir().join(format!("sk6814-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+        let old = signing_service(&state)
+            .create_key(CreateKeyRequest {
+                repository_id: Some(repo_id),
+                name: HEX_REGISTRY_KEY_NAME.to_string(),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("seed registry key");
+
+        let revoked = revoke_key(State(state.clone()), Extension(admin), Path(old.id)).await;
+        let active: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, algorithm FROM signing_keys \
+             WHERE repository_id = $1 AND name = $2 AND is_active = true",
+        )
+        .bind(repo_id)
+        .bind(HEX_REGISTRY_KEY_NAME)
+        .fetch_all(&pool)
+        .await
+        .expect("active registry keys");
+
+        for sql in [
+            "DELETE FROM signing_keys WHERE repository_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+        }
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(revoked.is_ok(), "revoke must succeed: {revoked:?}");
+        assert_eq!(active.len(), 1, "one replacement key: {active:?}");
+        assert_ne!(active[0].0, old.id);
+        assert_eq!(active[0].1, "rsa4096");
     }
 
     /// #4710: rotating and revoking a signing key each write one audit row
