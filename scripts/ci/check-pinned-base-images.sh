@@ -234,6 +234,20 @@ pins=$(grep -REhn --include='Dockerfile*' \
   | sort -u)
 
 if [ -z "$pins" ]; then
+  # Nothing to watch is a pass only when no Dockerfile consumes a sibling
+  # artifact-keeper image at all. Since #7053 the scanner adapter builds trivy
+  # from source instead of pinning ghcr.io/artifact-keeper/trivy, so the
+  # Docker Publish gate scans that build directly and there is no consumed
+  # image left to age. A sibling image on a floating tag is still the drift
+  # this check exists to catch. Mirrors under ghcr.io/artifact-keeper/ci-mirror/
+  # (mirror-images.yml) are copies of public bases, not sibling images.
+  if ! grep -REqi --include='Dockerfile*' \
+       '^[[:space:]]*FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?ghcr\.io/artifact-keeper/[^/[:space:]]+([[:space:]]|$)' \
+       "$ROOT/docker" 2>/dev/null; then
+    echo "${GREEN}OK${RST}: no Dockerfile under ${ROOT}/docker consumes a ghcr.io/artifact-keeper/ image,"
+    echo "  by digest or by tag, so there is no pinned base image to watch."
+    exit 0
+  fi
   # Not a pass. Either every pin was un-pinned (a real regression in the
   # supply-chain posture this check protects) or the discovery pattern rotted.
   echo "${YELLOW}INFRA${RST}: found no digest-pinned FROM in ${ROOT}/docker."
