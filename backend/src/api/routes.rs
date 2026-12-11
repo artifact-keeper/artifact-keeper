@@ -691,6 +691,22 @@ pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) 
         return true;
     }
 
+    // Peer OCI PUTs are streamed, like native registry uploads. Use the same
+    // progress deadline and per-principal admission limit (#7034).
+    if *method == Method::PUT {
+        if let Some(rest) = path.strip_prefix("/api/v1/repositories/") {
+            if let Some((repo, tail)) = rest.split_once('/') {
+                let digest = tail
+                    .strip_prefix("oci/blobs/")
+                    .or_else(|| tail.strip_prefix("oci/manifests/"));
+                if !repo.is_empty() && digest.is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
     // Conda package uploads can take longer than the request deadline (#6568).
     // Strip the upload suffix first so a plain channel named `t` also works.
     let channel = match *method {
@@ -2957,6 +2973,27 @@ mod tests {
                 !is_byte_transfer_path(path),
                 "{path} must stay under the global request timeout"
             );
+        }
+    }
+
+    #[test]
+    fn oci_replication_puts_use_upload_progress_limits_7034() {
+        use axum::http::Method;
+        let prefix = "/api/v1/repositories/local/oci";
+        for path in [
+            format!("{prefix}/blobs/sha256%3Aabc"),
+            format!("{prefix}/manifests/sha256:abc"),
+        ] {
+            assert!(super::is_byte_transfer_request(&Method::PUT, &path));
+            assert!(!super::is_byte_transfer_request(&Method::GET, &path));
+            assert!(!super::is_byte_transfer_request(&Method::POST, &path));
+        }
+        for path in [
+            format!("{prefix}/blobs/"),
+            format!("{prefix}/manifests/sha256:abc/extra"),
+            format!("{prefix}/tags/latest"),
+        ] {
+            assert!(!super::is_byte_transfer_request(&Method::PUT, &path));
         }
     }
 
