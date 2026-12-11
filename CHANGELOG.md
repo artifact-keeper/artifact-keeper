@@ -11,7 +11,7 @@ New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR;
 
 ## [1.13.1] - 2026-12-11
 
-**1.13.1 is a patch release on 1.13: four fixes contributed by community members, and lettre 0.11.26 for three RustSec advisories against the mail library. No migrations, no API removals.** Upgrade from 1.13.0 directly; no configuration change is needed. Remote downloads now carry the upstream's `Last-Modified` header, and new chunked uploads to Generic repositories get a package name and version from their path; older uploads are repaired with the admin backfill (#6928).
+**1.13.1 is a patch release on 1.13: four fixes contributed by community members, lettre 0.11.26 for three RustSec advisories against the mail library, and klauspost/compress v1.20.2 in the bundled `buildctl` and trivy for CVE-2026-116591. No migrations, no API removals.** Upgrade from 1.13.0 directly; no configuration change is needed. Remote downloads now carry the upstream's `Last-Modified` header, and new chunked uploads to Generic repositories get a package name and version from their path; older uploads are repaired with the admin backfill (#6928).
 
 ### Sponsors
 
@@ -58,6 +58,10 @@ Thanks to the external contributors and issue reporters who shaped this release.
 ### Security
 
 - **`lettre` updated to 0.11.26** (#7006, #7007, #7045), which fixes RUSTSEC-2026-0665, RUSTSEC-2026-0668 and RUSTSEC-2026-0669 (header injection, SMTP command injection and a file-transport path traversal in the mail library).
+
+- **The backend image's bundled `buildctl` now links klauspost/compress v1.20.2** (#7053, #7054, #7080). It fixes CVE-2026-116591 (denial of service via crafted zstd compressed input), which the Docker Publish scan reported against compress v1.19.2 in `buildctl`. BuildKit stays at v0.33.1. No v0.33.x release carries the fix, so the build overrides compress to v1.20.2, the version BuildKit's newer releases pin. Nothing else in `buildctl` changes.
+
+- **The scanner adapter's bundled trivy now links klauspost/compress v1.20.2** (#7053, #7054, #7080). It fixes CVE-2026-116591 (denial of service via crafted zstd compressed input), which the Docker Publish scan reported against compress v1.20.1 in the trivy binary shipped in the scanner-adapter image. The adapter image now builds trivy 0.76.0 from upstream source itself, with the same dependency overrides as the previous `artifact-keeper/trivy` 0.76.0-r6 build plus compress v1.20.2, so it still pairs with the 0.76.0 trivy server sidecar. The scanner adapter image version moves to 1.7.4.
 
 ## [1.13.0] - 2026-12-06
 
