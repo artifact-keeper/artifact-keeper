@@ -1578,6 +1578,26 @@ jobs:
             echo "::warning title=publish/${TAG} not pinned::If Create Release fails with 403, create the branch by hand (gh api -X POST repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/heads/publish/${TAG} -f sha=${SHA}) and re-run the failed jobs (RELEASING.md, step 8)."
           fi
 
+      - name: Decide whether this is the latest stable release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          make_latest=false
+          if [[ "${VERSION}" != *-* ]]; then
+            published="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+            # This release has not been published yet. Include the candidate
+            # when asking which tags it will own after publication.
+            plan="$(printf '%s\n' "${published}" "${VERSION}" | .github/scripts/floating-tag-plan.sh "${VERSION}")"
+            if grep -qxF latest <<< "${plan}"; then
+              make_latest=true
+            fi
+          fi
+          echo "make_latest=${make_latest}" >> "${GITHUB_OUTPUT}"
+
       - name: Create Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
@@ -1593,6 +1613,7 @@ jobs:
           generate_release_notes: ${{ steps.notes.outputs.generate }}
           draft: false
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           files: release-assets/*
           fail_on_unmatched_files: true
           overwrite_files: false
@@ -1828,9 +1849,14 @@ jobs:
           if [ -z "${EXPECTED_ADAPTER}" ]; then
             echo "::error::could not resolve ghcr scanner-adapter:${ADAPTER_VERSION}"; exit 1
           fi
-          if ! gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
-                 --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-               | .github/scripts/adapter-published-set.sh > /tmp/adapter-published.txt; then
+          if ! published="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+                 --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"; then
+            echo "::error::could not read the published releases"; exit 1
+          fi
+          if ! backend_plan="$(printf '%s\n' "${published}" | .github/scripts/floating-tag-plan.sh "${VERSION}")"; then
+            echo "::error::could not determine the floating tags for backend ${VERSION}"; exit 1
+          fi
+          if ! printf '%s\n' "${published}" | .github/scripts/adapter-published-set.sh > /tmp/adapter-published.txt; then
             echo "::error::could not resolve the adapter versions the published releases ship"; exit 1
           fi
           if ! .github/scripts/floating-tag-plan.sh --with-major "${ADAPTER_VERSION}" \
@@ -1854,23 +1880,29 @@ jobs:
             fi
           }
 
-          for tag in "latest" "${SERIES}"; do
-            assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
-            assert "hub  backend:${tag}"   "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
-            assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
-            assert "hub  openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
-          done
-          # A tag this version does not own must still EXIST (the #3775
-          # shape was an absent `adapter:latest`); it legitimately names the
-          # newer adapter version, which is logged rather than asserted.
           present() { # <label> <actual>
             if [ -n "$2" ]; then
-              echo "  ok  $1 == $2 (not owned by scanner-adapter ${ADAPTER_VERSION}; a newer published adapter version holds it)"
+              echo "  ok  $1 resolves to $2 (owned by a newer release)"
             else
               echo "::error title=Floating tag missing::$1 does not resolve at all."
               bad=1
             fi
           }
+
+          assert_backend_tag() { # <tag> <label> <expected> <actual>
+            if [ "$1" = latest ] && ! grep -qxF latest <<< "${backend_plan}"; then
+              present "$2" "$4"
+            else
+              assert "$2" "$3" "$4"
+            fi
+          }
+          for tag in "latest" "${SERIES}"; do
+            assert_backend_tag "${tag}" "ghcr backend:${tag}"  "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
+            assert_backend_tag "${tag}" "hub  backend:${tag}"  "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
+            assert_backend_tag "${tag}" "ghcr openscap:${tag}" "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
+            assert_backend_tag "${tag}" "hub  openscap:${tag}" "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
+          done
+          # Adapter tags owned by another version must still resolve (#3775).
           for tag in "latest" "${ADAPTER_VERSION%.*}" "${ADAPTER_VERSION%%.*}"; do
             if adapter_owns "${tag}"; then
               assert "ghcr scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")"
