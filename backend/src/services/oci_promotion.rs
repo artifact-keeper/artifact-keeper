@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
-    classify_manifest, extract_blob_refs, extract_child_digests, manifest_storage_key,
-    manifest_total_size, persist_tag_and_refs_in_tx, resolve_manifest_content_type,
-    upsert_manifest_artifact, ManifestClass,
+    classify_manifest, extract_blob_refs, extract_child_digests, index_child_artifact_size_sum,
+    manifest_storage_key, manifest_total_size, oci_reference_is_tag, persist_tag_and_refs_in_tx,
+    resolve_manifest_content_type, upsert_manifest_artifact, ManifestClass,
 };
 use crate::error::{AppError, Result};
 use crate::storage::StorageBackend;
@@ -272,6 +272,36 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Match native OCI pushes: catalog tags only, and include the child
+    /// manifests in the displayed size of a multi-platform index.
+    pub(crate) async fn register_package(
+        &self,
+        db: &PgPool,
+        repository_id: Uuid,
+        artifact: &crate::models::artifact::Artifact,
+    ) {
+        if !oci_reference_is_tag(&self.reference) {
+            return;
+        }
+        let child_size = match self.manifests.first() {
+            Some(root) if matches!(root.class, ManifestClass::Index) => {
+                index_child_artifact_size_sum(db, repository_id, &root.digest).await
+            }
+            _ => 0,
+        };
+        crate::services::package_service::PackageService::new(db.clone())
+            .try_create_or_update_from_artifact(
+                repository_id,
+                &self.image,
+                &self.reference,
+                artifact.size_bytes.saturating_add(child_size),
+                &artifact.checksum_sha256,
+                None,
+                Some(serde_json::json!({ "format": "docker" })),
+            )
+            .await;
+    }
+
     /// Every object key this image wrote (or found) in the target storage:
     /// each manifest and each blob. What a promotion that fails after
     /// [`prepare`] journals for storage GC.
@@ -385,6 +415,101 @@ impl PreparedOciImage {
 #[cfg(test)]
 mod tests {
     use super::parse_manifest_artifact_path;
+
+    #[tokio::test]
+    async fn registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases() {
+        use super::{ManifestClass, PreparedOciImage, WalkedManifest};
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::artifact::Artifact;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let child_checksum = "a".repeat(64);
+        let index_checksum = "b".repeat(64);
+        let child_digest = format!("sha256:{child_checksum}");
+        let index_digest = format!("sha256:{index_checksum}");
+        let insert_artifact = |path: String, checksum: String, size: i64| {
+            sqlx::query_as::<_, Artifact>(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, 'team/probe', $3, $4, 'application/json', $2) RETURNING *",
+            )
+            .bind(fixture.repo_id)
+            .bind(path)
+            .bind(size)
+            .bind(checksum)
+        };
+        let child = insert_artifact(
+            format!("v2/team/probe/manifests/{child_digest}"),
+            child_checksum,
+            37,
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("insert child manifest artifact");
+        let index = insert_artifact("v2/team/probe/manifests/multi".into(), index_checksum, 11)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("insert promoted index artifact");
+        sqlx::query(
+            "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&index_digest)
+        .bind(&child_digest)
+        .bind(fixture.repo_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("record the promoted index's child");
+
+        let manifest = |digest: String, class: ManifestClass| WalkedManifest {
+            digest,
+            content_type: "application/json".into(),
+            class,
+            body: bytes::Bytes::new(),
+            source_row: None,
+        };
+        let mut image = PreparedOciImage {
+            image: "team/probe".into(),
+            reference: child_digest.clone(),
+            manifests: vec![manifest(child_digest.clone(), ManifestClass::Image)],
+            blobs: Vec::new(),
+        };
+        image
+            .register_package(&fixture.pool, fixture.repo_id, &child)
+            .await;
+        image.reference = "single".into();
+        image
+            .register_package(&fixture.pool, fixture.repo_id, &child)
+            .await;
+        image.reference = "multi".into();
+        image
+            .manifests
+            .insert(0, manifest(index_digest, ManifestClass::Index));
+        image
+            .register_package(&fixture.pool, fixture.repo_id, &index)
+            .await;
+
+        let versions: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT pv.version, pv.size_bytes, pv.checksum_sha256 \
+             FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
+             WHERE p.repository_id = $1 AND p.name = 'team/probe' ORDER BY pv.version",
+        )
+        .bind(fixture.repo_id)
+        .fetch_all(&fixture.pool)
+        .await
+        .expect("read destination OCI catalog");
+        fixture.teardown().await;
+
+        assert_eq!(
+            versions,
+            vec![
+                ("multi".to_string(), 48, index.checksum_sha256),
+                ("single".to_string(), 37, child.checksum_sha256),
+            ],
+        );
+    }
 
     /// #6581: `register_in_tx` locks every manifest of the image, and every
     /// child an index names, in one sorted, de-duplicated call.

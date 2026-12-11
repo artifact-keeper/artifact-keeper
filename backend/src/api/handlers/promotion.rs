@@ -20,7 +20,9 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::quality::{QualityGateEvaluation, QualityGateViolation};
-use crate::models::repository::{RepositoryType, RepositoryVisibility};
+use crate::models::repository::{
+    Repository, RepositoryFormat, RepositoryType, RepositoryVisibility,
+};
 use crate::models::sbom::PolicyAction;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
@@ -1410,24 +1412,50 @@ async fn insert_promoted_artifact_row(
     Ok(tx.commit().await?)
 }
 
-/// A promotion copy is a new artifact in the target repository, written with
-/// raw SQL rather than through `finalize_upload`, so each promote path
-/// announces it like an upload: the target's `artifact.uploaded` (#3939) and a
-/// push to the target's subscribed push/mirror peers (#6549). For a Docker/OCI
-/// manifest the sync worker sends the blob closure with it (#4790).
+/// Update the target catalog and announce the committed copy. The catalog
+/// write is best-effort, as it is for a native upload. It must not emit a
+/// second `artifact.uploaded` event (#3939).
 pub(crate) async fn announce_promoted_copy(
     state: &SharedState,
     new_artifact_id: Uuid,
-    target_repo_id: Uuid,
-    path: &str,
-    size_bytes: i64,
+    target: &Repository,
+    artifact: &crate::models::artifact::Artifact,
+    oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
     promoted_by: Uuid,
 ) {
+    if let Some(image) = oci_image {
+        image.register_package(&state.db, target.id, artifact).await;
+    } else if let Some(version) = artifact.version.as_deref().filter(|version| {
+        !version.is_empty()
+            && matches!(
+                target.format,
+                RepositoryFormat::Pypi | RepositoryFormat::Cargo
+            )
+    }) {
+        crate::services::package_service::PackageService::new(state.db.clone())
+            .try_create_or_update_from_artifact(
+                target.id,
+                &artifact.name,
+                version,
+                artifact.size_bytes,
+                &artifact.checksum_sha256,
+                None,
+                None,
+            )
+            .await;
+    }
+
     state
         .event_bus
-        .emit_artifact_uploaded(new_artifact_id, target_repo_id, Some(promoted_by));
-    super::queue_push_sync_tasks_now(&state.db, target_repo_id, new_artifact_id, path, size_bytes)
-        .await;
+        .emit_artifact_uploaded(new_artifact_id, target.id, Some(promoted_by));
+    super::queue_push_sync_tasks_now(
+        &state.db,
+        target.id,
+        new_artifact_id,
+        &artifact.path,
+        artifact.size_bytes,
+    )
+    .await;
 }
 
 /// One row of the promotion audit trail. A struct rather than a parameter list
@@ -1946,9 +1974,9 @@ pub async fn promote_artifact(
     announce_promoted_copy(
         &state,
         new_artifact_id,
-        target_repo.id,
-        &artifact.path,
-        artifact.size_bytes,
+        &target_repo,
+        &artifact,
+        oci_image.as_ref(),
         auth.user_id,
     )
     .await;
@@ -2499,9 +2527,9 @@ pub async fn promote_artifacts_bulk(
         announce_promoted_copy(
             &state,
             new_artifact_id,
-            target_repo.id,
-            &artifact.path,
-            artifact.size_bytes,
+            &target_repo,
+            &artifact,
+            oci_image.as_ref(),
             auth.user_id,
         )
         .await;
@@ -3209,6 +3237,61 @@ fn build_rejection_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn announced_pypi_and_cargo_copies_register_target_versions() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::artifact::Artifact;
+
+        for format in ["pypi", "cargo"] {
+            let Some(fixture) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            let target = RepositoryService::new(fixture.pool.clone())
+                .get_by_id(fixture.repo_id)
+                .await
+                .expect("load promotion target");
+            let checksum = "a".repeat(64);
+            let artifact = sqlx::query_as::<_, Artifact>(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, 'probe/1.2.3', 'probe', '1.2.3', 37, $2, \
+                         'application/octet-stream', 'probe/1.2.3') RETURNING *",
+            )
+            .bind(fixture.repo_id)
+            .bind(&checksum)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("insert committed promotion copy");
+
+            announce_promoted_copy(
+                &fixture.state,
+                artifact.id,
+                &target,
+                &artifact,
+                None,
+                fixture.user_id,
+            )
+            .await;
+
+            let version: Option<(String, i64, String)> = sqlx::query_as(
+                "SELECT pv.version, pv.size_bytes, pv.checksum_sha256 \
+                 FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
+                 WHERE p.repository_id = $1 AND p.name = 'probe'",
+            )
+            .bind(fixture.repo_id)
+            .fetch_optional(&fixture.pool)
+            .await
+            .expect("read destination catalog");
+            fixture.teardown().await;
+
+            assert_eq!(
+                version,
+                Some(("1.2.3".to_string(), 37, checksum)),
+                "{format}"
+            );
+        }
+    }
 
     /// #5435: a promotion into an MCP registry refuses a case-only twin of
     /// a recorded server name (`409 mcp_name_case_conflict`, nothing
