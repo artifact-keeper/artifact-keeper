@@ -3190,7 +3190,7 @@ async fn download(
                 }
                 Err(_) => false,
             };
-            let members = proxy_helpers::try_authorize_virtual_members(
+            let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
                 &state.db,
                 auth.as_ref(),
                 repo.id,
@@ -4771,7 +4771,7 @@ async fn serve_artifact(
                 //
                 // The fallible form, as sbt uses: a failed visibility query is
                 // a retryable server error, not a definitive 404 (#3321).
-                let members = proxy_helpers::try_authorize_virtual_members(
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
                     &state.db,
                     auth,
                     repo.id,
@@ -10744,6 +10744,192 @@ mod tests {
         assert_eq!(after_get, 1, "the virtual GET must record one download");
         assert_eq!(head_status, StatusCode::OK);
         assert_eq!(after_head, 1, "a HEAD through the virtual must not record");
+    }
+
+    /// #6494: a public virtual whose members are all private answered an
+    /// anonymous request 404, so Maven never retried with its credentials.
+    /// The anonymous request now gets the 401 challenge a private repository
+    /// answers, a signed-in caller without a grant still gets 404
+    #[tokio::test]
+    async fn public_virtual_over_private_members_challenges_anonymous_6494() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (outsider_id, outsider_name) = tdh::create_user(&pool).await;
+        let (hosted_id, hosted_key, hosted_dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::link_virtual_member(&pool, virtual_id, hosted_id, 1).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        tdh::grant_repo_access(&pool, hosted_id, user_id).await;
+        tdh::grant_repo_access(&pool, virtual_id, user_id).await;
+
+        let state = tdh::build_state(pool.clone(), hosted_dir.to_str().unwrap());
+        let hosted = tdh::make_repo_info(hosted_id, &hosted_key, &hosted_dir, "local", None);
+        let path = "com/example/anon6494/lib/1.0/lib-1.0.jar";
+        tdh::seed_artifact(
+            &state,
+            &pool,
+            &hosted,
+            &format!("maven/{path}"),
+            path,
+            "anon6494",
+            "1.0",
+            "application/java-archive",
+            Bytes::from_static(b"jar6494"),
+            user_id,
+        )
+        .await;
+        let uri = format!("/{virtual_key}/{path}");
+
+        let (anon_status, _, anon_headers) = tdh::send_with_headers(
+            tdh::router_anon(super::router(), state.clone()),
+            tdh::get(uri.clone()),
+        )
+        .await;
+        let anon_challenges: Vec<&str> = anon_headers
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let granted = tdh::send(
+            tdh::router_with_auth(
+                super::router(),
+                state.clone(),
+                tdh::make_auth(user_id, &username),
+            ),
+            tdh::get(uri.clone()),
+        )
+        .await;
+        let outsider = tdh::send(
+            tdh::router_with_auth(
+                super::router(),
+                state,
+                tdh::make_auth(outsider_id, &outsider_name),
+            ),
+            tdh::get(uri),
+        )
+        .await;
+
+        tdh::cleanup_member_repo(&pool, hosted_id, &hosted_dir).await;
+        tdh::cleanup(&pool, virtual_id, user_id).await;
+        tdh::cleanup_user(&pool, outsider_id).await;
+        let _ = std::fs::remove_dir_all(&virtual_dir);
+
+        assert_eq!(
+            anon_status,
+            StatusCode::UNAUTHORIZED,
+            "anonymous gets the challenge"
+        );
+        assert!(
+            anon_challenges.contains(&"Basic realm=\"artifact-keeper\""),
+            "the challenge Maven answers with credentials: {anon_challenges:?}"
+        );
+        assert_eq!(
+            granted.0,
+            StatusCode::OK,
+            "control: a granted user is served"
+        );
+        assert_eq!(&granted.1[..], b"jar6494");
+        assert_eq!(
+            outsider.0,
+            StatusCode::NOT_FOUND,
+            "a signed-in caller without a grant keeps the 404"
+        );
+    }
+
+    /// #6494: the anonymous challenge of a public virtual over private members,
+    /// through `repo_visibility_middleware` in front of the Maven router (the
+    /// quota, transfer and upload layers left out). A browser
+    /// (Fetch Metadata) gets Bearer only, a package client and the JDK default
+    /// Accept (Maven wagon, Ivy, sbt) keep Basic
+    #[tokio::test]
+    async fn virtual_challenge_through_visibility_middleware_6494() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::api::middleware::auth::{repo_visibility_middleware, RepoVisibilityState};
+        use tower::ServiceExt;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (hosted_id, _, hosted_dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::link_virtual_member(&pool, virtual_id, hosted_id, 1).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+
+        let state = tdh::build_state(pool.clone(), hosted_dir.to_str().unwrap());
+        let vis_state = RepoVisibilityState {
+            auth_service: Arc::new(crate::services::auth_service::AuthService::new(
+                pool.clone(),
+                Arc::new(state.config.clone()),
+            )),
+            db: pool.clone(),
+            repo_cache: state.repo_cache.clone(),
+            repo_miss_cache: state.repo_miss_cache.clone(),
+            permission_service: state.permission_service.clone(),
+        };
+        let app = axum::Router::new()
+            .nest("/maven", super::router())
+            .with_state(state)
+            .layer(axum::middleware::from_fn_with_state(
+                vis_state,
+                repo_visibility_middleware,
+            ));
+        let uri = format!("/maven/{virtual_key}/com/example/anon6494/lib/1.0/lib-1.0.jar");
+        let challenges = |headers: &[(&str, &str)]| {
+            let mut req = axum::http::Request::builder().uri(uri.clone());
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let set: Vec<String> = resp
+                    .headers()
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(String::from))
+                    .collect();
+                (resp.status(), set)
+            }
+        };
+
+        let browser = challenges(&[("sec-fetch-mode", "navigate"), ("accept", "text/html")]).await;
+        let plain = challenges(&[]).await;
+        let jdk = challenges(&[(
+            "accept",
+            "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+        )])
+        .await;
+
+        tdh::cleanup_member_repo(&pool, hosted_id, &hosted_dir).await;
+        tdh::cleanup(&pool, virtual_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&virtual_dir);
+
+        let basic = "Basic realm=\"artifact-keeper\"".to_string();
+        let bearer = "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"".to_string();
+        assert_eq!(browser.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            browser.1,
+            vec![bearer.clone()],
+            "a browser gets Bearer only"
+        );
+        assert_eq!(plain.0, StatusCode::UNAUTHORIZED);
+        assert!(
+            plain.1.contains(&basic) && plain.1.contains(&bearer),
+            "a package client gets Basic and Bearer: {:?}",
+            plain.1
+        );
+        assert_eq!(
+            jdk.1, plain.1,
+            "the JDK default Accept is a package client, not a browser"
+        );
     }
 
     /// #4286: every read of a hosted Maven artifact, direct or through a
