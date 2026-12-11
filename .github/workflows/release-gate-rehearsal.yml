@@ -271,7 +271,7 @@ jobs:
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
     # sha is on artifact-keeper-test main.
-    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@1c4552bd7ef12cbc05541f18dbba5868c4444b5b # artifact-keeper-test main as of 2026-11-19
+    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@8ba1b2efd4fdf9b52cae9adaa3c981b5f606cb2f # artifact-keeper-test main as of 2026-12-06
     with:
       backend_tag: ${{ inputs.backend_tag }}
       backend_digest: ${{ needs.resolve-rehearsal-digest.outputs.backend_digest }}

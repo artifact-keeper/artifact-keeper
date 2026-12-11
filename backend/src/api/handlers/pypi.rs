@@ -60,11 +60,23 @@ pub fn router() -> Router<SharedState> {
         // Twine upload
         .route("/:repo_key/", post(upload))
         // Simple index root
-        .route("/:repo_key/simple/", get(simple_root))
-        .route("/:repo_key/simple", get(simple_root))
+        .route(
+            "/:repo_key/simple/",
+            get(simple_root).layer(axum::middleware::map_response(mark_inline_index)),
+        )
+        .route(
+            "/:repo_key/simple",
+            get(simple_root).layer(axum::middleware::map_response(mark_inline_index)),
+        )
         // Package index
-        .route("/:repo_key/simple/:project/", get(simple_project))
-        .route("/:repo_key/simple/:project", get(simple_project))
+        .route(
+            "/:repo_key/simple/:project/",
+            get(simple_project).layer(axum::middleware::map_response(mark_inline_index)),
+        )
+        .route(
+            "/:repo_key/simple/:project",
+            get(simple_project).layer(axum::middleware::map_response(mark_inline_index)),
+        )
         // Download & metadata
         .route(
             "/:repo_key/simple/:project/:filename",
@@ -87,6 +99,17 @@ pub fn router() -> Router<SharedState> {
             "/:repo_key/pypi/",
             post(xmlrpc).layer(DefaultBodyLimit::max(PYPI_XMLRPC_MAX_BODY_BYTES)),
         )
+}
+
+/// The simple index is an HTML page AK builds itself (its anchors rewritten,
+/// upstream pages included), meant to be browsable: mark it so the global
+/// security headers send it inline rather than as an attachment. It is still
+/// sandboxed there.
+async fn mark_inline_index(mut response: Response) -> Response {
+    response
+        .extensions_mut()
+        .insert(crate::api::middleware::security_headers::SandboxedInlinePage);
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -513,6 +536,72 @@ async fn cached_pypi_projects(
 /// request handler synchronously inside the regex engine (#1377 review).
 const MAX_SIMPLE_ROOT_BODY_BYTES: usize = 10 * 1024 * 1024;
 
+/// Longest an over-cap verdict in [`OVERSIZED_SIMPLE_ROOTS`] is held (#6627).
+const OVERSIZED_SIMPLE_ROOT_MAX_TTL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Upstream root indexes this process found larger than
+/// [`MAX_SIMPLE_ROOT_BODY_BYTES`], and until when that verdict holds (#6627).
+///
+/// Keyed by repository, upstream base and index path. The deadline is the
+/// root index's cache TTL, so a later request within it neither reads the
+/// upstream again (aborting once the cap is crossed) nor a cached body that
+/// would be thrown away; past it the upstream is asked again, in case it has
+/// shrunk. The `time_to_live` is only a backstop for an entry never read.
+static OVERSIZED_SIMPLE_ROOTS: once_cell::sync::Lazy<
+    moka::future::Cache<(uuid::Uuid, String, String), std::time::Instant>,
+> = once_cell::sync::Lazy::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(OVERSIZED_SIMPLE_ROOT_MAX_TTL)
+        .build()
+});
+
+/// Record that the root index at `upstream_path` is over
+/// [`MAX_SIMPLE_ROOT_BODY_BYTES`] for the path's cache TTL (#6627), and log it
+/// once per TTL instead of once per request.
+async fn remember_oversized_simple_root(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    effective_upstream: &str,
+    upstream_path: &str,
+    body_bytes: Option<u64>,
+) {
+    let repo = proxy_helpers::build_remote_repo_with_format(
+        repo_id,
+        repo_key,
+        effective_upstream,
+        RepositoryFormat::Pypi,
+    );
+    let ttl_secs = proxy.cache_ttl_for_path(&repo, upstream_path).await;
+    let ttl = std::time::Duration::from_secs(u64::try_from(ttl_secs).unwrap_or(0));
+    warn!(
+        repo_key = %repo_key,
+        upstream = %crate::services::proxy_service::redact_url_for_diagnostics(effective_upstream),
+        body_bytes = ?body_bytes,
+        cap_bytes = MAX_SIMPLE_ROOT_BODY_BYTES,
+        skip_secs = ttl.as_secs(),
+        "upstream PEP 503 root index exceeds size cap; skipping parse until the \
+         cache TTL passes. A future release will allow operators to opt into a \
+         higher cap for full-mirror Remote repos that front pypi.org directly."
+    );
+    OVERSIZED_SIMPLE_ROOTS
+        .insert(
+            (
+                repo_id,
+                effective_upstream.to_string(),
+                upstream_path.to_string(),
+            ),
+            // The cache's own `time_to_live` bounds the entry anyway, so an
+            // unrepresentable deadline is clamped to it.
+            std::time::Instant::now()
+                .checked_add(ttl.min(OVERSIZED_SIMPLE_ROOT_MAX_TTL))
+                .unwrap_or_else(std::time::Instant::now),
+        )
+        .await;
+}
+
 /// Fetch the PEP 503 root index from a Remote repo's upstream URL and parse
 /// out the project names. Returns `None` when the proxy service is not
 /// configured, the upstream URL is missing, the fetch fails, the response
@@ -523,6 +612,13 @@ const MAX_SIMPLE_ROOT_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// `simple/`. Subsequent calls within the cache TTL return the cached body
 /// without re-hitting upstream, which keeps the root index responsive even
 /// when the upstream registry is slow or transiently down (#1377).
+///
+/// A body over the cap is never buffered whole (#6627): the fetch is capped
+/// (and reserves the metadata budget) at [`MAX_SIMPLE_ROOT_BODY_BYTES`], so
+/// the read aborts as soon as the cap is crossed and nothing is cached; a
+/// fresh cache entry already over the cap (written by an earlier release) is
+/// skipped from its sidecar size without reading the body; and either verdict
+/// is remembered in [`OVERSIZED_SIMPLE_ROOTS`] for the cache TTL.
 async fn fetch_remote_simple_root(
     state: &SharedState,
     repo_key: &str,
@@ -534,8 +630,34 @@ async fn fetch_remote_simple_root(
 
     let index_path = fetch_pypi_upstream_index_path(&state.db, repo_id).await;
     let (effective_upstream, upstream_path) = pypi_upstream_url_and_path(upstream, "", &index_path);
-    // Parsed, never served as fetched: asked for gzip (#5983).
-    let (content, _content_type, _budget_permit) = match proxy_helpers::proxy_fetch_parsed_budgeted(
+
+    let memo_key = (repo_id, effective_upstream.clone(), upstream_path.clone());
+    if let Some(until) = OVERSIZED_SIMPLE_ROOTS.get(&memo_key).await {
+        if until > std::time::Instant::now() {
+            return None;
+        }
+        OVERSIZED_SIMPLE_ROOTS.invalidate(&memo_key).await;
+    }
+    // A fresh entry cached before the cap applied to the fetch (#6627) is
+    // judged from its sidecar size, so its body is never read.
+    if let Some(size) = proxy.fresh_cached_size(repo_key, &upstream_path).await {
+        if size > MAX_SIMPLE_ROOT_BODY_BYTES as u64 {
+            remember_oversized_simple_root(
+                proxy,
+                repo_id,
+                repo_key,
+                &effective_upstream,
+                &upstream_path,
+                Some(size),
+            )
+            .await;
+            return None;
+        }
+    }
+
+    // Parsed, never served as fetched: asked for gzip (#5983). Capped at what
+    // will be parsed, not at `LARGE_METADATA_MAX_BYTES` (#6627).
+    let (content, _budget_permit) = match proxy_helpers::proxy_fetch_parsed_budgeted_raw(
         proxy,
         repo_id,
         repo_key,
@@ -543,25 +665,39 @@ async fn fetch_remote_simple_root(
         &upstream_path,
         &upstream_path,
         None,
-        proxy_helpers::LARGE_METADATA_MAX_BYTES,
+        MAX_SIMPLE_ROOT_BODY_BYTES,
         RepositoryFormat::Pypi,
     )
     .await
     {
-        Ok(triple) => triple,
+        Ok((content, _content_type, budget_permit)) => (content, budget_permit),
+        Err(e) if proxy_helpers::is_parsed_over_cap_error(&e) => {
+            remember_oversized_simple_root(
+                proxy,
+                repo_id,
+                repo_key,
+                &effective_upstream,
+                &upstream_path,
+                None,
+            )
+            .await;
+            return None;
+        }
         Err(_) => return None,
     };
 
+    // A cache hit is not held to the fetch cap; an entry over it (an earlier
+    // release's) is skipped like an upstream one.
     if content.len() > MAX_SIMPLE_ROOT_BODY_BYTES {
-        warn!(
-            repo_key = %repo_key,
-            upstream = %crate::services::proxy_service::redact_url_for_diagnostics(&effective_upstream),
-            body_bytes = content.len(),
-            cap_bytes = MAX_SIMPLE_ROOT_BODY_BYTES,
-            "upstream PEP 503 root index exceeds size cap; skipping parse. \
-             A future release will allow operators to opt into a higher cap \
-             for full-mirror Remote repos that front pypi.org directly."
-        );
+        remember_oversized_simple_root(
+            proxy,
+            repo_id,
+            repo_key,
+            &effective_upstream,
+            &upstream_path,
+            Some(content.len() as u64),
+        )
+        .await;
         return None;
     }
 
@@ -3504,17 +3640,18 @@ async fn serve_file(
         &[filename],
     )?;
     // Find artifact by filename (last path segment matches)
+    // Bind a reversed, escaped suffix to use the partial index on reverse(path).
     let artifact = sqlx::query!(
         r#"
         SELECT id, path, name, size_bytes, checksum_sha256, content_type, storage_key
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
-          AND path LIKE '%/' || $2 ESCAPE '\'
+          AND reverse(path) LIKE $2 || '%' ESCAPE '\'
         LIMIT 1
         "#,
         repo.id,
-        super::escape_filename_for_like(filename)
+        proxy_helpers::reverse_suffix_for_like(filename.trim_start_matches('/'))
     )
     .fetch_optional(&state.db)
     .await
@@ -12531,6 +12668,7 @@ mod tests {
             content_length: len,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
             revalidate: false,
         }
@@ -12650,6 +12788,7 @@ mod tests {
             content_length: Some(content.len() as u64),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
             revalidate: false,
         }
@@ -13217,6 +13356,7 @@ mod tests {
             content_length,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
             revalidate: false,
         }
@@ -16617,6 +16757,165 @@ mod tests {
         do_cleanup().await;
     }
 
+    /// #6627: an upstream root index over [`super::MAX_SIMPLE_ROOT_BODY_BYTES`]
+    /// (pypi.org's is ~49 MB) is fetched under that cap, so the read aborts
+    /// once the cap is crossed and nothing is cached, and the verdict is
+    /// remembered: a second root index request within the TTL neither reads
+    /// the upstream nor a cache entry again. The root index is still answered
+    /// 200 from what the repository knows locally (the catalog).
+    ///
+    /// `gzip` covers an upstream whose body is under the cap on the wire but
+    /// decodes past it.
+    async fn oversized_upstream_root_index_is_not_buffered(gzip: bool) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+
+        // A valid PEP 503 page whose first anchor would be listed if the body
+        // were parsed, padded past the cap.
+        let mut index =
+            b"<!DOCTYPE html><html><body><a href=\"upstream-only/\">upstream-only</a>".to_vec();
+        index.resize(super::MAX_SIMPLE_ROOT_BODY_BYTES + 1024, b' ');
+        index.extend_from_slice(b"</body></html>");
+        let (body, encoding) = if gzip {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&index).expect("gzip");
+            let gz = enc.finish().expect("gzip finish");
+            assert!(gz.len() < super::MAX_SIMPLE_ROOT_BODY_BYTES);
+            (gz, Some("gzip"))
+        } else {
+            (index, None)
+        };
+
+        let mock_server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_mock = hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/simple/"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                let mut r = ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html; charset=utf-8")
+                    .set_body_bytes(body.clone());
+                if let Some(encoding) = encoding {
+                    r = r.insert_header("content-encoding", encoding);
+                }
+                r
+            })
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock_server.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("update upstream_url");
+        crate::services::proxy_catalog::upsert(
+            &fx.pool,
+            fx.repo_id,
+            "simple/cataloged-proj/",
+            "simple/cataloged-proj/",
+            "simple/cataloged-proj/",
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("catalog row");
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy.clone(),
+        );
+
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let result = super::simple_root(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path(fx.repo_key.clone()),
+                HeaderMap::new(),
+            )
+            .await;
+            let (status, body) = match result {
+                Ok(r) => (
+                    r.status(),
+                    axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                        .await
+                        .expect("body"),
+                ),
+                Err(r) => (r.status(), bytes::Bytes::new()),
+            };
+            bodies.push((status, String::from_utf8_lossy(&body).into_owned()));
+        }
+        let cached_plain = proxy
+            .get_cached_artifact_by_path(&fx.repo_key, "simple/")
+            .await
+            .ok()
+            .flatten()
+            .map(|cached| cached.content.len());
+        let remembered = super::OVERSIZED_SIMPLE_ROOTS
+            .get(&(fx.repo_id, mock_server.uri(), "simple/".to_string()))
+            .await
+            .is_some_and(|until| until > std::time::Instant::now());
+        tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
+        let _ = std::fs::remove_dir_all(&fx.storage_dir);
+
+        for (status, body) in &bodies {
+            assert_eq!(*status, StatusCode::OK, "root index answers 200: {body}");
+            assert!(
+                body.contains(">cataloged-proj<"),
+                "the root index still lists what the repository knows: {body}"
+            );
+            assert!(
+                !body.contains("upstream-only"),
+                "an over-cap upstream index is not parsed"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the over-cap verdict is remembered: the second request does not read the \
+             upstream again"
+        );
+        assert!(
+            remembered,
+            "the over-cap verdict is held for the root index's cache TTL"
+        );
+        if !gzip {
+            assert_eq!(
+                cached_plain, None,
+                "a read aborted at the cap caches nothing (no truncated body)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_simple_root_oversized_upstream_index_is_not_buffered_6627() {
+        oversized_upstream_root_index_is_not_buffered(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_simple_root_oversized_gzip_upstream_index_is_not_buffered_6627() {
+        oversized_upstream_root_index_is_not_buffered(true).await;
+    }
+
     // -----------------------------------------------------------------------
     // resolve_pypi_remote_fetch_target / fetch_from_pypi_remote_streaming
     // -----------------------------------------------------------------------
@@ -19490,6 +19789,20 @@ mod tests {
     }
 
     #[test]
+    fn test_serve_file_uses_indexable_artifact_suffix_6989() {
+        let (_, serve_file) = include_str!("pypi.rs")
+            .split_once("async fn serve_file(")
+            .expect("serve_file must exist");
+        let (lookup, _) = serve_file
+            .split_once(".fetch_optional(")
+            .expect("serve_file must look up the local artifact");
+
+        // The left-anchored predicate can use idx_artifacts_repo_reverse_path.
+        assert!(lookup.contains("reverse(path) LIKE $2 || '%'"));
+        assert!(lookup.contains("reverse_suffix_for_like("));
+    }
+
+    #[test]
     fn test_serve_file_presign_redirect_precedes_streaming_1555() {
         // #1555: on a fresh proxy-cache hit, the PyPI remote download path must
         // attempt a presigned redirect (via the proxy's no-prefix handle)
@@ -19739,6 +20052,7 @@ mod tests {
             content_length: Some(data_len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
             revalidate: false,
         };
@@ -24701,6 +25015,7 @@ mod content_encoding_forwarding_tests {
             content_length: Some(len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: encoding.map(str::to_owned),
             commit_sha: None,
             stale_since: None,

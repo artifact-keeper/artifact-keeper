@@ -732,7 +732,7 @@ jobs:
     # sha, and
     # scripts/ci/check-gate-workflow-pins.sh enforces both that and that the
     # sha is on artifact-keeper-test main.
-    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@1c4552bd7ef12cbc05541f18dbba5868c4444b5b # artifact-keeper-test main as of 2026-11-19
+    uses: artifact-keeper/artifact-keeper-test/.github/workflows/release-gate.yml@8ba1b2efd4fdf9b52cae9adaa3c981b5f606cb2f # artifact-keeper-test main as of 2026-12-06
     with:
       backend_tag: ${{ needs.resolve-candidate-digest.outputs.version }}
       backend_digest: ${{ needs.resolve-candidate-digest.outputs.backend_digest }}
@@ -893,27 +893,19 @@ jobs:
       # them. Measured on the hosted runner (PR #6292, same commit, same
       # runner): aarch64-apple-darwin took 178 min with 1 unit and 69 min
       # with 16, with less than half the swap-outs. Only the macOS legs change: Linux
-      # and Windows keep `codegen-units = 1`. The same value must be set in
-      # release.yml and release-cli-caches.yml, before `Cache Cargo`
-      # (rust-cache keys on CARGO_* variables), or the tag build misses the
-      # warmed cache.
+      # and Windows keep `codegen-units = 1`.
       - name: Use 16 codegen units on the 7 GiB macOS runners
         if: runner.os == 'macOS'
         run: echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
 
-      # Restore only (#4927). A cache saved here lands on the tag's own ref,
-      # which no later tag can read, so it was about 950 MB per target of
-      # wasted space. release-cli-caches.yml, dispatched by the Release
-      # Candidate, builds main's tip and saves the same `shared-key` on main,
-      # where this step can restore it. `full match: false` means this commit's
-      # dependencies differ from that build's and only the difference
-      # recompiles; `No cache found.` means the caches were evicted or never
-      # saved, and the build is cold.
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
-        with:
-          shared-key: cli-${{ matrix.target }}
-          save-if: false
+      # No build cache (#6178). This job used to restore the `cli-<target>`
+      # rust-cache that release-cli-caches.yml saves on main, but any job that
+      # runs on main (and every build script it compiles) can write any key
+      # in main's cache scope, so the restored artifacts were not provably the
+      # output of reviewed code, and they were linked into the binaries this
+      # workflow signs. A key bound to the commit would not help: cache keys
+      # are first-writer-wins. Every leg now compiles cold (27-30 min on Linux
+      # and Windows, 54-69 min on macOS, well inside the job timeouts above).
 
       # Same installer ci.yml uses for cargo-audit: prebuilt binaries, no
       # compile on the release path. All three tools are published for Linux,
@@ -2075,6 +2067,43 @@ jobs:
             echo
             echo "- announce run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # WINDOWS TLS SMOKE  (issue #6754, advisory)
+  #
+  # windows-tls-smoke.yml starts the release's Windows binary once per TLS
+  # provider mode (default aws-lc-rs with X25519MLKEM768 first, AK_TLS_PQ=off,
+  # AK_TLS_PROVIDER=ring): health, the provider line and metric, one HTTPS
+  # fetch, termination. Like release-announce it listens for
+  # `release: published`, which never fires for the Release this workflow
+  # creates with GITHUB_TOKEN, so it is dispatched here on the tag with
+  # release_tag=<tag>. ADVISORY, unlike the downstream workflows in
+  # scripts/ci/check-release-downstream-dispatch.sh: nothing follows the run
+  # and a failed dispatch is a warning, so it never holds a release. Its
+  # verdict is in the Actions tab (RELEASING.md step 9).
+  # ════════════════════════════════════════════════════════════════════════════
+
+  windows-tls-smoke:
+    name: 🪟 Dispatch the Windows TLS smoke (advisory)
+    runs-on: ubuntu-latest
+    needs: [release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    continue-on-error: true
+    permissions:
+      actions: write   # dispatch windows-tls-smoke.yml
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch windows-tls-smoke.yml on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh workflow run windows-tls-smoke.yml --repo "${GITHUB_REPOSITORY}" \
+               --ref "${GITHUB_REF_NAME}" -f release_tag="${GITHUB_REF_NAME}"; then
+            echo "Dispatched windows-tls-smoke.yml on ${GITHUB_REF_NAME} (advisory; not followed)."
+          else
+            echo "::warning title=Windows TLS smoke not dispatched::the release is unaffected. Dispatch it by hand: gh workflow run windows-tls-smoke.yml --ref ${GITHUB_REF_NAME} -f release_tag=${GITHUB_REF_NAME}"
+          fi
 
   ami-build:
     name: 🖥️ Build the AMI

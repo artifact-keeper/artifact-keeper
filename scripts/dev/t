@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""scripts/dev/t: test what you changed, one shard build at a time.
+
+The backend's ~23k inline tests are split into CI shards (scripts/ci/test-shards.py).
+Building every shard's tests at once does not fit a 32 GB machine, and a CI
+round trip takes about 20-25 min, so this maps the files you changed to the
+shard that owns their tests and runs just those tests, uninstrumented:
+
+    scripts/dev/t                     # files changed vs upstream/main (else origin/main), plus the worktree
+    scripts/dev/t backend/src/services/foo_service.rs
+    scripts/dev/t --shard services-1  # every test in one shard
+    scripts/dev/t --print             # say what would run, run nothing
+    scripts/dev/t --check             # compile-check only (what the pre-push hook runs)
+    scripts/dev/t -- --no-capture     # anything after -- goes to cargo nextest
+
+Each shard builds in a target dir of its own (target/t/<shard>), so going back
+to a shard you built before recompiles only what changed, and two shards can
+build at the same time. Expect one shard's first build to take as long as a CI
+leg; later edits recompile the backend crate once.
+
+Incremental compilation decides how long "once" is. Measured on greyhorn
+(docs/development/build-performance.md, n=5): after a one-line test edit,
+66 s with incremental, 370 s without. Cargo's dev and test profiles are
+incremental by default; this script also sets CARGO_PROFILE_DEV_INCREMENTAL
+and CARGO_PROFILE_TEST_INCREMENTAL, which win over a cargo config that turned
+it off and work under any rustc wrapper. It never sets CARGO_INCREMENTAL:
+sccache (0.19 and 0.20) refuses every rustc call once that variable asks for
+incremental, while it passes the profile's flag through. An exported
+CARGO_INCREMENTAL=0 (CI and akbuild set it) still wins; the script says so.
+An incremental shard target is about 13 GB (4.9 GB without); deleting one
+only costs that shard's next build.
+
+What a changed file maps to:
+
+  backend/src/main.rs, bin/**   the bin-target tests (--bins, the `bins` CI leg)
+  backend/src/<file>.rs         the test modules in that file, in their shard;
+                                a file without tests: the test modules that
+                                name it (`crate::<its path>`), else nothing
+                                but the compile check (pass --shard to run one)
+  backend/tests/<name>.rs       that integration target (--test <name>); its
+                                #[ignore]d DB tests run only with DATABASE_URL
+  anything else                 only the compile check
+
+DB-backed tests SKIP and report PASS without DATABASE_URL. With it set this
+exports AK_TESTS_REQUIRE_DB=1, so an unreachable database fails instead.
+Start one with ./scripts/dev.sh start, then: set -a; . ./.env.local-dev; set +a
+"""
+
+import argparse
+import importlib.util
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+SRC = os.path.join(REPO, "backend", "src")
+PACKAGE = "artifact-keeper-backend"
+BINS = "bins"
+
+
+def load_shards():
+    spec = importlib.util.spec_from_file_location(
+        "test_shards", os.path.join(REPO, "scripts", "ci", "test-shards.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BEHIND_WARN = 200  # commits between the merge base and the main ref
+MAX_LEGS = 2  # shard builds one run may plan without --force
+
+
+def git(*args):
+    """git's stdout. Any failure stops the run: a git error read as "no
+    changed files" would test nothing and exit 0 (#6743 contributor dry run:
+    a safe.directory refusal did exactly that)."""
+    r = subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        sys.exit(f"t: git {' '.join(args)} failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout
+
+
+def has_ref(ref):
+    return subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "-q", ref + "^{commit}"],
+                          capture_output=True, check=False).returncode == 0
+
+
+def default_base(notes):
+    """Where this branch left main. upstream/main first: in a fork, origin is
+    the fork and its main may be months old, and every file since then would
+    count as changed. Warns when the base is far behind the main ref."""
+    for ref in ("upstream/main", "origin/main", "main"):
+        if has_ref(ref):
+            mb = git("merge-base", "HEAD", ref).strip()
+            behind = int(git("rev-list", "--count", f"{mb}..{ref}").strip() or 0)
+            if behind > BEHIND_WARN:
+                notes.append(f"the merge base with {ref} is {behind} commits behind it: fetch "
+                             f"and rebase (git fetch upstream; git rebase upstream/main), or "
+                             f"pass --base")
+            return mb
+    sys.exit("t: no upstream/main, origin/main or main to diff against; pass --base <ref>")
+
+
+def changed_files(base, head=None):
+    """Files changed since `base`: in the commits up to `head` when given (what
+    a push sends), else in the worktree too, untracked files included."""
+    if head:
+        files = set(git("diff", "--name-only", base, head, "--").split())
+    else:
+        files = set(git("diff", "--name-only", base, "--").split())
+        files |= set(git("ls-files", "--others", "--exclude-standard").split())
+    return sorted(f for f in files if os.path.exists(os.path.join(REPO, f)))
+
+
+def module_stem(rel):
+    """`services/foo_service.rs` -> `services::foo_service`."""
+    stem = rel[:-len(".rs")].split("/")
+    if stem[-1] in ("mod", "lib"):
+        stem = stem[:-1]
+    return "::".join(stem)
+
+
+def names(body, rel, stem):
+    """Whether test code `body` uses an item of the module in `rel` by its
+    crate path: `crate::<stem>::Item`, `crate::<stem>::{..}` or `crate::<stem>`
+    itself, but not `crate::<stem>::<child module>` (that is another file)."""
+    base = os.path.join(SRC, rel[:-len(".rs")])
+    if os.path.basename(rel) == "mod.rs":
+        base = os.path.dirname(base)
+    for m in re.finditer(r"\bcrate::" + re.escape(stem) + r"\b(?:::(\w+))?", body):
+        seg = m.group(1)
+        if seg is None or not (os.path.exists(os.path.join(base, seg + ".rs"))
+                               or os.path.exists(os.path.join(base, seg, "mod.rs"))):
+            return True
+    return False
+
+
+def plan_for(files, ts):
+    """{leg: set of nextest filter atoms or None (= the whole leg)}, notes."""
+    modules, _stray, per_file = ts.scan(SRC)
+    info = ts.plan(modules, per_file)
+    # A test module is the changed file's own if its body is in that file: an
+    # inline `mod tests { .. }`, or the file a `#[cfg(test)] mod x;` points at.
+    by_file = {}
+    for it in info.values():
+        by_file.setdefault(it["mod"]["body_file"] or it["mod"]["file"], []).append(it)
+
+    def gate(it):
+        lines = per_file[it["mod"]["file"]][0]
+        have = ts.shard_attr_of(lines, it["mod"])[1]
+        return have or it["run"]
+
+    legs, notes = {}, []
+    for f in files:
+        if f.startswith("backend/src/") and f.endswith(".rs"):
+            rel = f[len("backend/src/"):]
+            if ts.is_bin(rel):
+                legs[BINS] = None
+                continue
+            if rel == "lib.rs":
+                # The crate root names every module; "its users" would be
+                # every test. The compile check covers it.
+                notes.append(f"{f}: the crate root; compile check only "
+                             "(pass --shard <name> to run a shard)")
+                continue
+            own = [it for it in by_file.get(rel, []) if it["mod"]["tests"]]
+            if not own:
+                stem = module_stem(rel)
+                own = [it for it in info.values()
+                       if not ts.is_bin(it["mod"]["file"]) and names(it["mod"]["body"], rel, stem)]
+                if own:
+                    notes.append(f"{f}: no tests of its own; running the "
+                                 f"{len(own)} test module(s) that name crate::{stem}")
+                else:
+                    notes.append(f"{f}: no test module tests it directly; compile check "
+                                 "only (pass --shard <name> to run a shard)")
+            for it in own:
+                leg = gate(it)
+                if legs.get(leg, set()) is not None:
+                    legs.setdefault(leg, set()).add(f"test(/^{it['path']}::/)")
+        elif f.startswith("backend/tests/") and f.endswith(".rs") and f.count("/") == 2:
+            legs["test:" + os.path.basename(f)[:-len(".rs")]] = None
+        elif f.startswith("backend/migrations/"):
+            notes.append(f"{f}: migrations are exercised by the integration suites "
+                         "(backend/tests); run the one you need: scripts/dev/t backend/tests/<name>.rs")
+    return legs, notes
+
+
+def target_dir(leg):
+    """<target>/t/<leg>, under the user's CARGO_TARGET_DIR when one is set.
+    Each is a full build tree for one shard (several GB); deleting one only
+    costs that shard's next build."""
+    name = leg.replace(":", "-")
+    root = os.environ.get("CARGO_TARGET_DIR") or os.path.join(REPO, "target")
+    return os.path.join(root, "t", name)
+
+
+def commands(leg, atoms, ts, check, extra):
+    """[(env, argv)] for one leg."""
+    env = {"CARGO_TARGET_DIR": target_dir(leg)}
+    if leg == BINS:
+        feats = ["--features", f"test-shard-{ts.BIN_SHARD}"]
+        if check:
+            return [(env, ["cargo", "check", "-p", PACKAGE, "--bins", "--profile", "test", *feats])]
+        return [(env, ["cargo", "nextest", "run", "-p", PACKAGE, "--bins", *feats, *extra])]
+    if leg.startswith("test:"):
+        name = leg[len("test:"):]
+        env = {"CARGO_TARGET_DIR": target_dir("integration")}
+        if check:
+            return [(env, ["cargo", "check", "-p", PACKAGE, "--test", name])]
+        ignored = ["--run-ignored", "all"] if os.environ.get("DATABASE_URL") else []
+        return [(env, ["cargo", "nextest", "run", "-p", PACKAGE, "--test", name, *ignored, *extra])]
+    feats = ["--features", f"test-shard-{leg}"]
+    if check:
+        return [(env, ["cargo", "check", "-p", PACKAGE, "--lib", "--profile", "test", *feats])]
+    filt = []
+    if atoms:
+        # `a::b::` already selects `a::b::c::`.
+        paths = sorted(atoms)
+        keep = [a for a in paths if not any(a != b and a.startswith(b[:-2]) for b in paths)]
+        filt = ["-E", " | ".join(keep)]
+    else:
+        whole = subprocess.run([sys.executable, os.path.join(REPO, "scripts/ci/test-shards.py"),
+                                "filter", leg], capture_output=True, text=True, check=True)
+        filt = ["-E", whole.stdout.strip()]
+    return [(env, ["cargo", "nextest", "run", "-p", PACKAGE, "--lib", *feats, *filt, *extra])]
+
+
+def show(env, argv):
+    pre = " ".join(f"{k}={shlex.quote(os.path.relpath(v, REPO) if k == 'CARGO_TARGET_DIR' else v)}"
+                   for k, v in env.items())
+    return f"{pre} {' '.join(shlex.quote(a) for a in argv)}".strip()
+
+
+def main(argv):
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    p = argparse.ArgumentParser(
+        prog="scripts/dev/t", description=__doc__.split("\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(__doc__.split("\n")[2:]))
+    p.add_argument("files", nargs="*", help="files to test (default: changed vs --base)")
+    p.add_argument("--base", help="diff base (default: merge base with upstream/main, else origin/main, else main)")
+    p.add_argument("--head", help="diff the commits base..HEAD only, not the worktree "
+                   "(the pre-push hook passes what it is pushing)")
+    p.add_argument("--shard", action="append", default=[],
+                   help="run every test in this shard (repeatable; 'bins' for the bin targets)")
+    p.add_argument("--check", action="store_true",
+                   help="compile-check the library and the touched shards' tests; run nothing")
+    p.add_argument("--lib-only", action="store_true",
+                   help="with --check: the library and bins only, no shard test checks "
+                   "(the pre-push hook's default; a shard's test check needs 16-19 GiB)")
+    p.add_argument("--force", action="store_true",
+                   help=f"run even when more than {MAX_LEGS} shard builds are planned")
+    p.add_argument("--print", dest="dry", action="store_true",
+                   help="print the commands and run nothing")
+    args = p.parse_args(argv)
+
+    ts = load_shards()
+    for s in args.shard:
+        if s not in ts.LEGS:
+            p.error(f"unknown shard {s!r}; one of {', '.join(ts.LEGS)}")
+
+    early = []
+    if args.shard:
+        legs, notes = {s: None for s in args.shard}, []
+    elif args.check and args.lib_only:
+        legs, notes = {}, []  # no shard work: skip the tree scan
+    else:
+        files = args.files or changed_files(args.base or default_base(early), args.head)
+        files = [os.path.relpath(os.path.abspath(f), REPO) if os.path.exists(f) else f
+                 for f in files]
+        legs, notes = plan_for(files, ts)
+        notes = early + notes
+        shard_legs = [lg for lg in legs if not lg.startswith("test:")]
+        if len(shard_legs) > MAX_LEGS and not args.check and not args.force:
+            for n in notes:
+                print(f"t: {n}", file=sys.stderr)
+            sys.exit(f"t: {len(shard_legs)} shard builds planned ({', '.join(sorted(shard_legs))}), "
+                     f"each 5-10 min and 16-19 GiB. A change this wide is CI's job; if a stale "
+                     f"base made it look wide, fetch and rebase. --force runs them anyway.")
+        if not files:
+            notes.append("no changed files: nothing to test (pass a file or --shard)")
+
+    os.environ.setdefault("SQLX_OFFLINE", "true")
+    # Incremental for this loop, through the profile variables only. Never
+    # CARGO_INCREMENTAL: sccache refuses every rustc call once that is set
+    # (0.19 always, 0.20 unless SCCACHE_ALLOW_INCREMENTAL=1), while the
+    # profile setting reaches rustc as an ordinary flag it passes through.
+    # These win over a ~/.cargo/config.toml that turned incremental off; an
+    # exported CARGO_INCREMENTAL=0 still wins over them (cargo's order), so
+    # say so rather than override the caller.
+    os.environ.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "true")
+    os.environ.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "true")
+    if os.environ.get("CARGO_INCREMENTAL") == "0":
+        print("t: CARGO_INCREMENTAL=0 in your environment turns incremental off: about 370 s "
+              "per edit instead of 66 s (docs/development/build-performance.md); unset it "
+              "for this loop", file=sys.stderr)
+    if os.environ.get("DATABASE_URL"):
+        os.environ.setdefault("AK_TESTS_REQUIRE_DB", "1")
+        os.environ.setdefault("JWT_SECRET", "dev-t-secret-at-least-32-bytes-long-for-tests")
+    elif not args.check and legs:
+        notes.append("DATABASE_URL is not set: DB-backed tests skip and report PASS")
+
+    plan = []
+    if args.check:
+        # The layering ratchet (#6740): ~2 s, no cargo.
+        plan.append((None, [sys.executable, os.path.join(REPO, "scripts/ci/layering.py"), "check"]))
+    plan.append((None, ["cargo", "check", "-p", PACKAGE, "--lib", "--bins"]))
+    for leg in sorted(legs) if not (args.check and args.lib_only) else []:
+        plan += commands(leg, legs[leg], ts, args.check, extra)
+
+    for n in notes:
+        print(f"t: {n}", file=sys.stderr)
+    for env, cmd in plan:
+        print(f"t: {show(env or {}, cmd)}", file=sys.stderr)
+    if args.check and extra:
+        print(f"t: --check runs no tests; ignoring {' '.join(extra)}", file=sys.stderr)
+    if args.dry:
+        return 0
+    for env, cmd in plan:
+        rc = subprocess.call(cmd, cwd=REPO, env={**os.environ, **(env or {})})
+        if rc != 0:
+            print(f"t: failed ({rc}): {show(env or {}, cmd)}", file=sys.stderr)
+            return rc
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

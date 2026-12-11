@@ -1004,6 +1004,8 @@ mod tests {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -1038,6 +1040,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -1195,6 +1198,8 @@ mod tests {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -1229,6 +1234,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,

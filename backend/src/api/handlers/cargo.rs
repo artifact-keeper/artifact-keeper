@@ -83,7 +83,8 @@ async fn index_cache_invalidate(cache: &IndexCache, key: &str) {
 /// changes: on publish, and on every delete path, the REST delete and the
 /// lifecycle sweep (#6469), which otherwise left the index listing a removed
 /// version for up to [`INDEX_CACHE_TTL_SECS`]. The ancestors are looked up
-/// once for all crates, and the cache lock is taken once.
+/// once for all crates, and the cache lock is taken once. The other replicas
+/// drop the same entries through the cache-invalidation listener (#6606).
 pub(crate) async fn invalidate_crate_index_caches(
     db: &sqlx::PgPool,
     cache: &IndexCache,
@@ -94,16 +95,32 @@ pub(crate) async fn invalidate_crate_index_caches(
     if crates.is_empty() {
         return;
     }
-    let virtual_keys: Vec<String> =
+    let mut repo_keys = vec![repo_key.to_string()];
+    repo_keys.extend(
         crate::services::repository_service::RepositoryService::new(db.clone())
             .virtual_ancestor_keys(repo_id)
-            .await;
+            .await,
+    );
+    let crates: Vec<String> = crates.iter().map(|name| name.to_lowercase()).collect();
+    remove_crate_index_entries(cache, &repo_keys, &crates).await;
+    // The index cache is per process: tell the other replicas too (#6606),
+    // after the local drop, as npm does for its packuments (#2490).
+    crate::services::cache_invalidation::notify_cargo_index_invalidated(db, &repo_keys, &crates)
+        .await;
+}
+
+/// Drop the cached sparse-index files of `crates` (lowercased) under each of
+/// `repo_keys`. Shared by the local invalidation and the cross-replica
+/// listener (#6606), so the two cannot drift apart.
+pub(crate) async fn remove_crate_index_entries(
+    cache: &IndexCache,
+    repo_keys: &[String],
+    crates: &[String],
+) {
     let mut c = cache.write().await;
     for name in crates {
-        let name = name.to_lowercase();
-        c.remove(&format!("{repo_key}:{name}"));
-        for vkey in &virtual_keys {
-            c.remove(&format!("{vkey}:{name}"));
+        for key in repo_keys {
+            c.remove(&format!("{key}:{name}"));
         }
     }
 }

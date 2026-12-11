@@ -23,6 +23,7 @@ pub struct OidcEnvVars {
     pub redirect_uri: Option<String>,
     pub username_claim: Option<String>,
     pub email_claim: Option<String>,
+    pub display_name_claim: Option<String>,
     pub map_groups_to_groups: Option<String>,
     pub auto_create_users: Option<String>,
     pub pkce_enabled: Option<String>,
@@ -60,6 +61,13 @@ pub fn build_oidc_request_from_values(env: OidcEnvVars) -> Option<CreateOidcConf
     }
     if let Some(claim) = env.email_claim {
         attr_map.insert("email_claim".into(), serde_json::Value::String(claim));
+    }
+    // #6505: the claim the OIDC callback reads the display name from.
+    if let Some(claim) = env.display_name_claim.filter(|v| !v.is_empty()) {
+        attr_map.insert(
+            "display_name_claim".into(),
+            serde_json::Value::String(claim),
+        );
     }
 
     // Provider toggles configurable via env for GitOps/disconnected deploys
@@ -140,11 +148,12 @@ pub fn plan_admin_group_reconcile(
 /// `attribute_mapping` keys the `OIDC_*` bootstrap is capable of deriving.
 ///
 /// Exactly the keys [`build_oidc_request_from_values`] can put in the mapping
-/// (from `OIDC_GROUPS_CLAIM`, `OIDC_REDIRECT_URI`, `OIDC_USERNAME_CLAIM` and
-/// `OIDC_EMAIL_CLAIM`). Nothing outside this set and
+/// (from `OIDC_GROUPS_CLAIM`, `OIDC_REDIRECT_URI`, `OIDC_USERNAME_CLAIM`,
+/// `OIDC_EMAIL_CLAIM` and `OIDC_DISPLAY_NAME_CLAIM`). Nothing outside this set and
 /// [`ALWAYS_ENV_OWNED_MAPPING_KEYS`] is ever removed by a reconcile, which
 /// bounds the damage a hand-edited [`ENV_OWNED_KEYS_MARKER`] can do.
-pub const DERIVABLE_MAPPING_KEYS: [&str; 4] = [
+pub const DERIVABLE_MAPPING_KEYS: [&str; 5] = [
+    "display_name_claim",
     "email_claim",
     "groups_claim",
     "redirect_uri",
@@ -910,6 +919,7 @@ mod tests {
             redirect_uri: Some("https://ak.example.com/cb".into()),
             username_claim: Some("samaccountname".into()),
             email_claim: Some("mail".into()),
+            display_name_claim: Some("displayName".into()),
             admin_group: Some("platform-admins".into()),
             ..Default::default()
         })

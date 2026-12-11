@@ -16,8 +16,8 @@ use std::time::Instant;
 use axum::{
     extract::{OriginalUri, Request, State},
     http::{
-        header::{AUTHORIZATION, COOKIE},
-        HeaderMap, HeaderName, Method, StatusCode,
+        header::{AUTHORIZATION, COOKIE, HOST, ORIGIN},
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
     },
     middleware::Next,
     response::{IntoResponse, Response},
@@ -60,6 +60,36 @@ static X_NUGET_API_KEY: HeaderName = HeaderName::from_static("x-nuget-apikey");
 /// one is forced into a CORS preflight that this server does not approve. So
 /// presence alone proves the request was issued by same-origin script.
 static X_REQUESTED_WITH: HeaderName = HeaderName::from_static("x-requested-with");
+
+/// The action scope that lets a credential read repository contents beyond
+/// the anonymous baseline (GHSA-cq62-w9h8-9q63). The OCI pull path has
+/// enforced it since #3408.
+pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
+
+/// The publish scope. Publishing includes reading (GHSA-cq62-w9h8-9q63):
+/// `mvn deploy` reads `maven-metadata.xml`, npm, Gradle, Helm and Cargo read
+/// existing versions before they write, and CI tokens are commonly minted
+/// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
+pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
+
+/// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
+/// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
+/// otherwise `None`, i.e. anonymous.
+///
+/// A token's action scopes are its ceiling. Without `read:artifacts` (or
+/// `write:artifacts`, which implies it) it reads
+/// exactly what a caller with no credential reads: public repositories (and an
+/// anonymous IP read rule), never an `internal` repository and never a private
+/// one through its owner's grants. Every read visibility helper
+/// (`require_visible`, `visibility_for_auth`, `member_read_visibility`,
+/// `member_grant_visibility`, search's `classify_repo_access`, the artifact
+/// and tree gates, the virtual-member walk, `repo_visibility_middleware`'s
+/// read arm) maps its caller through this first. Writes, deletes and
+/// capabilities such as `trigger:sync` and `promote:artifacts` keep their own
+/// scope checks and never come through here.
+pub(crate) fn read_principal(auth: Option<&AuthExtension>) -> Option<&AuthExtension> {
+    auth.filter(|a| a.reads_artifacts())
+}
 
 /// Name of the httpOnly cookie that carries a web-UI session's access token.
 const SESSION_COOKIE_NAME: &str = "ak_access_token=";
@@ -138,7 +168,8 @@ impl AuthExtension {
     /// `is_api_token` is what stops a JWT exchanged from a read-only API token
     /// from being laundered up to write/delete — the exchanged JWT carries
     /// `is_api_token = false` but inherits the token's `Some(scopes)` ceiling.
-    /// The download-ticket path (`Some(vec![])`) therefore still denies.
+    /// A download ticket carries `Some(["read:artifacts"])`, so it denies
+    /// every other scope.
     pub fn has_scope(&self, scope: &str) -> bool {
         match &self.scopes {
             None => true,
@@ -148,6 +179,20 @@ impl AuthExtension {
             // policy in one place is what the #1316 grep gate enforces.
             Some(scopes) => crate::services::token_service::scopes_grant_access(scopes, scope),
         }
+    }
+
+    /// Whether this credential may read repository contents beyond what an
+    /// anonymous caller reads (GHSA-cq62-w9h8-9q63): a session (`scopes:
+    /// None`) or a credential whose scopes grant [`READ_ARTIFACTS_SCOPE`] or
+    /// [`WRITE_ARTIFACTS_SCOPE`] (publishing includes reading).
+    ///
+    /// A token minted with neither (a service account's `trigger:sync` token,
+    /// a `promote:artifacts` token, a repositories-only token) is an anonymous
+    /// caller for every artifact read decision: `internal` visibility, the
+    /// owner's grants and the virtual-member walk are all out of its reach.
+    /// See [`read_principal`].
+    pub fn reads_artifacts(&self) -> bool {
+        self.has_scope(READ_ARTIFACTS_SCOPE) || self.has_scope(WRITE_ARTIFACTS_SCOPE)
     }
 
     /// Repo-scope authorization decision for this principal, as an explicit
@@ -298,8 +343,19 @@ impl AuthExtension {
     /// and cannot be minted by a non-admin. This closes GHSA-vvc3: an
     /// admin-owned but narrow-scoped token (e.g. `read:artifacts`) no longer
     /// inherits unconditional admin.
+    ///
+    /// A credential restricted to some repositories (`allowed_repo_ids` is
+    /// `Restricted`, from a `repo_selector`, `repository_ids` or a JWT exchanged
+    /// from such a token) is never an effective admin either, whatever its
+    /// scopes: token scope binds ahead of admin (#3901). Admin is instance-wide
+    /// (users, SSO, system config, every repository), so an admin flag on a
+    /// repository-restricted token let it reach all of that, including making
+    /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
+    /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin && self.has_scope("admin");
+        self.is_admin = self.is_admin
+            && self.has_scope("admin")
+            && matches!(self.allowed_repo_ids, AccessScope::Admin);
         self
     }
 
@@ -312,8 +368,9 @@ impl AuthExtension {
         }
     }
 
-    /// Admin gate for instance-wide listings that span every repository
-    /// (hold queues, download attribution, system stats). On top of
+    /// Admin gate for instance-wide listings and settings that span every
+    /// repository (hold queues, download attribution, system stats, curation,
+    /// quarantine, signing, webhooks, quality gates). On top of
     /// [`require_admin`](Self::require_admin), refuses a repository-scoped
     /// token (API token or JWT) with 403: token scope binds ahead of admin
     /// (#3901, #3174), and such a token must not read rows of repositories
@@ -323,7 +380,7 @@ impl AuthExtension {
         self.require_admin()?;
         if matches!(self.allowed_repo_ids, AccessScope::Restricted(_)) {
             return Err(AppError::Authorization(format!(
-                "Repository-scoped tokens cannot read {what}"
+                "Repository-scoped tokens cannot access {what}"
             )));
         }
         Ok(())
@@ -365,7 +422,7 @@ impl From<Claims> for AuthExtension {
             email: claims.email,
             is_admin: claims.is_admin,
             is_api_token: false,
-            is_service_account: false,
+            is_service_account: claims.is_service_account,
             // Propagate the action-scope ceiling minted onto the JWT (#2430).
             // `None` for interactive/CI logins (full); `Some(list)` for JWTs
             // exchanged from an API token — enforced by `has_scope`.
@@ -604,33 +661,50 @@ fn extract_token_from_auth_header(auth_header: &str) -> ExtractedToken<'_> {
 /// Extract token from request headers
 /// Checks: Authorization (Bearer/Token/ApiKey/Basic), X-API-Key
 pub(crate) fn extract_token(request: &Request) -> ExtractedToken<'_> {
-    // First, check Authorization header
-    if let Some(auth_header) = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
+    resolve_credential(request.headers()).1
+}
+
+/// Where the credential [`extract_token`] uses came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    Authorization,
+    ApiKeyHeader,
+    SessionCookie,
+    None,
+}
+
+/// The credential a request is authenticated with, and where it came from.
+///
+/// The single implementation of the precedence: `Authorization` wins, then
+/// `X-API-Key`, and only then the session cookie. A header that is present but
+/// not visible ASCII (`to_str()` fails) is skipped, so the next carrier
+/// decides. [`extract_token`] returns the token; the CSRF contract reads the
+/// source, so the two cannot disagree about whether the cookie authenticated
+/// the request (GHSA-w5vm-m86f-xwmj).
+fn resolve_credential(headers: &HeaderMap) -> (CredentialSource, ExtractedToken<'_>) {
+    if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
         let result = extract_token_from_auth_header(auth_header);
         if !matches!(result, ExtractedToken::None) {
-            return result;
+            return (CredentialSource::Authorization, result);
         }
     }
 
-    // Check X-API-Key header
-    if let Some(api_key) = request
-        .headers()
-        .get(&X_API_KEY)
-        .and_then(|h| h.to_str().ok())
-    {
-        return ExtractedToken::ApiKey(api_key);
+    if let Some(api_key) = headers.get(&X_API_KEY).and_then(|h| h.to_str().ok()) {
+        return (
+            CredentialSource::ApiKeyHeader,
+            ExtractedToken::ApiKey(api_key),
+        );
     }
 
-    // Check cookie as fallback (for browser sessions with httpOnly cookies)
-    if let Some(token) = session_cookie_token(request.headers()) {
-        return ExtractedToken::Bearer(token);
+    // Fallback for browser sessions with httpOnly cookies.
+    if let Some(token) = session_cookie_token(headers) {
+        return (
+            CredentialSource::SessionCookie,
+            ExtractedToken::Bearer(token),
+        );
     }
 
-    ExtractedToken::None
+    (CredentialSource::None, ExtractedToken::None)
 }
 
 /// The web-UI session access token carried in the `ak_access_token` cookie,
@@ -650,22 +724,33 @@ fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
 /// Whether this request would be authenticated by the browser session cookie
 /// rather than by an explicitly-presented header credential.
 ///
-/// Mirrors [`extract_token`]'s precedence exactly, and that is the whole
-/// point: `Authorization` wins, then `X-API-Key`, and only then the cookie.
-/// Native package-manager clients (pip, npm, cargo, docker, maven, …)
-/// authenticate with HTTP Basic or a Bearer/API-key token, so they take one of
-/// the earlier branches and are never treated as cookie-authenticated — which
-/// is what keeps the CSRF header requirement off them.
+/// Decided by [`resolve_credential`], the same function [`extract_token`]
+/// uses, so it is exactly "the cookie is the credential": `Authorization`
+/// wins, then `X-API-Key`, and only then the cookie. Native package-manager
+/// clients (pip, npm, cargo, docker, maven, …) authenticate with HTTP Basic or
+/// a Bearer/API-key token, so they take one of the earlier branches and are
+/// never treated as cookie-authenticated, which is what keeps the CSRF header
+/// requirement off them.
+///
+/// A header that is merely present does not count: an `X-API-Key` whose value
+/// is not visible ASCII is skipped by `extract_token`, which then
+/// authenticates with the cookie, so the request is cookie-authenticated here
+/// too (GHSA-w5vm-m86f-xwmj).
 ///
 /// Deliberately does not care whether the cookie is *valid*: an attacker
 /// cannot make the browser omit it, so the contract has to be decided on the
 /// request's shape, before any credential is resolved.
 fn credential_is_session_cookie(headers: &HeaderMap) -> bool {
-    !has_header_credential(headers) && session_cookie_token(headers).is_some()
+    resolve_credential(headers).0 == CredentialSource::SessionCookie
 }
 
 /// Whether the request presents a credential in a HEADER (`Authorization` or
 /// `X-API-Key`), as opposed to the session cookie.
+///
+/// A presence test: an `X-API-Key` counts even when its value cannot be read.
+/// That is the safe direction for [`request_carries_credentials`] (the
+/// response falls to `private`), and the wrong one for the CSRF contract,
+/// which therefore uses [`credential_is_session_cookie`] instead.
 fn has_header_credential(headers: &HeaderMap) -> bool {
     headers
         .get(AUTHORIZATION)
@@ -690,8 +775,66 @@ pub fn request_carries_credentials(headers: &HeaderMap) -> bool {
     has_header_credential(headers) || session_cookie_token(headers).is_some()
 }
 
-/// Whether `method` can change server state, and therefore falls under the
-/// CSRF contract. `GET`/`HEAD`/`OPTIONS` (and anything else safe) do not.
+/// The CORS-safelisted `Content-Type` essences: the only ones a cross-origin
+/// page can send without a preflight (an HTML form's three `enctype`s).
+const SAFELISTED_CONTENT_TYPES: [&str; 3] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+
+/// Whether a cross-origin page can send this mutation without a CORS
+/// preflight: a `POST` whose `Content-Type` is absent or CORS-safelisted.
+///
+/// `PUT`, `PATCH` and `DELETE` are never "simple": a cross-origin `fetch()`
+/// must preflight them, and `mode: "no-cors"` refuses them outright. A `POST`
+/// with any other `Content-Type` (`application/json`, `application/octet-stream`,
+/// …) must preflight too, and in `no-cors` mode the browser drops a
+/// non-safelisted `Content-Type` rather than send it.
+///
+/// See [`content_type_is_safelisted`] for how the header is read; every case it
+/// cannot read counts as safelisted, so the proof is required.
+fn is_cors_simple_mutation(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::POST && content_type_is_safelisted(headers)
+}
+
+/// Whether the request's `Content-Type` is one a simple (unpreflighted)
+/// cross-origin request can carry.
+///
+/// Absent: yes (a bodyless or `Blob`-bodied `fetch`). Otherwise the essence
+/// (the part before any `;` parameters, trimmed) is compared
+/// case-insensitively with [`SAFELISTED_CONTENT_TYPES`], so
+/// `Multipart/Form-Data; boundary=x` and `text/plain;charset=utf-8` are
+/// safelisted. Fails closed: a value that is not visible ASCII, a repeated
+/// header, or an essence that is not a single `type/subtype` pair of tokens
+/// all count as safelisted, i.e. the request still has to prove its origin.
+fn content_type_is_safelisted(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return true;
+    }
+    let Ok(value) = value.to_str() else {
+        return true;
+    };
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    let is_token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    match essence.split_once('/') {
+        Some((ty, sub)) if is_token(ty) && is_token(sub) => SAFELISTED_CONTENT_TYPES
+            .iter()
+            .any(|safe| essence.eq_ignore_ascii_case(safe)),
+        _ => true,
+    }
+}
+
+/// Whether `method` can change server state. `GET`/`HEAD`/`OPTIONS` (and
+/// anything else safe) cannot.
 fn is_state_changing_method(method: &Method) -> bool {
     matches!(
         *method,
@@ -700,39 +843,69 @@ fn is_state_changing_method(method: &Method) -> bool {
 }
 
 /// Whether this request breaks the web-UI CSRF contract and must be refused
-/// (#3065).
+/// (#3065, GHSA-w5vm-m86f-xwmj).
 ///
-/// All four conditions must hold, and each one is load-bearing:
+/// Only a request [`credential_is_session_cookie`] says is authenticated by
+/// the session cookie is in scope. Native package-manager clients and every
+/// token-authenticated call present a Basic/Bearer/API-key header and are
+/// never refused; only the credential a browser attaches *automatically*,
+/// which an attacker therefore does not need to know, is.
 ///
-/// 1. **State-changing method.** Reads are not the CSRF threat.
-/// 2. **Cookie-authenticated** ([`credential_is_session_cookie`]). This is the
-///    exemption that keeps native package-manager clients and every
-///    token-authenticated API call working: they present a Basic/Bearer/API-key
-///    header, so the contract never applies to them. Only the credential a
-///    browser attaches *automatically* — and which the attacker therefore does
-///    not need to know — is in scope.
-/// 3. **Browser-originated** ([`is_browser_request`], the detector added in
-///    #3389; reused rather than duplicated). This costs nothing in security:
-///    a forged cookie-riding request is by construction issued by the victim's
-///    browser, which stamps `Sec-Fetch-*` on every request in a secure context
-///    and sends `Accept: text/html` on a form navigation. A non-browser client
-///    can set any header it likes, so requiring one of it would prove nothing.
-/// 4. **No same-origin proof** — neither the custom header
-///    ([`X_REQUESTED_WITH`], see that constant) nor a Fetch Metadata
-///    same-origin declaration ([`declares_same_origin`], #3592).
+/// A request in scope that carries a same-origin proof, the custom header
+/// ([`X_REQUESTED_WITH`]) or `Sec-Fetch-Site: same-origin|none`
+/// ([`declares_same_origin`], #3592), is never refused. Without a proof:
+///
+/// * **`Sec-Fetch-Site` present** (any other value, including one that cannot
+///   be read): the user agent itself says the request did not come from our
+///   origin, so every state-changing method is refused, whatever its
+///   `Content-Type`. This is the rule #3065 shipped, and it matters most
+///   where CORS does let a credentialed preflight through: see below.
+/// * **`Sec-Fetch-Site` absent**: a browser that sends no Fetch Metadata (a
+///   plain-HTTP origin, or an older browser), or a non-browser client. Only a
+///   CORS "simple" mutation ([`is_cors_simple_mutation`]: a `POST` with no or
+///   a safelisted `Content-Type`) is refused, because that is exactly what
+///   another origin can make the browser send without a preflight, whatever
+///   it looks like (a `no-cors` fetch sends `Accept: */*`). Every other
+///   mutation needs a preflight first. This keeps clients that send no Fetch
+///   Metadata and do not set the header working, such as the iOS app's JSON
+///   login with a session cookie left over from an earlier one.
+///
+/// "Preflighted means safe" assumes the CORS layer never lets an attacker's
+/// origin make a credentialed request. In production (`main.rs`) it honours
+/// only `CORS_ORIGINS` and never sets `Access-Control-Allow-Credentials`, so
+/// no cross-origin page gets a credentialed preflighted request through. With
+/// `ENVIRONMENT=development`, which is the default of the shipped
+/// `docker-compose.yml`, it DOES allow credentials, for `CORS_ORIGINS` and for
+/// any private-network or loopback origin, so dev mode trusts every such
+/// origin. A page there that also gets the `SameSite=Strict` cookie is
+/// same-site to the instance (another port on the same host), and where its
+/// browser stamps `Sec-Fetch-Site` (HTTPS, or `localhost`) the first rule
+/// refuses it. The remaining dev-mode gap: an instance served over plain HTTP
+/// on a private-network address, where the browser sends no Fetch Metadata,
+/// accepts a preflighted cookie mutation (JSON `POST`, `PUT`, `DELETE`) from a
+/// page on another port of the same host.
+///
+/// Whether the request *looks* like a browser ([`is_browser_request`]) is
+/// deliberately not read: a forged cookie-riding request can look like any
+/// other client.
 ///
 /// This is belt-and-suspenders behind the primary mitigation, `SameSite=Strict`
-/// on the session cookie (`handlers::auth::set_auth_cookies`), and exists so a
-/// future weakening of that attribute cannot silently re-open cross-site
-/// mutations.
+/// on the session cookie (`handlers::auth::set_auth_cookies`), which a
+/// same-site page (a sibling subdomain) still receives.
 ///
 /// Pure and header-only, so the decision is unit-testable without a request.
 fn violates_csrf_contract(method: &Method, headers: &HeaderMap) -> bool {
-    is_state_changing_method(method)
-        && credential_is_session_cookie(headers)
-        && is_browser_request(headers)
-        && !headers.contains_key(&X_REQUESTED_WITH)
-        && !declares_same_origin(headers)
+    if !credential_is_session_cookie(headers)
+        || headers.contains_key(&X_REQUESTED_WITH)
+        || declares_same_origin(headers)
+    {
+        return false;
+    }
+    if headers.contains_key("sec-fetch-site") {
+        is_state_changing_method(method)
+    } else {
+        is_cors_simple_mutation(method, headers)
+    }
 }
 
 /// Whether the browser itself declares this request same-origin, via the
@@ -785,13 +958,220 @@ fn csrf_forbidden_response() -> Response {
         .into_response()
 }
 
+/// Whether the request is authenticated by an HTTP `Basic` `Authorization`
+/// header (GHSA-755g-4f83-vxj7).
+///
+/// `Basic` is the one header credential a browser attaches by itself: once
+/// the user has answered the native prompt that a `WWW-Authenticate: Basic`
+/// challenge raises, the browser keeps the credential in its HTTP
+/// authentication cache and sends it again, unasked, on later requests to the
+/// same origin, including a form submission from another site. Bearer, Token,
+/// ApiKey, scheme-less and `X-API-Key` credentials are only ever sent by code
+/// that already holds them. Decided by [`resolve_credential`], like
+/// [`credential_is_session_cookie`], so it is exactly "a `Basic` header is the
+/// credential `extract_token` uses".
+fn credential_is_basic_authorization(headers: &HeaderMap) -> bool {
+    matches!(
+        resolve_credential(headers),
+        (CredentialSource::Authorization, ExtractedToken::Basic(_))
+    )
+}
+
+/// Whether a state-changing request authenticated with HTTP `Basic` was sent
+/// by a browser on behalf of another origin, and must be refused
+/// (GHSA-755g-4f83-vxj7).
+///
+/// HTTP authentication has no `SameSite`: a browser re-sends a cached `Basic`
+/// credential on a cross-site form `POST`, either pre-emptively (the path is
+/// inside the protection space) or after the `401` challenge the format routes
+/// answer it with. The cookie contract ([`violates_csrf_contract`]) exempts
+/// every header credential, so this rule covers the one a browser can attach
+/// on its own. The request is refused when it is a `POST`, `PUT`, `PATCH` or
+/// `DELETE` and the browser's own headers say another origin sent it:
+///
+/// * **`Sec-Fetch-Site` present** and neither `same-origin` nor `none` (see
+///   [`declares_same_origin`]; a value that cannot be read counts as foreign);
+/// * **`Sec-Fetch-Site: none`** (a request the user started from the browser
+///   itself) with an **`Origin`** that is present and foreign: `none` says no
+///   page initiated the request, so a foreign `Origin` contradicts it and the
+///   request is treated as cross-origin;
+/// * **`Sec-Fetch-Site` absent** (a plain-HTTP origin, or a browser without
+///   Fetch Metadata) and an **`Origin`** that is not the origin the request was
+///   sent to ([`origin_is_request_origin`]). Browsers send `Origin` on every
+///   `POST`, and `Origin: null` (a sandboxed frame, or `Referrer-Policy:
+///   no-referrer`) counts as foreign.
+///
+/// Native clients (pip, twine, npm, maven, gradle, helm, docker, cargo, go,
+/// nuget, conda, curl) send neither header, so they are never refused. Node's
+/// `fetch` sends `Sec-Fetch-Mode: cors` but neither of these, which is why
+/// `Sec-Fetch-Mode` is not read. `X-Requested-With` is not accepted as a proof
+/// here: a same-origin page already carries one of the two signals above, and
+/// a request with neither is a native client, which passes.
+///
+/// Both headers are forbidden request headers that page script cannot set or
+/// remove, and a request that carries neither is let through, so this can
+/// only ever refuse what a browser marks as foreign.
+fn violates_basic_csrf_contract(method: &Method, headers: &HeaderMap, uri: &Uri) -> bool {
+    if !is_state_changing_method(method) || !credential_is_basic_authorization(headers) {
+        return false;
+    }
+    let foreign_origin = || {
+        headers
+            .get(ORIGIN)
+            .is_some_and(|origin| !origin_is_request_origin(origin, headers, uri))
+    };
+    let Some(site) = headers.get("sec-fetch-site") else {
+        return foreign_origin();
+    };
+    if !declares_same_origin(headers) {
+        return true;
+    }
+    // `same-origin` passes as it is: a same-origin form on a page with
+    // `Referrer-Policy: no-referrer` sends `Origin: null`. `none` passes only
+    // when no foreign `Origin` contradicts it.
+    let is_none = site
+        .to_str()
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    is_none && foreign_origin()
+}
+
+/// Whether the `Origin` header names the origin the request was sent to: its
+/// host and port equal those of the `Host` header (or, without one, the
+/// request URI's authority, as HTTP/2 carries it).
+///
+/// Only the authority is compared, because a TLS-terminating proxy hands the
+/// backend `http` for an `https` origin; the port is made explicit from the
+/// `Origin`'s scheme on both sides, so `Origin: https://ak.example` matches
+/// `Host: ak.example` and `Host: ak.example:443`. Everything else fails closed
+/// and counts as another origin: `null`, a value that is not visible ASCII,
+/// a scheme other than `http`/`https`, a value (or `Host`) carrying a path,
+/// query, fragment, userinfo or space, and a request with no `Host` to compare
+/// with. Nothing is canonicalised beyond case and the default port, so a
+/// trailing dot (`ak.test.`) or an `https` origin against `Host: ak.test:80`
+/// is foreign too. `X-Forwarded-Host` is not read: a proxy that rewrites
+/// `Host` without preserving it makes a same-origin browser `POST` on a
+/// plain-HTTP deployment (no Fetch Metadata) look foreign, and it is refused.
+/// Such a request is authenticated by the browser's cached `Basic`
+/// credential, which the web UI never uses.
+fn origin_is_request_origin(origin: &HeaderValue, headers: &HeaderMap, uri: &Uri) -> bool {
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some((scheme, origin_authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        "443"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "80"
+    } else {
+        return false;
+    };
+    let host = match headers.get(HOST) {
+        Some(h) => h.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    // `host[:port]` with the port made explicit, lowercased; `None` when the
+    // value is not a bare authority.
+    let normalize = |authority: &str| -> Option<String> {
+        let authority = authority.trim();
+        if authority.is_empty() || authority.contains(['/', '@', '?', '#', ' ']) {
+            return None;
+        }
+        let authority = authority.to_ascii_lowercase();
+        // An IPv6 literal (`[::1]:8080`) has colons inside the brackets.
+        let has_port = authority.rsplit(']').next().unwrap_or("").contains(':');
+        Some(if has_port {
+            authority
+        } else {
+            format!("{authority}:{default_port}")
+        })
+    };
+    match (normalize(origin_authority), normalize(host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 403 for a `Basic`-authenticated mutation a browser sent from another
+/// origin. Distinct from the cookie refusal, because the fix on the caller's
+/// side is different: a native client never sees this.
+fn basic_csrf_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "State-changing requests authenticated with HTTP Basic credentials must \
+         not come from another site (CSRF protection): the browser re-sends \
+         Basic credentials it cached from its login prompt on cross-site \
+         requests. Use a native client or an API token, or the web UI.",
+    )
+        .into_response()
+}
+
+/// Enforce the `Basic` half of the CSRF contract
+/// ([`violates_basic_csrf_contract`]) for one request.
+///
+/// Called by [`csrf_guard`], which also runs at the head of
+/// [`repo_visibility_middleware`]: the native format routes are the routes
+/// whose `401` carries the `Basic` challenge, so they are where a browser
+/// holds a cached `Basic` credential.
+fn basic_csrf_guard(request: &Request) -> Option<Response> {
+    violates_basic_csrf_contract(request.method(), request.headers(), request.uri())
+        .then(basic_csrf_forbidden_response)
+}
+
 /// Enforce the CSRF contract for one request, if it applies.
 ///
 /// Returns `Some(403)` for a request to refuse, `None` to continue. Called at
-/// the head of every authentication middleware so the check cannot be skipped
-/// by whichever one a route happens to mount.
+/// the head of every middleware that can authenticate a request with the
+/// session cookie ([`auth_middleware`], [`optional_auth_middleware`],
+/// [`repository_download_auth_middleware`], [`admin_middleware`] and
+/// [`repo_visibility_middleware`]), so the check cannot be skipped by
+/// whichever one a route happens to mount. Covers both ambient credentials:
+/// the session cookie ([`violates_csrf_contract`]) and a `Basic` credential
+/// the browser cached ([`basic_csrf_guard`]).
+///
+/// The one exemption is the SAML assertion consumer service
+/// ([`is_saml_acs_post`]), from both rules: its handler reads no credential.
 fn csrf_guard(request: &Request) -> Option<Response> {
-    violates_csrf_contract(request.method(), request.headers()).then(csrf_forbidden_response)
+    if is_saml_acs_post(request) {
+        return None;
+    }
+    if violates_csrf_contract(request.method(), request.headers()) {
+        return Some(csrf_forbidden_response());
+    }
+    basic_csrf_guard(request)
+}
+
+/// Whether this is the SAML ACS form POST (`POST /api/v1/auth/sso/saml/{id}/acs`).
+///
+/// The identity provider makes the browser POST the assertion as an HTML
+/// form, from the IdP's origin. An IdP on a sibling subdomain is same-site, so
+/// the `SameSite=Strict` session cookie of a user who is already signed in
+/// rides along with `Sec-Fetch-Site: same-site`, and the contract would refuse
+/// the sign-in. The handler (`handlers::sso::saml_acs`) reads only the form
+/// and its path segment: no header, no cookie and no auth extension, and it
+/// sets no session (it hands off to `/auth/sso/complete`). The cookie
+/// therefore authenticates nothing here and there is nothing to forge.
+///
+/// The full path, `/api/v1` prefix included, is required. Inside the `/api/v1`
+/// nest axum strips the prefix from `request.uri()`, so the path comes from
+/// [`axum::extract::OriginalUri`] when the router recorded one. An unprefixed
+/// `/auth/sso/saml/{id}/acs` is not exempt, so a route mounted at that path
+/// outside `/api/v1` cannot skip the guard.
+fn is_saml_acs_post(request: &Request) -> bool {
+    if request.method() != Method::POST {
+        return false;
+    }
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.path());
+    path.strip_prefix("/api/v1/auth/sso/saml/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, tail)| !id.is_empty() && tail == "acs")
 }
 
 /// Standalone CSRF layer for the whole `/api/v1` surface (#3065).
@@ -800,11 +1180,29 @@ fn csrf_guard(request: &Request) -> Option<Response> {
 /// authentication middleware, because neither alone covers everything:
 /// this layer reaches the `/api/v1` routes that carry no auth middleware at
 /// all (`/auth/login`, `/auth/refresh`, `/auth/logout` — all cookie-writing
-/// and all worth protecting), while the in-middleware calls reach the
-/// auth-gated routes mounted *outside* `/api/v1`. Running the predicate twice
-/// on the overlap costs one header lookup.
+/// and all worth protecting), while the in-middleware calls reach the routes
+/// mounted *outside* `/api/v1` that accept the cookie: the native format
+/// routes behind [`repo_visibility_middleware`] (including `/ext`) and any
+/// route behind the other authentication middlewares. `/v2` accepts no cookie
+/// but reads a `Basic` `Authorization` header itself, so it carries
+/// [`basic_csrf_middleware`] (GHSA-755g-4f83-vxj7). The MCP credential
+/// exchange reads only the assertion in its body and needs no check. Running
+/// the predicate twice on the overlap costs one header lookup.
 pub async fn csrf_middleware(request: Request, next: Next) -> Response {
     match csrf_guard(&request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    }
+}
+
+/// The `Basic` half of the CSRF contract ([`basic_csrf_guard`]) as a layer,
+/// for routes that read a `Basic` `Authorization` header themselves and sit
+/// behind no authentication middleware: the OCI distribution API (`/v2`),
+/// whose handlers parse the header in `oci_v2::extract_oci_credential`
+/// (GHSA-755g-4f83-vxj7). It accepts no session cookie, so the cookie rule is
+/// not applied there.
+pub async fn basic_csrf_middleware(request: Request, next: Next) -> Response {
+    match basic_csrf_guard(&request) {
         Some(refusal) => refusal,
         None => next.run(request).await,
     }
@@ -2074,8 +2472,11 @@ async fn try_resolve_ticket_auth(
     // Scope hardening: `AuthExtension::has_scope` returns `true` only when
     // `scopes` is `None` (action-unrestricted). No handler today calls
     // `has_scope("admin")` for elevation, but a future one could, and a
-    // ticket-authenticated request must not silently pass that check. Stamp an
-    // empty scope allowlist so any explicit scope check defaults to deny.
+    // ticket-authenticated request must not silently pass that check. Stamp
+    // `read:artifacts` alone, so every other explicit scope check denies. A
+    // ticket is a read credential that only a `read:artifacts` caller can
+    // mint (`create_download_ticket`), and the read gates treat a credential
+    // without that scope as anonymous (GHSA-cq62-w9h8-9q63).
     //
     // This intentionally does not modify `is_service_account` or
     // `must_change_password`: a ticket inherits the minter's identity for
@@ -2084,7 +2485,7 @@ async fn try_resolve_ticket_auth(
     // design — the ticket is proof that a session with those flags
     // intentionally minted a download URL.
     ext.is_api_token = true;
-    ext.scopes = Some(vec![]);
+    ext.scopes = Some(vec![READ_ARTIFACTS_SCOPE.to_string()]);
     // The minting credential's repository restriction, not the owner's full
     // reach: `From<User>` grants every repository the user can access, which
     // would let a repository-restricted token mint its way out of its
@@ -3219,7 +3620,9 @@ async fn read_rules_exist(
 /// a `private` one needs a grant carrying `read` (`RepoAccess::READ`). A
 /// caller who CAN read keeps the 403 (#3524): it already knows the repository
 /// exists, and the refusal says why. A lookup error fails closed with a
-/// retryable 503, never a 403 that would re-open the oracle.
+/// retryable 503, never a 403 that would re-open the oracle. A credential
+/// whose scopes allow no artifact read is decided as anonymous
+/// (GHSA-cq62-w9h8-9q63): outside a public repository it gets the 404.
 async fn write_denial(
     db: &sqlx::PgPool,
     ext: &AuthExtension,
@@ -3227,6 +3630,19 @@ async fn write_denial(
     visibility: RepositoryVisibility,
     action: &str,
 ) -> Response {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts reads
+    // only what an anonymous caller reads, so outside a public repository it
+    // gets the unknown-key answer, whatever its owner may read.
+    if visibility != RepositoryVisibility::Public && !ext.reads_artifacts() {
+        tracing::warn!(
+            repository_id = %repo_id,
+            user_id = %ext.user_id,
+            action,
+            "repository write denied to a credential that may not read artifacts; \
+             answering the existence-hiding 404"
+        );
+        return not_found_response();
+    }
     if visibility.allows_authenticated_read() {
         return forbidden_permission_response();
     }
@@ -3258,6 +3674,48 @@ async fn write_denial(
             permission_unavailable_response()
         }
     }
+}
+
+/// Whether `auth` is to be treated as anonymous for this format request
+/// (GHSA-cq62-w9h8-9q63): the request is a read and the credential may not
+/// read artifacts ([`read_principal`]).
+///
+/// A read is a method that is not a write, plus every non-mutating format
+/// POST ([`is_non_mutating_format_post`]: LFS batch, Conan authenticate and
+/// the rest), so the credential is dropped on all of them, not only on the
+/// subset an anonymous caller may send. The dart pub
+/// upload negotiation is a write carried by `GET`
+/// ([`is_write_via_get_format_route`]), so a publish-only token keeps its
+/// credential there.
+pub(crate) fn reads_as_anonymous(
+    auth: Option<&AuthExtension>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    // Every non-mutating format POST is a read here (LFS batch, Conan
+    // authenticate, the VS Code gallery query, ...), not only the subset an
+    // anonymous caller may send: a credential that may not read must not
+    // reach past the anonymous answer through any of them.
+    let is_read =
+        !is_write_method(method) || (*method == Method::POST && is_non_mutating_format_post(path));
+    is_read
+        && !is_write_via_get_format_route(path)
+        && auth.is_some()
+        && read_principal(auth).is_none()
+}
+
+/// The format routes that perform a write with `GET`: dart pub's upload URL
+/// negotiation and its upload finish (`route_inventory.txt` classes both
+/// `write`).
+fn is_write_via_get_format_route(path: &str) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    segments.next() == Some("pub")
+        && matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("api")
+        && segments.next() == Some("packages")
+        && segments.next() == Some("versions")
+        && matches!(segments.next(), Some("new" | "newUploadFinish"))
+        && segments.next().is_none()
 }
 
 /// Map an HTTP method to a permission action string.
@@ -3346,6 +3804,16 @@ pub async fn repo_visibility_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // The format routes resolve the session cookie like any other credential
+    // (`extract_visibility_token` falls back to it), so the CSRF contract
+    // applies here too (GHSA-w5vm-m86f-xwmj): before this, a cookie-only
+    // multipart POST from a same-site page could publish a package. The guard
+    // also refuses a cross-site mutation authenticated by the `Basic`
+    // credential a browser cached from these routes' challenge
+    // (GHSA-755g-4f83-vxj7).
+    if let Some(refusal) = csrf_guard(&request) {
+        return refusal;
+    }
     // Extract the repository key segment. The path here is the RAW request
     // URI; `extract_repo_key` percent-decodes the segment so `repo_key` is
     // the same decoded value the handler's `Path<String>` extraction will
@@ -3595,7 +4063,11 @@ pub async fn repo_visibility_middleware(
         if credential_invalid && auth_ext.is_none() {
             return unauthorized_response();
         }
-        if no_credential {
+        // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts
+        // reads as anonymous, so its read of an unknown key gets the
+        // anonymous answer, the same one it gets for an existing `internal`
+        // or `private` repository below.
+        if no_credential || reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
             return unauthorized_response();
         }
         // GHSA-fv45-mwhh-q23r: a VALID credential whose (decoded) repo key
@@ -3658,6 +4130,18 @@ pub async fn repo_visibility_middleware(
         AuthOutcome::RateLimited(_) => None,
     };
     // `credential_invalid` was captured before the match consumed `outcome`.
+
+    // GHSA-cq62-w9h8-9q63: a token's action scopes are its ceiling. A READ
+    // presented with a credential that may not read artifacts (a service
+    // account's `trigger:sync` token, a publish-only token) continues as an
+    // anonymous request: the visibility check below then refuses it every
+    // `internal` and `private` repository exactly as it refuses a caller with
+    // no credential, and the handler sees no principal, so no grant and no
+    // virtual-member walk widens it either. Writes keep the credential.
+    if reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
+        record_request_user(auth_ext.as_ref());
+        auth_ext = None;
+    }
 
     // Fall back to a `?ticket=` query param when no header credentials were
     // supplied or accepted. Tickets are read-only and bound to a path; the
@@ -4544,6 +5028,7 @@ mod tests {
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4714,6 +5199,7 @@ mod tests {
             username: "regular".to_string(),
             email: "regular@example.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4765,6 +5251,7 @@ mod tests {
             username: "principal".to_string(),
             email: "principal@example.com".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4796,6 +5283,31 @@ mod tests {
         let ext = admin_owned_token_ext(vec!["*".to_string()]);
         assert!(ext.is_admin);
         assert!(ext.require_admin().is_ok());
+    }
+
+    /// GHSA-8jr5-m466-gr96: an admin-owned token restricted to repositories is
+    /// not an effective admin, even with the `admin` or `*` scope, and neither
+    /// is a JWT exchanged from one or a repository-scoped admin JWT.
+    #[test]
+    fn test_repo_restricted_admin_token_is_not_effective_admin() {
+        for scope in ["admin", "*"] {
+            let ext = AuthExtension {
+                allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+                ..admin_owned_token_ext(vec![scope.to_string()])
+            }
+            .with_scope_gated_admin();
+            assert!(!ext.is_admin, "restricted {scope} token");
+            assert!(ext.require_admin().is_err());
+        }
+        let mut claims = claims_with(true, Some(vec!["admin".to_string()]));
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(!AuthExtension::from(claims).is_admin, "exchanged JWT");
+        let mut claims = claims_with(true, None);
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(
+            !AuthExtension::from(claims).is_admin,
+            "repo-scoped admin JWT"
+        );
     }
 
     #[test]
@@ -5093,8 +5605,8 @@ mod tests {
 
     #[test]
     fn test_has_scope_empty_ceiling_denies_everything() {
-        // Download-ticket path stamps Some(vec![]) — deny-all, must stay denied
-        // now that the is_api_token shortcut is gone.
+        // An empty ceiling (a job with no recorded scope) is deny-all, and
+        // must stay so now that the is_api_token shortcut is gone.
         let ext = make_exchanged_jwt_ext(Some(vec![]));
         assert!(!ext.has_scope("read:artifacts"));
         assert!(!ext.has_scope("write:artifacts"));
@@ -5107,6 +5619,7 @@ mod tests {
             username: "exchanged".to_string(),
             email: "exchanged@example.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6076,10 +6589,11 @@ mod tests {
     // -----------------------------------------------------------------------
     // Web-UI CSRF contract (#3065)
     //
-    // The contract: a state-changing request that is authenticated by the
-    // session cookie and comes from a browser must carry `X-Requested-With`.
-    // Everything else — reads, token/Basic-authenticated calls, non-browser
-    // clients — is untouched.
+    // The contract: a CORS "simple" mutation (a POST with no or a safelisted
+    // Content-Type) that is authenticated by the session cookie must prove
+    // same origin (`X-Requested-With`, or `Sec-Fetch-Site: same-origin|none`),
+    // whatever client sent it (GHSA-w5vm-m86f-xwmj). Preflighted mutations,
+    // reads and token/Basic-authenticated calls are untouched.
     // -----------------------------------------------------------------------
 
     /// Headers of a same-origin browser `fetch()` carrying the session cookie.
@@ -6106,16 +6620,476 @@ mod tests {
 
     #[test]
     fn csrf_cookie_mutation_without_the_custom_header_is_refused() {
-        assert!(violates_csrf_contract(
-            &Method::POST,
-            &foreign_browser_cookie_headers()
-        ));
-        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert!(
                 violates_csrf_contract(&method, &foreign_browser_cookie_headers()),
                 "{method} must be covered by the CSRF contract"
             );
         }
+    }
+
+    /// Without Fetch Metadata, `PUT`, `PATCH` and `DELETE` need no proof: a
+    /// cross-origin page must preflight them (and `no-cors` refuses them), so
+    /// a cookie-only `DELETE` from a client that sends no `Sec-Fetch-Site`
+    /// passes.
+    #[test]
+    fn csrf_preflighted_methods_without_fetch_metadata_do_not_need_the_proof() {
+        let mut cookie_only = HeaderMap::new();
+        cookie_only.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(
+                !violates_csrf_contract(&method, &cookie_only),
+                "{method} without Fetch Metadata is preflighted cross-origin"
+            );
+        }
+    }
+
+    /// When the browser stamps `Sec-Fetch-Site` with anything but
+    /// `same-origin`/`none`, every cookie-authenticated mutation is refused,
+    /// whatever its method or `Content-Type`. Dev mode's CORS lets a
+    /// private-network or localhost page preflight with credentials, so
+    /// "preflighted" is not enough there. Red on the content-type-only rule.
+    #[test]
+    fn csrf_foreign_fetch_metadata_refuses_every_cookie_mutation() {
+        for site in ["same-site", "cross-site", "bogus"] {
+            // A JSON token mint from a same-site page (`POST /api/v1/auth/tokens`).
+            let mut mint = HeaderMap::new();
+            mint.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+            mint.insert("sec-fetch-site", site.parse().unwrap());
+            mint.insert("sec-fetch-mode", "cors".parse().unwrap());
+            mint.insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            assert!(
+                violates_csrf_contract(&Method::POST, &mint),
+                "JSON POST with Sec-Fetch-Site: {site}"
+            );
+            for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(
+                    violates_csrf_contract(&method, &mint),
+                    "{method} with Sec-Fetch-Site: {site}"
+                );
+            }
+            // Reads stay untouched, and the proofs still work.
+            assert!(!violates_csrf_contract(&Method::GET, &mint));
+            mint.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
+            assert!(!violates_csrf_contract(&Method::POST, &mint));
+            assert!(!violates_csrf_contract(&Method::DELETE, &mint));
+        }
+        // A value that cannot be read is still present: refused.
+        let mut opaque = HeaderMap::new();
+        opaque.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        opaque.insert(
+            "sec-fetch-site",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(violates_csrf_contract(&Method::DELETE, &opaque));
+        // A header credential is still exempt, Fetch Metadata or not.
+        let mut bearer = HeaderMap::new();
+        bearer.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        bearer.insert("sec-fetch-site", "same-site".parse().unwrap());
+        bearer.insert(AUTHORIZATION, "Bearer ak_token".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::DELETE, &bearer));
+    }
+
+    /// Every answer of the Lean model (`formal/ArtifactKeeper/Auth/CsrfContract.lean`),
+    /// generated by running it (`lake exe ak-oracle emit csrf_contract` in
+    /// `formal/`), replayed through the real functions: the `Content-Type`
+    /// classifier, the Fetch Metadata proof, the credential source and the
+    /// whole contract. The vectors are never edited by hand: CI regenerates
+    /// them from the model. A mismatch means the Rust drifted from the model;
+    /// fix the Rust, or change the model, re-prove it and regenerate
+    /// (formal/README.md, "Oracle vectors").
+    #[test]
+    fn csrf_matches_the_vectors_generated_from_the_lean_model() {
+        const VECTORS: &str = include_str!("../../../../formal/vectors/csrf_contract.txt");
+        type Values = &'static [&'static [u8]];
+        // How one vector line is answered by the Rust, given its headers.
+        type Answer = Box<dyn Fn(&HeaderMap) -> &'static str>;
+        fn v(values: Values) -> Option<Values> {
+            Some(values)
+        }
+        // Each abstract token, as the concrete header values it stands for:
+        // `None` is "header absent", `Some(values)` adds every value in order.
+        fn auth(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"Bearer \xff"]), v(&[b"\xff"])],
+                "bearer" => vec![v(&[b"Bearer t"])],
+                "token" => vec![v(&[b"Token t"])],
+                "apikey" => vec![v(&[b"ApiKey k"])],
+                "basic" => vec![v(&[b"Basic dTpw"]), v(&[b"basic dTpw"])],
+                "bare" => vec![v(&[b"rawtoken"])],
+                "spaced" => vec![v(&[b"two words"]), v(&[b"Negotiate abc"])],
+                "empty" => vec![v(&[b""])],
+                other => panic!("unknown auth token {other:?} in the vectors"),
+            }
+        }
+        fn key(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"\xff"]), v(&[b"k\xe9y"])],
+                "text" => vec![v(&[b"k"])],
+                "empty" => vec![v(&[b""])],
+                other => panic!("unknown key token {other:?} in the vectors"),
+            }
+        }
+        fn cookie(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "0" => vec![None, v(&[b"theme=dark; ak_refresh_token=r"])],
+                "1" => vec![
+                    v(&[b"ak_access_token=jwt"]),
+                    v(&[b"theme=dark; ak_access_token=jwt"]),
+                ],
+                other => panic!("unknown cookie token {other:?} in the vectors"),
+            }
+        }
+        fn site(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"same-origin\xff"])],
+                "same-origin" => vec![v(&[b"same-origin"]), v(&[b"Same-Origin"])],
+                "none" => vec![v(&[b"none"]), v(&[b"NONE"])],
+                "same-site" => vec![v(&[b"same-site"])],
+                "cross-site" => vec![v(&[b"cross-site"])],
+                "other" => vec![v(&[b""]), v(&[b"bogus"]), v(&[b"same-origin, cross-site"])],
+                other => panic!("unknown site token {other:?} in the vectors"),
+            }
+        }
+        fn xrw(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "0" => vec![None],
+                "1" => vec![v(&[b"XMLHttpRequest"]), v(&[b""])],
+                other => panic!("unknown xrw token {other:?} in the vectors"),
+            }
+        }
+        fn content_type(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "repeated" => vec![
+                    v(&[b"application/json", b"application/json"]),
+                    v(&[b"application/json", b"text/plain"]),
+                ],
+                "opaque" => vec![v(&[b"text/plain\xff"])],
+                "unparseable" => vec![
+                    v(&[b""]),
+                    v(&[b"text"]),
+                    v(&[b"text/plain/x"]),
+                    v(&[b"application/json, text/plain"]),
+                    v(&[b"/json"]),
+                ],
+                "form" => vec![
+                    v(&[b"application/x-www-form-urlencoded"]),
+                    v(&[b"Application/X-WWW-Form-Urlencoded; charset=utf-8"]),
+                ],
+                "multipart" => vec![
+                    v(&[b"multipart/form-data; boundary=x"]),
+                    v(&[b"MULTIPART/FORM-DATA"]),
+                ],
+                "text" => vec![v(&[b"text/plain"]), v(&[b"TEXT/PLAIN ; charset=UTF-8"])],
+                "other" => vec![
+                    v(&[b"application/json"]),
+                    v(&[b"Application/JSON; charset=utf-8"]),
+                    v(&[b"text/html"]),
+                    v(&[b"application/octet-stream"]),
+                ],
+                other => panic!("unknown content-type token {other:?} in the vectors"),
+            }
+        }
+        // Against `Host: ak.test` (`host` below).
+        fn origin(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "same" => vec![
+                    v(&[b"https://ak.test"]),
+                    v(&[b"http://ak.test"]),
+                    v(&[b"HTTP://AK.TEST:80"]),
+                ],
+                "foreign" => vec![
+                    v(&[b"https://attacker.example"]),
+                    v(&[b"null"]),
+                    v(&[b"http://ak.test:8080"]),
+                    v(&[b"http://ak.test.attacker.example"]),
+                    v(&[b"http://\xff"]),
+                    v(&[b"ak.test"]),
+                ],
+                other => panic!("unknown origin token {other:?} in the vectors"),
+            }
+        }
+        fn host() -> Vec<Option<Values>> {
+            vec![v(&[b"ak.test"])]
+        }
+        fn method(t: &str) -> Method {
+            match t {
+                "get" => Method::GET,
+                "head" => Method::HEAD,
+                "post" => Method::POST,
+                "put" => Method::PUT,
+                "patch" => Method::PATCH,
+                "delete" => Method::DELETE,
+                "options" => Method::OPTIONS,
+                other => panic!("unknown method token {other:?} in the vectors"),
+            }
+        }
+        fn put(headers: &mut HeaderMap, name: &'static str, values: Option<Values>) {
+            for v in values.into_iter().flatten() {
+                headers.append(name, axum::http::HeaderValue::from_bytes(v).unwrap());
+            }
+        }
+        // The cartesian product of the concrete spellings, one HeaderMap each.
+        fn expand(axes: &[(&'static str, Vec<Option<Values>>)]) -> Vec<HeaderMap> {
+            let mut out = vec![HeaderMap::new()];
+            for &(name, ref choices) in axes {
+                out = out
+                    .into_iter()
+                    .flat_map(|h| {
+                        choices.iter().map(move |c| {
+                            let mut h = h.clone();
+                            put(&mut h, name, *c);
+                            h
+                        })
+                    })
+                    .collect();
+            }
+            out
+        }
+        let source = |s: CredentialSource| match s {
+            CredentialSource::Authorization => "authorization",
+            CredentialSource::ApiKeyHeader => "apiKey",
+            CredentialSource::SessionCookie => "cookie",
+            CredentialSource::None => "none",
+        };
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+
+        let mut header_cases = None;
+        let mut cases = 0usize;
+        let mut mismatches = Vec::new();
+        for line in VECTORS.lines() {
+            if let Some(n) = line.strip_prefix("# cases: ") {
+                header_cases = Some(n.parse::<usize>().expect("case count"));
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (input, expected) = line.split_once(" => ").expect("`input => answer`");
+            let tokens: Vec<&str> = input.split(' ').collect();
+            cases += 1;
+            let (axes, answer): (Vec<_>, Answer) = match tokens.as_slice() {
+                ["safelisted", ct] => (
+                    vec![("content-type", content_type(ct))],
+                    Box::new(move |h| yes_no(content_type_is_safelisted(h))),
+                ),
+                ["proof", s] => (
+                    vec![("sec-fetch-site", site(s))],
+                    Box::new(move |h| yes_no(declares_same_origin(h))),
+                ),
+                ["source", a, k, c] => (
+                    vec![
+                        ("authorization", auth(a)),
+                        ("x-api-key", key(k)),
+                        ("cookie", cookie(c)),
+                    ],
+                    Box::new(move |h| source(resolve_credential(h).0)),
+                ),
+                ["violates", m, a, k, c, s, x, ct] => {
+                    let m = method(m);
+                    (
+                        vec![
+                            ("authorization", auth(a)),
+                            ("x-api-key", key(k)),
+                            ("cookie", cookie(c)),
+                            ("sec-fetch-site", site(s)),
+                            ("x-requested-with", xrw(x)),
+                            ("content-type", content_type(ct)),
+                        ],
+                        Box::new(move |h| {
+                            if violates_csrf_contract(&m, h) {
+                                "refuse"
+                            } else {
+                                "pass"
+                            }
+                        }),
+                    )
+                }
+                ["basic", m, a, s, o] => {
+                    let m = method(m);
+                    (
+                        vec![
+                            ("authorization", auth(a)),
+                            ("sec-fetch-site", site(s)),
+                            ("origin", origin(o)),
+                            ("host", host()),
+                        ],
+                        Box::new(move |h| {
+                            let uri = Uri::from_static("/pypi/r/");
+                            if violates_basic_csrf_contract(&m, h, &uri) {
+                                "refuse"
+                            } else {
+                                "pass"
+                            }
+                        }),
+                    )
+                }
+                _ => panic!("unknown vector {line:?}"),
+            };
+            for headers in expand(&axes) {
+                let got = answer(&headers);
+                if got != expected {
+                    mismatches.push(format!(
+                        "{input} ({headers:?}): lean {expected}, rust {got}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(Some(cases), header_cases, "the vector file is truncated");
+        assert!(
+            mismatches.is_empty(),
+            "{} of the replayed vectors disagree with the Lean model, first 20:\n{}",
+            mismatches.len(),
+            mismatches[..mismatches.len().min(20)].join("\n")
+        );
+    }
+
+    /// The SAML ACS form POST is the one exemption: an IdP on a sibling
+    /// subdomain is same-site, so a signed-in user's cookie rides along with
+    /// `Sec-Fetch-Site: same-site`, and the handler reads neither.
+    #[test]
+    fn csrf_guard_exempts_only_the_saml_acs_post() {
+        let build = |method: Method, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(COOKIE, "ak_access_token=session-jwt")
+                .header("sec-fetch-site", "same-site")
+                .header("sec-fetch-mode", "navigate")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        for uri in [
+            "/api/v1/auth/sso/saml/0b6f2c1e/acs",
+            "/api/v1/auth/sso/saml/my-idp/acs",
+        ] {
+            assert!(csrf_guard(&build(Method::POST, uri)).is_none(), "{uri}");
+        }
+        for uri in [
+            "/auth/sso/saml/my-idp/acs",
+            "/v1/auth/sso/saml/my-idp/acs",
+            "/api/v1/auth/sso/saml//acs",
+            "/api/v1/auth/sso/saml/x/acs/extra",
+            "/api/v1/auth/sso/saml/x/login",
+            "/api/v1/auth/sso/exchange",
+            "/api/v1/auth/tokens",
+            "/pypi/acs",
+        ] {
+            assert!(csrf_guard(&build(Method::POST, uri)).is_some(), "{uri}");
+        }
+        // Only the POST.
+        assert!(csrf_guard(&build(Method::PUT, "/api/v1/auth/sso/saml/x/acs")).is_some());
+
+        // Inside the `/api/v1` nest the URI has lost its prefix; the
+        // `OriginalUri` the router records decides.
+        let nested = |original: &str| {
+            let mut request = build(Method::POST, "/auth/sso/saml/my-idp/acs");
+            request
+                .extensions_mut()
+                .insert(axum::extract::OriginalUri(original.parse().unwrap()));
+            request
+        };
+        assert!(csrf_guard(&nested("/api/v1/auth/sso/saml/my-idp/acs")).is_none());
+        assert!(csrf_guard(&nested("/auth/sso/saml/my-idp/acs")).is_some());
+    }
+
+    /// A cookie-only form POST to the unprefixed ACS path, from a client that
+    /// sends no Fetch Metadata, is an ordinary simple cookie mutation: refused.
+    #[test]
+    fn csrf_unprefixed_saml_acs_path_is_not_exempt() {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/sso/saml/my-idp/acs")
+            .header(COOKIE, "ak_access_token=session-jwt")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let refusal = csrf_guard(&request).expect("the unprefixed path must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A cookie-authenticated `POST` needs the proof exactly when its
+    /// `Content-Type` is one a cross-origin page can send without a preflight:
+    /// absent or CORS-safelisted, compared on the essence, case-insensitively,
+    /// ignoring parameters. Anything unreadable fails closed (proof needed).
+    #[test]
+    fn csrf_post_needs_the_proof_only_for_a_safelisted_content_type() {
+        let post_with = |content_types: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+            for ct in content_types {
+                headers.append(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_bytes(ct).unwrap(),
+                );
+            }
+            headers
+        };
+        // (Content-Type values, proof required?)
+        let cases: [(&[&[u8]], bool); 17] = [
+            (&[], true),
+            (&[b"text/plain"], true),
+            (&[b"text/plain;charset=utf-8"], true),
+            (&[b"TEXT/PLAIN ; charset=UTF-8"], true),
+            (&[b"application/x-www-form-urlencoded"], true),
+            (&[b"multipart/form-data"], true),
+            (&[b"Multipart/Form-Data; boundary=x"], true),
+            // Unparseable, unreadable or repeated: fail closed.
+            (&[b""], true),
+            (&[b"text"], true),
+            (&[b"application/json, text/plain"], true),
+            (&[b"text/plain\xff"], true),
+            (&[b"application/json", b"application/json"], true),
+            // Preflighted types: the CORS preflight protects these.
+            (&[b"application/json"], false),
+            (&[b"Application/JSON; charset=utf-8"], false),
+            (&[b"application/octet-stream"], false),
+            (&[b"application/vnd.ak+json"], false),
+            (&[b"text/html"], false),
+        ];
+        for (content_types, proof_required) in cases {
+            let mut headers = post_with(content_types);
+            assert_eq!(
+                violates_csrf_contract(&Method::POST, &headers),
+                proof_required,
+                "Content-Type {content_types:?}"
+            );
+            headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
+            assert!(
+                !violates_csrf_contract(&Method::POST, &headers),
+                "Content-Type {content_types:?} with X-Requested-With"
+            );
+        }
+    }
+
+    /// The iOS app's login and TOTP verify: a JSON `POST` that carries a
+    /// session cookie left over from an earlier login and no
+    /// `X-Requested-With`. Preflighted cross-origin, so it passes.
+    #[test]
+    fn csrf_json_post_with_a_stale_cookie_passes() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, "ak_access_token=stale-jwt".parse().unwrap());
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &headers));
     }
 
     /// #3592: the web UI's artifact upload posts `multipart/form-data` through
@@ -6190,6 +7164,273 @@ mod tests {
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         assert!(violates_csrf_contract(&Method::POST, &headers));
         assert_eq!(csrf_forbidden_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    // GHSA-755g-4f83-vxj7: the `Basic` credential a browser cached from the
+    // native prompt is ambient too. A state-changing request it authenticates
+    // is refused when the browser marks it as sent by another origin
+    // (`Sec-Fetch-Site`, or `Origin` without Fetch Metadata); a request with
+    // neither header is a native client and passes.
+
+    /// `Authorization: Basic` plus the given headers, `Host: ak.test`.
+    fn basic_headers(extra: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        headers.insert(HOST, "ak.test".parse().unwrap());
+        for (k, v) in extra {
+            headers.insert(*k, v.parse().unwrap());
+        }
+        headers
+    }
+
+    fn basic_violates(method: &Method, headers: &HeaderMap) -> bool {
+        violates_basic_csrf_contract(method, headers, &Uri::from_static("/pypi/r/"))
+    }
+
+    /// Red before the fix: nothing refused a Basic-authenticated cross-site
+    /// form POST, because only the cookie was in scope.
+    #[test]
+    fn basic_csrf_cross_site_form_post_is_refused() {
+        let headers = basic_headers(&[
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("origin", "https://attacker.example"),
+            ("content-type", "multipart/form-data; boundary=x"),
+        ]);
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(basic_violates(&method, &headers), "{method}");
+        }
+        assert_eq!(
+            basic_csrf_forbidden_response().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn basic_csrf_fetch_metadata_decides_when_present() {
+        for (site, refused) in [
+            ("cross-site", true),
+            ("same-site", true),
+            ("bogus", true),
+            ("same-origin", false),
+            ("none", false),
+            ("Same-Origin", false),
+        ] {
+            // A matching `Origin` does not rescue a foreign stamp.
+            let headers = basic_headers(&[("sec-fetch-site", site), ("origin", "https://ak.test")]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}"
+            );
+        }
+        let mut opaque = basic_headers(&[]);
+        opaque.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &opaque));
+    }
+
+    /// `Sec-Fetch-Site: none` says the user started the request from the
+    /// browser itself, so a foreign `Origin` beside it is refused. A
+    /// same-origin stamp is believed as it is: a same-origin form on a page
+    /// with `Referrer-Policy: no-referrer` sends `Origin: null`.
+    #[test]
+    fn basic_csrf_none_stamp_with_a_foreign_origin_is_refused() {
+        for (site, origin, refused) in [
+            ("none", None, false),
+            ("none", Some("https://ak.test"), false),
+            ("NONE", Some("https://attacker.example"), true),
+            ("none", Some("https://attacker.example"), true),
+            ("none", Some("null"), true),
+            ("same-origin", Some("null"), false),
+            ("same-origin", Some("https://attacker.example"), false),
+        ] {
+            let mut headers = basic_headers(&[("sec-fetch-site", site)]);
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, origin.parse().unwrap());
+            }
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}, Origin: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_csrf_origin_decides_without_fetch_metadata() {
+        for (origin, refused) in [
+            ("http://attacker.example", true),
+            ("https://ak.test.attacker.example", true),
+            ("http://ak.test:8080", true),
+            ("null", true),
+            ("ak.test", true),
+            ("ftp://ak.test", true),
+            ("http://user@ak.test", true),
+            // Not a bare authority: path, query, fragment, space.
+            ("http://ak.test/", true),
+            ("http://ak.test/x", true),
+            ("http://ak.test?x", true),
+            ("http://ak.test#x", true),
+            ("http://ak .test", true),
+            ("http://", true),
+            // Not canonicalised: a trailing dot is another host.
+            ("http://ak.test.", true),
+            ("http://ak.test", false),
+            ("https://ak.test", false),
+            ("HTTPS://AK.TEST", false),
+            ("http://ak.test:80", false),
+        ] {
+            let headers = basic_headers(&[("origin", origin)]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Origin: {origin}"
+            );
+        }
+        // The default port is made explicit on both sides.
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:443".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(ORIGIN, "http://ak.test".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h), "http://ak.test is :80");
+        // IPv6 literals.
+        let mut h = basic_headers(&[("origin", "http://[::1]:8080")]);
+        h.insert(HOST, "[::1]:8080".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(HOST, "[::1]".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // The default port of an IPv6 literal.
+        let mut h = basic_headers(&[("origin", "http://[::1]")]);
+        h.insert(HOST, "[::1]:80".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // An unreadable `Origin` is foreign.
+        let mut h = basic_headers(&[]);
+        h.insert(ORIGIN, HeaderValue::from_bytes(b"http://\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A `Host` that is not a bare authority never matches.
+        for host in [
+            "ak.test/x",
+            "ak.test?x",
+            "ak.test#x",
+            "u@ak.test",
+            "ak .test",
+        ] {
+            let mut h = basic_headers(&[("origin", "http://ak.test")]);
+            h.insert(HOST, host.parse().unwrap());
+            assert!(basic_violates(&Method::POST, &h), "Host: {host}");
+        }
+    }
+
+    /// The fail-closed cases a deployment can meet, pinned as refusals.
+    #[test]
+    fn basic_csrf_fail_closed_shapes_are_refused() {
+        // A proxy that rewrites `Host` and forwards the original in
+        // `X-Forwarded-Host`, over plain HTTP: `X-Forwarded-Host` is not read.
+        let mut h = basic_headers(&[
+            ("origin", "http://ak.test"),
+            ("x-forwarded-host", "ak.test"),
+        ]);
+        h.insert(HOST, "backend:8080".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // An `https` origin against `Host: ak.test:80` (443 is not 80).
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:80".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A trailing dot on either side.
+        let mut h = basic_headers(&[("origin", "http://ak.test")]);
+        h.insert(HOST, "ak.test.".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        let h = basic_headers(&[("origin", "http://ak.test.")]);
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// HTTP/2 carries the authority in the URI, not in `Host`.
+    #[test]
+    fn basic_csrf_origin_falls_back_to_the_uri_authority() {
+        let mut headers = basic_headers(&[("origin", "https://ak.test")]);
+        headers.remove(HOST);
+        let h2 = Uri::from_static("https://ak.test/pypi/r/");
+        assert!(!violates_basic_csrf_contract(&Method::POST, &headers, &h2));
+        let other = Uri::from_static("https://other.test/pypi/r/");
+        assert!(violates_basic_csrf_contract(
+            &Method::POST,
+            &headers,
+            &other
+        ));
+        // Nothing to compare with: foreign.
+        assert!(basic_violates(&Method::POST, &headers));
+    }
+
+    /// Native clients send neither `Sec-Fetch-Site` nor `Origin`. Node's
+    /// `fetch` adds `Sec-Fetch-Mode: cors`, which is not read.
+    #[test]
+    fn basic_csrf_native_clients_pass() {
+        for extra in [
+            &[][..],
+            &[("content-type", "multipart/form-data; boundary=x")][..],
+            &[("sec-fetch-mode", "cors"), ("accept", "*/*")][..],
+            &[(
+                "accept",
+                "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+            )][..],
+        ] {
+            let headers = basic_headers(extra);
+            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!basic_violates(&method, &headers), "{method} {extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn basic_csrf_reads_and_other_credentials_are_out_of_scope() {
+        let foreign = [
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://attacker.example"),
+        ];
+        let headers = basic_headers(&foreign);
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!basic_violates(&method, &headers), "{method}");
+        }
+        // Credentials a browser never attaches by itself.
+        for authz in [
+            "Bearer t",
+            "Token t",
+            "ApiKey k",
+            "rawcargotoken",
+            "two words",
+        ] {
+            let mut h = basic_headers(&foreign);
+            h.insert(AUTHORIZATION, authz.parse().unwrap());
+            assert!(!basic_violates(&Method::POST, &h), "{authz}");
+        }
+        let mut h = basic_headers(&foreign);
+        h.remove(AUTHORIZATION);
+        h.insert(&X_API_KEY, "k".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // Lowercase `basic` is parsed as Basic, so it is in scope.
+        let mut h = basic_headers(&foreign);
+        h.insert(AUTHORIZATION, "basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// `csrf_guard` applies both halves: the cookie contract and the Basic one.
+    #[test]
+    fn csrf_guard_refuses_a_cross_site_basic_mutation() {
+        let mut builder = Request::builder().method(Method::POST).uri("/pypi/r/");
+        for (k, v) in basic_headers(&[("sec-fetch-site", "cross-site")]).iter() {
+            builder = builder.header(k, v);
+        }
+        let request = builder.body(axum::body::Body::empty()).unwrap();
+        let refusal = csrf_guard(&request).expect("refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert!(basic_csrf_guard(&request).is_some());
+        let native = Request::builder()
+            .method(Method::POST)
+            .uri("/pypi/r/")
+            .header(AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(csrf_guard(&native).is_none());
     }
 
     #[test]
@@ -6308,14 +7549,83 @@ mod tests {
         assert!(violates_csrf_contract(&Method::POST, &non_utf8));
     }
 
+    /// GHSA-w5vm-m86f-xwmj: a cookie-authenticated mutation needs a
+    /// same-origin proof whether or not it looks like a browser. A request
+    /// with no Fetch Metadata and no `text/html` Accept may still be the
+    /// victim's browser (plain HTTP, or an older browser).
     #[test]
-    fn csrf_contract_does_not_apply_to_non_browser_cookie_clients() {
-        // No Fetch Metadata and no text/html Accept: not a browser, so it can
-        // set any header it wants and requiring one would prove nothing.
+    fn csrf_cookie_mutation_needs_a_same_origin_proof_from_any_client() {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!is_browser_request(&headers));
+        assert!(violates_csrf_contract(&Method::POST, &headers));
+
+        headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
         assert!(!violates_csrf_contract(&Method::POST, &headers));
+    }
+
+    /// GHSA-w5vm-m86f-xwmj, the two inputs found by
+    /// `formal/ArtifactKeeper/Auth/CsrfContract.lean`: cookie-authenticated
+    /// POSTs without a same-origin proof that the contract used to let
+    /// through. Both must be refused.
+    #[test]
+    fn csrf_formal_counterexamples_are_refused() {
+        let request_of = |headers: &HeaderMap| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/repositories/r/artifacts");
+            for (k, v) in headers.iter() {
+                builder = builder.header(k, v);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        // 1. `fetch(url, {method: "POST", mode: "no-cors", credentials:
+        //    "include", body: formData})` to a plain-HTTP origin: the cookie,
+        //    `Accept: */*`, a multipart body, no Fetch Metadata (not sent to
+        //    non-trustworthy origins).
+        let mut no_cors = HeaderMap::new();
+        no_cors.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        no_cors.insert(axum::http::header::ACCEPT, "*/*".parse().unwrap());
+        no_cors.insert(
+            axum::http::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----WebKitFormBoundaryx"
+                .parse()
+                .unwrap(),
+        );
+        let request = request_of(&no_cors);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(violates_csrf_contract(&Method::POST, &no_cors));
+        let refusal = csrf_guard(&request).expect("the no-cors POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // 2. A cross-site browser POST carrying the cookie plus an `X-API-Key`
+        //    whose value is not visible ASCII: `extract_token` skips the
+        //    header (`to_str()` fails) and authenticates with the cookie, so
+        //    the header must not exempt the request.
+        let mut opaque = foreign_browser_cookie_headers();
+        opaque.insert(
+            &X_API_KEY,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let request = request_of(&opaque);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(credential_is_session_cookie(&opaque));
+        assert!(violates_csrf_contract(&Method::POST, &opaque));
+        let refusal = csrf_guard(&request).expect("the opaque X-API-Key POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // A readable `X-API-Key` is the credential and still exempts.
+        let mut readable = foreign_browser_cookie_headers();
+        readable.insert(&X_API_KEY, "ak_key_abc".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &readable));
     }
 
     #[test]
@@ -7486,6 +8796,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -9047,6 +10358,7 @@ mod tests {
                 username: username.clone(),
                 email: format!("{username}@test.local"),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: Utc::now().timestamp() - 7200,
                 iat_ms: None,
@@ -9358,6 +10670,77 @@ mod tests {
                 repo_visibility_middleware,
             ));
         app.oneshot(request).await.unwrap()
+    }
+
+    /// GHSA-w5vm-m86f-xwmj: the format routes resolve the session cookie, so
+    /// the visibility middleware enforces the CSRF contract. A cookie-only
+    /// multipart publish (`POST /pypi/{repo}/`) and a `text/plain` MCP publish
+    /// are refused before anything else runs; the same requests with a Basic
+    /// or Bearer credential get past the check (here to the outage answer of
+    /// the closed pool).
+    #[tokio::test]
+    async fn format_route_cookie_mutation_without_proof_is_refused() {
+        let post = |uri: &str, content_type: &str, credential: Option<(&str, &str)>| {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .header(COOKIE, "ak_access_token=session-jwt");
+            if let Some((name, value)) = credential {
+                builder = builder.header(name, value);
+            }
+            builder.body(axum::body::Body::from("x")).unwrap()
+        };
+        async fn csrf_refusal(resp: axum::http::Response<axum::body::Body>) -> bool {
+            if resp.status() != StatusCode::FORBIDDEN {
+                return false;
+            }
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            String::from_utf8_lossy(&body).contains("CSRF")
+        }
+        let cases = [
+            ("/pypi/pyp/", "multipart/form-data; boundary=x"),
+            ("/mcp/agents/v0/publish", "text/plain"),
+        ];
+        for (uri, content_type) in cases {
+            for site in [None, Some("same-site")] {
+                let state = make_vis_state(None).await;
+                state.db.close().await;
+                let mut req = post(uri, content_type, None);
+                if let Some(site) = site {
+                    req.headers_mut()
+                        .insert("sec-fetch-site", site.parse().unwrap());
+                }
+                let resp = run_through_visibility(state, req).await;
+                assert!(
+                    csrf_refusal(resp).await,
+                    "{uri} {site:?}: refused by the CSRF contract"
+                );
+            }
+            for credential in [
+                ("authorization", "Basic dXNlcjpwYXNz"),
+                ("authorization", "Bearer ak_token_abc"),
+            ] {
+                let state = make_vis_state(None).await;
+                state.db.close().await;
+                let resp =
+                    run_through_visibility(state, post(uri, content_type, Some(credential))).await;
+                assert!(!csrf_refusal(resp).await, "{uri} with {}", credential.1);
+            }
+            // The web UI's shape: the cookie plus X-Requested-With.
+            let state = make_vis_state(None).await;
+            state.db.close().await;
+            let resp = run_through_visibility(
+                state,
+                post(
+                    uri,
+                    content_type,
+                    Some(("x-requested-with", "XMLHttpRequest")),
+                ),
+            )
+            .await;
+            assert!(!csrf_refusal(resp).await, "{uri} with X-Requested-With");
+        }
     }
 
     /// A pool timeout or a closed pool while resolving the repository row
@@ -10584,6 +11967,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: Some(allowed_repo_ids),
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),

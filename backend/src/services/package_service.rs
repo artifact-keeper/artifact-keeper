@@ -75,7 +75,7 @@ const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
               AND a_live.is_deleted = false
               AND (
                     a_live.quarantine_status IS NULL
-                    OR a_live.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a_live.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a_live.quarantine_status = 'quarantined'
                       AND a_live.quarantine_until IS NOT NULL
@@ -638,6 +638,32 @@ impl PackageService {
         description: Option<&str>,
         metadata: Option<JsonValue>,
     ) -> anyhow::Result<Uuid> {
+        // The boxed Acquire future keeps the catalog writers' nested handler futures bounded.
+        let mut conn = sqlx::Acquire::acquire(&self.db).await?;
+        Self::create_or_update_on(
+            &mut conn,
+            repository_id,
+            name,
+            version,
+            size_bytes,
+            checksum_sha256,
+            description,
+            metadata,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_or_update_on(
+        conn: &mut sqlx::PgConnection,
+        repository_id: Uuid,
+        name: &str,
+        version: &str,
+        size_bytes: i64,
+        checksum_sha256: &str,
+        description: Option<&str>,
+        metadata: Option<JsonValue>,
+    ) -> anyhow::Result<Uuid> {
         // Keep one package row per repository/name and let that row reflect
         // the latest known version. The row's size is synchronized after the
         // deterministic `package_versions` upsert below so multi-asset package
@@ -668,7 +694,7 @@ impl PackageService {
         .bind(description)
         .bind(size_bytes)
         .bind(&metadata)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *conn)
         .await?;
 
         let should_update_package_row = version_compare(version, &current_version) >= 0;
@@ -727,7 +753,7 @@ impl PackageService {
                 .bind(checksum_sha256)
                 .bind(description)
                 .bind(&metadata)
-                .execute(&self.db)
+                .execute(&mut *conn)
                 .await;
                 const MAX_UPSERT_ATTEMPTS: u32 = 3;
                 let retryable = matches!(&result, Err(e)
@@ -752,11 +778,45 @@ impl PackageService {
             .bind(version)
             .bind(size_bytes)
             .bind(checksum_sha256)
-            .execute(&self.db)
+            .execute(&mut *conn)
             .await?;
         }
 
         Ok(package_id)
+    }
+
+    /// Repair both records or neither. The row version also fences a delete,
+    /// quarantine or replacement after the page of candidates was read.
+    async fn repair_generic_chunked(&self, row: &BackfillRow) -> anyhow::Result<bool> {
+        let Some((name, version)) = crate::formats::generic::path_coordinates(&row.path) else {
+            return Ok(false);
+        };
+        let mut tx = self.db.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE artifacts SET name = $2, version = $3 WHERE id = $1 AND xmin::text = $4",
+        )
+        .bind(row.id)
+        .bind(name)
+        .bind(version)
+        .bind(&row.row_version)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::create_or_update_on(
+            &mut tx,
+            row.repository_id,
+            name,
+            version,
+            row.size_bytes,
+            row.checksum_sha256.trim(),
+            None,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Walk the live `artifacts` rows of every catalog-eligible hosted
@@ -776,8 +836,9 @@ impl PackageService {
     /// record, and have registered on publish for much longer; they are left
     /// to their own publish path.
     ///
-    /// `repository_id` scopes the walk to one repository; `None` walks every
-    /// hosted repository.
+    /// Naming a hosted generic repository also repairs legacy chunked uploads
+    /// whose completed sessions confirm that neither coordinate was supplied.
+    /// The unscoped walk does not change generic repositories.
     pub async fn backfill_catalog(
         &self,
         repository_id: Option<Uuid>,
@@ -797,16 +858,30 @@ impl PackageService {
             let rows: Vec<BackfillRow> = sqlx::query_as(
                 r#"
                 SELECT a.id, a.repository_id, r.format::text AS format, a.path, a.name,
-                       a.version, a.size_bytes, a.checksum_sha256
+                       a.version, a.size_bytes, a.checksum_sha256, a.xmin::text AS row_version
                 FROM artifacts a
                 JOIN repositories r ON r.id = a.repository_id
                 WHERE a.is_deleted = false
                   AND r.repo_type <> 'remote'
-                  AND r.format::text = ANY($1)
+                  AND (r.format::text = ANY($1) OR (
+                    r.id = $4 AND r.format = 'generic' AND r.repo_type IN ('local', 'staging')
+                    AND COALESCE(lower(trim(r.format_key)), '') IN ('', 'generic')
+                    AND a.version IS NULL AND a.name = split_part(a.path, '/', -1)
+                    AND a.name <> '' AND a.path LIKE '%/%/%'
+                    -- Match sessions as a set, not a scan of all completed sessions per candidate.
+                    AND a.id IN (
+                      SELECT old.id FROM upload_sessions s
+                      JOIN artifacts old ON old.repository_id = s.repository_id AND old.path = s.artifact_path
+                      WHERE s.repository_id = $4 AND s.status = 'completed'
+                        AND s.user_id = old.uploaded_by AND s.checksum_sha256 = old.checksum_sha256
+                        AND s.total_size = old.size_bytes AND old.updated_at BETWEEN s.created_at AND s.updated_at
+                        AND NOT s.is_replication AND s.artifact_name IS NULL AND s.artifact_version IS NULL
+                    )
+                  ))
                   AND ($4::uuid IS NULL OR a.repository_id = $4)
                   AND (
                     a.quarantine_status IS NULL
-                    OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+                    OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
                     OR (
                       a.quarantine_status = 'quarantined'
                       AND a.quarantine_until IS NOT NULL
@@ -831,6 +906,17 @@ impl PackageService {
 
             for row in &rows {
                 report.artifacts_scanned += 1;
+                if row.format == "generic" {
+                    match self.repair_generic_chunked(row).await {
+                        Ok(true) => report.packages_registered += 1,
+                        Ok(false) => report.artifacts_skipped += 1,
+                        Err(e) => {
+                            report.artifacts_failed += 1;
+                            warn!("Generic catalog repair failed for {}: {e}", row.path);
+                        }
+                    }
+                    continue;
+                }
                 let Some((name, version)) = backfill_catalog_coordinates(
                     &row.format,
                     &row.path,
@@ -1115,7 +1201,8 @@ impl PackageService {
 ///
 /// `docker`/`oci` is deliberately absent: a tag's identity lives in the
 /// manifest, not in the `artifacts` row, and migrated manifests have their own
-/// reindex (`oci_migration_reindex`). `npm`, `pypi`, `nuget` and `generic` are
+/// reindex (`oci_migration_reindex`). Generic is handled only on a scoped
+/// repair (#6919). `npm`, `pypi` and `nuget` are
 /// absent too — their handlers already register on publish, and `nuget` in
 /// particular resolves display casing against the existing row (#3978), which
 /// a row-only walk cannot reproduce.
@@ -1161,6 +1248,7 @@ pub struct CatalogBackfillReport {
 #[derive(sqlx::FromRow)]
 struct BackfillRow {
     id: Uuid,
+    row_version: String,
     repository_id: Uuid,
     format: String,
     path: String,
@@ -1285,6 +1373,43 @@ fn should_replace_package_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6819: the listing predicates of the four `query!` macro sites
+    /// (cocoapods x1, terraform x3) and the two runtime queries in this file
+    /// list the downloadable statuses rather than
+    /// exclude the held ones, as `check_download_allowed` does. The needles
+    /// are built at run time so this test does not count itself.
+    #[test]
+    fn listing_predicates_use_the_download_gate_allow_list() {
+        let allow = format!(
+            "quarantine_status IN ({})",
+            "'released', 'clean', 'unscanned', 'flagged'"
+        );
+        let excluded = [
+            format!("NOT IN ('quarantined',{}'rejected')", ""),
+            format!("NOT IN ('quarantined', {})", "'rejected')"),
+            format!("NOT IN ('rejected', {})", "'quarantined')"),
+            format!("NOT IN ('rejected',{}'quarantined')", ""),
+        ];
+        for (file, src, expected) in [
+            (
+                "cocoapods.rs",
+                include_str!("../api/handlers/cocoapods.rs"),
+                1,
+            ),
+            (
+                "terraform.rs",
+                include_str!("../api/handlers/terraform.rs"),
+                3,
+            ),
+            ("package_service.rs", include_str!("package_service.rs"), 2),
+        ] {
+            assert_eq!(src.matches(allow.as_str()).count(), expected, "{file}");
+            for needle in &excluded {
+                assert!(!src.contains(needle.as_str()), "{file} still has {needle}");
+            }
+        }
+    }
 
     /// #3411: a proxy cache fill is not an upload.
     ///

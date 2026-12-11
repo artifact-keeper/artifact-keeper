@@ -853,6 +853,8 @@ fn cfg(storage_path: &str) -> Config {
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
         rate_limit_api_per_window: 5000,
+        rate_limit_registry_per_window: 100000,
+        rate_limit_registry_per_ip_per_window: 50000,
         rate_limit_search_per_window: 300,
         rate_limit_presign_per_window: 30,
 
@@ -887,6 +889,7 @@ fn cfg(storage_path: &str) -> Config {
         presigned_downloads_enabled: false,
         presigned_download_expiry_secs: 300,
         download_verify_checksums: true,
+        oci_presign_repair_check_interval_secs: 24 * 60 * 60,
         storage_scrub_interval_secs: 0,
         storage_scrub_max_objects: 500,
         storage_scrub_max_bytes: 2 << 30,
@@ -3055,6 +3058,63 @@ pub(crate) async fn artifact_id_at(pool: &PgPool, repo_id: Uuid, path: &str) -> 
     .fetch_one(pool)
     .await
     .expect("read artifact id at path")
+}
+
+/// #5244: give `artifact_id` one completed scan with a high finding and score
+/// `repository_id`, so a test can watch a delete take the finding out
+pub(crate) async fn score_one_high_finding(pool: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
+    let scan_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
+         VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
+    )
+    .bind(artifact_id)
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert scan");
+    sqlx::query(
+        "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                    affected_component, affected_version) \
+         VALUES ($1, $2, 'high', 't', 'CVE-2031-5244', 'lib', '1')",
+    )
+    .bind(scan_id)
+    .bind(artifact_id)
+    .execute(pool)
+    .await
+    .expect("insert finding");
+    crate::services::scan_result_service::ScanResultService::new(pool.clone())
+        .recalculate_score(repository_id)
+        .await
+        .expect("recalculate_score");
+    assert_eq!(score_findings(pool, repository_id).await, (1, 1));
+}
+
+/// `(total_findings, high_count)` of `repository_id`'s security score row
+pub(crate) async fn score_findings(pool: &PgPool, repository_id: Uuid) -> (i32, i32) {
+    sqlx::query_as(
+        "SELECT total_findings, high_count FROM repo_security_scores WHERE repository_id = $1",
+    )
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("score row")
+}
+
+/// [`score_findings`] once it reaches `want`, or after 5 s, for a refresh a
+/// handler spawned off the request path
+pub(crate) async fn score_findings_settled(
+    pool: &PgPool,
+    repository_id: Uuid,
+    want: (i32, i32),
+) -> (i32, i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let got = score_findings(pool, repository_id).await;
+        if got == want || tokio::time::Instant::now() >= deadline {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 /// Bundles all the per-test scaffolding so each handler test body is a

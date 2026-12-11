@@ -61,13 +61,13 @@ pub struct CreateSessionRequest {
     pub artifact_path: String,
     /// Artifact name to persist when the upload completes.
     ///
-    /// Optional for regular client uploads. Peer replication sets this from
-    /// the source artifact row so chunked replication preserves metadata.
+    /// In a generic repository this defaults to the name in
+    /// `<name>/<version>/<file...>`, or the filename for shorter paths.
     pub artifact_name: Option<String>,
     /// Artifact version to persist when the upload completes.
     ///
-    /// Optional for regular client uploads. Peer replication sets this from
-    /// the source artifact row so chunked replication preserves metadata.
+    /// In a generic repository this defaults to the version in
+    /// `<name>/<version>/<file...>`. Trusted replication preserves source coordinates.
     pub artifact_version: Option<String>,
     /// Source artifact metadata format for peer replication.
     pub artifact_metadata_format: Option<String>,
@@ -801,10 +801,8 @@ async fn complete_session_commit(
         &session.checksum_sha256,
     );
 
-    let repo = match crate::services::repository_service::RepositoryService::new(state.db.clone())
-        .get_by_id(session.repository_id)
-        .await
-    {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = match repo_service.get_by_id(session.repository_id).await {
         Ok(repo) => repo,
         Err(e) => {
             UploadService::release_commit_lease(&state.db, &session).await;
@@ -873,7 +871,28 @@ async fn complete_session_commit(
     // administrator opened and a narrower token completes, or one opened
     // with the header by a non-administrator before the upgrade, commits
     // with server-derived metadata only.
-    let session = without_untrusted_replication_metadata(session, replication_trusted);
+    let mut session = without_untrusted_replication_metadata(session, replication_trusted);
+    // Resolve once for the immutability gate, artifact row and catalog. A peer
+    // can intentionally replicate an unversioned source row at a nested path.
+    if !replication_trusted
+        && repo.format == crate::models::repository::RepositoryFormat::Generic
+        && (session.artifact_name.is_none() || session.artifact_version.is_none())
+    {
+        if let Some((name, version)) =
+            crate::formats::generic::path_coordinates(&session.artifact_path)
+        {
+            let key = match repo_service.get_format_key(repo.id).await {
+                Ok(key) => key,
+                Err(e) => return Err(release_after_precommit_failure(&state.db, &session, e).await),
+            };
+            if super::repositories::custom_format_key("generic", key).is_none() {
+                session.artifact_name.get_or_insert_with(|| name.to_owned());
+                session
+                    .artifact_version
+                    .get_or_insert_with(|| version.to_owned());
+            }
+        }
+    }
     let replicated_metadata = replication_trusted && session.artifact_metadata_format.is_some();
     // #1846: a format with a native upload route (Maven, npm, PyPI, RPM,
     // Incus, Debian, Alpine) gets the coordinates that route writes, derived from the
@@ -1226,8 +1245,7 @@ async fn complete_session_commit(
     // `images.json`). Single-shot/format-native uploads always set a version; the
     // generic chunked path only set it from the optional create-session field.
     // For a format repo with no explicit version, derive one from the artifact
-    // path so the artifact remains retrievable with correct coordinates. Generic
-    // repositories keep their existing behaviour (version may be NULL).
+    // path so the artifact remains retrievable with correct coordinates.
     // `derived_version` was computed above, before the immutability gate, so
     // the value checked there is the value written here, except for a package
     // whose own declared version differs from its file name's (#5254): the
@@ -2377,7 +2395,7 @@ fn completed_artifact_version(session: &upload_service::UploadSession) -> Option
 /// artifact to surface correctly through its format index/read paths.
 ///
 /// Generic repositories serve artifacts by raw path and never key on `version`,
-/// so they keep the legacy chunked-upload behaviour (version may be NULL). Every
+/// so a path with no package coordinate can keep a NULL version. Every
 /// other (format-native) repository runs a finalizer/index generator that keys
 /// on `version`; a NULL there silently drops the artifact (#1975 / #1846).
 fn format_repo_requires_version(format: &crate::models::repository::RepositoryFormat) -> bool {
@@ -2401,8 +2419,7 @@ fn version_from_artifact_path(path: &str) -> Option<&str> {
 /// Resolve the `version` to persist for a completed chunked upload, accounting
 /// for the target repository format (#1975, stopgap for #1846).
 ///
-/// * Generic repositories keep the existing behaviour: the explicit
-///   create-session `artifact_version` (or `None`).
+/// * Generic repositories use the resolved session version (possibly `None`).
 /// * Format repositories must not persist a NULL/empty version (their index
 ///   generators drop such rows). Prefer the explicit create-session version;
 ///   otherwise derive it from the `<product>/<version>/<filename>` path layout;
@@ -3290,7 +3307,7 @@ mod tests {
 
     #[test]
     fn test_completed_artifact_metadata_falls_back_to_path_basename() {
-        let session = test_upload_session("name-check/20260603T072902Z/large-160m.bin", None, None);
+        let session = test_upload_session("name-check/large-160m.bin", None, None);
 
         assert_eq!(completed_artifact_name(&session), "large-160m.bin");
         assert_eq!(completed_artifact_version(&session), None);
@@ -3328,9 +3345,9 @@ mod tests {
                 "1.0.0".to_string()
             ))
         );
-        // A non-Maven repo keeps the bare artifact name.
+        // A non-Maven native repo keeps the bare artifact name.
         assert_eq!(
-            completed_package_catalog_entry(&session, &RepositoryFormat::Generic),
+            completed_package_catalog_entry(&session, &RepositoryFormat::Incus),
             Some(("ak-core-1.0.0.jar".to_string(), "1.0.0".to_string()))
         );
     }
@@ -3345,12 +3362,6 @@ mod tests {
         assert_eq!(
             completed_package_catalog_entry(&session, &RepositoryFormat::Maven),
             Some(("com.example.demo:app".to_string(), "1.2.3".to_string()))
-        );
-        // A Generic repo keeps the legacy behaviour: no explicit version, no
-        // catalog row.
-        assert_eq!(
-            completed_package_catalog_entry(&session, &RepositoryFormat::Generic),
-            None
         );
     }
 
@@ -3459,8 +3470,7 @@ mod tests {
 
     #[test]
     fn test_completed_package_catalog_entry_skips_unversioned_upload() {
-        let session =
-            test_upload_session("large-check/20260603T082854Z/large-160m.bin", None, None);
+        let session = test_upload_session("large-check/large-160m.bin", None, None);
 
         assert_eq!(
             completed_package_catalog_entry(&session, &RepositoryFormat::Generic),
@@ -3499,7 +3509,7 @@ mod tests {
 
     #[test]
     fn test_completed_format_version_generic_keeps_none() {
-        // Generic repo: no derivation, version stays NULL (legacy behaviour).
+        // A shallow generic path has no version to register.
         let session = test_upload_session("images/vm.ova", None, None);
         assert_eq!(
             completed_format_artifact_version(&session, &RepositoryFormat::Generic),
@@ -7120,6 +7130,156 @@ mod tests {
             artifacts, 0,
             "a refused completion must not write an artifact"
         );
+    }
+
+    #[tokio::test]
+    async fn generic_chunked_upload_matches_ordinary_package_coordinates_6919() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let ordinary = tdh::put(
+            format!("/{}/artifacts/widget/v1/assets/small.bin", f.repo_key),
+            "ordinary".into(),
+        );
+        let (status, body) = tdh::send(
+            f.router_with_auth(crate::api::handlers::repositories::router()),
+            ordinary,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        for (path, fields) in [
+            ("widget/v2/assets/large.bin", serde_json::json!({})),
+            (
+                "widget/ignored/file",
+                serde_json::json!({"artifact_version": "v3"}),
+            ),
+            (
+                "ignored/v4/file",
+                serde_json::json!({"artifact_name": "widget"}),
+            ),
+            ("flat/file", serde_json::json!({})),
+        ] {
+            let (status, body) = f.chunked_upload(path, b"chunked", fields, false).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        }
+        let artifacts: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT name, version FROM artifacts WHERE repository_id = $1 ORDER BY version NULLS LAST",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let row = tdh::catalog_row(&f.pool, f.repo_id, "widget").await;
+        f.teardown().await;
+
+        let versions = ["v1", "v2", "v3", "v4"];
+        let mut expected: Vec<_> = versions
+            .iter()
+            .map(|v| ("widget".into(), Some(v.to_string())))
+            .collect();
+        expected.push(("file".into(), None));
+        assert_eq!(artifacts, expected);
+        assert_eq!(row.unwrap().versions, versions);
+    }
+
+    #[tokio::test]
+    async fn generic_path_defaults_do_not_override_a_peer_or_custom_format_6919() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        for (path, replication) in [
+            ("source/v1/peer.bin", true),
+            ("custom/v1/plugin.bin", false),
+        ] {
+            if !replication {
+                sqlx::query("UPDATE repositories SET format_key = 'custom-handler' WHERE id = $1")
+                    .bind(f.repo_id)
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+            }
+            let (status, body) = f
+                .chunked_upload_as(
+                    tdh::admin_auth(f.user_id, &f.username),
+                    path,
+                    b"data",
+                    serde_json::json!({}),
+                    replication,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        }
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT name, version FROM artifacts WHERE repository_id = $1 ORDER BY name",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        f.teardown().await;
+        assert_eq!(
+            rows,
+            [("peer.bin".into(), None), ("plugin.bin".into(), None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_backfill_repairs_only_confirmed_chunked_uploads_6919() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        for (path, fields) in [
+            ("legacy/v1/file", serde_json::json!({})),
+            (
+                "explicit/v1/file",
+                serde_json::json!({"artifact_name": "file"}),
+            ),
+            ("unknown/v1/file", serde_json::json!({})),
+            ("held/v1/file", serde_json::json!({})),
+        ] {
+            let (status, body) = f.chunked_upload(path, b"legacy", fields, false).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        }
+        // Reproduce the pre-fix rows, including one with no surviving session.
+        sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM upload_sessions WHERE repository_id = $1 AND artifact_path = 'unknown/v1/file'")
+            .bind(f.repo_id).execute(&f.pool).await.unwrap();
+        sqlx::query(
+            "UPDATE artifacts SET name = 'file', version = NULL,
+             quarantine_status = CASE WHEN path = 'held/v1/file' THEN 'quarantined' END
+             WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        let service = PackageService::new(f.pool.clone());
+        for expected in [1, 0] {
+            let report = service.backfill_catalog(Some(f.repo_id)).await.unwrap();
+            assert_eq!(report.artifacts_failed, 0);
+            assert_eq!(report.packages_registered, expected);
+        }
+        let repaired: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path, name, version FROM artifacts WHERE repository_id = $1 AND version IS NOT NULL",
+        )
+        .bind(f.repo_id).fetch_all(&f.pool).await.unwrap();
+        let catalog = tdh::catalog_row(&f.pool, f.repo_id, "legacy").await;
+        f.teardown().await;
+        assert_eq!(
+            repaired,
+            [("legacy/v1/file".into(), "legacy".into(), "v1".into())]
+        );
+        assert_eq!(catalog.unwrap().versions, ["v1"]);
     }
 
     /// #4791: a non-replication upload completed through `/api/v1/uploads`

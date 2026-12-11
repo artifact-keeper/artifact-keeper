@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::{require_repo_id_config_visible, require_repo_id_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::AppError;
@@ -567,7 +567,7 @@ async fn list_rules(
     let rules = match (scope, repo_id) {
         // Instance-wide baseline view (#2947): only the global rules.
         (Some("global"), None) => {
-            auth.require_admin()?;
+            auth.require_unscoped_admin("curation rules and packages")?;
             svc.list_global_rules().await?
         }
         (Some("global"), Some(_)) => {
@@ -588,11 +588,11 @@ async fn list_rules(
         }
         // Repo-filtered view (global baseline included, as always).
         (_, Some(id)) => {
-            require_repo_id_visible(&state.db, &auth, id, "Repository not found").await?;
+            require_repo_id_config_visible(&state.db, &auth, id, "Repository not found").await?;
             svc.list_rules(Some(id)).await?
         }
         (_, None) => {
-            auth.require_admin()?;
+            auth.require_unscoped_admin("curation rules and packages")?;
             svc.list_rules(None).await?
         }
     };
@@ -615,7 +615,7 @@ async fn create_rule(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<CreateRuleRequest>,
 ) -> Result<(StatusCode, Json<RuleResponse>), AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     validate_typed_rule_fields(
         &req.action,
         &req.rule_type,
@@ -675,9 +675,10 @@ async fn get_rule(
     // the unfiltered `list_rules` aggregate.
     match rule.staging_repo_id {
         Some(repo_id) => {
-            require_repo_id_visible(&state.db, &auth, repo_id, "Curation rule not found").await?
+            require_repo_id_config_visible(&state.db, &auth, repo_id, "Curation rule not found")
+                .await?
         }
-        None => auth.require_admin()?,
+        None => auth.require_unscoped_admin("curation rules and packages")?,
     }
     Ok(Json(rule_to_response(rule)))
 }
@@ -700,7 +701,7 @@ async fn update_rule(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateRuleRequest>,
 ) -> Result<Json<RuleResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     validate_typed_rule_fields(&req.action, &req.rule_type, &req.config, None, None)?;
     let svc = CurationService::new(state.db.clone());
     let mut req = req;
@@ -745,7 +746,7 @@ async fn delete_rule(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     svc.delete_rule(id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -831,7 +832,7 @@ async fn approve_package(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CurationPackageResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let pkg = svc
         .set_package_status(
@@ -866,7 +867,7 @@ async fn block_package(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CurationPackageResponse>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let pkg = svc
         .set_package_status(id, "blocked", "Manually blocked", Some(auth.user_id), None)
@@ -894,7 +895,7 @@ async fn bulk_approve(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<BulkStatusRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .bulk_set_status(&req.ids, "approved", &req.reason, Some(auth.user_id))
@@ -922,7 +923,7 @@ async fn bulk_block(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<BulkStatusRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .bulk_set_status(&req.ids, "blocked", &req.reason, Some(auth.user_id))
@@ -950,7 +951,7 @@ async fn re_evaluate(
     Extension(auth): Extension<AuthExtension>,
     Json(req): Json<ReEvaluateRequest>,
 ) -> Result<Json<u64>, AppError> {
-    auth.require_admin()?;
+    auth.require_unscoped_admin("curation rules and packages")?;
     let svc = CurationService::new(state.db.clone());
     let count = svc
         .re_evaluate_pending(req.staging_repo_id, &req.default_action)
@@ -977,13 +978,24 @@ fn ensure_sync_authorized(is_admin: bool, has_sync_scope: bool) -> Result<(), Ap
     Ok(())
 }
 
-/// Pure tenant-ownership decision for the manual sync trigger, mirroring
-/// promotion's `promotion_tenant_access_allowed`: the admin capability flag does
-/// NOT blanket-bypass tenancy. A genuine super-admin passes via a NULL-scoped
-/// grant; a tenant-scoped admin is rejected for a repository in a tenant they do
-/// not own. Public repositories carry no tenant boundary, so they always pass.
-fn sync_tenant_access_allowed(repo_is_public: bool, has_repo_grant: bool) -> bool {
-    repo_is_public || has_repo_grant
+/// Pure tenant-ownership decision for the manual sync trigger and curated
+/// versions, mirroring promotion's `promotion_tenant_access_allowed`: the admin
+/// capability flag does NOT blanket-bypass tenancy. A genuine super-admin
+/// passes via a NULL-scoped grant; a tenant-scoped admin is rejected for a
+/// repository in a tenant they do not own. Public repositories carry no tenant
+/// boundary.
+///
+/// `token_allows` is `AuthExtension::can_access_repo` and binds first, public
+/// repository and admin included: token scope binds ahead of admin (#3901).
+/// This is a mutation, so a public repository is no baseline here (#3704 is a
+/// read exemption). Without it a `trigger:sync` token restricted to one
+/// repository synced and published into any other (GHSA-8jr5-m466-gr96).
+fn sync_tenant_access_allowed(
+    token_allows: bool,
+    repo_is_public: bool,
+    has_repo_grant: bool,
+) -> bool {
+    token_allows && (repo_is_public || has_repo_grant)
 }
 
 /// Why `run_curation_sync_cycle` would skip this repository without doing
@@ -1116,7 +1128,7 @@ async fn trigger_sync(
             crate::services::repository_service::RepoAccess::TenantOnly,
         )
         .await?;
-    if !sync_tenant_access_allowed(repo.is_public, has_grant) {
+    if !sync_tenant_access_allowed(auth.can_access_repo(repo.id), repo.is_public, has_grant) {
         // #5458: a caller who cannot read the repository gets the unknown-key
         // 404, not a 403 that names the key.
         let denied = Err(AppError::Authorization(format!(
@@ -1335,11 +1347,20 @@ async fn authorize_version_action(
             crate::services::repository_service::RepoAccess::TenantOnly,
         )
         .await?;
-    if !sync_tenant_access_allowed(repo.is_public, has_grant) {
-        return Err(AppError::Authorization(format!(
+    if !sync_tenant_access_allowed(auth.can_access_repo(repo.id), repo.is_public, has_grant) {
+        // #5458: a caller who cannot read the repository gets the unknown-key
+        // 404, not a 403 that names the key (as in `trigger_sync`).
+        let denied = Err(AppError::Authorization(format!(
             "You are not authorized to manage curated versions for the '{}' repository's tenant",
             repo.key
         )));
+        crate::api::handlers::repositories::hide_write_denial_from_non_readers(
+            denied,
+            auth,
+            &repo,
+            &repo_service,
+        )
+        .await?;
     }
     Ok(repo)
 }
@@ -2809,9 +2830,14 @@ mod tests {
     #[test]
     fn test_sync_tenant_access_allowed_pure() {
         // Admin flag does NOT bypass: only a grant or a public repo allows.
-        assert!(super::sync_tenant_access_allowed(false, true));
-        assert!(super::sync_tenant_access_allowed(true, false)); // public repo
-        assert!(!super::sync_tenant_access_allowed(false, false));
+        assert!(super::sync_tenant_access_allowed(true, false, true));
+        assert!(super::sync_tenant_access_allowed(true, true, false)); // public repo
+        assert!(!super::sync_tenant_access_allowed(true, false, false));
+        // GHSA-8jr5-m466-gr96: outside the token's repository scope nothing
+        // passes, public repository and grant included.
+        for (public, grant) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!super::sync_tenant_access_allowed(false, public, grant));
+        }
     }
 
     #[test]
@@ -3021,6 +3047,119 @@ mod tests {
         tdh::cleanup(&pool, remote, admin).await;
     }
 
+    /// GHSA-8jr5-m466-gr96. Formal model
+    /// `formal/ArtifactKeeper/Auth/RepoMutationGates.lean`,
+    /// `curation_scope_confined`: the curation sync, version-create and
+    /// publish routes are confined to the token's repository restriction
+    /// (#3901). A `trigger:sync` token restricted to another repository is
+    /// refused on a public staging repository, and so is a repository-scoped
+    /// admin token whose owner holds a grant on it. The same token restricted
+    /// to the staging repository gets past the gates.
+    #[tokio::test]
+    async fn scoped_token_cannot_curate_outside_scope_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "rpm").await;
+        let (other, _ok, _od) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+            .bind(staging)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (user, uname) = tdh::create_user(&pool).await;
+        let (admin, aname) = tdh::create_user(&pool).await;
+        tdh::grant_repo_access(&pool, staging, admin).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        let restricted = |mut a: AuthExtension, ids: Vec<Uuid>| {
+            a.allowed_repo_ids = AccessScope::Restricted(ids);
+            a
+        };
+        let sync_token_elsewhere = restricted(sync_scope_token(user, &uname), vec![other]);
+        let scoped_admin_elsewhere = restricted(
+            AuthExtension {
+                is_admin: true,
+                is_api_token: true,
+                scopes: Some(vec!["admin".to_string()]),
+                ..tdh::make_auth(admin, &aname)
+            },
+            vec![other],
+        );
+        let sync_token_in_scope = restricted(sync_scope_token(user, &uname), vec![staging]);
+
+        let mut outcomes = Vec::new();
+        for (who, auth) in [
+            ("trigger:sync token", &sync_token_elsewhere),
+            ("scoped admin token", &scoped_admin_elsewhere),
+        ] {
+            let sync = super::trigger_sync(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path(skey.clone()),
+            )
+            .await
+            .map(|_| ());
+            let create = super::create_version(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path(skey.clone()),
+            )
+            .await
+            .map(|_| ());
+            let publish = super::publish_version(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path((skey.clone(), 1)),
+            )
+            .await
+            .map(|_| ());
+            outcomes.push((who, sync, create, publish));
+        }
+        let in_scope_sync = super::trigger_sync(
+            State(state.clone()),
+            Extension(sync_token_in_scope.clone()),
+            Path(skey.clone()),
+        )
+        .await
+        .map(|_| ());
+        let in_scope_create = super::create_version(
+            State(state),
+            Extension(sync_token_in_scope),
+            Path(skey.clone()),
+        )
+        .await
+        .map(|_| ());
+
+        tdh::cleanup(&pool, staging, user).await;
+        tdh::cleanup(&pool, other, admin).await;
+
+        for (who, sync, create, publish) in outcomes {
+            for (route, result) in [
+                ("sync", sync),
+                ("create version", create),
+                ("publish", publish),
+            ] {
+                assert!(
+                    matches!(result, Err(AppError::Authorization(_))),
+                    "{who} restricted to another repository must be refused {route} \
+                     on public staging repo: {result:?}"
+                );
+            }
+        }
+        for (route, result) in [("sync", in_scope_sync), ("create version", in_scope_create)] {
+            assert!(
+                !matches!(
+                    result,
+                    Err(AppError::Authorization(_)) | Err(AppError::NotFound(_))
+                ),
+                "a token restricted to the staging repo passes the {route} gates: {result:?}"
+            );
+        }
+    }
+
     // Wrong-tenant admin-capable principal (repo-scoped admin, no grant on a
     // PRIVATE repo) must be refused by the tenant gate even though is_admin.
     #[tokio::test]
@@ -3127,5 +3266,71 @@ mod tests {
 
         tdh::cleanup(&pool, staging, member).await;
         tdh::cleanup(&pool, remote, outsider).await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_approve_or_create_rules_outside_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_b, _kb, _db) = tdh::create_repo(&pool, "staging", "pypi").await;
+        let (owner, _) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let rule: CreateRuleRequest = serde_json::from_value(serde_json::json!({
+            "staging_repo_id": repo_b,
+            "action": "block",
+            "reason": "scoped admin",
+        }))
+        .expect("rule body");
+        let create = create_rule(State(state.clone()), Extension(scoped_admin()), Json(rule))
+            .await
+            .map(|_| ());
+        let approve = approve_package(
+            State(state.clone()),
+            Extension(scoped_admin()),
+            Path(Uuid::new_v4()),
+        )
+        .await
+        .map(|_| ());
+        let reeval: ReEvaluateRequest = serde_json::from_value(serde_json::json!({
+            "staging_repo_id": repo_b,
+            "default_action": "allow",
+        }))
+        .expect("re-evaluate body");
+        let re_eval = re_evaluate(State(state), Extension(scoped_admin()), Json(reeval))
+            .await
+            .map(|_| ());
+        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(repo_b)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_b, owner).await;
+        assert!(forbidden(&create), "rule create on B: {create:?}");
+        assert!(forbidden(&approve), "approve: {approve:?}");
+        assert!(forbidden(&re_eval), "re-evaluate on B: {re_eval:?}");
     }
 }

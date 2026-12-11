@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::{require_repo_id_config_visible, require_repo_id_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::Result;
@@ -247,7 +247,8 @@ async fn list_rules(
     // over every repo, so it is admin-only (mirrors the health dashboard).
     match query.source_repo_id {
         Some(repo_id) => {
-            require_repo_id_visible(&state.db, &auth, repo_id, "Repository not found").await?
+            require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found")
+                .await?
         }
         None => auth.require_admin()?,
     }
@@ -322,7 +323,7 @@ async fn get_rule(
     // Cross-repo authorization (#2443): resolve the rule's source repo and gate
     // before returning it. A caller who cannot see the source repo gets the
     // SAME 404 as a missing rule so the id is not an existence oracle.
-    require_repo_id_visible(
+    require_repo_id_config_visible(
         &state.db,
         &auth,
         rule.source_repo_id,

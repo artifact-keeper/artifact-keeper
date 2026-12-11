@@ -104,6 +104,48 @@ pub async fn invalidate_maven_metadata_cache(repo_id: Uuid, group_id: &str, arti
         .await;
 }
 
+/// Drop this process's Maven caches for the `gas` (group, artifact) of
+/// `repo_id` after a delete: the generation cache of each GA, the repository's
+/// prefixes file, and the Virtual GA merges of every Virtual that reaches the
+/// repository. Shared by the local delete paths and the cross-replica
+/// listener (#6606). `virtual_ids` of `None` drops every Virtual merge.
+pub async fn forget_maven_caches_after_delete(
+    repo_id: Uuid,
+    gas: &[(String, String)],
+    virtual_ids: Option<&[Uuid]>,
+) {
+    for (group_id, artifact_id) in gas {
+        invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
+    }
+    invalidate_maven_prefixes_cache(repo_id).await;
+    forget_virtual_metadata_merges(virtual_ids);
+}
+
+/// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
+/// replica and on every other one (#6606). The generation and Virtual merge
+/// caches live in each process, and a delete (REST, or a lifecycle sweep on
+/// the replica holding the scheduler lease) used to clear them on the
+/// handling replica only; the others kept listing the removed version for up
+/// to the 60 s TTL.
+pub async fn invalidate_maven_caches_after_delete(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    gas: &[(String, String)],
+) {
+    if gas.is_empty() {
+        return;
+    }
+    let virtual_ids = crate::services::age_gate_service::virtuals_reaching(db, repo_id).await;
+    forget_maven_caches_after_delete(repo_id, gas, virtual_ids.as_deref()).await;
+    crate::services::cache_invalidation::notify_maven_metadata_invalidated(
+        db,
+        repo_id,
+        gas,
+        virtual_ids,
+    )
+    .await;
+}
+
 /// Storage path (relative to the `maven/` format prefix) of the group/artifact
 /// `maven-metadata.xml` for one GAV, e.g.
 /// `com/example/my-lib/maven-metadata.xml`.
@@ -116,8 +158,8 @@ fn maven_metadata_object_path(group_id: &str, artifact_id: &str) -> String {
 }
 
 /// Drop the *stored* `maven-metadata.xml` document (and its checksum sidecars)
-/// for a `(repo, group, artifact)` GAV, then invalidate the in-memory
-/// generation cache.
+/// for a `(repo, group, artifact)` GAV. The caller drops the in-memory caches
+/// with [`invalidate_maven_caches_after_delete`] (#6606).
 ///
 /// `mvn deploy` uploads a verbatim `maven-metadata.xml` alongside each artifact,
 /// and the download path serves that stored document in preference to dynamic
@@ -161,7 +203,12 @@ pub async fn clear_stored_maven_metadata(
 
 /// [`clear_stored_maven_metadata`] against an already-resolved storage
 /// backend, for callers without a [`SharedState`] such as the lifecycle
-/// sweep (#6469). `None` (storage unavailable) still drops the caches.
+/// sweep (#6469). `None` means the storage is unavailable.
+///
+/// This removes the stored documents only. The caller then drops the caches,
+/// on this replica and the others, with [`invalidate_maven_caches_after_delete`]
+/// (#6606); both delete paths do, after the documents are gone, so a read in
+/// between cannot re-cache the removed version.
 pub async fn clear_stored_maven_metadata_in(
     storage: Option<&dyn crate::storage::StorageBackend>,
     repo_id: Uuid,
@@ -169,12 +216,6 @@ pub async fn clear_stored_maven_metadata_in(
     group_id: &str,
     artifact_id: &str,
 ) {
-    // Always drop the generation cache, even if there is no stored object.
-    invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
-    // A deploy/delete can add or remove a groupId, so the repo's prefixes
-    // file may now be stale too (#3382 review finding 6/9).
-    invalidate_maven_prefixes_cache(repo_id).await;
-
     let Some(storage) = storage else {
         return;
     };
@@ -835,6 +876,7 @@ async fn maven_local_fetch_snapshot(
         // maven-snapshot member download is recorded exactly once (#2260).
         artifact_id: Some(resolved.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
         revalidate: false,
     })
@@ -1982,6 +2024,9 @@ async fn maven_filter_listing(
     // could list more (#6284).
     let mut memo_key: Option<gate::ListingMemoKey> = None;
     let mut left_undated = false;
+    // The versions this pass left undated without reading their POM: past
+    // the probe budget, or on a checksum request, which has none (#6786).
+    let mut unprobed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Held from the memo check to the memo store, so concurrent passes over
     // one document serve one result (#6284).
     let mut _pass_in_flight: Option<tokio::sync::OwnedMutexGuard<()>> = None;
@@ -2090,8 +2135,12 @@ async fn maven_filter_listing(
                     }
                 }
                 left_undated = known.iter().any(Option::is_none);
+                let probed: std::collections::HashSet<usize> = undated.iter().copied().collect();
                 let mut out = Vec::with_capacity(targets.len());
-                for (target, published) in targets.iter().zip(known) {
+                for (i, (target, published)) in targets.iter().zip(known).enumerate() {
+                    if published.is_none() && !probed.contains(&i) {
+                        unprobed.insert(target.version.clone());
+                    }
                     out.push((target.version.clone(), published));
                 }
                 out
@@ -2099,8 +2148,13 @@ async fn maven_filter_listing(
         }
     };
 
+    // #6786: a version this pass did not try to date is withheld from the
+    // listing but gets no pending review here. Nothing says it is young; a
+    // later pass dates it, and a download of it dates it from its own POM and
+    // records a review when it is. A version whose POM was read and gave no
+    // date is still reviewed: that review is one an admin can act on.
     let blocked = svc
-        .evaluate_versions_batch(&params, &package, &versions)
+        .evaluate_versions_batch_except(&params, &package, &versions, &unprobed)
         .await
         .map_err(|e| e.into_response())?;
     let served = if blocked.is_empty() {
@@ -4317,7 +4371,7 @@ async fn serve_maven_prefixes_bytes(
 /// appear here, which matters: a GA-level `maven-metadata.xml` has one segment
 /// too few and would collapse `/com/acme` to `/com`.
 ///
-/// Served by `idx_artifacts_repo_path` (migration 110). This is one row per
+/// Served by `idx_artifacts_repo_path_pattern` (migration 110). This is one row per
 /// artifact file rather than one per component, but it stays an index scan
 /// with no `artifact_metadata` jsonb probe, and the result is cached for 60s
 /// by [`MAVEN_PREFIXES_CACHE`].
@@ -5883,8 +5937,8 @@ async fn upload(
 
         // Store the file while holding only this key's publish lock. The
         // repository-wide locks this transaction takes next (the quota
-        // admission's ledger and project rows, and the usage-ledger row the
-        // `artifacts` insert trigger updates) are acquired after the write,
+        // admission's ledger and project rows, and the usage-ledger rows the
+        // commit-time apply updates since #5084) are acquired after the write,
         // so a slow object write never stalls other uploads into the same
         // repository or project. The bytes are streamed from the staged
         // scratch file, not a heap buffer (#2517), or copied server-side from
@@ -9743,8 +9797,8 @@ mod tests {
 
     /// #4892 review: the storage write runs inside the publish transaction, so
     /// it must come before the repository-wide row locks that transaction
-    /// takes (the usage-ledger row the `artifacts` insert trigger updates, and
-    /// the quota admission's ledger and project rows). Otherwise every hosted
+    /// takes (the usage-ledger rows the commit-time apply updates since #5084,
+    /// and the quota admission's ledger and project rows). Otherwise every hosted
     /// Maven upload into one repository waits for any other one's object
     /// write, holding a pool connection while it waits. The test holds the
     /// repository's ledger row lock and requires the upload to store its
@@ -12355,6 +12409,120 @@ mod tests {
             "member A 404 + member B 5xx must answer 503, + member B 4xx must answer 404, \
              on the artifact and the checksum alike; wrong: {wrong:?}"
         );
+    }
+
+    /// An upstream on a raw socket that drops the first `drops` connections
+    /// after reading the request, without an answer, and answers `404` to
+    /// every later one. Returns its base URL and the count of connections.
+    async fn dropping_upstream_6602(
+        drops: usize,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let addr = listener.local_addr().expect("upstream addr");
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(got) => read += got,
+                    }
+                }
+                if n >= drops {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+        (format!("http://{addr}/maven2"), accepted)
+    }
+
+    /// #6602: member A's upstream drops a connection before answering once
+    /// (a pooled keep-alive connection the upstream closed while idle) and
+    /// member B misses. The send is retried once, member A then misses too,
+    /// so the Virtual answers `404` instead of the `503` of a member that
+    /// could not answer. A member that drops every connection, or one whose
+    /// port is closed, still could not answer, and the walk stays `503`.
+    #[tokio::test]
+    async fn test_virtual_retries_a_dropped_member_send_before_503_6602() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::sync::atomic::Ordering;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let miss = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&miss)
+            .await;
+
+        let path = "com/acme6602/lib/1.0/lib-1.0.pom";
+        let mut got = Vec::new();
+        for (case, drops) in [
+            ("dropped once", Some(1)),
+            ("always dropped", Some(usize::MAX)),
+            ("closed port", None),
+        ] {
+            let (upstream, accepted) = match drops {
+                Some(drops) => {
+                    let (url, accepted) = dropping_upstream_6602(drops).await;
+                    (url, Some(accepted))
+                }
+                None => ("http://127.0.0.1:1/maven2".to_string(), None),
+            };
+            let (virtual_id, virtual_key, dir) = tdh::create_repo(&pool, "virtual", "maven").await;
+            tdh::publish_repo(&pool, virtual_id).await;
+            let mut ids = vec![virtual_id];
+            for (priority, url) in [(0, upstream), (1, format!("{}/maven2", miss.uri()))] {
+                let (id, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                    .bind(url)
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("point remote upstream");
+                tdh::publish_repo(&pool, id).await;
+                tdh::link_virtual_member(&pool, virtual_id, id, priority).await;
+                ids.push(id);
+            }
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), dir.to_str().unwrap(), proxy);
+            let (status, body) = tdh::send(
+                tdh::router_anon(router(), state),
+                tdh::get(format!("/{virtual_key}/{path}")),
+            )
+            .await;
+            for id in ids {
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            got.push((
+                case,
+                status,
+                accepted.map(|a| a.load(Ordering::SeqCst)),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+
+        assert_eq!(got[0].1, StatusCode::NOT_FOUND, "{got:?}");
+        assert_eq!(got[0].2, Some(2), "one retry after the drop: {got:?}");
+        assert_eq!(got[1].1, StatusCode::SERVICE_UNAVAILABLE, "{got:?}");
+        assert_eq!(got[1].2, Some(2), "one retry, no more: {got:?}");
+        assert_eq!(got[2].1, StatusCode::SERVICE_UNAVAILABLE, "{got:?}");
     }
 
     /// #5504: a walk that answers 503 because a member could not answer
@@ -16709,6 +16877,12 @@ mod maven_prefix_reserved_tests {
             "demo",
         )
         .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
+        )
+        .await;
 
         // Now the served metadata is regenerated from the live rows: 2.0.0 is
         // gone and latest/release fall back to 1.0.0.
@@ -16748,6 +16922,12 @@ mod maven_prefix_reserved_tests {
             &repo_info.storage_location(),
             "com.example.del",
             "demo",
+        )
+        .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
         )
         .await;
         let (status, _) = get_meta(router.clone(), meta_url.clone()).await;
@@ -18877,6 +19057,153 @@ mod age_gate_4702_tests {
             .await;
     }
 
+    /// #6786: a listing that leaves versions undated without reading their
+    /// POMs (here a checksum sidecar, which has no POM probe budget; past
+    /// `LISTING_MAX_POM_PROBES` on a metadata request alike) withholds them
+    /// but records no pending review for them. A download still dates the
+    /// version from its own POM: the young one is refused with the 451 and
+    /// its review carries the date, the old one is served without a review.
+    #[tokio::test]
+    async fn undated_listing_records_no_review_but_download_still_gates_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = upstream(None).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = |version: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = $2",
+                )
+                .bind(id)
+                .bind(version)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        let listing = get(&state, &key, &format!("{G}/widget/maven-metadata.xml.sha1")).await;
+        let after_listing = (reviews(OLD).await, reviews(YOUNG).await);
+        let young = get(&state, &key, &file(YOUNG, "jar")).await;
+        let old = get(&state, &key, &file(OLD, "jar")).await;
+        let after_downloads = (reviews(OLD).await, reviews(YOUNG).await);
+        let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(listing.0, StatusCode::OK);
+        assert_eq!(
+            after_listing,
+            (vec![], vec![]),
+            "a listing that only failed to date versions records no review for them"
+        );
+        assert_eq!(
+            young.0,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "a young version the listing left undated is still refused on download: {}",
+            String::from_utf8_lossy(&young.1)
+        );
+        assert!(!young_jar_fetched, "the refused jar is not fetched");
+        assert_eq!(old.0, StatusCode::OK, "{}", String::from_utf8_lossy(&old.1));
+        assert_eq!(
+            after_downloads,
+            (vec![], vec![("pending".to_string(), true)]),
+            "the download records a dated review for the young version only"
+        );
+    }
+
+    /// #6786: a version whose POM a listing read but which carries no
+    /// `Last-Modified` is withheld and still reviewed (an admin can act on
+    /// it); the same version on a checksum request, which reads no POM, is
+    /// withheld without a review.
+    #[tokio::test]
+    async fn listing_reviews_a_read_pom_without_a_date_but_not_an_unread_one_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/1.0.0/nodate-1.0.0.pom")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<project/>"))
+            .mount(&mock)
+            .await;
+        let recent = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y%m%d%H%M%S")
+            .to_string();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/maven-metadata.xml")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\
+                 <groupId>com.example.agegate</groupId><artifactId>nodate</artifactId>\
+                 <versioning><latest>1.0.0</latest><release>1.0.0</release>\
+                 <versions><version>1.0.0</version></versions>\
+                 <lastUpdated>{recent}</lastUpdated></versioning></metadata>\n"
+            )))
+            .mount(&mock)
+            .await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = '1.0.0'",
+                )
+                .bind(id)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let path = format!("{G}/nodate/maven-metadata.xml");
+
+        let sidecar = get(&state, &key, &format!("{path}.sha1")).await;
+        let pom_read_by_sidecar =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_sidecar = reviews().await;
+        let listing = get(&state, &key, &path).await;
+        let pom_read_by_listing =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_listing = reviews().await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(sidecar.0, StatusCode::OK);
+        assert!(!pom_read_by_sidecar, "a checksum request reads no POM");
+        assert_eq!(
+            after_sidecar,
+            vec![],
+            "a version the pass did not try to date is not reviewed"
+        );
+        assert_eq!(listing.0, StatusCode::OK);
+        assert!(pom_read_by_listing, "the metadata request reads the POM");
+        assert!(
+            !String::from_utf8_lossy(&listing.1).contains("<version>1.0.0</version>"),
+            "an undated version is withheld: {}",
+            String::from_utf8_lossy(&listing.1)
+        );
+        assert_eq!(
+            after_listing,
+            vec![("pending".to_string(), false)],
+            "a POM read without a date is still reviewed"
+        );
+    }
+
     /// A version younger than the gate is refused with the shared 451 on
     /// its jar, its POM and its `.sha1`, without fetching the jar; the old
     /// version downloads; the GA metadata lists only the old version, and
@@ -19411,6 +19738,14 @@ mod age_gate_4702_tests {
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .expect("body");
+        // #6786: every version is old, so the ones past the probe budget are
+        // withheld only because this pass did not date them: none is queued.
+        let reviews_before_decision: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM age_gate_reviews WHERE repository_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count reviews");
 
         // Reject the newest listed (old, so allowed) version inside the window.
         let newest = format!("1.0.{total}");
@@ -19443,6 +19778,14 @@ mod age_gate_4702_tests {
             String::from_utf8_lossy(body).contains(&format!("<version>{v}</version>"))
         };
         assert_eq!(a.0, StatusCode::OK);
+        assert!(
+            !lists(&a.1, "1.0.1"),
+            "the oldest version is past the probe budget, so it is withheld"
+        );
+        assert_eq!(
+            reviews_before_decision, 0,
+            "versions past the probe budget are withheld without a pending review"
+        );
         assert_eq!(a.1, b.1, "concurrent passes serve one document");
         assert_eq!(body, a.1, "the memo serves that document");
         assert_eq!(
@@ -19949,6 +20292,7 @@ mod virtual_merge_gate_invalidation_6345_tests {
                 crate::services::permission_service::PermissionService::new(pool),
             ),
             npm_packument_cache: None,
+            cargo_index_cache: None,
         }
     }
 
@@ -20001,5 +20345,179 @@ mod virtual_merge_gate_invalidation_6345_tests {
             "a merge with no decision during its fan-out must be kept"
         );
         VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod maven_delete_cache_broadcast_6606_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::cache_invalidation::{
+        handle_notification_payload, maven_metadata_invalidation_payloads,
+        parse_invalidation_payload, CacheInvalidationHandles, InvalidationEvent,
+        FORMAT_INDEX_INVALIDATION_CHANNEL,
+    };
+
+    async fn warm_generation(repo_id: Uuid, group: &str, artifact: &str) {
+        MAVEN_METADATA_CACHE
+            .insert(
+                (repo_id, group.to_string(), artifact.to_string()),
+                Arc::new(MavenMetadataCacheEntry {
+                    versions: vec!["1.0.0".to_string(), "2.0.0".to_string()],
+                    last_updated_at: None,
+                }),
+            )
+            .await;
+    }
+
+    async fn generation_cached(repo_id: Uuid, group: &str, artifact: &str) -> bool {
+        MAVEN_METADATA_CACHE
+            .get(&(repo_id, group.to_string(), artifact.to_string()))
+            .await
+            .is_some()
+    }
+
+    fn merge_key(virtual_id: Uuid, artifact: &str) -> VirtualMetadataCacheKey {
+        (
+            virtual_id,
+            "com.example.del6606".to_string(),
+            artifact.to_string(),
+        )
+    }
+
+    async fn warm_merge(key: &VirtualMetadataCacheKey) {
+        VIRTUAL_MAVEN_METADATA_CACHE
+            .insert(key.clone(), Some(Bytes::from_static(b"<metadata/>")))
+            .await;
+    }
+
+    async fn merge_cached(key: &VirtualMetadataCacheKey) -> bool {
+        VIRTUAL_MAVEN_METADATA_CACHE.get(key).await.is_some()
+    }
+
+    fn handles() -> CacheInvalidationHandles {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        CacheInvalidationHandles {
+            repo_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            repo_miss_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            permission_service: Arc::new(
+                crate::services::permission_service::PermissionService::new(pool),
+            ),
+            npm_packument_cache: None,
+            cargo_index_cache: None,
+        }
+    }
+
+    /// The receiving replica drops the deleted GA's generated metadata and
+    /// the listed Virtuals' merges, and keeps everything else (#6606).
+    #[tokio::test]
+    async fn received_maven_delete_event_drops_generation_and_listed_merges_6606() {
+        let (repo, other_repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(repo, group, &artifact).await;
+        warm_generation(other_repo, group, &artifact).await;
+        let (hit, keep) = (Uuid::new_v4(), Uuid::new_v4());
+        let (k_hit, k_keep) = (merge_key(hit, &artifact), merge_key(keep, &artifact));
+        warm_merge(&k_hit).await;
+        warm_merge(&k_keep).await;
+
+        for payload in maven_metadata_invalidation_payloads(
+            repo,
+            &[(group.to_string(), artifact.clone())],
+            Some(vec![hit]),
+        ) {
+            handle_notification_payload(&handles(), &payload).await;
+        }
+
+        assert!(!generation_cached(repo, group, &artifact).await);
+        assert!(generation_cached(other_repo, group, &artifact).await);
+        assert!(
+            !merge_cached(&k_hit).await,
+            "a listed Virtual keeps its merge"
+        );
+        assert!(
+            merge_cached(&k_keep).await,
+            "an unlisted Virtual lost its merge"
+        );
+        MAVEN_METADATA_CACHE
+            .invalidate(&(other_repo, group.to_string(), artifact.clone()))
+            .await;
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&k_keep).await;
+    }
+
+    /// #6606: a delete drops this replica's generated metadata and the merges
+    /// of every Virtual reaching the repository (the merges were not dropped
+    /// at all before), and publishes the same to the other replicas, which
+    /// used to keep listing the removed version for up to 60 s.
+    #[tokio::test]
+    async fn delete_drops_local_caches_and_tells_the_other_replicas_6606() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (member, _, _) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("virtual member");
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(member, group, &artifact).await;
+        let k_virtual = merge_key(virtual_id, &artifact);
+        warm_merge(&k_virtual).await;
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        invalidate_maven_caches_after_delete(
+            &pool,
+            member,
+            &[(group.to_string(), artifact.clone())],
+        )
+        .await;
+        let local_generation = generation_cached(member, group, &artifact).await;
+        let local_merge = merge_cached(&k_virtual).await;
+
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated {
+                    repo_id,
+                    gas,
+                    virtual_ids,
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == member {
+                        return (gas, virtual_ids);
+                    }
+                }
+            }
+        })
+        .await;
+        for id in [virtual_id, member] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+
+        assert!(!local_generation, "the generated metadata is kept locally");
+        assert!(!local_merge, "the Virtual's merge is kept locally");
+        let (gas, virtual_ids) = published.expect("no invalidation reached the other replicas");
+        assert_eq!(gas, [(group.to_string(), artifact)]);
+        assert_eq!(virtual_ids, Some(vec![virtual_id]));
     }
 }

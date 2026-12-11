@@ -15,7 +15,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::api::extractors::request_scheme_is_https;
-use crate::api::handlers::auth::set_auth_cookies;
+use crate::api::handlers::auth::set_signed_in_cookies;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -543,7 +543,7 @@ pub async fn verify_totp(
     };
 
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -810,7 +810,7 @@ pub async fn enroll_complete(
         backup_codes,
     };
     let mut response = Json(body).into_response();
-    set_auth_cookies(
+    set_signed_in_cookies(
         response.headers_mut(),
         &tokens.access_token,
         &tokens.refresh_token,
@@ -1259,6 +1259,34 @@ mod tests {
         assert_eq!(find_backup_code_index(&hashed, clean).await, Some(0));
     }
 
+    /// #6730: a backup code stored as PBKDF2 (as a FIPS build will write it)
+    /// verifies in every build, and a malformed PBKDF2 slot is skipped like
+    /// any other non-matching slot (`unwrap_or(false)`), not a hard failure.
+    #[tokio::test]
+    async fn test_find_backup_code_index_verifies_pbkdf2_slots_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let clean = "PBKDF2OK";
+        let sha256 = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[3u8; 16], clean);
+        let sha512 = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[4u8; 16], clean);
+        let malformed = sha256.replace("$i=1000$", "$i=999$");
+        let other = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[5u8; 16], "OTHERCDE");
+
+        let hashed = vec![
+            String::new(),
+            malformed.clone(),
+            other.clone(),
+            sha512.clone(),
+            sha256.clone(),
+        ];
+        assert_eq!(find_backup_code_index(&hashed, clean).await, Some(3));
+        assert_eq!(find_backup_code_index(&[sha256], clean).await, Some(0));
+        assert_eq!(
+            find_backup_code_index(&[malformed, other], clean).await,
+            None
+        );
+        assert_eq!(find_backup_code_index(&[sha512], "PBKDF2NO").await, None);
+    }
+
     // -----------------------------------------------------------------------
     // Backup codes JSON serialization/deserialization
     // -----------------------------------------------------------------------
@@ -1294,6 +1322,61 @@ mod tests {
         let non_empty: Vec<_> = hashed_codes.iter().filter(|h| !h.is_empty()).collect();
         assert_eq!(non_empty.len(), 1);
         assert_eq!(*non_empty[0], "valid_hash");
+    }
+
+    // -----------------------------------------------------------------------
+    // Golden data written by v1.12.4 (#6729): read through the same private
+    // helpers the login path uses.
+    // -----------------------------------------------------------------------
+
+    fn golden_1_12_4() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../test_fixtures/crypto-golden-1.12.4/fixtures.json"
+        ))
+        .expect("fixtures.json parses")
+    }
+
+    /// A seed 1.12.4 stored (base32, `users.totp_secret`) produces the same
+    /// codes at the same instants, so enrolled authenticators keep working.
+    #[test]
+    fn totp_seeds_from_1_12_4_produce_the_same_codes() {
+        let doc = golden_1_12_4();
+        let seeds = doc["totp_seeds"].as_array().expect("totp_seeds");
+        assert!(!seeds.is_empty());
+        for seed in seeds {
+            let secret = decode_secret(seed["secret_base32"].as_str().expect("secret"))
+                .expect("stored seed decodes");
+            let totp = build_totp(secret, seed["username"].as_str().expect("user").to_string())
+                .expect("TOTP builds");
+            for code in seed["codes"].as_array().expect("codes") {
+                let unix = code["unix"].as_u64().expect("unix");
+                let expected = code["code"].as_str().expect("code");
+                assert_eq!(totp.generate(unix), expected);
+                assert!(totp.check(expected, unix));
+            }
+        }
+    }
+
+    /// Backup-code hashes 1.12.4 stored (DEFAULT_COST and the legacy cost 10)
+    /// still match the code the user types, dashes and case as typed.
+    #[tokio::test]
+    async fn totp_backup_code_hashes_from_1_12_4_verify() {
+        let doc = golden_1_12_4();
+        let rows = doc["totp_backup_codes"]
+            .as_array()
+            .expect("totp_backup_codes");
+        let hashes: Vec<String> = rows
+            .iter()
+            .map(|r| r["hash"].as_str().expect("hash").to_string())
+            .collect();
+        assert!(hashes.iter().any(|h| h.starts_with("$2b$12$")));
+        assert!(hashes.iter().any(|h| h.starts_with("$2b$10$")));
+        for (idx, row) in rows.iter().enumerate() {
+            let typed = row["code"].as_str().expect("code").to_lowercase();
+            let clean = normalize_backup_code(&typed);
+            assert_eq!(find_backup_code_index(&hashes, &clean).await, Some(idx));
+        }
+        assert_eq!(find_backup_code_index(&hashes, "NOTACODE").await, None);
     }
 }
 
@@ -1773,6 +1856,48 @@ mod totp_verify_hardening_tests {
         );
     }
 
+    /// #6505: TOTP verify issues a browser session, so like every other
+    /// completed sign-in it removes an OIDC logout hint an earlier sign-in in
+    /// this browser left behind.
+    #[tokio::test]
+    async fn verify_removes_an_earlier_oidc_logout_hint_6505() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user, state, secret_bytes, pending, dir) = setup_totp_user(&pool, &[]).await;
+        let user_id = user.id;
+        let totp = build_totp(secret_bytes, format!("test-{user_id}")).expect("build totp");
+        let code = totp.generate_current().expect("code");
+        let response = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code,
+            }),
+        )
+        .await;
+        cleanup(&pool, user_id, &dir).await;
+
+        let response = response.expect("verify succeeds");
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            cookies.iter().any(|c| c.starts_with("ak_access_token=")),
+            "{cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("ak_oidc_logout_hint=;") && c.contains("Max-Age=0")),
+            "verify must remove the earlier OIDC logout hint: {cookies:?}"
+        );
+    }
+
     /// #1822: the same backup code presented by concurrent verifies must
     /// authenticate at most once. The single-use pending token already caps a
     /// single login to one verify, so each concurrent attempt uses its own
@@ -1836,6 +1961,61 @@ mod totp_verify_hardening_tests {
         assert!(
             codes.iter().all(|c| c.is_empty()),
             "the consumed backup-code slot must be cleared"
+        );
+    }
+
+    /// #6730: `verify_totp` accepts a backup code whose stored hash is PBKDF2,
+    /// consumes exactly that slot, and leaves the other slots untouched.
+    #[tokio::test]
+    async fn backup_code_stored_as_pbkdf2_verifies_and_is_consumed_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let other = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[1u8; 16], "ZZZZ9999");
+        let mine = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[2u8; 16], "7KQ2M4PX");
+        let (user, state, _secret, pending, dir) =
+            setup_totp_user(&pool, &[other.clone(), mine]).await;
+        let user_id = user.id;
+
+        let wrong = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code: "7KQ2-M4PY".to_string(),
+            }),
+        )
+        .await;
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        let pending = svc.generate_totp_pending_token(&user).expect("pending");
+        let ok = verify_totp(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code: "7kq2-m4px".to_string(),
+            }),
+        )
+        .await;
+
+        let remaining: Option<String> =
+            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .ok()
+                .flatten();
+        cleanup(&pool, user_id, &dir).await;
+
+        assert!(wrong.is_err(), "a wrong backup code must be rejected");
+        assert!(ok.is_ok(), "PBKDF2 backup code must verify: {:?}", ok.err());
+        let codes: Vec<String> =
+            serde_json::from_str(&remaining.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(
+            codes,
+            vec![other, String::new()],
+            "only the used slot is cleared"
         );
     }
 }

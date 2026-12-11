@@ -105,16 +105,35 @@ async fn shutdown_signal() {
     }
 }
 
+/// Load environment variables from `AK_ENV_FILE`, or `.env` in the working
+/// directory. Variables already in the process environment win.
+fn load_env_file() {
+    if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
+        dotenvy::from_path(&env_file).ok();
+    } else {
+        dotenvy::dotenv().ok();
+    }
+}
+
+/// [`load_env_file`], then install the TLS crypto provider the environment
+/// selects (#6731). Split out so the order is testable: a rollback set only in
+/// the env file must reach the install.
+fn load_env_and_install_tls_provider(
+) -> Result<&'static artifact_keeper_backend::tls_provider::TlsSelection> {
+    load_env_file();
+    artifact_keeper_backend::tls_provider::install_process_provider()
+        .map_err(|e| artifact_keeper_backend::AppError::Config(format!("TLS crypto provider: {e}")))
+}
+
 /// Core server logic extracted so it can be called from both the normal entrypoint
 /// and the Windows Service entrypoint with an externally-managed shutdown token.
 pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()> {
-    // Install a rustls CryptoProvider before any TLS operations.
-    // Required by rustls 0.23+ when multiple providers (ring, aws-lc-rs)
-    // are compiled in via transitive dependencies (object_store, reqwest, sqlx).
-    // Without this, IRSA/STS credential fetches panic at startup.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls CryptoProvider");
+    // Load `.env` / AK_ENV_FILE, then install the process-wide rustls
+    // CryptoProvider, before any TLS operation (#6731). The order matters:
+    // the AK_TLS_PROVIDER / AK_TLS_PQ rollbacks set in an env file (the
+    // Windows service's config\.env included) must be visible to the install.
+    // Logged once tracing is up, below.
+    let tls_selection = load_env_and_install_tls_provider()?;
 
     // Resolve the stop token early so background workers spawned during
     // startup share one cancellation source. If the caller did not pass one
@@ -142,13 +161,6 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     };
     let serve_token = CancellationToken::new();
 
-    // Load environment variables
-    if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
-        dotenvy::from_path(&env_file).ok();
-    } else {
-        dotenvy::dotenv().ok();
-    }
-
     // Initialize tracing (with optional OpenTelemetry OTLP export).
     // Read OTel config directly from env since Config::from_env() might fail
     // and we want tracing available to log those errors.
@@ -159,6 +171,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         otel_endpoint.as_deref(),
         &otel_service_name,
     );
+
+    artifact_keeper_backend::tls_provider::log_selection(tls_selection);
 
     // Resolve LOG_PROBE_REQUESTS now so a typo warns at startup rather than on
     // the first probe request.
@@ -233,8 +247,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // to the hard limit before any listener or pool opens a descriptor.
     artifact_keeper_backend::services::fd_limit::raise_open_files_limit();
     metrics_service::publish_build_info();
+    artifact_keeper_backend::tls_provider::publish_metric(tls_selection);
     metrics_service::register_conda_index_counters();
     artifact_keeper_backend::services::proxy_scan_service::publish_db_grace_window_gauges();
+    // #6733: build the `/health` `crypto` report now, off the request path.
+    // The rustls provider is installed above; the native-tls capture is a
+    // loopback handshake on the blocking pool.
+    artifact_keeper_backend::services::crypto_report::warm();
 
     // Connect to database
     let db_pool = db::create_pool(&config).await?;
@@ -490,6 +509,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             )
         }
     };
+
+    artifact_keeper_backend::config::log_presigned_redirect_state(
+        &config,
+        primary_storage.supports_redirect(),
+    );
 
     // Build the storage registry for per-repo backend routing.
     // The registry maps backend names to initialized StorageBackend instances.
@@ -927,6 +951,19 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     let scanner_service = Arc::new(scanner_service);
     let worker_scanner_service = worker_scanner_service.map(Arc::new);
+    if let Some((is_error, notice)) =
+        artifact_keeper_backend::services::grype_scanner::grype_absence_notice(
+            artifact_keeper_backend::services::grype_scanner::grype_on_path().is_some(),
+            config.scan_queue_enabled,
+            config.scan_worker_enabled,
+        )
+    {
+        if is_error {
+            tracing::error!("{notice}");
+        } else {
+            tracing::warn!("{notice}");
+        }
+    }
 
     let scheduler_storage = primary_storage.clone();
     let mut app_state = match plugin_services {
@@ -1224,12 +1261,25 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             repo_miss_cache: state.repo_miss_cache.clone(),
             permission_service: state.permission_service.clone(),
             npm_packument_cache: state.npm_packument_cache.clone(),
+            cargo_index_cache: Some(state.index_cache.clone()),
         },
         // Served requests read the caches it invalidates, so it runs until
         // the listeners close (#5921).
         serve_token.clone(),
     )
     .await;
+
+    // Keep this replica's WASM plugins in step with installs, enables,
+    // disables, reloads and uninstalls made through any replica (#6639).
+    // Detached deliberately: lifecycle is governed by the shutdown token.
+    if let Some(wasm_service) = state.wasm_plugin_service.clone() {
+        let _plugin_sync_task =
+            artifact_keeper_backend::services::wasm_plugin_replicas::start_plugin_sync_listener(
+                wasm_service,
+                serve_token.clone(),
+            )
+            .await;
+    }
 
     // #5288: install UPSTREAM_JOBS_PAUSED before the first scheduled upstream
     // job can tick, and say once which jobs the switch holds off.
@@ -1365,6 +1415,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // current and warn when it passes SCAN_VULN_DB_MAX_AGE_HOURS.
     artifact_keeper_backend::services::vuln_db_status::spawn_refresher(
         state.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // #5178: keep the conda->PyPI alias map current (file or optional URL)
+    // and warn when a loaded mapping passes its configured age. Does nothing
+    // when neither a refresh URL nor an age limit is configured.
+    artifact_keeper_backend::services::conda_identity::spawn_refresher(
         runtime_shutdown_token.clone(),
     );
 
@@ -1894,6 +1951,17 @@ fn run_healthcheck_subcommand_if_requested() {
     }
 }
 
+/// `artifact-keeper tls-probe URL`: one HTTPS GET through the outbound HTTP
+/// client, to check which TLS key exchange the shipped binary offers (see
+/// `cli::tls_probe`, #6752). Exits the process when the subcommand is given.
+fn run_tls_probe_subcommand_if_requested() {
+    use artifact_keeper_backend::cli::tls_probe;
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(tls_probe::SUBCOMMAND) {
+        std::process::exit(tls_probe::run(&args[2..]));
+    }
+}
+
 /// `artifact-keeper db-migrate`: apply the schema migrations and exit (see
 /// `cli::db_migrate`). Exits the process when the subcommand is given.
 fn run_db_migrate_subcommand_if_requested() {
@@ -1907,6 +1975,7 @@ fn run_db_migrate_subcommand_if_requested() {
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
     run_healthcheck_subcommand_if_requested();
+    run_tls_probe_subcommand_if_requested();
     run_db_migrate_subcommand_if_requested();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1921,6 +1990,7 @@ fn main() -> Result<()> {
     use artifact_keeper_backend::error::AppError;
 
     run_healthcheck_subcommand_if_requested();
+    run_tls_probe_subcommand_if_requested();
     run_db_migrate_subcommand_if_requested();
     let args: Vec<String> = std::env::args().collect();
 
@@ -2019,43 +2089,23 @@ async fn initialize_wasm_plugins(
         }
     }
 
-    // Load active plugins from database
-    let active_plugins = load_active_plugins(&db_pool).await?;
-
-    let mut loaded_count = 0;
-    let mut error_count = 0;
-
-    for plugin in active_plugins {
-        if let Some(ref wasm_path) = plugin.wasm_path {
-            match wasm_service
-                .activate_plugin_at_startup(&plugin, std::path::Path::new(wasm_path))
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!("Loaded plugin: {} v{}", plugin.name, plugin.version);
-                    loaded_count += 1;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to load plugin {}: {}. Marking as error state.",
-                        plugin.name,
-                        e
-                    );
-                    // Update plugin status to error
-                    let _ = sqlx::query("UPDATE plugins SET status = 'error' WHERE id = $1")
-                        .bind(plugin.id)
-                        .execute(&db_pool)
-                        .await;
-                    error_count += 1;
-                }
-            }
-        }
+    // Plugins installed before their module was kept in the database are
+    // stored from this replica's file, when it has one, so every other
+    // replica can load them too (#6639).
+    match wasm_service.backfill_plugin_modules().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("Stored {} plugin module(s) for other replicas", n),
+        Err(e) => tracing::warn!("Could not store local plugin modules: {}", e),
     }
 
+    // Load every active plugin from its stored module. A plugin this replica
+    // cannot load is logged and counted, and its shared status is left alone:
+    // another replica may load it fine (#6639).
+    let report = wasm_service.reconcile_registry().await?;
     tracing::info!(
         "WASM plugin system initialized: {} plugins loaded, {} errors",
-        loaded_count,
-        error_count
+        report.loaded,
+        report.failed
     );
 
     Ok((registry, wasm_service))
@@ -2303,6 +2353,7 @@ fn build_oidc_bootstrap_request(
         redirect_uri: std::env::var("OIDC_REDIRECT_URI").ok(),
         username_claim: std::env::var("OIDC_USERNAME_CLAIM").ok(),
         email_claim: std::env::var("OIDC_EMAIL_CLAIM").ok(),
+        display_name_claim: std::env::var("OIDC_DISPLAY_NAME_CLAIM").ok(),
         map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
         auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
         pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
@@ -3214,33 +3265,6 @@ fn decide_initial_admin_credential(
     })
 }
 
-/// Load active plugins from the database.
-async fn load_active_plugins(
-    db_pool: &sqlx::PgPool,
-) -> Result<Vec<artifact_keeper_backend::models::plugin::Plugin>> {
-    use artifact_keeper_backend::models::plugin::Plugin;
-
-    let plugins = sqlx::query_as::<_, Plugin>(
-        r#"
-        SELECT
-            id, name, version, display_name, description, author, homepage, license,
-            status, plugin_type, source_type,
-            source_url, source_ref, wasm_path, manifest,
-            capabilities, resource_limits,
-            config, config_schema, error_message,
-            installed_at, enabled_at, updated_at
-        FROM plugins
-        WHERE status = 'active' AND wasm_path IS NOT NULL
-        ORDER BY name
-        "#,
-    )
-    .fetch_all(db_pool)
-    .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
-
-    Ok(plugins)
-}
-
 /// Number of remote/proxy repositories configured on this instance.
 async fn count_remote_repositories(db_pool: &sqlx::PgPool) -> Result<i64> {
     Ok(sqlx::query_scalar(
@@ -3965,6 +3989,29 @@ mod tests {
     // AK_ENV_FILE logic
     // -----------------------------------------------------------------------
 
+    /// A TLS rollback set only in AK_ENV_FILE reaches the provider install
+    /// (#6731): run_server loads the env file first.
+    #[test]
+    fn tls_rollback_in_ak_env_file_reaches_the_provider_install() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_file = dir.path().join("ak.env");
+        std::fs::write(&env_file, "AK_TLS_PQ=off\n").expect("write env file");
+        std::env::remove_var("AK_TLS_PQ");
+        std::env::remove_var("AK_TLS_PROVIDER");
+        std::env::set_var("AK_ENV_FILE", &env_file);
+
+        let selection = load_env_and_install_tls_provider().expect("install");
+        assert_eq!(
+            selection.kind,
+            artifact_keeper_backend::tls_provider::ProviderKind::AwsLcRs
+        );
+        assert!(!selection.pq, "AK_TLS_PQ=off from the env file was ignored");
+        assert_eq!(selection.kx_groups_label(), "X25519,secp256r1,secp384r1");
+
+        std::env::remove_var("AK_ENV_FILE");
+        std::env::remove_var("AK_TLS_PQ");
+    }
+
     #[test]
     fn test_ak_env_file_var_is_checked() {
         // The AK_ENV_FILE environment variable should be read by the startup
@@ -4165,6 +4212,69 @@ mod tests {
         assert!(!plugins_dir.exists());
     }
 
+    /// #6639: two replicas on one database, each with its own `PLUGINS_DIR`.
+    /// A plugin installed through A must load on B, which never saw the file,
+    /// and on A again after A restarts without its file; no replica may mark
+    /// it `error` for all.
+    #[tokio::test]
+    async fn a_plugin_installed_through_one_replica_loads_on_every_replica_6639() {
+        use std::io::Write;
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, service_a) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+                .await
+                .expect("replica A starts");
+
+        // The smallest valid WASM component, in a plugin ZIP.
+        let manifest = "[plugin]\nname = \"replica-6639\"\nversion = \"1.0.0\"\n\n\
+                        [format]\nkey = \"replica-6639\"\ndisplay_name = \"Replica\"\n\
+                        extensions = [\".r6639\"]\n";
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("plugin.toml", opts).unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.start_file("plugin.wasm", opts).unwrap();
+            zip.write_all(b"\0asm\x0d\x00\x01\x00").unwrap();
+            zip.finish().unwrap();
+        }
+        let id = service_a
+            .install_from_zip(&zip_bytes.into_inner())
+            .await
+            .expect("install through A")
+            .plugin_id;
+        // Each replica has its own disk: B cannot read A's file.
+        std::fs::remove_dir_all(dir_a.path()).unwrap();
+
+        let (registry_b, _) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None)
+                .await
+                .expect("replica B starts");
+        let (registry_a, _) =
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+                .await
+                .expect("replica A restarts without its file");
+        let status: String = sqlx::query_scalar("SELECT status::text FROM plugins WHERE id = $1")
+            .bind(id)
+            .fetch_one(&iso.pool)
+            .await
+            .unwrap();
+
+        assert!(
+            registry_b.get_by_id(id).await.is_some(),
+            "B loads the plugin"
+        );
+        assert!(
+            registry_a.get_by_id(id).await.is_some(),
+            "restarted A loads it"
+        );
+        assert_eq!(status, "active", "no replica marks it error for all");
+    }
+
     /// The default (`PLUGINS_ENABLED` unset) still builds the runtime: the
     /// registry and service come back and the plugins directory is created,
     /// exactly as before the gate existed (#4650).
@@ -4183,6 +4293,783 @@ mod tests {
                 .expect("enabled plugins initialize the runtime");
         assert!(services.is_some());
         assert!(plugins_dir.is_dir());
+    }
+
+    // -----------------------------------------------------------------
+    // Process environment helpers
+    // -----------------------------------------------------------------
+
+    /// Unset every variable in `owned`, then set `pairs`. Startup reads its
+    /// configuration from the process environment; nextest runs every test
+    /// in its own process, so this cannot race another test.
+    fn set_only_env(owned: &[&str], pairs: &[(&str, &str)]) {
+        for name in owned {
+            std::env::remove_var(name);
+        }
+        for (name, value) in pairs {
+            std::env::set_var(name, value);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // run_server: boot the real server against an isolated database
+    //
+    // One boot per test: run_server installs the rustls provider and the
+    // Prometheus recorder, both process-global and install-once, so each boot
+    // relies on nextest's process-per-test isolation (CLAUDE.md).
+    // -----------------------------------------------------------------
+
+    /// A loopback port that was free a moment ago.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("ephemeral port")
+            .port()
+    }
+
+    /// One in-process boot: the isolated database it runs on and the
+    /// environment run_server reads, pointed at a temp directory.
+    struct Boot {
+        iso: artifact_keeper_backend::testing::IsolatedDb,
+        dir: tempfile::TempDir,
+        http: SocketAddr,
+        grpc: SocketAddr,
+        client: reqwest::Client,
+    }
+
+    impl Boot {
+        /// `extra` is applied last, so it overrides the defaults. `None` when
+        /// no database is configured (skip, or fail under AK_TESTS_REQUIRE_DB).
+        async fn prepare(extra: &[(&str, String)]) -> Option<Self> {
+            let iso = artifact_keeper_backend::testing::try_isolated_pool().await?;
+            let mut db_url = url::Url::parse(&std::env::var("DATABASE_URL").ok()?).ok()?;
+            db_url.set_path(&format!("/{}", iso.name));
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            // AK_ENV_FILE is loaded before Config, without overriding the
+            // process environment; the peer name proves it was read.
+            let env_file = path("boot.env");
+            std::fs::write(&env_file, "PEER_INSTANCE_NAME=from-ak-env-file\n").expect("env file");
+            let http: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+            let grpc: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+            let defaults = [
+                ("DATABASE_URL", db_url.to_string()),
+                (
+                    "JWT_SECRET",
+                    "boot-test-jwt-secret-at-least-32-bytes".into(),
+                ),
+                ("BIND_ADDRESS", http.to_string()),
+                ("GRPC_PORT", grpc.port().to_string()),
+                ("GRPC_BIND_IP", "127.0.0.1".into()),
+                ("STORAGE_PATH", path("storage")),
+                ("SCAN_WORKSPACE_PATH", path("scan")),
+                ("PLUGINS_DIR", path("plugins")),
+                ("AK_ENV_FILE", env_file),
+                ("DATABASE_MAX_CONNECTIONS", "8".into()),
+                ("DATABASE_MIN_CONNECTIONS", "1".into()),
+                ("SHUTDOWN_DRAIN_SECS", "0".into()),
+            ];
+            for (name, value) in defaults.iter().chain(extra) {
+                std::env::set_var(name, value);
+            }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+            Some(Self {
+                iso,
+                dir,
+                http,
+                grpc,
+                client,
+            })
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.http, path)
+        }
+
+        /// Spawn run_server and wait until its HTTP listener answers.
+        async fn start(
+            &self,
+            token: Option<CancellationToken>,
+        ) -> tokio::task::JoinHandle<Result<()>> {
+            let server = tokio::spawn(run_server(token));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+            loop {
+                assert!(!server.is_finished(), "run_server returned before serving");
+                if let Ok(resp) = self.client.get(self.url("/livez")).send().await {
+                    assert!(resp.status().is_success(), "/livez: {}", resp.status());
+                    return server;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "run_server did not start serving"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+
+        /// Run a boot that must refuse to start, and return why.
+        async fn startup_error(&self) -> String {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                run_server(Some(CancellationToken::new())),
+            )
+            .await
+            .expect("a refused startup returns");
+            match outcome {
+                Ok(()) => panic!("startup was expected to fail"),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        /// The response's `Access-Control-Allow-Origin` for `origin`.
+        async fn allowed_origin(&self, origin: &str) -> Option<String> {
+            let resp = self
+                .client
+                .get(self.url("/livez"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .expect("livez");
+            resp.headers()
+                .get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap_or_default().to_string())
+        }
+    }
+
+    /// run_server returns `Ok` once its shutdown completes.
+    async fn assert_stops_cleanly(server: tokio::task::JoinHandle<Result<()>>) {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(120), server)
+            .await
+            .expect("run_server stops after the shutdown request")
+            .expect("run_server does not panic");
+        assert!(result.is_ok(), "run_server failed: {:?}", result.err());
+    }
+
+    /// A stand-in for an HTTP dependency (OpenSearch, S3) answering every
+    /// request with `status` and `body`.
+    async fn stub_server(status: u16, body: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn seed_remote_repo(pool: &sqlx::PgPool, key: &str, storage_backend: &str) {
+        sqlx::query(
+            "INSERT INTO repositories (key, name, format, repo_type, storage_path, \
+                                       storage_backend, upstream_url) \
+             VALUES ($1, $1, 'generic', 'remote', '/tmp/' || $1, $2, 'https://upstream.example.com')",
+        )
+        .bind(key)
+        .bind(storage_backend)
+        .execute(pool)
+        .await
+        .expect("seed remote repository");
+    }
+
+    /// Azure configured against a closed loopback port: nothing leaves the
+    /// host whatever a background job tries.
+    fn azure_env(access_key: &str) -> [(&'static str, String); 4] {
+        [
+            ("AZURE_STORAGE_ENDPOINT", "http://127.0.0.1:9".into()),
+            ("AZURE_STORAGE_ACCOUNT", "akboot".into()),
+            ("AZURE_STORAGE_CONTAINER", "artifacts".into()),
+            ("AZURE_STORAGE_ACCESS_KEY", access_key.into()),
+        ]
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// The console entrypoint path: no token, so run_server binds itself to
+    /// SIGTERM/Ctrl+C. Every optional integration is switched on, the
+    /// development CORS policy is in force, and SIGTERM stops it cleanly.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_serves_every_listener_and_stops_on_sigterm() {
+        // Installed first, so the process never takes SIGTERM's default
+        // action (exit) whatever run_server has registered by then.
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        let search = stub_server(
+            200,
+            serde_json::json!({"count": 0, "acknowledged": true, "status": "green"}),
+        )
+        .await;
+        let metrics: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+        let mut extra = vec![
+            ("ENVIRONMENT", "development".to_string()),
+            (
+                "CORS_ORIGINS",
+                "http://localhost:3000, http://ui.test:4000".into(),
+            ),
+            ("METRICS_PORT", metrics.port().to_string()),
+            ("METRICS_BIND_IP", "127.0.0.1".into()),
+            ("GRPC_REFLECTION_ENABLED", "true".into()),
+            ("OPENSEARCH_URL", search.uri()),
+            ("AK_SSRF_ALLOW_PRIVATE_CIDRS", "10.0.0.0/8".into()),
+            ("RATE_LIMIT_TRUSTED_PROXY_CIDRS", "10.0.0.0/8".into()),
+            ("WEBHOOKS_V2_PRODUCER_ENABLED", "true".into()),
+            ("AK_WEBHOOK_SECRET_KEY", b64(&[7u8; 32])),
+            ("DEPENDENCY_TRACK_ENABLED", "true".into()),
+            ("DEPENDENCY_TRACK_URL", search.uri()),
+            ("DEPENDENCY_TRACK_API_KEY", "dt-key".into()),
+            ("SCAN_QUEUE_ENABLED", "true".into()),
+            ("SCAN_WORKER_ENABLED", "true".into()),
+            (
+                "SCAN_WORKER_TRIVY_ADAPTER_URL",
+                "http://127.0.0.1:9/adapter".into(),
+            ),
+            ("HTTP_LISTEN_BACKLOG", "4000000".into()),
+            ("STORAGE_QUOTA_BYTES", "1099511627776".into()),
+            // GCS asked for but misconfigured: recorded as a skipped backend.
+            ("GCS_BUCKET", "ak-boot".into()),
+            ("GCS_PRIVATE_KEY", "not-a-key".into()),
+            ("OIDC_ISSUER", "https://issuer.example.com".into()),
+            ("OIDC_CLIENT_ID", "ak-boot".into()),
+            ("OIDC_CLIENT_SECRET", "oidc-boot-secret".into()),
+            ("LDAP_URL", "ldap://dc.local:389".into()),
+            ("LDAP_BASE_DN", "dc=example,dc=com".into()),
+            // A broken *_FILE secret is logged and treated as unset.
+            ("GITHUB_TOKEN_FILE", "/nonexistent/github-token".into()),
+        ];
+        extra.extend(azure_env(&b64(b"azure-key")));
+        let Some(boot) = Boot::prepare(&extra).await else {
+            return;
+        };
+        let server = boot.start(None).await;
+
+        let health = boot
+            .client
+            .get(boot.url("/health"))
+            .send()
+            .await
+            .expect("health");
+        // The misconfigured GCS backend was skipped at startup, which /health
+        // reports as a deployment-level degradation (#4530).
+        assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let health: serde_json::Value = health.json().await.expect("health body");
+        assert_eq!(
+            health["checks"]["database"]["status"], "healthy",
+            "{health}"
+        );
+        assert!(
+            health["skipped_storage_backends"]
+                .to_string()
+                .contains("gcs"),
+            "{health}"
+        );
+        for (origin, allowed) in [
+            ("http://ui.test:4000", true),
+            ("http://192.168.1.20:3000", true),
+            ("http://localhost:5173", true),
+            ("https://evil.example", false),
+            ("file:///etc/passwd", false),
+        ] {
+            assert_eq!(
+                boot.allowed_origin(origin).await.is_some(),
+                allowed,
+                "development CORS for {origin}"
+            );
+        }
+        let scrape = boot
+            .client
+            .get(format!("http://{metrics}/metrics"))
+            .send()
+            .await
+            .expect("metrics listener");
+        assert!(
+            scrape.status().is_success(),
+            "/metrics: {}",
+            scrape.status()
+        );
+        tokio::net::TcpStream::connect(boot.grpc)
+            .await
+            .expect("gRPC listener accepts connections");
+
+        // Startup side effects: first-boot admin, env-bootstrapped SSO, the
+        // peer name from AK_ENV_FILE and the search index check.
+        assert!(boot.dir.path().join("storage/admin.password").is_file());
+        use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
+        assert_eq!(
+            AuthConfigService::list_oidc(&boot.iso).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            AuthConfigService::list_ldap(&boot.iso).await.unwrap().len(),
+            1
+        );
+        let peer_name: String = sqlx::query_scalar("SELECT name FROM peer_instance_identity")
+            .fetch_one(&boot.iso.pool)
+            .await
+            .expect("peer identity");
+        assert_eq!(peer_name, "from-ak-env-file");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !search
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.url.path().ends_with("/_count"))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the empty-index check never reached OpenSearch"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // SAFETY: signals this process, whose SIGTERM handler is installed.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        sigterm.recv().await;
+        assert_stops_cleanly(server).await;
+    }
+
+    /// The embedded entrypoint (Windows service) path on a deployment whose
+    /// default backend has no proxy-cache arm: remote repositories are cached
+    /// on the filesystem facade and the ones pinned elsewhere are reported;
+    /// production CORS honours only CORS_ORIGINS; broken optional backends and
+    /// an unreachable search cluster do not stop the boot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_on_azure_with_production_cors_stops_on_its_token() {
+        let search = stub_server(500, serde_json::json!({"error": "down"})).await;
+        let mut extra = vec![
+            ("ENVIRONMENT", "production".to_string()),
+            (
+                "CORS_ORIGINS",
+                "https://a.example, https://b.example".into(),
+            ),
+            ("SKIP_MIGRATIONS", "true".into()),
+            ("OPENSEARCH_URL", search.uri()),
+            ("UPSTREAM_ALLOW_PRIVATE_IPS", "true".into()),
+            ("WEBHOOK_ALLOW_PRIVATE_IPS", "true".into()),
+            ("STORAGE_BACKEND", "azure".into()),
+            ("PLUGINS_ENABLED", "false".into()),
+            // Additional backends configured but broken: both skipped.
+            ("S3_BUCKET", "ak-boot".into()),
+            ("S3_PUBLIC_ENDPOINT", "not a url".into()),
+            ("GCS_BUCKET", "ak-boot".into()),
+            ("GCS_PRIVATE_KEY", "not-a-pem".into()),
+            ("GCS_PROJECT_ID", "ak-boot".into()),
+            ("GCS_SERVICE_ACCOUNT_EMAIL", "ak@ak-boot.iam.example".into()),
+        ];
+        extra.extend(azure_env(&b64(b"azure-key")));
+        let Some(boot) = Boot::prepare(&extra).await else {
+            return;
+        };
+        seed_remote_repo(&boot.iso, "boot-remote-azure", "azure").await;
+        seed_remote_repo(&boot.iso, "boot-remote-fs", "filesystem").await;
+        let token = CancellationToken::new();
+        let server = boot.start(Some(token.clone())).await;
+
+        assert_eq!(
+            boot.allowed_origin("https://b.example").await.as_deref(),
+            Some("https://b.example")
+        );
+        assert_eq!(boot.allowed_origin("http://192.168.1.20:3000").await, None);
+
+        token.cancel();
+        assert_stops_cleanly(server).await;
+    }
+
+    /// S3 as the default backend: the boot-time connectivity probe failing is
+    /// a warning, not a refusal, and so are an unusable OpenSearch URL and a
+    /// broken additional Azure backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_on_s3_survives_a_failing_startup_probe() {
+        let s3 = stub_server(500, serde_json::json!({})).await;
+        let mut extra = vec![
+            ("STORAGE_BACKEND", "s3".to_string()),
+            ("S3_BUCKET", "ak-boot".into()),
+            ("S3_ENDPOINT", s3.uri()),
+            ("S3_REGION", "us-east-1".into()),
+            ("AWS_ACCESS_KEY_ID", "boot-access".into()),
+            ("AWS_SECRET_ACCESS_KEY", "boot-secret".into()),
+            ("OPENSEARCH_URL", "not a url".into()),
+            ("PLUGINS_ENABLED", "false".into()),
+        ];
+        extra.extend(azure_env("%%% not base64 %%%"));
+        let Some(boot) = Boot::prepare(&extra).await else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let server = boot.start(Some(token.clone())).await;
+        token.cancel();
+        assert_stops_cleanly(server).await;
+    }
+
+    /// Two explicitly configured listeners on one address refuse startup
+    /// (#6213) instead of serving on whichever bound first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_refuses_two_listeners_on_one_address() {
+        let port = free_port();
+        let Some(boot) = Boot::prepare(&[
+            ("BIND_ADDRESS", format!("127.0.0.1:{port}")),
+            ("GRPC_PORT", port.to_string()),
+            ("PLUGINS_ENABLED", "false".into()),
+        ])
+        .await
+        else {
+            return;
+        };
+        let err = boot.startup_error().await;
+        assert!(err.contains("Listener configuration"), "{err}");
+    }
+
+    /// A default backend without a proxy-cache arm whose filesystem facade
+    /// cannot be created, with remote repositories configured, refuses to
+    /// start rather than black-holing their traffic (#2670, #3923).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_fails_closed_when_the_proxy_cache_cannot_start() {
+        let blocked = tempfile::NamedTempFile::new().expect("a regular file");
+        let mut extra = vec![
+            ("STORAGE_BACKEND", "azure".to_string()),
+            // Nothing can be created under a regular file.
+            (
+                "STORAGE_PATH",
+                blocked
+                    .path()
+                    .join("storage")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ("SKIP_ADMIN_PROVISIONING", "true".into()),
+            ("PLUGINS_ENABLED", "false".into()),
+        ];
+        extra.extend(azure_env(&b64(b"azure-key")));
+        let Some(boot) = Boot::prepare(&extra).await else {
+            return;
+        };
+        seed_remote_repo(&boot.iso, "boot-remote-blackhole", "filesystem").await;
+        let err = boot.startup_error().await;
+        assert!(err.contains("Refusing to start"), "{err}");
+    }
+
+    // -----------------------------------------------------------------
+    // Bootstrap helpers, one database each
+    // -----------------------------------------------------------------
+
+    const OIDC_ENV: &[&str] = &[
+        "OIDC_NAME",
+        "OIDC_ISSUER",
+        "OIDC_CLIENT_ID",
+        "OIDC_CLIENT_SECRET",
+        "OIDC_CLIENT_SECRET_FILE",
+        "OIDC_ADMIN_GROUP",
+    ];
+
+    /// Every reconcile the OIDC env bootstrap can make, boot after boot on
+    /// one database: create, admin-group set/changed/cleared/unchanged,
+    /// skip beside a provider of another name, and disable once the
+    /// environment no longer yields a request (here through a broken
+    /// `OIDC_CLIENT_SECRET_FILE`, which is logged and treated as unset).
+    #[tokio::test]
+    async fn bootstrap_oidc_from_env_reconciles_on_every_boot() {
+        use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        std::env::set_var("JWT_SECRET", "boot-test-jwt-secret-at-least-32-bytes");
+        let base = [
+            ("OIDC_ISSUER", "https://issuer.example.com"),
+            ("OIDC_CLIENT_ID", "ak-boot"),
+            ("OIDC_CLIENT_SECRET", "oidc-boot-secret"),
+        ];
+
+        set_only_env(OIDC_ENV, &[]);
+        bootstrap_oidc_from_env(&iso).await.expect("nothing to do");
+        assert!(AuthConfigService::list_oidc(&iso).await.unwrap().is_empty());
+
+        // (OIDC_ADMIN_GROUP, persisted admin group afterwards)
+        for (group, expected) in [
+            (Some("admins"), Some("admins")),
+            (Some("ops"), Some("ops")),
+            (None, None),
+            (None, None),
+            (Some("admins"), Some("admins")),
+        ] {
+            let mut env = base.to_vec();
+            env.extend(group.map(|g| ("OIDC_ADMIN_GROUP", g)));
+            set_only_env(OIDC_ENV, &env);
+            bootstrap_oidc_from_env(&iso).await.expect("reconcile");
+            let providers = AuthConfigService::list_oidc(&iso).await.unwrap();
+            assert_eq!(providers.len(), 1, "one env-managed provider");
+            assert!(providers[0].is_enabled);
+            assert_eq!(
+                providers[0].attribute_mapping["admin_group"].as_str(),
+                expected,
+                "OIDC_ADMIN_GROUP={group:?}"
+            );
+        }
+
+        let mut env = base.to_vec();
+        env.push(("OIDC_NAME", "corp-sso"));
+        set_only_env(OIDC_ENV, &env);
+        bootstrap_oidc_from_env(&iso).await.expect("skip");
+        assert_eq!(AuthConfigService::list_oidc(&iso).await.unwrap().len(), 1);
+
+        set_only_env(
+            OIDC_ENV,
+            &[
+                ("OIDC_ISSUER", "https://issuer.example.com"),
+                ("OIDC_CLIENT_ID", "ak-boot"),
+                ("OIDC_CLIENT_SECRET_FILE", "/nonexistent/oidc-secret"),
+            ],
+        );
+        bootstrap_oidc_from_env(&iso).await.expect("disable");
+        let providers = AuthConfigService::list_oidc(&iso).await.unwrap();
+        set_only_env(OIDC_ENV, &[]);
+        assert!(!providers[0].is_enabled, "env-seeded provider is disabled");
+    }
+
+    const LDAP_ENV: &[&str] = &["LDAP_NAME", "LDAP_URL", "LDAP_BASE_DN"];
+
+    /// The LDAP env bootstrap: nothing set, create, reconcile, skip beside a
+    /// provider of another name, and disable once LDAP_* is removed.
+    #[tokio::test]
+    async fn bootstrap_ldap_from_env_reconciles_on_every_boot() {
+        use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        std::env::set_var("JWT_SECRET", "boot-test-jwt-secret-at-least-32-bytes");
+        let base = [
+            ("LDAP_URL", "ldap://dc.local:389"),
+            ("LDAP_BASE_DN", "dc=example,dc=com"),
+        ];
+        let named = [base[0], base[1], ("LDAP_NAME", "corp-ldap")];
+        // (environment, enabled providers afterwards, all providers afterwards)
+        for (env, enabled, total) in [
+            (&[][..], 0, 0),
+            (&base[..], 1, 1),
+            (&base[..], 1, 1),
+            (&named[..], 1, 1),
+            (&[][..], 0, 1),
+        ] {
+            set_only_env(LDAP_ENV, env);
+            bootstrap_ldap_from_env(&iso).await.expect("reconcile");
+            let providers = AuthConfigService::list_ldap(&iso).await.unwrap();
+            assert_eq!(providers.len(), total, "{env:?}");
+            assert_eq!(
+                providers.iter().filter(|p| p.is_enabled).count(),
+                enabled,
+                "{env:?}"
+            );
+        }
+    }
+
+    /// The peer identity is created once and reconciled from config on every
+    /// later boot (#2832).
+    #[tokio::test]
+    async fn init_peer_identity_is_stable_and_follows_config() {
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let mut config = Config {
+            peer_instance_name: "first-name".into(),
+            ..Default::default()
+        };
+        let id = init_peer_identity(&iso, &config).await.expect("create");
+        config.peer_instance_name = "renamed".into();
+        assert_eq!(init_peer_identity(&iso, &config).await.expect("update"), id);
+        let name: String = sqlx::query_scalar("SELECT name FROM peer_instance_identity")
+            .fetch_one(&iso.pool)
+            .await
+            .expect("identity");
+        assert_eq!(name, "renamed");
+    }
+
+    /// An active plugin whose module cannot be loaded does not stop startup,
+    /// and its shared status is left alone: another replica may load it
+    /// (#6639; before, this replica marked it `error` for all).
+    #[tokio::test]
+    async fn plugin_that_fails_to_load_at_startup_keeps_its_status_6639() {
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO plugins (name, version, display_name, status, plugin_type, source_type, \
+                                  wasm_path) \
+             VALUES ('boot-broken', '1.0.0', 'Broken', 'active', 'format_handler', 'wasm_zip', \
+                     '/nonexistent/boot-broken.wasm') \
+             RETURNING id",
+        )
+        .fetch_one(&iso.pool)
+        .await
+        .expect("seed plugin");
+        let (registry, _) = initialize_wasm_plugins_if_enabled(
+            &Config::default(),
+            iso.pool.clone(),
+            dir.path().join("plugins"),
+        )
+        .await
+        .expect("a broken plugin does not fail startup")
+        .expect("plugins are enabled");
+        assert!(registry.get_by_id(id).await.is_none(), "it is not loaded");
+        let status: String =
+            sqlx::query_scalar("SELECT status::text FROM plugins WHERE name = 'boot-broken'")
+                .fetch_one(&iso.pool)
+                .await
+                .expect("status");
+        assert_eq!(status, "active", "the shared status is not changed");
+    }
+
+    /// Remote repositories on a filesystem proxy-cache facade are reported,
+    /// never fatal (#3923).
+    #[tokio::test]
+    async fn unservable_remote_repositories_are_reported_not_fatal() {
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        warn_unservable_remote_repositories(&iso, "azure")
+            .await
+            .expect("no remote repositories");
+        seed_remote_repo(&iso, "unservable-azure", "azure").await;
+        seed_remote_repo(&iso, "servable-fs", "filesystem").await;
+        warn_unservable_remote_repositories(&iso, "azure")
+            .await
+            .expect("reported, not fatal");
+        assert_eq!(count_remote_repositories(&iso).await.unwrap(), 2);
+    }
+
+    const ADMIN_ENV: &[&str] = &[
+        "SKIP_ADMIN_PROVISIONING",
+        "ADMIN_PASSWORD",
+        "ADMIN_PASSWORD_FILE",
+        INITIAL_ADMIN_PASSWORD_ENV,
+        INITIAL_ADMIN_PASSWORD_FILE_ENV,
+        "DEMO_MODE",
+    ];
+
+    async fn admin_state(pool: &sqlx::PgPool) -> Option<(String, bool)> {
+        sqlx::query_as(
+            "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
+        )
+        .fetch_optional(pool)
+        .await
+        .expect("read admin")
+    }
+
+    /// The provisioning branches the other tests do not reach, in boot order
+    /// on one database: opting out, an unusable ADMIN_PASSWORD_FILE, a weak
+    /// preset, an unwritable password file, a federated `admin`, a final
+    /// ADMIN_PASSWORD, that password later edited to a well-known default,
+    /// a restart with the password file present, and one where it can no
+    /// longer be regenerated.
+    #[tokio::test]
+    async fn provision_admin_user_covers_every_startup_outcome() {
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = &iso.pool;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let storage = storage.to_str().unwrap();
+        let blocked_file = dir.path().join("regular-file");
+        std::fs::write(&blocked_file, "").unwrap();
+        let blocked = blocked_file.join("storage");
+        let blocked = blocked.to_str().unwrap();
+        let missing = dir.path().join("missing-secret");
+        let missing = missing.to_str().unwrap();
+        let policy = PasswordPolicyConfig::default();
+
+        // Refused or skipped: nothing is created.
+        for (env, path, ok) in [
+            (&[("SKIP_ADMIN_PROVISIONING", "TRUE")][..], storage, true),
+            (&[("ADMIN_PASSWORD_FILE", missing)][..], storage, false),
+            (&[(INITIAL_ADMIN_PASSWORD_ENV, "admin")][..], storage, false),
+            (&[][..], blocked, false),
+        ] {
+            set_only_env(ADMIN_ENV, env);
+            let outcome = provision_admin_user(pool, path, &policy).await;
+            assert_eq!(outcome.is_ok(), ok, "{env:?} at {path}");
+            assert!(!outcome.unwrap_or(false), "{env:?}");
+            assert!(admin_state(pool).await.is_none(), "{env:?}");
+        }
+
+        // A federated account holds `admin`, and a local account still
+        // carries a federated id (#2875): neither is overwritten.
+        sqlx::query(
+            "INSERT INTO users (username, email, password_hash, auth_provider, external_id, \
+                                is_admin) \
+             VALUES ('admin', 'sso-admin@test.local', 'federated-hash', 'oidc', 'sso|admin', true), \
+                    ('merged', 'merged@test.local', 'merged-hash', 'local', 'sso|merged', false)",
+        )
+        .execute(pool)
+        .await
+        .expect("seed federated rows");
+        set_only_env(ADMIN_ENV, &[]);
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert_eq!(admin_state(pool).await.unwrap().0, "federated-hash");
+        sqlx::query("DELETE FROM users WHERE username IN ('admin', 'merged')")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // A final ADMIN_PASSWORD: created, no gate.
+        set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", "Final-Admin-Pass-1!")]);
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert!(!admin_state(pool).await.unwrap().1);
+
+        // Edited afterwards to a well-known default: ignored, gate armed.
+        set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", "admin")]);
+        assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
+        let (hash, must_change) = admin_state(pool).await.unwrap();
+        assert!(must_change);
+
+        // Gate armed, password file present: kept as is.
+        let password_file = std::path::Path::new(storage).join("admin.password");
+        std::fs::write(&password_file, "kept\n").unwrap();
+        set_only_env(ADMIN_ENV, &[]);
+        assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&password_file).unwrap(), "kept\n");
+
+        // Gate armed, file missing and not writable: the old hash stays.
+        assert!(provision_admin_user(pool, blocked, &policy).await.unwrap());
+        assert_eq!(admin_state(pool).await.unwrap().0, hash);
+
+        // First boot with a well-known ADMIN_PASSWORD: gate armed and the
+        // password file written.
+        sqlx::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let fresh = dir.path().join("fresh");
+        set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", "changeme")]);
+        let armed = provision_admin_user(pool, fresh.to_str().unwrap(), &policy)
+            .await
+            .unwrap();
+        set_only_env(ADMIN_ENV, &[]);
+        assert!(armed);
+        assert!(fresh.join("admin.password").is_file());
+    }
+
+    #[test]
+    fn write_file_private_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        // No parent directory: the temp file cannot be created.
+        assert!(write_file_private(&dir.path().join("missing/admin.password"), b"x").is_err());
+        // A directory in the way: the rename fails and the temp file goes.
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(write_file_private(&occupied, b"x").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The test harness's argv names none of the subcommands, so all return.
+    #[test]
+    fn subcommands_are_not_run_without_their_argument() {
+        run_healthcheck_subcommand_if_requested();
+        run_tls_probe_subcommand_if_requested();
+        run_db_migrate_subcommand_if_requested();
     }
 }
 // warm cache benchmark

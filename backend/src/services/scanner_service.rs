@@ -1918,9 +1918,10 @@ impl ScanWorkspace {
             // npm there is no merge concern: a lockfile the archive happens to
             // ship stays exactly where it is and is graded on its own, and the
             // pin-scoped `dedupe_findings` collapses the overlap. Cargo is the
-            // exception: a crate's own `Cargo.lock` is removed first, because
-            // no consumer ever resolves against it (#5143, see
-            // [`Self::drop_bundled_cargo_locks`]).
+            // exception: a crate's own `Cargo.lock` is removed first, and so is
+            // any other ecosystem's lockfile when the crate has no build script
+            // or proc-macro, because cargo never installs from any of them
+            // (#5143, #6440, see [`Self::drop_bundled_dependency_files`]).
             ComponentEcosystem::RubyGems => {
                 Self::write_pin_file(
                     workspace,
@@ -1930,7 +1931,7 @@ impl ScanWorkspace {
                 .await
             }
             ComponentEcosystem::Cargo => {
-                Self::drop_bundled_cargo_locks(extract_root).await;
+                Self::drop_bundled_dependency_files(extract_root, pin).await;
                 Self::write_pin_file(
                     workspace,
                     &PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME),
@@ -2144,51 +2145,75 @@ impl ScanWorkspace {
         Ok(())
     }
 
-    /// Remove every `Cargo.lock` the crate itself ships, so a pinned `.crate`
-    /// is graded on its own coordinate and nothing else (#5143).
+    /// Remove the dependency lockfiles and manifests the crate itself ships, so
+    /// a pinned `.crate` is graded on its own coordinate and nothing else
+    /// (#5143, #6440). Its own `Cargo.lock` always goes. The other ecosystems'
+    /// files ([`BUNDLED_DEPENDENCY_FILE_NAMES`]) go only when the crate runs no
+    /// code while a dependent builds it ([`crate_runs_code_at_build`]).
     ///
     /// Many published crates (every binary crate, and libraries whose authors
     /// commit one) ship a `Cargo.lock`. Both engines catalog it, so the crate
     /// used to be graded on every package in its author's build: a proxied
-    /// `async-ctrlc@1.2.0` was blocked for `crossbeam-deque@0.7.3`. Cargo
-    /// never reads a dependency's lockfile; a dependent resolves its whole
-    /// graph from its own. The one consumer that does read it,
-    /// `cargo install --locked`, downloads every locked crate through the
-    /// same registry, where each is graded on its own coordinate. Removing
-    /// the bundled lockfile therefore loses no coverage for what a consumer
-    /// installs. The crate's identity was already checked against its own
-    /// `Cargo.toml` ([`pin_agrees_with_content`]) before a pin exists, and
-    /// the pin is written right after this.
+    /// `async-ctrlc@1.2.0` was blocked for `crossbeam-deque@0.7.3` (#5143).
+    /// Crates also ship test fixtures and examples written for other
+    /// ecosystems, and both engines catalog those too:
+    /// `rustls-platform-verifier@0.7.1` ships a Go test mock (`go.mod`,
+    /// `go.sum`), `sea-orm@2.0.0-rc.41` an example web frontend
+    /// (`package-lock.json`) and `sea-schema@0.18.0` a PHP test fixture
+    /// (`composer.lock`), so each was blocked for an advisory in a Go, npm or
+    /// Composer package (#6440).
     ///
-    /// Only the archive namespace ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the
-    /// pin under [`SCAN_PIN_SUBDIR`] is out of reach. Extraction never
-    /// materialises symlinks, and the walk does not follow them.
+    /// Cargo never reads any of these files. A dependent resolves its whole
+    /// graph from its own `Cargo.lock`. The one consumer that reads a
+    /// dependency's `Cargo.lock`, `cargo install --locked`, downloads every
+    /// locked crate through the same registry, where each is graded on its
+    /// own coordinate. Nothing in cargo installs the npm, Go, Composer or other
+    /// packages another ecosystem's lockfile names. A build script or a
+    /// proc-macro can, though: it runs arbitrary code during the dependent's
+    /// build and could install from a bundled `package-lock.json` or
+    /// `go.mod`. So a crate that declares a build script, or a proc-macro
+    /// library, keeps its foreign lockfiles graded, as does a crate whose
+    /// manifest cannot be read. Bundled binaries and archives (a vendored
+    /// `.jar`, a prebuilt library) are on no list and stay graded, because a
+    /// build script can run or link them.
     ///
-    /// A failure is logged and the scan goes on: a lockfile left behind is
-    /// graded as before this change, which can over-block but never under-
-    /// grade, while a hard error would turn into an inconclusive scan that a
-    /// `fail_open` remote serves ungraded.
-    async fn drop_bundled_cargo_locks(extract_root: &Path) {
+    /// The crate's identity was already checked against its own `Cargo.toml`
+    /// ([`pin_agrees_with_content`]) before a pin exists, and the pin is
+    /// written right after this. Only the archive namespace
+    /// ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the pin under
+    /// [`SCAN_PIN_SUBDIR`] is out of reach. Extraction never materialises
+    /// symlinks, and the walk does not follow them.
+    ///
+    /// A failure is logged and the scan goes on. A file left behind is
+    /// graded as before this change, which can over-block but never
+    /// under-grade. A hard error would turn into an inconclusive scan, which
+    /// a `fail_open` remote serves ungraded.
+    async fn drop_bundled_dependency_files(extract_root: &Path, pin: &ExpectedComponent) {
         let root = extract_root.to_path_buf();
-        let removed =
-            tokio::task::spawn_blocking(move || remove_files_named(&root, CARGO_LOCK_NAME)).await;
+        let pin = pin.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            let names: &[&str] = if crate_runs_code_at_build(&root, &pin) {
+                &[CARGO_LOCK_NAME]
+            } else {
+                BUNDLED_DEPENDENCY_FILE_NAMES
+            };
+            remove_files_named(&root, names)
+        })
+        .await;
         match removed {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => debug!(
-                "Removed {} bundled {} from {} before pinning (#5143)",
+                "Removed {} bundled dependency lockfile(s)/manifest(s) from {} before pinning (#5143, #6440)",
                 n,
-                CARGO_LOCK_NAME,
                 extract_root.display()
             ),
             Ok(Err(e)) => warn!(
-                "Failed to remove bundled {} from {}: {}; it will be graded",
-                CARGO_LOCK_NAME,
+                "Failed to remove bundled dependency files from {}: {}; they will be graded",
                 extract_root.display(),
                 e
             ),
             Err(e) => warn!(
-                "Bundled {} removal task failed for {}: {}; it will be graded",
-                CARGO_LOCK_NAME,
+                "Bundled dependency file removal task failed for {}: {}; they will be graded",
                 extract_root.display(),
                 e
             ),
@@ -2669,14 +2694,93 @@ fn widen_owner_modes(root: &Path) {
     }
 }
 
-/// Remove every regular file under `root` whose name is exactly `name`, at any
-/// depth, and return how many were removed. Symlinks are neither followed nor
-/// removed. Blocking; run it off the async workers.
-fn remove_files_named(root: &Path, name: &str) -> std::io::Result<usize> {
+/// Whether the crate unpacked under `extract_root` can run code while a
+/// dependent builds it: a build script or a proc-macro library (#6440). Such a
+/// crate keeps its non-Cargo lockfiles graded, because its code could install
+/// from them ([`ScanWorkspace::drop_bundled_dependency_files`]).
+///
+/// Read from the crate's own `Cargo.toml`: the single manifest one level
+/// below `extract_root`, in the `<name>-<version>` directory `cargo package`
+/// lays it out in, whose `[package]` name and version are the `pin` that
+/// [`pin_agrees_with_content`] already verified. Cargo's two rules follow:
+/// a proc-macro library (`[lib] proc-macro = true`, `proc_macro = true`, or
+/// the legacy `crate-type`/`crate_type` list containing `"proc-macro"`) runs
+/// at build time; otherwise `cargo package` writes `build = false` when there
+/// is no build script, and an absent `build` key falls back to a `build.rs`
+/// next to the manifest. Anything that cannot be decided (no manifest, more
+/// than one, one in another directory or for another crate, unreadable,
+/// unparsable, an unexpected `build` value) answers `true`, so the files stay
+/// graded. Blocking; run it off the async workers.
+fn crate_runs_code_at_build(extract_root: &Path, pin: &ExpectedComponent) -> bool {
+    let Ok(entries) = std::fs::read_dir(extract_root) else {
+        return true;
+    };
+    let mut manifests = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path().join("Cargo.toml"))
+        .filter(|p| p.is_file());
+    let (Some(manifest), None) = (manifests.next(), manifests.next()) else {
+        return true;
+    };
+    let Some(parsed) = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|body| toml::from_str::<toml::Value>(&body).ok())
+    else {
+        return true;
+    };
+    let package = parsed.get("package");
+    let field = |key: &str| {
+        package
+            .and_then(|p| p.get(key))
+            .and_then(toml::Value::as_str)
+    };
+    let (Some(name), Some(version)) = (field("name"), field("version")) else {
+        return true;
+    };
+    let dir_name = manifest
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str);
+    if !pin_agrees_with(pin, name, version) || dir_name != Some(&*format!("{name}-{version}")) {
+        return true;
+    }
+    if lib_is_proc_macro(parsed.get("lib")) {
+        return true;
+    }
+    match package.and_then(|p| p.get("build")) {
+        Some(toml::Value::Boolean(false)) => false,
+        None => manifest.with_file_name("build.rs").exists(),
+        Some(_) => true,
+    }
+}
+
+/// Whether a `[lib]` table declares a proc-macro, in any spelling cargo
+/// accepts: `proc-macro`/`proc_macro = true`, or a `crate-type`/`crate_type`
+/// list containing `"proc-macro"` (the legacy form).
+fn lib_is_proc_macro(lib: Option<&toml::Value>) -> bool {
+    let Some(lib) = lib else {
+        return false;
+    };
+    let flag = ["proc-macro", "proc_macro"]
+        .iter()
+        .any(|key| lib.get(*key).and_then(toml::Value::as_bool) == Some(true));
+    let crate_type = ["crate-type", "crate_type"].iter().any(|key| {
+        lib.get(*key)
+            .and_then(toml::Value::as_array)
+            .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("proc-macro")))
+    });
+    flag || crate_type
+}
+
+/// Remove every regular file under `root` whose name is exactly one of
+/// `names`, at any depth, and return how many were removed. Symlinks are
+/// neither followed nor removed. Blocking; run it off the async workers.
+fn remove_files_named(root: &Path, names: &[&str]) -> std::io::Result<usize> {
     let mut removed = 0;
     for entry in walkdir::WalkDir::new(root) {
         let entry = entry.map_err(std::io::Error::from)?;
-        if entry.file_type().is_file() && entry.file_name() == name {
+        if entry.file_type().is_file() && names.iter().any(|n| entry.file_name() == *n) {
             std::fs::remove_file(entry.path())?;
             removed += 1;
         }
@@ -2714,6 +2818,54 @@ pub(crate) const GEMFILE_LOCK_NAME: &str = "Gemfile.lock";
 /// library `.crate` usually ships `Cargo.toml` but no `Cargo.lock` (#3603);
 /// one that does ship it has it removed before the pin is written (#5143).
 pub(crate) const CARGO_LOCK_NAME: &str = "Cargo.lock";
+
+/// Dependency lockfiles and manifests that a pinned `.crate` with no build
+/// script and no proc-macro has removed from its scan workspace before the pin
+/// is written (#5143, #6440, [`ScanWorkspace::drop_bundled_dependency_files`];
+/// a crate that runs code at build time loses only its `Cargo.lock`). Each is a
+/// file the bundled engines catalog in directory mode, and none is ever read
+/// by cargo on a dependent's behalf: the crate's own `Cargo.lock`, then the
+/// lockfiles and dependency manifests of other ecosystems that crates ship as
+/// test fixtures, examples or bindings. Names match exactly, at any depth.
+/// Binaries and archives are deliberately absent: they stay graded.
+pub(crate) const BUNDLED_DEPENDENCY_FILE_NAMES: &[&str] = &[
+    CARGO_LOCK_NAME,
+    // Go
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    // JavaScript
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    // Python
+    "requirements.txt",
+    "Pipfile.lock",
+    "poetry.lock",
+    "uv.lock",
+    "pdm.lock",
+    // PHP
+    "composer.lock",
+    // Ruby
+    "Gemfile.lock",
+    "gems.locked",
+    // JVM
+    "pom.xml",
+    "gradle.lockfile",
+    // .NET
+    "packages.lock.json",
+    "packages.config",
+    // Dart, Swift, CocoaPods, Elixir, Erlang, C/C++
+    "pubspec.lock",
+    "Package.resolved",
+    "Podfile.lock",
+    "mix.lock",
+    "rebar.lock",
+    "conan.lock",
+];
 
 /// The .NET dependency manifest the CVE engine catalogs from a directory. The
 /// basename is FIXED rather than derived from the pinned id: it is a path
@@ -2969,8 +3121,10 @@ pub(crate) fn gemfile_lock_pin(name: &str, version: &str) -> String {
 ///
 /// Many crates do ship a `Cargo.lock` (every binary crate does). That file
 /// describes the author's build, which no consumer resolves against, so it is
-/// removed from the workspace and this pin is the crate's only gradeable
-/// component (#5143, [`ScanWorkspace::drop_bundled_cargo_locks`]).
+/// removed from the workspace, with any other ecosystem's lockfile the crate
+/// bundles when it has no build script or proc-macro, and this pin is the
+/// crate's only gradeable Cargo component (#5143, #6440,
+/// [`ScanWorkspace::drop_bundled_dependency_files`]).
 ///
 /// `checksum` is deliberately omitted: it is absent in real lockfiles for
 /// path/git sources and neither parser requires it, so inventing one would add
@@ -6539,6 +6693,101 @@ async fn run_inline_proxy_scanners_target(
     Ok(verdict)
 }
 
+/// How long a scan worker's reported CVE scanner version counts as live: four
+/// of its 30 s sweeps. Past that the worker is taken as gone, and with no live
+/// worker an instance without grype has no version to compare (TTL only, as
+/// for an unknown version).
+pub(crate) const REPORTED_CVE_SCANNER_VERSION_LIVE_SECS: f64 = 120.0;
+
+/// How long an instance without a CVE scanner of its own reuses the live
+/// versions it last read.
+const REPORTED_CVE_SCANNER_VERSION_CACHE: Duration = Duration::from_secs(30);
+
+/// Rows of workers gone longer than this are deleted on a sweep. Every
+/// restart reports under a new worker identity.
+const REPORTED_CVE_SCANNER_VERSION_RETENTION_SECS: f64 = 86_400.0;
+
+/// Record the CVE scanner version this scan worker runs, one row per worker,
+/// refreshed on every sweep. Instances without grype (API pods) compare stored
+/// verdicts against the versions of the live workers, so workers whose
+/// vulnerability databases updated at different times never overwrite each
+/// other.
+pub(crate) async fn publish_cve_scanner_version(
+    db: &PgPool,
+    worker_id: &str,
+    version: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO scan_worker_scanner_versions (worker_id, cve_scanner_version, reported_at) \
+         VALUES ($1, $2, NOW()) \
+         ON CONFLICT (worker_id) DO UPDATE SET \
+             cve_scanner_version = EXCLUDED.cve_scanner_version, reported_at = NOW()",
+    )
+    .bind(worker_id)
+    .bind(version)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query(
+        "DELETE FROM scan_worker_scanner_versions \
+         WHERE reported_at < NOW() - make_interval(secs => $1)",
+    )
+    .bind(REPORTED_CVE_SCANNER_VERSION_RETENTION_SECS)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Distinct CVE scanner versions the live scan workers run, newest
+/// vulnerability-DB build first. Empty when no worker reported within
+/// `live_secs` or the read failed.
+pub(crate) async fn read_live_cve_scanner_versions(db: &PgPool, live_secs: f64) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT cve_scanner_version FROM scan_worker_scanner_versions \
+         WHERE reported_at > NOW() - make_interval(secs => $1) \
+         GROUP BY cve_scanner_version \
+         ORDER BY split_part(cve_scanner_version, '+db-', 2) DESC, MAX(reported_at) DESC",
+    )
+    .bind(live_secs)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to read the scan workers' CVE scanner versions");
+        Vec::new()
+    })
+}
+
+/// [`read_live_cve_scanner_versions`] behind a short per-process cache, so the
+/// serve path reads the table at most every 30 s.
+async fn live_cve_scanner_versions(db: &PgPool) -> Arc<Vec<String>> {
+    static CACHE: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
+    if let Some((at, versions)) = CACHE.lock().ok().and_then(|c| c.clone()) {
+        if at.elapsed() < REPORTED_CVE_SCANNER_VERSION_CACHE {
+            return versions;
+        }
+    }
+    let versions =
+        Arc::new(read_live_cve_scanner_versions(db, REPORTED_CVE_SCANNER_VERSION_LIVE_SECS).await);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((Instant::now(), Arc::clone(&versions)));
+    }
+    versions
+}
+
+/// The version to compare a stored verdict against on an instance without
+/// grype: the verdict's own version when a live worker runs it (so it is
+/// fresh, whichever worker graded it), otherwise the newest live one. `None`
+/// with no live worker.
+pub(crate) fn reported_version_for(live: &[String], stored: Option<&str>) -> Option<String> {
+    if let Some(stored) = stored {
+        if live.iter().any(|v| v == stored) {
+            return Some(stored.to_owned());
+        }
+    }
+    live.first().cloned()
+}
+
 /// Live version string of the CVE-authoritative scanner (Grype), e.g.
 /// `grype-0.83.0`.
 ///
@@ -6632,6 +6881,12 @@ pub trait Scanner: Send + Sync {
     /// absent or down, must not fail-close the proxy path.
     fn is_cve_authoritative(&self) -> bool {
         false
+    }
+
+    /// Whether this process can run the scanner's engine. `false` only for an
+    /// engine this image does not ship (grype on the image without it).
+    fn is_installed(&self) -> bool {
+        true
     }
 
     /// Run the scan against artifact content and metadata. Returns both
@@ -9296,7 +9551,7 @@ impl DependencyScanner {
             excluded: conda_excluded,
         } = Self::plan_conda_queries(
             batch,
-            crate::services::conda_identity::process_alias_map(),
+            &crate::services::conda_identity::process_alias_map(),
             self.advisory.exclusions(),
         );
 
@@ -9730,8 +9985,12 @@ mod construction {
             // image and intentionally stays fail-closed: a missing grype binary is
             // `classify_grype_spawn_error` -> hard error -> `failed`, the safety net
             // for an image that somehow ships no scanner engine at all.
-            info!("Grype scanner enabled");
             let mut grype_scanner = GrypeScanner::new(scan_workspace_path.clone());
+            if grype_scanner.is_installed() {
+                info!("Grype scanner enabled");
+            } else {
+                warn!("Grype scanner enabled but grype is not installed, grype scans fail here");
+            }
             // Wire the per-repo token minter so grype's registry pull is
             // authenticated for private images (#2093).
             if let Some(identity) = scan_identity.clone() {
@@ -10116,12 +10375,32 @@ impl ScannerService {
     /// `current_version` so a cached verdict from an older scanner / CVE-DB
     /// forces a re-scan instead of serving stale-clean until the TTL expires.
     ///
+    /// Without the engine installed here, the newest version a live scan
+    /// worker reports, see [`Self::cve_scanner_version_for`].
+    pub async fn cve_scanner_version(&self) -> Option<String> {
+        self.cve_scanner_version_for(None).await
+    }
+
+    /// [`Self::cve_scanner_version`] for one stored verdict. Without the
+    /// engine installed here, the verdict's own version when a live scan
+    /// worker runs it, else the newest live one, `None` with no live worker.
     /// Also records the version's first sighting for the vulnerability-DB
     /// update grace (#6300), once per version per process.
-    pub async fn cve_scanner_version(&self) -> Option<String> {
-        let version = cve_authoritative_scanner_version(&self.scanners).await?;
+    pub async fn cve_scanner_version_for(&self, stored: Option<&str>) -> Option<String> {
+        let cve = self.scanners.iter().find(|s| s.is_cve_authoritative())?;
+        let version = if cve.is_installed() {
+            cve.version().await
+        } else {
+            reported_version_for(&live_cve_scanner_versions(&self.db).await, stored)
+        }?;
         crate::services::proxy_scan_service::observe_live_scanner_version(&self.db, &version).await;
         Some(version)
+    }
+
+    /// The CVE scanner version this process can run itself, without the
+    /// version the scan workers report.
+    pub async fn local_cve_scanner_version(&self) -> Option<String> {
+        cve_authoritative_scanner_version(&self.scanners).await
     }
 
     /// Test-only constructor with injected leaf scanners, for handler tests
@@ -10894,7 +11173,7 @@ impl ScannerService {
                             &repository_format,
                             &scope_name,
                             scope_version.as_deref(),
-                            crate::services::conda_identity::process_alias_map(),
+                            &crate::services::conda_identity::process_alias_map(),
                         );
                     let findings = match &component_scope {
                         Some(scope) => {
@@ -11389,6 +11668,18 @@ impl ScannerService {
         // source repo. `purl_type` comes from the repo format because
         // purl encoding is a property of the format, not the artifact.
         let repo_format = repo_row.as_ref().and_then(|(_, fmt)| fmt.clone());
+        // DT-only policy: local scans/results/gates have already completed.
+        // Parse real coordinates before inventory extraction or SBOM generation.
+        let maven_coordinates = dt.maven_coordinates(repo_format.as_deref(), &artifact.path);
+        if let Some(coordinates) = maven_coordinates.as_ref() {
+            if dt.excludes_maven_classifier(coordinates) {
+                info!(artifact_id = %artifact.id, maven_group = %coordinates.group_id,
+                    maven_artifact = %coordinates.artifact_id, maven_version = %coordinates.version,
+                    classifier = ?coordinates.classifier,
+                    "Excluded Maven classifier from Dependency-Track submission");
+                return;
+            }
+        }
         let (repo_label, purl_type) =
             derive_dt_project_info(repo_row, &artifact.repository_id.to_string());
         let project_name = artifact.name.as_str();
@@ -11549,14 +11840,26 @@ impl ScannerService {
         // the endpoint URL, the DT response body, and (on 401/403) the
         // required DT team permissions. Without this, the operator sees a
         // fully green scan even when DT silently rejects every upload.
-        let dt_project = match dt
-            .get_or_create_project(
-                project_name,
-                artifact.version.as_deref(),
-                Some(&format!("Repository: {}", repo_label)),
+        let description = format!("Repository: {}", repo_label);
+        let project_result = if let Some(coordinates) =
+            maven_coordinates.as_ref().filter(|_| dt.auto_collections())
+        {
+            dt.get_or_create_maven_project(
+                &self.db,
+                artifact.repository_id,
+                coordinates,
+                &description,
             )
             .await
-        {
+        } else {
+            dt.get_or_create_project(
+                project_name,
+                artifact.version.as_deref(),
+                Some(&description),
+            )
+            .await
+        };
+        let dt_project = match project_result {
             Ok(p) => p,
             Err(e) => {
                 error!(
@@ -12101,15 +12404,18 @@ impl ScannerService {
                 return;
             }
         };
-        if let Err(e) = sqlx::query(
+        // Over anything but a rejection, a status this build does not
+        // recognise included: a block landing is always safe (#6819).
+        if let Err(e) = sqlx::query(concat!(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = $2, \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
                                            AND quarantine_until IS NULL \
                                       THEN quarantine_source ELSE $4 END \
-             WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'rejected' \
-               AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
-        )
+             WHERE id = $1 AND ",
+            crate::services::quarantine_service::quarantine_may_land_sql!(),
+            " AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
+        ))
         .bind(row_id)
         .bind(&reason)
         .bind(bind.as_deref())
@@ -12343,17 +12649,20 @@ impl ScannerService {
         } else {
             // Deliberate change from the unguarded pre-enforcement UPDATE: a
             // completing scan must never downgrade a concurrently set admin
-            // quarantine, nor a terminal admin rejection.
-            sqlx::query(
+            // quarantine, nor a terminal admin rejection; and `clean` or
+            // `flagged` never lands on a status this build does not recognise
+            // (the same allow-list as the download gate, #6819), while
+            // `quarantined` still does.
+            sqlx::query(concat!(
                 "UPDATE artifacts SET quarantine_status = $2, \
                        quarantine_until = CASE WHEN $2 = 'quarantined' THEN NULL ELSE quarantine_until END, \
                        quarantine_reason = $3, \
                        quarantine_source = CASE WHEN $2 = 'quarantined' THEN $5 \
                                                 ELSE quarantine_source END \
-                 WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'quarantined' \
-                       AND quarantine_status IS DISTINCT FROM 'rejected' \
-                       AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
-            )
+                 WHERE id = $1 AND ",
+                crate::services::quarantine_service::scan_status_write_allowed_sql!("$2"),
+                " AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
+            ))
             .bind(artifact_id)
             .bind(&decision.status)
             .bind(&decision.reason)
@@ -12489,25 +12798,6 @@ pub(crate) mod test_helpers {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
-    }
-
-    /// Assert that a scan result is an error containing the expected label.
-    pub fn assert_scan_failed(
-        result: &crate::error::Result<crate::services::scanner_service::ScanOutput>,
-        expected_label: &str,
-    ) {
-        assert!(
-            result.is_err(),
-            "scan() must return Err, not Ok(vec![]), when {} fails",
-            expected_label
-        );
-        let err_msg = result.as_ref().unwrap_err().to_string();
-        assert!(
-            err_msg.contains(&format!("{} failed", expected_label)),
-            "error message should contain '{} failed', got: {}",
-            expected_label,
-            err_msg
-        );
     }
 
     /// A non-login scanner service-account `User` fixture (#2093). Shared by the
@@ -14198,6 +14488,154 @@ mod tests {
             post_scan_status_decision(None, 1, Some(&ok), false).status,
             "flagged"
         );
+    }
+
+    /// A `ScannerService` with no grype installed, as on an API pod without it.
+    fn service_without_grype(pool: &PgPool, ws: &str) -> ScannerService {
+        ScannerService {
+            db: pool.clone(),
+            scanners: vec![Arc::new(
+                crate::services::grype_scanner::GrypeScanner::new(ws.to_string()).with_binary(None),
+            )],
+            scan_result_service: Arc::new(ScanResultService::new(pool.clone())),
+            scan_config_service: Arc::new(ScanConfigService::new(pool.clone())),
+            storage: Arc::new(crate::storage::filesystem::FilesystemStorage::new(ws)),
+            storage_registry: Arc::new(crate::storage::StorageRegistry::new(
+                HashMap::new(),
+                "filesystem".to_string(),
+            )),
+            storage_base_path: ws.to_string(),
+            scan_workspace_path: ws.to_string(),
+            dependency_track: None,
+            scan_queue_enabled: Default::default(),
+        }
+    }
+
+    async fn clear_worker_versions(pool: &PgPool) {
+        sqlx::query("DELETE FROM scan_worker_scanner_versions")
+            .execute(pool)
+            .await
+            .expect("clear worker versions");
+    }
+
+    #[test]
+    fn reported_version_is_the_verdicts_own_when_a_live_worker_runs_it() {
+        let live = vec![
+            "grype-1+db-2026-11-14".to_string(),
+            "grype-1+db-2026-11-13".to_string(),
+        ];
+        for stored in ["grype-1+db-2026-11-14", "grype-1+db-2026-11-13"] {
+            assert_eq!(
+                reported_version_for(&live, Some(stored)).as_deref(),
+                Some(stored)
+            );
+        }
+        assert_eq!(
+            reported_version_for(&live, Some("grype-1+db-2026-11-12")).as_deref(),
+            Some("grype-1+db-2026-11-14")
+        );
+        assert_eq!(
+            reported_version_for(&live, None).as_deref(),
+            Some("grype-1+db-2026-11-14")
+        );
+        assert_eq!(
+            reported_version_for(&[], Some("grype-1+db-2026-11-14")),
+            None
+        );
+    }
+
+    /// Two workers on different vulnerability-DB builds: a verdict either one
+    /// graded stays fresh on an instance without grype, whichever worker
+    /// reported last. An older build than any live worker runs is stale.
+    /// `_queued`: scan worker tests publish too.
+    #[tokio::test]
+    async fn verdicts_of_every_live_worker_stay_fresh_without_grype_queued() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        clear_worker_versions(&pool).await;
+        let (old, new) = ("grype-0.121.3+db-2026-11-13", "grype-0.121.3+db-2026-11-14");
+        for (worker, version) in [("w-a", old), ("w-b", new), ("w-a", old)] {
+            publish_cve_scanner_version(&pool, worker, version)
+                .await
+                .expect("publish");
+        }
+        assert_eq!(
+            read_live_cve_scanner_versions(&pool, REPORTED_CVE_SCANNER_VERSION_LIVE_SECS).await,
+            vec![new.to_string(), old.to_string()]
+        );
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let service = service_without_grype(&pool, &workspace.path().to_string_lossy());
+        assert_eq!(service.local_cve_scanner_version().await, None);
+        let now = Utc::now();
+        let scanned_at = now - chrono::Duration::hours(1);
+        for stored in [old, new] {
+            let live = service.cve_scanner_version_for(Some(stored)).await;
+            assert!(
+                crate::services::proxy_scan_service::verdict_is_fresh(
+                    scanned_at,
+                    Some(stored),
+                    live.as_deref(),
+                    DEDUP_TTL_DAYS as i64,
+                    now
+                ),
+                "a verdict graded by a live worker ({stored}) is fresh, compared against {live:?}"
+            );
+        }
+        let older = "grype-0.121.3+db-2026-11-12";
+        let live = service.cve_scanner_version_for(Some(older)).await;
+        assert!(!crate::services::proxy_scan_service::verdict_is_fresh(
+            scanned_at,
+            Some(older),
+            live.as_deref(),
+            DEDUP_TTL_DAYS as i64,
+            now
+        ));
+        assert_eq!(service.cve_scanner_version().await.as_deref(), Some(new));
+
+        clear_worker_versions(&pool).await;
+    }
+
+    /// With every worker gone, the version they last reported stops counting
+    /// after four sweeps, and a worker gone a day is deleted on the next one.
+    #[tokio::test]
+    async fn a_version_no_live_worker_reports_is_ignored_without_grype_queued() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        clear_worker_versions(&pool).await;
+        let version = "grype-0.121.3+db-2026-11-13";
+        publish_cve_scanner_version(&pool, "w-gone", version)
+            .await
+            .expect("publish");
+        publish_cve_scanner_version(&pool, "w-long-gone", version)
+            .await
+            .expect("publish");
+        sqlx::query(
+            "UPDATE scan_worker_scanner_versions SET reported_at = NOW() - CASE worker_id \
+             WHEN 'w-gone' THEN interval '5 minutes' ELSE interval '2 days' END",
+        )
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let service = service_without_grype(&pool, &workspace.path().to_string_lossy());
+        assert_eq!(service.cve_scanner_version_for(Some(version)).await, None);
+        assert_eq!(service.cve_scanner_version().await, None);
+
+        publish_cve_scanner_version(&pool, "w-new", "grype-0.121.3+db-2026-11-14")
+            .await
+            .expect("publish");
+        let workers: Vec<String> =
+            sqlx::query_scalar("SELECT worker_id FROM scan_worker_scanner_versions ORDER BY 1")
+                .fetch_all(&pool)
+                .await
+                .expect("rows");
+        assert_eq!(workers, vec!["w-gone".to_string(), "w-new".to_string()]);
+
+        clear_worker_versions(&pool).await;
     }
 
     /// Build a `ScannerService` wired to the fixture's pool and storage.
@@ -18295,6 +18733,286 @@ mod tests {
             cargo_locks_under(&ws),
             vec![PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("example.com/m@v1.0.0/rust/Cargo.lock")]
         );
+    }
+
+    /// Every path under `root` whose file name is in
+    /// [`BUNDLED_DEPENDENCY_FILE_NAMES`], relative to `root`, sorted.
+    fn bundled_dependency_files_under(root: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = walkdir::WalkDir::new(root)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.file_type().is_file()
+                    && BUNDLED_DEPENDENCY_FILE_NAMES
+                        .iter()
+                        .any(|n| e.file_name() == *n)
+            })
+            .map(|e| e.path().strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// A crate shaped like the three in #6440: a Go test mock
+    /// (`rustls-platform-verifier@0.7.1`), an example web frontend
+    /// (`sea-orm@2.0.0-rc.41`) and a PHP test fixture (`sea-schema@0.18.0`),
+    /// each naming a package with a critical advisory, plus a vendored jar and
+    /// files whose names only resemble a lockfile.
+    fn crate_with_foreign_lockfiles() -> Bytes {
+        crate_with_foreign_lockfiles_and(
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nbuild = false\n",
+            &[],
+        )
+    }
+
+    /// [`crate_with_foreign_lockfiles`] with the given `Cargo.toml` and extra
+    /// entries (paths relative to the crate root).
+    fn crate_with_foreign_lockfiles_and(manifest: &str, extra: &[(&str, &[u8])]) -> Bytes {
+        let mut entries: Vec<(String, Vec<u8>)> = extra
+            .iter()
+            .map(|(path, body)| (format!("demo-1.0.0/{path}"), body.to_vec()))
+            .collect();
+        entries.push(("demo-1.0.0/Cargo.toml".into(), manifest.as_bytes().to_vec()));
+        for (path, body) in FOREIGN_LOCKFILE_CRATE_ENTRIES {
+            entries.push((format!("demo-1.0.0/{path}"), body.to_vec()));
+        }
+        let borrowed: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.clone()))
+            .collect();
+        Bytes::from(build_tar_gz(&borrowed))
+    }
+
+    const FOREIGN_LOCKFILE_CRATE_ENTRIES: &[(&str, &[u8])] = &[
+        ("Cargo.lock", BUNDLED_CARGO_LOCK.as_bytes()),
+        (
+            "src/tests/verification_mock/go.mod",
+            b"module mock\n\ngo 1.17\n\nrequire golang.org/x/crypto v0.0.0-20211117183948-ae814b36b871\n",
+        ),
+        (
+            "src/tests/verification_mock/go.sum",
+            b"golang.org/x/crypto v0.0.0-20211117183948-ae814b36b871 h1:x=\n",
+        ),
+        (
+            "examples/frontend/package-lock.json",
+            br#"{"name":"f","lockfileVersion":3,"packages":{"node_modules/form-data":{"version":"4.0.0"}}}"#,
+        ),
+        (
+            "tests/sakila/composer.lock",
+            br#"{"packages":[{"name":"doctrine/dbal","version":"3.0.0"}]}"#,
+        ),
+        ("android/libs/helper.jar", b"PK\x03\x04"),
+        ("tests/go.mod.orig", b"module old\n"),
+        ("src/lib.rs", b"// lib\n"),
+    ];
+
+    /// #6440: a pinned `.crate` with no build script (`build = false`) drops
+    /// every bundled dependency lockfile or manifest, not only its own
+    /// `Cargo.lock`. Cargo never installs from a Go,
+    /// npm or Composer lockfile inside a crate, so none of them may reach
+    /// either engine; the pin is the only dependency file left. Everything
+    /// else the crate ships, including a vendored jar and look-alike names,
+    /// is untouched.
+    #[tokio::test]
+    async fn test_prepare_pinned_drops_foreign_lockfiles_6440() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = crate_with_foreign_lockfiles();
+        let pin = ExpectedComponent::new(ComponentEcosystem::Cargo, "demo", "1.0.0");
+        assert!(
+            pin_agrees_with_content(&content, &pin, "demo-1.0.0.crate"),
+            "the fixture must be a crate the serve path would pin"
+        );
+
+        let workspace =
+            pinned_workspace(&tmp.path().join("ws"), "demo-1.0.0.crate", &content, &pin).await;
+
+        assert_eq!(
+            bundled_dependency_files_under(&workspace),
+            vec![PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME)],
+            "the pin must be the only dependency file either engine can catalog"
+        );
+        let crate_root = workspace.join(SCAN_ARCHIVE_SUBDIR).join("demo-1.0.0");
+        for kept in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "android/libs/helper.jar",
+            "tests/go.mod.orig",
+        ] {
+            assert!(crate_root.join(kept).exists(), "{kept} must be kept");
+        }
+    }
+
+    /// #6440 scope: like #5143, the removal applies ONLY to a Cargo pin. An
+    /// unpinned scan and an archive pinned as another ecosystem keep grading
+    /// every lockfile they ship, exactly as before.
+    #[tokio::test]
+    async fn test_foreign_lockfiles_kept_without_a_cargo_pin_6440() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = crate_with_foreign_lockfiles();
+        let artifact = test_helpers::make_test_artifact(
+            "demo-1.0.0.crate",
+            "application/octet-stream",
+            "demo-1.0.0.crate",
+        );
+        let unpinned = ScanWorkspace::prepare_pinned(
+            tmp.path().join("unpinned").to_str().unwrap(),
+            None,
+            &artifact,
+            &content,
+            None,
+        )
+        .await
+        .expect("prepare");
+        let expected: Vec<PathBuf> = [
+            "demo-1.0.0/Cargo.lock",
+            "demo-1.0.0/examples/frontend/package-lock.json",
+            "demo-1.0.0/src/tests/verification_mock/go.mod",
+            "demo-1.0.0/src/tests/verification_mock/go.sum",
+            "demo-1.0.0/tests/sakila/composer.lock",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(bundled_dependency_files_under(&unpinned), expected);
+
+        let zip = Bytes::from(build_zip(&[
+            (
+                "example.com/m@v1.0.0/go.mod",
+                b"module example.com/m\n".to_vec(),
+            ),
+            (
+                "example.com/m@v1.0.0/web/package-lock.json",
+                br#"{"name":"w","lockfileVersion":3,"packages":{}}"#.to_vec(),
+            ),
+        ]));
+        let go =
+            ExpectedComponent::coordinate_pin(ComponentEcosystem::Go, "example.com/m", "v1.0.0")
+                .expect("a module path is pinnable");
+        let ws = pinned_workspace(&tmp.path().join("go"), "v1.0.0.zip", &zip, &go).await;
+        let found = bundled_dependency_files_under(&ws);
+        assert!(
+            found.contains(
+                &PathBuf::from(SCAN_ARCHIVE_SUBDIR)
+                    .join("example.com/m@v1.0.0/web/package-lock.json")
+            ),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("example.com/m@v1.0.0/go.mod")),
+            "{found:?}"
+        );
+    }
+
+    /// #6440 guard: a crate that can run code while a dependent builds it (a
+    /// build script or a proc-macro) could install from a bundled lockfile,
+    /// so it keeps its foreign lockfiles graded and loses only its own
+    /// `Cargo.lock` (#5143). A crate whose `Cargo.toml` names no `build`
+    /// follows cargo's own rule: a `build.rs` next to it is a build script. A
+    /// manifest that cannot be read keeps the files too.
+    #[tokio::test]
+    async fn test_crate_running_code_at_build_keeps_foreign_lockfiles_6440() {
+        let pin_file = PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME);
+        let mut foreign_kept: Vec<PathBuf> = [
+            "demo-1.0.0/examples/frontend/package-lock.json",
+            "demo-1.0.0/src/tests/verification_mock/go.mod",
+            "demo-1.0.0/src/tests/verification_mock/go.sum",
+            "demo-1.0.0/tests/sakila/composer.lock",
+        ]
+        .iter()
+        .map(|p| PathBuf::from(SCAN_ARCHIVE_SUBDIR).join(p))
+        .collect();
+        foreign_kept.push(pin_file.clone());
+        foreign_kept.sort();
+        let pin_only = vec![pin_file];
+        let pkg = "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+        let build_rs: &[(&str, &[u8])] = &[("build.rs", b"fn main() {}\n")];
+        type Extra<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: Vec<(&str, String, Extra, &Vec<PathBuf>)> = vec![
+            (
+                "explicit build script",
+                format!("{pkg}build = \"build.rs\"\n"),
+                build_rs,
+                &foreign_kept,
+            ),
+            (
+                "implicit build.rs",
+                pkg.to_string(),
+                build_rs,
+                &foreign_kept,
+            ),
+            (
+                "proc-macro",
+                format!("{pkg}build = false\n\n[lib]\nproc-macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "proc_macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\nproc_macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate-type proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate_type proc-macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\ncrate_type = [\"rlib\", \"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "crate-type without proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n"),
+                &[],
+                &pin_only,
+            ),
+            (
+                "manifest names another crate than the pin",
+                "[package]\nname = \"other\"\nversion = \"1.0.0\"\nbuild = false\n".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "manifest names another version than the pin",
+                "[package]\nname = \"demo\"\nversion = \"1.0.1\"\nbuild = false\n".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+            ("no build key, no build.rs", pkg.to_string(), &[], &pin_only),
+            (
+                "unparsable manifest",
+                "[package\nname = ".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+        ];
+        let pin = ExpectedComponent::new(ComponentEcosystem::Cargo, "demo", "1.0.0");
+        for (i, (label, manifest, extra, want)) in cases.into_iter().enumerate() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let content = crate_with_foreign_lockfiles_and(&manifest, extra);
+            // The serve path never pins a crate whose manifest it cannot read;
+            // staging one anyway shows the helper keeps the files when it
+            // cannot decide.
+            let ws = pinned_workspace(
+                &tmp.path().join(format!("ws{i}")),
+                "demo-1.0.0.crate",
+                &content,
+                &pin,
+            )
+            .await;
+            assert_eq!(&bundled_dependency_files_under(&ws), want, "{label}");
+            assert!(
+                !ws.join(SCAN_ARCHIVE_SUBDIR)
+                    .join("demo-1.0.0")
+                    .join(CARGO_LOCK_NAME)
+                    .exists(),
+                "{label}: the crate's own Cargo.lock always goes (#5143)"
+            );
+        }
     }
 
     /// #3603: a hosted `.nupkg` must leave a `*.deps.json`. The filename is
@@ -34291,9 +35009,79 @@ tonic-build = "0.12"
                 api_key: Some("matrix-test-key".to_string()),
                 api_key_file: None,
                 enabled: true,
+                auto_collections: false,
+                maven_excluded_classifiers: Default::default(),
             })
             .expect("construct DT service");
             Arc::new(dt)
+        }
+
+        /// Run the actual forced/manual scan pipeline. Filtering is confined
+        /// to DT submission, after both scanners persist inventory/findings.
+        #[tokio::test]
+        async fn test_dt_maven_exclusion_preserves_local_and_manual_scans() {
+            for auto_collections in [false, true] {
+                let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+                    return;
+                };
+                let server = MockServer::start().await;
+                let dt = DependencyTrackService::new(DependencyTrackConfig {
+                    base_url: server.uri(),
+                    api_key: Some("test-key".into()),
+                    api_key_file: None,
+                    enabled: true,
+                    auto_collections,
+                    maven_excluded_classifiers: DependencyTrackConfig::parse_excluded_classifiers(
+                        "Javadoc",
+                    ),
+                })
+                .unwrap();
+                let artifact_id = seed_versioned_scannable_artifact(
+                    &fx,
+                    "core",
+                    "1.0",
+                    "ru/molnet/core/1.0/core-1.0-javadoc.jar",
+                    Bytes::from_static(b"scan-me"),
+                )
+                .await;
+                let scanner = make_scanner_service_with(
+                    &fx,
+                    vec![
+                        grype_completed(),
+                        FakeScanner::completed("dependency", two_cve_findings(), two_packages()),
+                    ],
+                    Some(Arc::new(dt)),
+                );
+                scanner
+                    .scan_artifact_with_options(artifact_id, true, true)
+                    .await
+                    .unwrap();
+                for scan_type in ["grype", "dependency"] {
+                    let row = latest_scan_row(&fx.pool, artifact_id, scan_type).await;
+                    assert_eq!(row.status, "completed");
+                    assert_eq!(row.findings_count, 2);
+                    let scan_id = latest_scan_id(&fx.pool, artifact_id, scan_type).await;
+                    assert_eq!(scan_package_count(&fx.pool, scan_id).await, 2);
+                }
+                let sboms: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1",
+                )
+                .bind(artifact_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+                assert_eq!(sboms, 0, "filter runs before SBOM generation");
+                assert!(server.received_requests().await.unwrap().is_empty());
+                assert_eq!(
+                    fx.state
+                        .storage
+                        .get(&format!("catalog/{artifact_id}/blob"))
+                        .await
+                        .unwrap(),
+                    Bytes::from_static(b"scan-me")
+                );
+                finish(fx).await;
+            }
         }
 
         // ===================================================================

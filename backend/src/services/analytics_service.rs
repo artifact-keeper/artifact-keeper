@@ -531,26 +531,101 @@ impl AnalyticsService {
         Ok(trends)
     }
 
-    /// Cleanup old metric snapshots beyond retention period.
-    pub async fn cleanup_old_snapshots(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
-            "DELETE FROM storage_metrics WHERE snapshot_date < CURRENT_DATE - make_interval(days => $1)",
-        )
-        .bind(keep_days)
-        .execute(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let result2 = sqlx::query(
-            "DELETE FROM repository_metrics WHERE snapshot_date < CURRENT_DATE - make_interval(days => $1)",
-        )
-        .bind(keep_days)
-        .execute(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(result.rows_affected() + result2.rows_affected())
+    /// Delete daily metric snapshots (`storage_metrics`, then
+    /// `repository_metrics`) dated more than `keep_days` days ago, oldest
+    /// first, in batches of `batch_size` rows (one short statement each, so a
+    /// large backlog never holds a long lock), until none are left or `lost`
+    /// is cancelled. Returns the rows deleted (#6659).
+    pub async fn cleanup_old_snapshots(
+        &self,
+        keep_days: i32,
+        batch_size: i64,
+        lost: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<u64> {
+        // A batch of zero would delete nothing and stop at once.
+        let batch_size = batch_size.max(1);
+        // `id = ANY (ARRAY(...))` keeps each batch on the `snapshot_date`
+        // index instead of a hash join against the whole table.
+        const BATCHES: [&str; 2] = [
+            "DELETE FROM storage_metrics WHERE id = ANY (ARRAY( \
+                 SELECT id FROM storage_metrics \
+                 WHERE snapshot_date < CURRENT_DATE - $1::int \
+                 ORDER BY snapshot_date LIMIT $2))",
+            "DELETE FROM repository_metrics WHERE id = ANY (ARRAY( \
+                 SELECT id FROM repository_metrics \
+                 WHERE snapshot_date < CURRENT_DATE - $1::int \
+                 ORDER BY snapshot_date LIMIT $2))",
+        ];
+        let mut deleted = 0;
+        for statement in BATCHES {
+            while !lost.is_some_and(|t| t.is_cancelled()) {
+                let batch = sqlx::query(statement)
+                    .bind(keep_days)
+                    .bind(batch_size)
+                    .execute(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?
+                    .rows_affected();
+                deleted += batch;
+                if batch < batch_size as u64 {
+                    break;
+                }
+            }
+        }
+        Ok(deleted)
     }
+}
+
+/// Environment variable holding the retention period, in days, of the daily
+/// metric snapshots behind the analytics trend views (#6659). Unset keeps
+/// [`DEFAULT_METRICS_SNAPSHOT_RETENTION_DAYS`]; zero, negative or not a
+/// number keeps every snapshot.
+pub const METRICS_SNAPSHOT_RETENTION_DAYS_ENV: &str = "METRICS_SNAPSHOT_RETENTION_DAYS";
+/// The retention period used when none is configured: a year of trend
+/// history plus a margin.
+pub const DEFAULT_METRICS_SNAPSHOT_RETENTION_DAYS: i32 = 400;
+/// The longest period accepted; a larger value is lowered to it, keeping
+/// `CURRENT_DATE - n` inside the date range.
+pub const MAX_METRICS_SNAPSHOT_RETENTION_DAYS: i32 = 365_000;
+/// Scheduler lease name; one replica runs a pass at a time.
+pub const METRICS_SNAPSHOT_RETENTION_LEASE_NAME: &str = "metrics_snapshot_retention";
+/// Lease TTL, renewed for as long as a pass runs.
+pub const METRICS_SNAPSHOT_RETENTION_LEASE_TTL_SECS: f64 = 600.0;
+/// Interval between passes: snapshots are daily.
+pub const METRICS_SNAPSHOT_RETENTION_INTERVAL_SECS: u64 = 24 * 3600;
+/// Rows deleted per statement.
+pub const METRICS_SNAPSHOT_RETENTION_BATCH_SIZE: i64 = 5000;
+
+/// The retention period an environment value configures: the default when
+/// unset, `Some(days)` for a positive number (at most
+/// [`MAX_METRICS_SNAPSHOT_RETENTION_DAYS`]), and `None` (keep everything) for
+/// zero, a negative number or a value that is not a number. A destructive job
+/// fails safe: a typo such as `off` or `400d` keeps every snapshot, with a
+/// warning naming the value, rather than turning deletion on.
+pub fn metrics_snapshot_retention_days_from_value(value: Option<&str>) -> Option<i32> {
+    let Some(raw) = value else {
+        return Some(DEFAULT_METRICS_SNAPSHOT_RETENTION_DAYS);
+    };
+    match raw.trim().parse::<i64>() {
+        Ok(days) if days <= 0 => None,
+        Ok(days) => Some(days.min(i64::from(MAX_METRICS_SNAPSHOT_RETENTION_DAYS)) as i32),
+        Err(_) => {
+            tracing::warn!(
+                "{METRICS_SNAPSHOT_RETENTION_DAYS_ENV}='{raw}' is not a number of days; \
+                 keeping every metric snapshot"
+            );
+            None
+        }
+    }
+}
+
+/// The configured snapshot retention period (`None`: keep everything).
+pub fn metrics_snapshot_retention_days_from_env() -> Option<i32> {
+    metrics_snapshot_retention_days_from_value(
+        std::env::var(METRICS_SNAPSHOT_RETENTION_DAYS_ENV)
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -1484,5 +1559,106 @@ mod tests {
             CACHED,
             "proxy_storage_bytes must move by the cached bytes INSIDE the total, not beside it"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshot retention (#6659)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn metrics_snapshot_retention_days_default_off_switch_and_bounds() {
+        assert_eq!(metrics_snapshot_retention_days_from_value(None), Some(400));
+        for junk in ["x", "off", "never", "400d", ""] {
+            assert_eq!(
+                metrics_snapshot_retention_days_from_value(Some(junk)),
+                None,
+                "{junk}"
+            );
+        }
+        assert_eq!(
+            metrics_snapshot_retention_days_from_value(Some(" 90 ")),
+            Some(90)
+        );
+        assert_eq!(metrics_snapshot_retention_days_from_value(Some("0")), None);
+        assert_eq!(metrics_snapshot_retention_days_from_value(Some("-3")), None);
+        assert_eq!(
+            metrics_snapshot_retention_days_from_value(Some("99999999999")),
+            Some(MAX_METRICS_SNAPSHOT_RETENTION_DAYS)
+        );
+    }
+
+    /// Snapshots older than the period are deleted from both tables in
+    /// batches, newer ones are kept, and a fired lease-loss token stops the
+    /// pass before it deletes.
+    #[tokio::test]
+    async fn cleanup_old_snapshots_deletes_snapshots_older_than_the_period_in_batches() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        // Older than every other test's snapshot (the proxy-backfill test
+        // seeds 1990-07-01, about 13,000 days ago): rows 20,000 days old and a
+        // 15,000-day period, so the pass deletes only rows this test owns.
+        for days_ago in [20000, 20001, 20002, 1] {
+            sqlx::query(
+                "INSERT INTO repository_metrics (repository_id, snapshot_date) \
+                 VALUES ($1, CURRENT_DATE - $2::int)",
+            )
+            .bind(repo_id)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed repository snapshot");
+        }
+        let storage_day: chrono::NaiveDate = sqlx::query_scalar("SELECT CURRENT_DATE - 20500")
+            .fetch_one(&pool)
+            .await
+            .expect("date");
+        sqlx::query(
+            "INSERT INTO storage_metrics (snapshot_date) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(storage_day)
+        .execute(&pool)
+        .await
+        .expect("seed storage snapshot");
+        let left = || async {
+            let repo: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM repository_metrics WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            let storage: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM storage_metrics WHERE snapshot_date = $1")
+                    .bind(storage_day)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            (repo, storage)
+        };
+        let service = AnalyticsService::new(pool.clone());
+
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let none = service
+            .cleanup_old_snapshots(15000, 2, Some(&lost))
+            .await
+            .expect("interrupted pass");
+        assert_eq!(none, 0, "a lost lease deletes nothing");
+        assert_eq!(left().await, (4, 1));
+
+        let deleted = service
+            .cleanup_old_snapshots(15000, 2, None)
+            .await
+            .expect("pass");
+        assert!(deleted >= 4, "three repository rows and one storage row go");
+        assert_eq!(left().await, (1, 0), "only the recent snapshot is kept");
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
     }
 }

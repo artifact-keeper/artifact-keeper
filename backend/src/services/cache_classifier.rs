@@ -346,11 +346,13 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // documents and `{name}/index.json` gain versions over time.
         RepositoryFormat::AgentPlugins => classify_agent_plugins(&lower),
 
-        // Hugging Face Hub (#5283): a file or metadata document addressed by
-        // a 40-hex commit sha (`{id}/resolve/<sha>/...`, the shape
-        // `snapshot_download` fetches every file with) can never change;
-        // branch, tag and `refs/pr/N` paths and plain model info are
-        // pointers the Hub moves.
+        // Hugging Face Hub (#5283): a file addressed by a 40-hex commit sha
+        // (`{id}/resolve/<sha>/...`, the shape `snapshot_download` fetches
+        // every file with) can never change; branch, tag and `refs/pr/N`
+        // paths and model info are pointers the Hub moves. A listing or model
+        // info at a sha is revalidated too (#6652): a hosted Artifact Keeper
+        // upstream keeps its synthetic sha when a file is added, so a listing
+        // cached forever would hide the file from `snapshot_download`.
         RepositoryFormat::Huggingface => match classify_huggingface(&lower) {
             HfPath::CommitPinned => Mutability::Immutable,
             HfPath::Pointer | HfPath::Unknown => Mutability::mutable_default(),
@@ -1023,10 +1025,11 @@ fn classify_agent_plugins(lower: &str) -> Mutability {
 /// What a Hugging Face Hub path addresses (#5283).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HfPath {
-    /// Content pinned by a 40-hex commit sha.
+    /// A file pinned by a 40-hex commit sha.
     CommitPinned,
-    /// A recognised Hub path the Hub rewrites in place: a branch, tag or
-    /// `refs/pr/N` revision, or model info without a revision.
+    /// A recognised Hub path that can change in place: a branch, tag or
+    /// `refs/pr/N` revision, model info, or a listing or model info at a
+    /// commit sha (#6652).
     Pointer,
     /// Not a Hub API path shape.
     Unknown,
@@ -1052,11 +1055,16 @@ fn is_hf_commit_sha(segment: &str) -> bool {
 /// considered and the path is commit-pinned only when all of them are: the
 /// safe direction, since a mutable path cached as immutable would be served
 /// stale forever.
+///
+/// Only a file at a sha is commit-pinned. Model info and tree listings are
+/// pointers even at a sha (#6652): a hosted Artifact Keeper repository, the
+/// upstream of a Remote in a hub-and-edge setup, derives its `sha` from the
+/// model and revision alone, so adding a file to the revision lists it under
+/// the same `sha`. Revalidating those small documents after the TTL lets the
+/// Remote see the new file; the file bytes at a sha stay immutable.
 fn classify_huggingface(lower: &str) -> HfPath {
     // A tree listing carries its query (`?recursive=true&cursor=...`, #5321).
-    // The listing at a commit is as fixed as the commit, page by page, so the
-    // query does not change the verdict; it only must not be read as part of
-    // the revision segment.
+    // It must not be read as part of the revision segment.
     let lower = lower.split_once('?').map_or(lower, |(path, _)| path);
     let segments: Vec<&str> = lower.split('/').collect();
     if segments.iter().any(|s| s.is_empty()) {
@@ -1070,8 +1078,7 @@ fn classify_huggingface(lower: &str) -> HfPath {
             }
             match &rest[id_len..] {
                 [] => verdicts.push(HfPath::Pointer),
-                ["revision", rev] => verdicts.push(hf_revision_verdict(rev)),
-                ["tree", rev, ..] => verdicts.push(hf_revision_verdict(rev)),
+                ["revision", _] | ["tree", _, ..] => verdicts.push(HfPath::Pointer),
                 _ => {}
             }
         }
@@ -2097,13 +2104,15 @@ mod tests {
             let pinned = [
                 format!("{id}/resolve/{HF_SHA}/model.safetensors"),
                 format!("{id}/resolve/{HF_SHA}/onnx/model.onnx"),
+            ];
+            let pointers = [
+                // #6652: model info and listings at a sha are revalidated, a
+                // hosted upstream lists added files under the same sha.
                 format!("api/models/{id}/revision/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}/onnx"),
                 format!("api/models/{id}/tree/{HF_SHA}?recursive=true&expand=false"),
                 format!("api/models/{id}/tree/{HF_SHA}?cursor=abc%2Fdef%3D%3D&recursive=true"),
-            ];
-            let pointers = [
                 format!("{id}/resolve/main/config.json"),
                 format!("{id}/resolve/v1.0/config.json"),
                 format!("{id}/resolve/refs%2Fpr%2F1/config.json"),

@@ -5582,6 +5582,8 @@ mod tests {
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
                 rate_limit_api_per_window: 5000,
+                rate_limit_registry_per_window: 100000,
+                rate_limit_registry_per_ip_per_window: 50000,
                 rate_limit_search_per_window: 300,
                 rate_limit_presign_per_window: 30,
 
@@ -5616,6 +5618,7 @@ mod tests {
                 presigned_downloads_enabled: false,
                 presigned_download_expiry_secs: 300,
                 download_verify_checksums: true,
+                oci_presign_repair_check_interval_secs: 24 * 60 * 60,
                 storage_scrub_interval_secs: 0,
                 storage_scrub_max_objects: 500,
                 storage_scrub_max_bytes: 2 << 30,
@@ -12085,6 +12088,38 @@ mod remove_4333 {
         assert_eq!(rm_all, StatusCode::OK);
         assert_eq!(revs, StatusCode::NOT_FOUND);
         assert_eq!(rows, 0);
+    }
+
+    /// #5244: removing a scanned recipe takes its findings out of the
+    /// repository's security score
+    #[tokio::test]
+    async fn remove_recipe_refreshes_security_score_5244() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let artifact_id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
+             ORDER BY path LIMIT 1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("recipe row");
+        tdh::score_one_high_finding(&pool, repo_id, artifact_id).await;
+
+        let app = router_with_auth(state, auth);
+        let (status, _) = send(app, delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_"))).await;
+        let score = tdh::score_findings_settled(&pool, repo_id, (0, 0)).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(score, (0, 0));
     }
 
     /// Removal needs the `delete:artifacts` scope, and is refused on a remote.

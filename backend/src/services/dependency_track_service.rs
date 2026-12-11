@@ -67,8 +67,15 @@ use utoipa::ToSchema;
 
 use crate::error::{AppError, Result};
 
+mod maven;
+
 const DT_PAGE_SIZE: u32 = 500;
 const DT_MAX_PAGES: u32 = 200; // safety cap: 200 * 500 = 100,000 items
+
+enum PaginationEnd {
+    ShortPage,
+    ShortPageOrCompleteFirstResponse,
+}
 
 // Maximum upstream response body length included in error messages.
 // Keeps log lines and error payloads bounded when DT returns large HTML
@@ -126,7 +133,7 @@ fn dt_upstream_status_err(
     status: StatusCode,
     body: &str,
 ) -> AppError {
-    let truncated = &body[..body.len().min(DT_ERROR_BODY_PREVIEW_LEN)];
+    let truncated = &body[..body.floor_char_boundary(DT_ERROR_BODY_PREVIEW_LEN)];
     let auth_failure = is_dt_auth_failure(status);
     if auth_failure {
         error!(
@@ -190,6 +197,10 @@ pub struct DependencyTrackConfig {
     pub api_key_file: Option<String>,
     /// Whether integration is enabled
     pub enabled: bool,
+    /// Organize Maven versions into collections (opt-in).
+    pub auto_collections: bool,
+    /// Normalized once at startup, never applied to local scanners.
+    pub maven_excluded_classifiers: std::collections::HashSet<String>,
 }
 
 impl DependencyTrackConfig {
@@ -241,7 +252,19 @@ impl DependencyTrackConfig {
             api_key,
             api_key_file,
             enabled,
+            auto_collections: std::env::var("DEPENDENCY_TRACK_AUTO_COLLECTIONS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")),
+            maven_excluded_classifiers: Self::parse_excluded_classifiers(
+                &std::env::var("DEPENDENCY_TRACK_MAVEN_EXCLUDED_CLASSIFIERS").unwrap_or_default(),
+            ),
         })
+    }
+
+    pub fn parse_excluded_classifiers(csv: &str) -> std::collections::HashSet<String> {
+        csv.split(',')
+            .map(|v| v.trim().to_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect()
     }
 }
 
@@ -310,6 +333,7 @@ pub struct DependencyTrackService {
     /// Cache for a file-sourced API key; unused when the key is provided
     /// directly via `DEPENDENCY_TRACK_API_KEY`.
     cached_file_key: std::sync::Mutex<CachedFileKey>,
+    maven_provisioning: maven::MavenProvisioning,
 }
 
 /// Dependency-Track project representation
@@ -323,6 +347,19 @@ pub struct DtProject {
     pub last_bom_import: Option<i64>,
     #[serde(rename = "lastBomImportFormat")]
     pub last_bom_import_format: Option<String>,
+    pub group: Option<String>,
+    pub purl: Option<String>,
+    pub parent: Option<DtProjectParent>,
+    #[serde(rename = "collectionLogic")]
+    pub collection_logic: Option<String>,
+    pub active: Option<bool>,
+    #[serde(rename = "isLatest")]
+    pub is_latest: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DtProjectParent {
+    pub uuid: String,
 }
 
 /// Request to create a new project
@@ -331,6 +368,14 @@ struct CreateProjectRequest {
     name: String,
     version: Option<String>,
     description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<DtProjectParent>,
+    #[serde(rename = "collectionLogic", skip_serializing_if = "Option::is_none")]
+    collection_logic: Option<String>,
 }
 
 /// BOM upload response
@@ -735,6 +780,7 @@ impl DependencyTrackService {
             config,
             page_size: DT_PAGE_SIZE,
             cached_file_key: std::sync::Mutex::new(CachedFileKey::default()),
+            maven_provisioning: Default::default(),
         })
     }
 
@@ -926,6 +972,10 @@ impl DependencyTrackService {
             name: name.to_string(),
             version: version.map(String::from),
             description: description.map(String::from),
+            group: None,
+            purl: None,
+            parent: None,
+            collection_logic: None,
         };
 
         let response: reqwest::Response = self
@@ -1062,7 +1112,9 @@ impl DependencyTrackService {
         &self,
         endpoint: &str,
         operation: &str,
+        pagination_end: PaginationEnd,
     ) -> Result<Vec<T>> {
+        let page_size = self.page_size as usize;
         let mut page: u32 = 1;
         let mut all = Vec::new();
         let mut pages_fetched: u32 = 0;
@@ -1099,6 +1151,28 @@ impl DependencyTrackService {
                 ));
             }
 
+            // DT 4.x project findings can return the full array regardless of
+            // pageSize. A first batch larger than pageSize detects that even
+            // without a total. A DT 5.x lower bound cannot establish completeness.
+            let check_first_page = page == 1
+                && matches!(
+                    pagination_end,
+                    PaginationEnd::ShortPageOrCompleteFirstResponse
+                );
+            let first_page_total = if check_first_page
+                && response
+                    .headers()
+                    .get("X-Total-Count-Type")
+                    .is_none_or(|value| value == "EXACT")
+            {
+                response
+                    .headers()
+                    .get("X-Total-Count")
+                    .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+            } else {
+                None
+            };
+
             let text = response.text().await.map_err(|e| {
                 dt_upstream_parse_err(&format!("{} (page {} body read)", operation, page), e)
             })?;
@@ -1110,7 +1184,7 @@ impl DependencyTrackService {
                         operation,
                         page,
                         all.len(),
-                        &text[..text.len().min(DT_ERROR_BODY_PREVIEW_LEN)]
+                        &text[..text.floor_char_boundary(DT_ERROR_BODY_PREVIEW_LEN)]
                     ),
                     e,
                 )
@@ -1120,7 +1194,10 @@ impl DependencyTrackService {
             all.extend(batch);
             pages_fetched += 1;
 
-            if batch_len < self.page_size as usize {
+            if batch_len < page_size
+                || (check_first_page && batch_len > page_size)
+                || first_page_total == Some(batch_len)
+            {
                 break;
             }
 
@@ -1158,7 +1235,12 @@ impl DependencyTrackService {
             "{}/api/v1/finding/project/{}",
             self.config.base_url, project_uuid
         );
-        self.paginated_get(&base_url, "DT get findings").await
+        self.paginated_get(
+            &base_url,
+            "DT get findings",
+            PaginationEnd::ShortPageOrCompleteFirstResponse,
+        )
+        .await
     }
 
     /// Get policy violations for a project
@@ -1170,13 +1252,15 @@ impl DependencyTrackService {
             "{}/api/v1/violation/project/{}",
             self.config.base_url, project_uuid
         );
-        self.paginated_get(&base_url, "DT get violations").await
+        self.paginated_get(&base_url, "DT get violations", PaginationEnd::ShortPage)
+            .await
     }
 
     /// Get all projects
     pub async fn list_projects(&self) -> Result<Vec<DtProject>> {
         let base_url = format!("{}/api/v1/project", self.config.base_url);
-        self.paginated_get(&base_url, "DT list projects").await
+        self.paginated_get(&base_url, "DT list projects", PaginationEnd::ShortPage)
+            .await
     }
 
     /// Delete a project
@@ -1403,7 +1487,8 @@ impl DependencyTrackService {
     /// Get all policies
     pub async fn get_policies(&self) -> Result<Vec<DtPolicyFull>> {
         let base_url = format!("{}/api/v1/policy", self.config.base_url);
-        self.paginated_get(&base_url, "DT get policies").await
+        self.paginated_get(&base_url, "DT get policies", PaginationEnd::ShortPage)
+            .await
     }
 
     /// Get components for a project
@@ -1412,7 +1497,8 @@ impl DependencyTrackService {
             "{}/api/v1/component/project/{}",
             self.config.base_url, project_uuid
         );
-        self.paginated_get(&base_url, "DT get components").await
+        self.paginated_get(&base_url, "DT get components", PaginationEnd::ShortPage)
+            .await
     }
 
     /// Get the base URL of the Dependency-Track instance
@@ -2124,6 +2210,8 @@ mod tests {
             api_key: Some("test-api-key".to_string()),
             api_key_file: None,
             enabled: true,
+            auto_collections: false,
+            maven_excluded_classifiers: Default::default(),
         };
         assert_eq!(config.base_url, "http://localhost:8092");
         assert!(config.enabled);
@@ -2136,6 +2224,8 @@ mod tests {
             api_key: Some("key-123".to_string()),
             api_key_file: None,
             enabled: false,
+            auto_collections: false,
+            maven_excluded_classifiers: Default::default(),
         };
         let cloned = config.clone();
         assert_eq!(cloned.base_url, "http://dt.example.com");
@@ -2423,9 +2513,12 @@ mod tests {
                 api_key: Some("test-key".to_string()),
                 api_key_file: None,
                 enabled: true,
+                auto_collections: false,
+                maven_excluded_classifiers: Default::default(),
             },
             page_size: TEST_PAGE_SIZE,
             cached_file_key: std::sync::Mutex::new(CachedFileKey::default()),
+            maven_provisioning: Default::default(),
         }
     }
 
@@ -2439,9 +2532,66 @@ mod tests {
                 api_key: None,
                 api_key_file: key_file,
                 enabled: true,
+                auto_collections: false,
+                maven_excluded_classifiers: Default::default(),
             },
             page_size: TEST_PAGE_SIZE,
             cached_file_key: std::sync::Mutex::new(CachedFileKey::default()),
+            maven_provisioning: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_findings_returns_complete_non_paginated_response_once() {
+        for (count, include_total) in [
+            (0, true),
+            (33, true),
+            (499, true),
+            (500, true),
+            (501, true),
+            (1797, true),
+            (501, false),
+            (1797, false),
+        ] {
+            let server = MockServer::start().await;
+            let expected: Vec<_> = (0..count)
+                .map(|index| {
+                    let mut finding = make_finding("HIGH", false);
+                    finding.component.uuid = format!("component-{index}");
+                    finding.vulnerability.uuid = format!("vulnerability-{index}");
+                    finding.vulnerability.vuln_id = format!("SYNTHETIC-{index}");
+                    finding
+                })
+                .collect();
+
+            let mut response = ResponseTemplate::new(200).set_body_json(&expected);
+            if include_total {
+                response = response.insert_header("X-Total-Count", count.to_string());
+            }
+
+            Mock::given(method("GET"))
+                .and(path("/api/v1/finding/project/abc-123"))
+                .and(query_param("pageNumber", "1"))
+                .and(query_param("pageSize", "500"))
+                .and(header("X-Api-Key", "test-key"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let mut svc = make_service(&server.uri());
+            svc.page_size = DT_PAGE_SIZE;
+            let findings = svc
+                .get_findings("abc-123")
+                .await
+                .unwrap_or_else(|err| panic!("expected {count} findings: {err}"));
+
+            assert_eq!(findings.len(), count);
+            for (actual, expected) in findings.iter().zip(&expected) {
+                assert_eq!(actual.component.uuid, expected.component.uuid);
+                assert_eq!(actual.vulnerability.uuid, expected.vulnerability.uuid);
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
     }
 
@@ -2449,16 +2599,21 @@ mod tests {
     async fn test_paginated_get_multi_page() {
         let server = MockServer::start().await;
 
-        // Page 1: 2 items
+        // DT 5.x reports the exact total and sends only the requested page.
         Mock::given(method("GET"))
             .and(path("/api/v1/finding/project/abc-123"))
             .and(query_param("pageNumber", "1"))
             .and(query_param("pageSize", "2"))
             .and(header("X-Api-Key", "test-key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
-                make_finding("HIGH", false),
-                make_finding("MEDIUM", false),
-            ]))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "3")
+                    .insert_header("X-Total-Count-Type", "EXACT")
+                    .set_body_json(vec![
+                        make_finding("HIGH", false),
+                        make_finding("MEDIUM", false),
+                    ]),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -2467,6 +2622,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/v1/finding/project/abc-123"))
             .and(query_param("pageNumber", "2"))
+            .and(header("X-Api-Key", "test-key"))
             .and(query_param("pageSize", "2"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(vec![make_finding("LOW", false)]),
@@ -2482,6 +2638,46 @@ mod tests {
         assert_eq!(findings[0].vulnerability.severity, "HIGH");
         assert_eq!(findings[1].vulnerability.severity, "MEDIUM");
         assert_eq!(findings[2].vulnerability.severity, "LOW");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_get_findings_ignores_a_lower_bound_and_finishes_on_empty_page() {
+        let server = MockServer::start().await;
+
+        for (page, severities) in [
+            ("1", vec!["HIGH", "MEDIUM"]),
+            ("2", vec!["LOW", "INFO"]),
+            ("3", vec![]),
+        ] {
+            let findings: Vec<_> = severities
+                .into_iter()
+                .map(|severity| make_finding(severity, false))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path("/api/v1/finding/project/abc-123"))
+                .and(query_param("pageNumber", page))
+                .and(query_param("pageSize", "2"))
+                .and(header("X-Api-Key", "test-key"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("X-Total-Count", "2")
+                        .insert_header("X-Total-Count-Type", "AT_LEAST")
+                        .set_body_json(findings),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let svc = make_service(&server.uri());
+        let findings = svc.get_findings("abc-123").await.unwrap();
+        let severities: Vec<_> = findings
+            .iter()
+            .map(|finding| finding.vulnerability.severity.as_str())
+            .collect();
+        assert_eq!(severities, ["HIGH", "MEDIUM", "LOW", "INFO"]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -2530,20 +2726,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_paginated_get_http_error() {
+    async fn test_get_findings_preserves_upstream_http_errors() {
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/bad-uuid"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
-            .mount(&server)
-            .await;
-
         let svc = make_service(&server.uri());
-        let result = svc.get_findings("bad-uuid").await;
-        assert!(result.is_err());
-        let err = format!("{}", result.unwrap_err());
-        assert!(err.contains("404"));
+
+        // The preview limit falls within the first non-ASCII character.
+        let body = format!("{}é", "x".repeat(DT_ERROR_BODY_PREVIEW_LEN - 1));
+        for status in [401, 403, 404, 429, 500] {
+            let project = format!("fixture-{status}");
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v1/finding/project/{project}")))
+                .and(header("X-Api-Key", "test-key"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(&body))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = svc.get_findings(&project).await.unwrap_err();
+            assert_is_bad_gateway(&err);
+            assert!(err.to_string().contains(&format!("HTTP {status}")));
+        }
     }
 
     #[tokio::test]
@@ -2635,27 +2837,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_paginated_get_malformed_json_response() {
+    async fn test_get_findings_rejects_malformed_or_incompatible_json() {
         let server = MockServer::start().await;
+        let svc = make_service(&server.uri());
+        let malformed = format!("{}é", " ".repeat(DT_ERROR_BODY_PREVIEW_LEN - 1));
 
-        // Return a JSON object instead of array
+        for (project, body) in [
+            ("malformed", malformed.as_str()),
+            ("wrong-shape", r#"{"error": "unexpected format"}"#),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v1/finding/project/{project}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("X-Total-Count", "0")
+                        .set_body_string(body)
+                        .insert_header("content-type", "application/json"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = svc.get_findings(project).await.unwrap_err();
+            assert_is_bad_gateway(&err);
+            assert!(err.to_string().contains("unparseable response"));
+            assert!(err.to_string().contains("page 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_findings_request_timeout_is_service_unavailable() {
+        let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/finding/project/abc-123"))
-            .and(query_param("pageNumber", "1"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"error": "unexpected format"}"#)
-                    .insert_header("content-type", "application/json"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
             .mount(&server)
             .await;
 
-        let svc = make_service(&server.uri());
-        let result = svc.get_findings("abc-123").await;
-
-        assert!(result.is_err());
-        let err = format!("{}", result.unwrap_err());
-        assert!(err.contains("page 1"));
+        let mut svc = make_service(&server.uri());
+        svc.client = Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let err = svc.get_findings("abc-123").await.unwrap_err();
+        assert_is_service_unavailable(&err);
     }
 
     #[tokio::test]
@@ -3181,9 +3406,12 @@ mod tests {
                 api_key: Some("direct-key".to_string()),
                 api_key_file: Some(f.path().to_string_lossy().into_owned()),
                 enabled: true,
+                auto_collections: false,
+                maven_excluded_classifiers: Default::default(),
             },
             page_size: TEST_PAGE_SIZE,
             cached_file_key: std::sync::Mutex::new(CachedFileKey::default()),
+            maven_provisioning: Default::default(),
         };
         assert_eq!(svc.api_key().unwrap(), "direct-key");
         assert_eq!(svc.api_key().unwrap(), "direct-key");

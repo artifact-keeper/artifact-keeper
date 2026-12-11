@@ -1,0 +1,114 @@
+{
+  "api_tokens": [
+    {
+      "hash": "$2b$12$fEQKaH2/SBFUicj024MZ../FYY5DrifdmrP1DVGsI3fqtBlh7RBoy",
+      "prefix": "a1b2c3d4",
+      "token": "a1b2c3d4_0123456789abcdef0123456789abcdef"
+    }
+  ],
+  "at_rest": {
+    "hkdf_v1": [
+      {
+        "ciphertext_b64": "RT6n0eHQR9sP4KIuShVr2az1Z0fwfnNgdcCNuv5IQjVzkoIta4LjsC4NotkOxdkzaotoi/T7KX9zBL4HjnF18VlsYHsxzBpYcdL5MwjgDTTz",
+        "passphrase": "golden-1.12.4-credential-key",
+        "plaintext": "{\"username\":\"svc-mirror\",\"token\":\"tok_golden_1_12_4\"}"
+      }
+    ],
+    "legacy_sha256": [
+      {
+        "ciphertext_b64": "Ls6tf0QmlrX4Us6Dmqiz8JW83W+40KqCan0uq785fnBZuSG+tGbTbMPjQVDPYnW4jj90AFPRNmUoeQW7G3G76mfE6YIFa68CxTcIf9h0YvCo",
+        "passphrase": "golden-1.12.4-credential-key",
+        "plaintext": "{\"username\":\"svc-mirror\",\"token\":\"tok_golden_1_12_4\"}"
+      }
+    ],
+    "raw_key": [
+      {
+        "ciphertext_b64": "HoI1DJBd429KHb+yBK4VUM7JDfDzCpG9+/e2DbXHiaXdzHgRvRcBZh2sXO16AO1NNtUgejLCSusATueodjvETATwgvI=",
+        "key_b64": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+        "plaintext_b64": "d2hzZWNfZ29sZGVuMTEyNEFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+      },
+      {
+        "ciphertext_b64": "DG3FdpA9zIXQGjRrY/Z6GyOyYBiCyBiQ+odI2QWpugf7d8qA6IcHStzAcTYnQyVPYPL0/cHn9OAQVSlw",
+        "key_b64": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+        "plaintext_b64": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ="
+      }
+    ]
+  },
+  "bcrypt_passwords": [
+    {
+      "hash": "$2b$12$nazWMR7hIhclumLi28195.YLwuaaGHzHi/umqi515LpIyH4EBeky.",
+      "password": "correct horse battery staple"
+    },
+    {
+      "hash": "$2b$12$3R8Wq6C70jHAg3VmuGyRsuA3iLbQQzwdoJUFVw0IBxkQt/AfBdFVy",
+      "password": "pässwörd-ünïcödé-✓-ÀÉÎÕÜ-ñ-ß-ø-å-æ-ç-ğ-ş-0123456789"
+    }
+  ],
+  "plugin_signatures": [
+    {
+      "public_key_b64": "Md6+VdN8cidosTcTHKpghwgLLgtguUvXhdFFdc+kmLw=",
+      "signature_b64": "RhE62kZdmReIca4aVdScMreVejUG2AH0E8B4e1JggnyiugdhKH7z1XFy//xNxtPSvEoGePlRg+or1cNrJ2A8BQ==",
+      "wasm_b64": "AGFzbQEAAABnb2xkZW4tMS4xMi40LXBsdWdpbg=="
+    }
+  ],
+  "source": {
+    "commit": "1d60f15812ea16f73e53b13ac80daa30aa624ca8",
+    "generator": "backend/test_fixtures/crypto-golden-1.12.4/generate_golden_test.rs",
+    "issue": "#6729",
+    "tag": "v1.12.4"
+  },
+  "totp_backup_codes": [
+    {
+      "code": "ABCD-2345",
+      "hash": "$2b$12$oTYJrDUixI8qJs8uuORywupTN.NjiWz6.QLe0nipkcXeNcPlEIgRe"
+    },
+    {
+      "code": "ZX9Y-8W7V",
+      "hash": "$2b$10$prueTWzXSE9LqzBTM0bSzuCF2lLrOT2MzUu8RBW3REDiFbql/S0f6"
+    }
+  ],
+  "totp_seeds": [
+    {
+      "codes": [
+        {
+          "code": "729967",
+          "unix": 1700000000
+        },
+        {
+          "code": "048685",
+          "unix": 1764633600
+        },
+        {
+          "code": "717022",
+          "unix": 2000000000
+        }
+      ],
+      "secret_base32": "M5XWYZDFNYWTCLRRGIXDILLUN52HAIJB",
+      "username": "golden"
+    }
+  ],
+  "webhook_signatures": {
+    "ed25519_v2": [
+      {
+        "body": "{\"event\":\"artifact.uploaded\",\"repository\":\"golden\",\"path\":\"a/b-1.0.jar\"}",
+        "jwk_x": "IVL40Zt5HSRFMkLhXy6rbLfP-ntqXtMAl5YOBpiB2xI",
+        "kid": "nEArpjG3kYMcxbdzInyGlBEYQUw7RfAfe3Tw1fZvAA0",
+        "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+        "signature_b64url": "NqnQ7XT9QxAsh65jCSBo295SsgzG_6xM1kzwuqAYOdJmWauUS_aCWt9iQSubZmjj9yjj-j4YFEotdqndpIEOAg",
+        "unix": 1764633600,
+        "webhook_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+      }
+    ],
+    "hmac": [
+      {
+        "body": "{\"event\":\"artifact.uploaded\",\"repository\":\"golden\",\"path\":\"a/b-1.0.jar\"}",
+        "header": "t=1764633600,v1=44c26a1c0e794118dc63f0482d216f8fa6032aedbba492dbb8a4bd0a1fc2ac1b,v1=91621f104c952a6c9bedddaf4030f2f6230f9cd07137fc94fafa3c829bd586ce",
+        "legacy_hex": "cf63c7ac06c6eb0a2007db7099ffa43190e4bdfb73cd15737d6520a80c55f145",
+        "old_secret": "whsec_golden1124BBBBBBBBBBBBBBBBBBBBBBBB",
+        "secret": "whsec_golden1124AAAAAAAAAAAAAAAAAAAAAAAA",
+        "unix": 1764633600,
+        "v1_hex": "44c26a1c0e794118dc63f0482d216f8fa6032aedbba492dbb8a4bd0a1fc2ac1b"
+      }
+    ]
+  }
+}

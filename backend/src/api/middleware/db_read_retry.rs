@@ -95,18 +95,15 @@ const RETRY_DELAY_MAX_MS: u64 = 500;
 /// The tracing target sqlx reports every statement on.
 const SQLX_QUERY_TARGET: &str = "sqlx::query";
 
-/// What one request under [`db_read_retry`] did to the database.
-#[derive(Default)]
-struct RequestDb {
-    /// A database error on this request was a lost connection.
-    lost: AtomicBool,
-    /// This request ran (or started) something other than a plain read.
-    wrote: AtomicBool,
-}
-
-tokio::task_local! {
-    static REQUEST_DB: Arc<RequestDb>;
-}
+// The request-scoped database marker (the REQUEST_DB task-local) and its
+// accessors live in crate::util::request_context (#6740), below the web
+// layer, so services, error.rs and telemetry mark writes and lost
+// connections without depending on api. Re-exported so every existing path
+// keeps working.
+pub use crate::util::request_context::spawn_write;
+#[cfg(test)]
+pub(crate) use crate::util::request_context::{current, note_transient_connection_error};
+pub(crate) use crate::util::request_context::{note_write, observing, RequestDb, REQUEST_DB};
 
 /// Set only by a successful [`prove_write_detection`]: a write statement run
 /// inside a request scope was seen through the process's real subscriber.
@@ -123,52 +120,6 @@ fn parse_enabled(value: Option<&str>) -> bool {
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("false" | "0" | "no" | "off")
     )
-}
-
-fn current() -> Option<Arc<RequestDb>> {
-    REQUEST_DB.try_with(Arc::clone).ok()
-}
-
-/// Whether the current task runs a request under [`db_read_retry`] that has
-/// not written yet: only then is a statement worth inspecting. Once a
-/// request has written, the verdict cannot change, so sqlx is no longer
-/// asked to render its later statements. No allocation, no reference count.
-fn observing() -> bool {
-    REQUEST_DB
-        .try_with(|db| !db.wrote.load(Ordering::Relaxed))
-        .unwrap_or(false)
-}
-
-/// Note that the current request lost its database connection. A no-op
-/// outside a request that runs under [`db_read_retry`].
-pub(crate) fn note_transient_connection_error() {
-    if let Some(db) = current() {
-        db.lost.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Note that the current request did something that must not run twice (a
-/// queued download counter, an upstream cache fill). A no-op outside a
-/// request that runs under [`db_read_retry`].
-pub(crate) fn note_write() {
-    if let Some(db) = current() {
-        db.wrote.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Spawn `task`, a database write started by the current request, and count
-/// the request as having written, so it is never replayed. A task spawned
-/// with plain `tokio::spawn` runs outside the request's scope and its
-/// statements are not seen by the [`WriteObserver`]; use this for any
-/// spawned write that must not run twice. Outside a request under
-/// [`db_read_retry`] it is `tokio::spawn`.
-pub fn spawn_write<F>(task: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    note_write();
-    tokio::spawn(task)
 }
 
 /// SQLSTATEs that mean the session itself is gone or unusable, not that the

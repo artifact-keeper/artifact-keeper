@@ -4,6 +4,8 @@
 //! Implements cache TTL, ETag validation, and transparent proxying.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -627,6 +629,11 @@ pub struct StreamingFetchResult {
     /// Served from a mutable repository (#5188): the response builders add
     /// `Cache-Control: no-cache`, so a cache in front revalidates `etag`.
     pub revalidate: bool,
+    /// Upstream `Last-Modified` when known, verbatim: forwarded with the
+    /// `ETag` so a client that versions a file by its modification date sees
+    /// the upstream's, on a fresh fetch and on a cache hit. `None` for local
+    /// artifact reads, which have no upstream date.
+    pub last_modified: Option<String>,
     /// Upstream `Content-Encoding` when the cached/streamed bytes are content
     /// coded — see [`UpstreamResponse::content_encoding`]. Must be forwarded
     /// with the body on every serve (fresh, cache hit, stale-if-error) or the
@@ -657,11 +664,68 @@ impl From<StreamHandle> for StreamingFetchResult {
             // Remote/cache stream: not a local artifact row, so unrecorded.
             artifact_id: None,
             etag: handle.headers.etag,
+            last_modified: handle.headers.last_modified,
             content_encoding: handle.headers.content_encoding,
             commit_sha: handle.headers.commit_sha,
             stale_since: handle.headers.stale_since,
             revalidate: false,
         }
+    }
+}
+
+/// What a streaming fetch does with its cache fill when its client goes away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamingFillMode {
+    /// Client traffic keeps the historical detached drain (#5509).
+    DetachOnDrop,
+    /// A bounded caller cancels the fill with its body, so it cannot outlive
+    /// the caller's deadline (#6488).
+    StopOnDrop,
+}
+
+/// Upstream body bytes consumed under the current task (#6488).
+///
+/// A warm fetch scopes one meter around the whole download so bytes count even
+/// when the status is not 2xx, the body is cut short by the item deadline, or
+/// the scan gate buffers and refuses the object. The optional total is the
+/// running job budget, incremented as bytes arrive rather than after the item
+/// settles.
+#[derive(Clone)]
+pub(crate) struct UpstreamByteMeter {
+    bytes: Arc<AtomicU64>,
+    total: Option<Arc<AtomicU64>>,
+}
+
+tokio::task_local! {
+    static UPSTREAM_BYTE_METER: UpstreamByteMeter;
+}
+
+impl UpstreamByteMeter {
+    pub(crate) fn new(total: Option<Arc<AtomicU64>>) -> Self {
+        Self {
+            bytes: Arc::new(AtomicU64::new(0)),
+            total,
+        }
+    }
+
+    fn current() -> Option<Self> {
+        UPSTREAM_BYTE_METER.try_with(|meter| meter.clone()).ok()
+    }
+
+    pub(crate) fn add(&self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(total) = &self.total {
+            total.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn scope<F: Future>(meter: Self, future: F) -> F::Output {
+        UPSTREAM_BYTE_METER.scope(meter, future).await
     }
 }
 
@@ -697,6 +761,11 @@ struct FinishFillOnDrop {
     ended: bool,
     cache_published: tokio::sync::watch::Receiver<bool>,
     limits: FinishFillLimits,
+    /// `StopOnDrop` is used by callers with their own deadline (#6488): a
+    /// leader with no followers is dropped at the bound, but a leader that has
+    /// followers is drained so they are not cut off. The follower check runs in
+    /// `Drop`, so it sees followers that joined after the wrap.
+    mode: StreamingFillMode,
 }
 
 /// `kind` label of `ak_proxy_detached_fills_total` for a [`FinishFillOnDrop`]
@@ -721,7 +790,21 @@ struct FinishFillLimits {
 impl FinishFillOnDrop {
     /// Wrap a leader handle that feeds a cache write; other handles (follower
     /// replays, the over-quota bypass) are returned unchanged.
+    #[cfg(test)]
     fn wrap(handle: StreamHandle, limits: FinishFillLimits) -> StreamHandle {
+        Self::wrap_with_mode(handle, limits, StreamingFillMode::DetachOnDrop)
+    }
+
+    /// A caller that bounds the fetch itself drops its body at that bound. It
+    /// must not hand the rest of the upstream body to the shared detached pool,
+    /// which would keep downloading after the caller released its slot (#6488).
+    /// The body is still wrapped so a follower that joins after the leader
+    /// started can be served by the Drop-time drain check.
+    fn wrap_with_mode(
+        handle: StreamHandle,
+        limits: FinishFillLimits,
+        mode: StreamingFillMode,
+    ) -> StreamHandle {
         let Some(cache_published) = handle.cache_published.clone() else {
             return handle;
         };
@@ -733,6 +816,7 @@ impl FinishFillOnDrop {
                 ended: false,
                 cache_published,
                 limits,
+                mode,
             }),
             ..handle
         }
@@ -790,6 +874,19 @@ impl Drop for FinishFillOnDrop {
         // is cancelled with its client, unless a request in this process is
         // following the stream and would otherwise be cut off.
         if !self.limits.finish
+            && self
+                .limits
+                .lease_key
+                .as_deref()
+                .is_none_or(|key| crate::services::proxy_hydration::stream_follower_count(key) == 0)
+        {
+            return;
+        }
+        // #6488: a caller-bounded warm fill must not outlive its deadline by
+        // draining in the detached pool, but a follower that joined after the
+        // leader started still needs the bytes. Check at drop time, not wrap
+        // time, so late followers are seen.
+        if self.mode == StreamingFillMode::StopOnDrop
             && self
                 .limits
                 .lease_key
@@ -1386,6 +1483,42 @@ fn map_transport_error(
     } else {
         AppError::BadGateway(format!("Failed to {context}: {detail}"))
     }
+}
+
+/// The redacted URL a failed upstream send was for, for its log line.
+fn send_error_url(err: &reqwest::Error) -> String {
+    err.url()
+        .map(|url| redact_url_for_diagnostics(url.as_str()))
+        .unwrap_or_default()
+}
+
+/// Whether a request with `method` may be sent again after a transport
+/// failure without changing anything on the upstream.
+fn is_idempotent_upstream_method(method: &reqwest::Method) -> bool {
+    matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD)
+}
+
+/// Whether an upstream send that failed before any response is worth one
+/// more attempt (#6602): a connect error or a request the connection dropped,
+/// such as a pooled keep-alive connection the upstream closed while idle.
+/// Timeouts are not retried, they would double an already long wait, and
+/// neither is an SSRF refusal, which answers the same again.
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && (err.is_connect() || err.is_request()) && !is_ssrf_block_error(err)
+}
+
+/// The `source()` chain of `err`, each cause prefixed with `: `, so a reset,
+/// an idle close, a TLS failure and a refused connect read differently in
+/// the logs (#6602).
+fn transport_error_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = String::new();
+    let mut cur = err.source();
+    while let Some(e) = cur {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        cur = e.source();
+    }
+    out
 }
 
 /// Shared classifier for a `reqwest` transport error from an upstream
@@ -2065,6 +2198,7 @@ fn head_only_result(headers: UpstreamHeaders) -> StreamingFetchResult {
         content_length: headers.content_length,
         artifact_id: None,
         etag: headers.etag,
+        last_modified: headers.last_modified,
         content_encoding: headers.content_encoding,
         commit_sha: headers.commit_sha,
         stale_since: None,
@@ -5152,6 +5286,7 @@ impl UpstreamClient {
             let env_proxy_recheck = self.uses_env_proxy(repo_id).await;
             let (client, built) = request.build_split();
             let built = built.map_err(UpstreamSendError::Transport)?;
+            let method = built.method().clone();
             let call = match repo_id {
                 Some(repo_id) => Some(
                     self.circuits
@@ -5161,7 +5296,34 @@ impl UpstreamClient {
                 None => None,
             };
             let request = reqwest::RequestBuilder::from_parts(client, built);
-            let result = send_upstream_audited(request, audit, env_proxy_recheck).await;
+            let retry = request
+                .try_clone()
+                .filter(|_| is_idempotent_upstream_method(&method));
+            let mut result = send_upstream_audited(request, audit.clone(), env_proxy_recheck).await;
+            let mut retried = false;
+            if let (Err(err), Some(retry)) = (&result, retry) {
+                if is_retryable_send_error(err) {
+                    tracing::debug!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        "upstream send failed before a response, retrying once"
+                    );
+                    retried = true;
+                    result = send_upstream_audited(retry, audit, env_proxy_recheck).await;
+                }
+            }
+            if let Err(err) = &result {
+                if !is_ssrf_block_error(err) {
+                    tracing::warn!(
+                        url = %send_error_url(err),
+                        error.type = crate::services::upstream_tracing::transport_error_type(err),
+                        causes = %transport_error_causes(err),
+                        retried,
+                        "upstream send failed"
+                    );
+                }
+            }
             if let Some(call) = call {
                 call.finish(match &result {
                     Ok(response) => CallOutcome::of_status(response.status()),
@@ -5671,6 +5833,7 @@ impl UpstreamClient {
         // reject the moment the total would exceed `max`. No un-bounded
         // full-body read (`response.bytes()`) is ever issued.
         let mut stream = response.bytes_stream();
+        let warm_meter = UpstreamByteMeter::current();
         let mut buf = bytes::BytesMut::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
@@ -5682,6 +5845,9 @@ impl UpstreamClient {
             // #6400: every byte read off the connection counts, also the
             // chunk that is about to be refused for the ceiling.
             meter.record(chunk.len())?;
+            if let Some(warm_meter) = &warm_meter {
+                warm_meter.add(chunk.len());
+            }
             if buf.len().saturating_add(chunk.len()) > max {
                 tracing::warn!(
                     "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
@@ -5972,8 +6138,14 @@ impl UpstreamClient {
         // by the meter at the limit.
         meter.check_length(headers.content_length)?;
 
-        let body = response.bytes_stream().map(|r| {
-            r.map_err(|e| {
+        let warm_meter = UpstreamByteMeter::current();
+        let body = response.bytes_stream().map(move |r| {
+            r.inspect(|bytes| {
+                if let Some(warm_meter) = &warm_meter {
+                    warm_meter.add(bytes.len());
+                }
+            })
+            .map_err(|e| {
                 AppError::Storage(format!(
                     "Failed to read upstream stream: {}",
                     e.without_url()
@@ -7218,14 +7390,45 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
     ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, false).await
+    }
+
+    /// [`Self::get_cached_artifact_by_path`] with the sidecar read through the
+    /// in-process metadata LRU (#2301), for a caller that checks the same
+    /// cached paths on every request (#6650: the Debian pool checksum lookup).
+    /// A sidecar then costs one storage read per LRU window instead of one per
+    /// call, expired entries included.
+    pub(crate) async fn get_cached_artifact_by_path_memoised(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, true).await
+    }
+
+    async fn cached_artifact_by_path(
+        &self,
+        repo_key: &str,
+        path: &str,
+        memoised: bool,
+    ) -> Result<Option<CachedBody>> {
         // #4506: the Remote's origin policy applies to its cached content too.
         self.ensure_origin_policy_allows_for(RemoteRef::Key(repo_key))
             .await?;
         let cache_key = Self::cache_storage_key(&self.cache_scope, repo_key, path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        // A memoised `None` is not passed down: the read then goes to storage,
+        // so a sidecar written since is still observed (#3335).
+        let metadata = if memoised {
+            self.load_cache_metadata(&metadata_key)
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
         let mutability = self.effective_mutability_by_key(repo_key, path).await;
         self.cache_store
-            .get(&cache_key, &metadata_key, false, None, mutability)
+            .get(&cache_key, &metadata_key, false, metadata, mutability)
             .await
     }
 
@@ -7484,7 +7687,9 @@ impl ProxyService {
                 if policy.action.is_fail_closed()
                     && s.row.verdict == crate::services::proxy_scan_service::VERDICT_CLEAN =>
             {
-                scanner.cve_scanner_version().await
+                scanner
+                    .cve_scanner_version_for(s.row.scanner_version.as_deref())
+                    .await
             }
             _ => None,
         };
@@ -8715,7 +8920,13 @@ impl ProxyService {
                 .await?
             else {
                 return self
-                    .streaming_gated_fetch(repo, fetch_path, cache_path, expected_checksum)
+                    .streaming_gated_fetch(
+                        repo,
+                        fetch_path,
+                        cache_path,
+                        expected_checksum,
+                        StreamingFillMode::DetachOnDrop,
+                    )
                     .await;
             };
 
@@ -8753,6 +8964,20 @@ impl ProxyService {
         cache_path: &str,
     ) -> Result<StreamingFetchResult> {
         self.fetch_artifact_streaming_with_cache_path_gated(repo, fetch_path, cache_path, None)
+            .await
+    }
+
+    /// Streaming fetch whose caller imposes its own deadline (#6488). With
+    /// [`StreamingFillMode::StopOnDrop`], dropping the body stops the upstream
+    /// fill instead of handing it to the shared detached pool.
+    pub(crate) async fn fetch_artifact_streaming_with_cache_path_with_mode(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        mode: StreamingFillMode,
+    ) -> Result<StreamingFetchResult> {
+        self.streaming_gated_fetch(repo, fetch_path, cache_path, None, mode)
             .await
     }
 
@@ -8801,6 +9026,7 @@ impl ProxyService {
             fetch_path,
             cache_path,
             expected_checksum.map(ExpectedCommitDigest::Resolved),
+            StreamingFillMode::DetachOnDrop,
         )
         .await
     }
@@ -8832,6 +9058,7 @@ impl ProxyService {
             fetch_path,
             cache_path,
             Some(ExpectedCommitDigest::Deferred { algorithm, digest }),
+            StreamingFillMode::DetachOnDrop,
         )
         .await
     }
@@ -8855,6 +9082,7 @@ impl ProxyService {
         fetch_path: &str,
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
+        mode: StreamingFillMode,
     ) -> Result<StreamingFetchResult> {
         // #4506: the Remote's origin policy, before any cache read or upstream contact.
         self.ensure_origin_policy_allows(repo).await?;
@@ -8885,6 +9113,7 @@ impl ProxyService {
                     fetch_path,
                     cache_path,
                     expected_checksum.clone(),
+                    mode,
                 )
                 .await?
             {
@@ -8893,8 +9122,14 @@ impl ProxyService {
         }
         // Exhausted re-enters (pathological contention): do one final
         // uncoordinated attempt so the request never spuriously fails.
-        self.fetch_artifact_streaming_uncoordinated(repo, fetch_path, cache_path, expected_checksum)
-            .await
+        self.fetch_artifact_streaming_uncoordinated(
+            repo,
+            fetch_path,
+            cache_path,
+            expected_checksum,
+            mode,
+        )
+        .await
     }
 
     /// Streaming cache probe: serve `cache_path` straight from the proxy
@@ -8954,6 +9189,7 @@ impl ProxyService {
         fetch_path: &str,
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
+        mode: StreamingFillMode,
     ) -> Result<Option<StreamingFetchResult>> {
         let cache_key = Self::cache_storage_key(&self.cache_scope, &repo.key, cache_path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
@@ -8996,13 +9232,16 @@ impl ProxyService {
             .await?;
 
         match handle {
-            Some(handle) => Ok(Some(StreamingFetchResult::from(FinishFillOnDrop::wrap(
-                handle,
-                FinishFillLimits {
-                    lease_key: Some(stream_lease_key),
-                    ..self.finish_fill_limits()
-                },
-            )))),
+            Some(handle) => Ok(Some(StreamingFetchResult::from(
+                FinishFillOnDrop::wrap_with_mode(
+                    handle,
+                    FinishFillLimits {
+                        lease_key: Some(stream_lease_key),
+                        ..self.finish_fill_limits()
+                    },
+                    mode,
+                ),
+            ))),
             None => {
                 forget_cached_sidecar_miss(&metadata_key).await;
                 Ok(None)
@@ -9430,6 +9669,7 @@ impl ProxyService {
                 // Proxy-cache stream: not our artifact row (#1278), unrecorded.
                 artifact_id: None,
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 // Replay the coding the bytes were stored under, or a hit serves
                 // compressed data labelled as identity.
                 content_encoding: metadata.content_encoding.clone(),
@@ -9626,6 +9866,7 @@ impl ProxyService {
             content_type: upstream.content_type.clone(),
             content_length: upstream.content_length,
             etag: upstream.etag.clone(),
+            last_modified: upstream.last_modified.clone(),
             content_encoding: upstream.content_encoding.clone(),
             commit_sha: upstream.commit_sha.clone(),
             // A fresh upstream open is never a stale serve (#4581).
@@ -9990,6 +10231,7 @@ impl ProxyService {
                 content_type: metadata.content_type.clone(),
                 content_length: Some(metadata.size_bytes as u64),
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 content_encoding: metadata.content_encoding.clone(),
                 commit_sha: metadata.upstream_commit_sha.clone(),
                 // #4581: mark the stale serve so the response carries
@@ -10042,6 +10284,7 @@ impl ProxyService {
                     content_type: result.content_type,
                     content_length: result.content_length,
                     etag: result.etag,
+                    last_modified: result.last_modified,
                     content_encoding: result.content_encoding,
                     commit_sha: result.commit_sha,
                     // #4640: a kept copy carries no #4581 stale marker.
@@ -10064,6 +10307,7 @@ impl ProxyService {
         fetch_path: &str,
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
+        mode: StreamingFillMode,
     ) -> Result<StreamingFetchResult> {
         let cache_key = Self::cache_storage_key(&self.cache_scope, &repo.key, cache_path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
@@ -10092,10 +10336,9 @@ impl ProxyService {
                 expected_checksum,
             )
             .await?;
-        Ok(StreamingFetchResult::from(FinishFillOnDrop::wrap(
-            handle,
-            self.finish_fill_limits(),
-        )))
+        Ok(StreamingFetchResult::from(
+            FinishFillOnDrop::wrap_with_mode(handle, self.finish_fill_limits(), mode),
+        ))
     }
 
     /// Check if upstream has a newer version of the artifact.
@@ -20806,6 +21049,74 @@ mod tests {
     // table is testable without a real reqwest::Response. #895.
     // -----------------------------------------------------------------------
 
+    /// #6602: only GET and HEAD are sent again after a transport failure
+    #[test]
+    fn only_get_and_head_are_retried_6602() {
+        assert!(is_idempotent_upstream_method(&reqwest::Method::GET));
+        assert!(is_idempotent_upstream_method(&reqwest::Method::HEAD));
+        assert!(!is_idempotent_upstream_method(&reqwest::Method::POST));
+        assert!(!is_idempotent_upstream_method(&reqwest::Method::PUT));
+    }
+
+    /// #6602: the cause chain of a transport error, each cause after `: `
+    #[test]
+    fn transport_error_causes_walks_the_source_chain_6602() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|e| e as _)
+            }
+        }
+        let err = Layer(
+            "send",
+            Some(Box::new(Layer(
+                "hyper",
+                Some(Box::new(Layer("reset", None))),
+            ))),
+        );
+        assert_eq!(transport_error_causes(&err), ": hyper: reset");
+        assert_eq!(transport_error_causes(&Layer("alone", None)), "");
+    }
+
+    /// #6602: a refused connect is retried and names its URL without the
+    /// query; a timeout is not retried
+    #[tokio::test]
+    async fn a_refused_connect_is_retryable_and_a_timeout_is_not_6602() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let refused = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/pkg?token=secret"))
+            .send()
+            .await
+            .expect_err("nothing listens");
+        assert!(is_retryable_send_error(&refused));
+        let url = send_error_url(&refused);
+        assert!(url.contains("/pkg") && !url.contains("secret"), "{url}");
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = silent.local_addr().expect("addr");
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = silent.accept().await.expect("accept");
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let timed_out = reqwest::Client::new()
+            .get(format!("http://{addr}/slow"))
+            .timeout(std::time::Duration::from_millis(100))
+            .send()
+            .await
+            .expect_err("never answers");
+        assert!(!is_retryable_send_error(&timed_out));
+    }
+
     #[test]
     fn test_redact_url_for_diagnostics_strips_query_and_fragment() {
         let signed = "https://provider-bucket.s3.amazonaws.com/releases/pkg.zip\
@@ -22434,11 +22745,24 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
             revalidate: false,
         };
         assert_eq!(r.content_length, Some(12345));
         assert_eq!(r.content_type.as_deref(), Some("application/octet-stream"));
+    }
+
+    /// A cold `HEAD` answers with the upstream's modification date too, so it
+    /// describes the same file as the `GET` that follows.
+    #[test]
+    fn test_head_only_result_carries_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let result = head_only_result(UpstreamHeaders {
+            last_modified: Some(date.to_string()),
+            ..UpstreamHeaders::default()
+        });
+        assert_eq!(result.last_modified.as_deref(), Some(date));
     }
 
     /// Many small chunks should not regress to the buffering antipattern.
@@ -24217,7 +24541,13 @@ mod tests {
             let repo = repo.clone();
             tokio::spawn(async move {
                 proxy
-                    .try_fetch_artifact_streaming_once(&repo, artifact, artifact, None)
+                    .try_fetch_artifact_streaming_once(
+                        &repo,
+                        artifact,
+                        artifact,
+                        None,
+                        StreamingFillMode::DetachOnDrop,
+                    )
                     .await
                     .map(|r| r.is_none())
             })
@@ -27354,6 +27684,78 @@ mod tests {
         assert_eq!(drain_stream(served.body).await, BODY);
 
         tdh::cleanup(&pool, repo.id, repo.id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The upstream's `Last-Modified` reaches the caller on the cache miss
+    /// (the fresh fill) and on the cache hit (replayed from the sidecar), next
+    /// to the `ETag`. A client that versions a file by its modification date
+    /// otherwise sees a file with no version (#6921).
+    ///
+    /// Drives the real streaming path (tee + filesystem `put_stream` +
+    /// metadata sidecar) against a wiremock upstream.
+    #[tokio::test]
+    async fn test_streaming_proxy_serves_upstream_last_modified_on_miss_and_hit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        const LAST_MODIFIED: &str = "Tue, 01 Dec 2026 06:48:08 GMT";
+        const ETAG: &str = "\"6b0e6da8-38bb916\"";
+        let body = b"a file whose version is its modification date";
+        let file_path = "free/dbip-city-lite-2026-12.mmdb.gz";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{file_path}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("etag", ETAG)
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .set_body_bytes(body.as_ref()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("ak-6921-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let repo_key = format!("generic-remote-{}", Uuid::new_v4());
+        let repo = remote_repo_for(&repo_key, &server.uri(), tmp.to_str().unwrap());
+
+        let miss = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("streaming fetch must succeed on a 200 upstream");
+        assert_eq!(miss.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            miss.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a fresh fill must carry the upstream's Last-Modified"
+        );
+        assert_eq!(&drain_stream(miss.body).await[..], body.as_ref());
+
+        tdh::wait_for_cache_commit(&tmp, body.len() as u64).await;
+
+        let hit = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("cache hit must succeed");
+        assert_eq!(hit.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            hit.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a cache hit must replay the upstream's Last-Modified from the sidecar"
+        );
+        assert_eq!(&drain_stream(hit.body).await[..], body.as_ref());
+
+        server.verify().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -33325,7 +33727,7 @@ mod cache_read_overlap_tests {
 #[cfg(test)]
 mod finish_fill_on_drop_5509 {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     /// A leader handle over `chunks` chunks that counts how many were read,
     /// plus the sender of its `cache_published` signal.
@@ -33364,6 +33766,20 @@ mod finish_fill_on_drop_5509 {
             finish: true,
             lease_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn upstream_bytes_count_to_both_the_item_and_the_job() {
+        let total = Arc::new(AtomicU64::new(0));
+        let meter = UpstreamByteMeter::new(Some(Arc::clone(&total)));
+        UpstreamByteMeter::scope(meter.clone(), async {
+            UpstreamByteMeter::current()
+                .expect("meter is in scope")
+                .add(7);
+        })
+        .await;
+        assert_eq!(meter.bytes(), 7);
+        assert_eq!(total.load(Ordering::Relaxed), 7);
     }
 
     async fn permits_back(permits: &Semaphore, want: usize) -> usize {
@@ -33444,6 +33860,45 @@ mod finish_fill_on_drop_5509 {
             8,
             "drained for the follower"
         );
+    }
+
+    /// A caller that enforces its own deadline (#6488) drops the body without
+    /// handing the rest of the object to the detached pool.
+    #[tokio::test]
+    async fn a_warm_body_dropped_mid_object_is_not_drained() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let mut unwrapped = FinishFillOnDrop::wrap_with_mode(
+            handle,
+            limits(&permits),
+            StreamingFillMode::StopOnDrop,
+        );
+        assert!(unwrapped.body.next().await.unwrap().is_ok());
+        drop(unwrapped);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(read.load(Ordering::SeqCst), 1);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// A warm leader with a follower still drains to EOF so the follower is
+    /// not cut off, even if the follower joins after the leader started
+    /// (#6488). The Drop check sees late followers.
+    #[tokio::test]
+    async fn a_warm_body_with_followers_is_still_drained() {
+        let key = format!("proxy-stream:warm-follower-{}", Uuid::new_v4());
+        let permits = Arc::new(Semaphore::new(1));
+        let (handle, read, _published) = leader(8);
+        let limits = FinishFillLimits {
+            lease_key: Some(key.clone()),
+            ..limits(&permits)
+        };
+        let mut wrapped =
+            FinishFillOnDrop::wrap_with_mode(handle, limits, StreamingFillMode::StopOnDrop);
+        assert!(wrapped.body.next().await.unwrap().is_ok());
+        // Follower joins after the wrap/first chunk: Drop must still drain.
+        let _follower = crate::services::proxy_hydration::test_hold_stream_follower(&key);
+        drop(wrapped);
+        assert_eq!(read_eventually(&read, 8).await, 8);
     }
 
     #[tokio::test]

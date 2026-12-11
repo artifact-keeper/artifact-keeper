@@ -3,7 +3,7 @@ resolver = "2"
 members = ["backend", "backend/crates/ak-build-info"]
 
 [workspace.package]
-version = "1.12.4"
+version = "1.13.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yourorg/artifact-keeper"
@@ -67,6 +67,29 @@ inherits = "release"
 lto = false
 codegen-units = 16
 opt-level = 2
+
+# Local dev and test builds (#6738; `test` inherits `dev`). The heavy CI
+# jobs set CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0, which
+# overrides the first setting; release builds are untouched:
+#
+#   debug = "line-tables-only"   file:line in backtraces and panics, without
+#                                the full DWARF that is the largest peak-RSS
+#                                and link-time contributor for this crate
+#                                (#1515). Use `CARGO_PROFILE_DEV_DEBUG=2` for
+#                                a debugger session.
+#   package."*" debug = false    no debuginfo for dependencies: they are built
+#                                once and rarely stepped into.
+#   sqlx-macros opt-level = 3    the `query!` macros run on every backend
+#                                compile; an optimised proc-macro expands
+#                                them faster (sqlx's own recommendation).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.sqlx-macros]
+opt-level = 3
 
 # The lib test harness is one crate with ~17.5k inline tests, and its rustc
 # is the process that hits the unit job's memory ceiling. 256 codegen units
@@ -192,8 +215,8 @@ bytes = "1.5"
 clap = { version = "4.5", features = ["derive", "env"] }
 
 # WASM runtime
-wasmtime = { version = "48.0.10", features = ["component-model", "async"] }
-wasmtime-wasi = "48.0.10"
+wasmtime = { version = "48.0.11", features = ["component-model", "async"] }
+wasmtime-wasi = "48.0.11"
 
 # Git operations
 git2 = "0.21"
