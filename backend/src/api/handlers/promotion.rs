@@ -3144,9 +3144,8 @@ fn compute_promotion_pagination(
     raw_page: Option<u32>,
     raw_per_page: Option<u32>,
 ) -> (u32, u32, i64) {
-    let page = raw_page.unwrap_or(1).max(1);
-    let per_page = raw_per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(raw_page, raw_per_page, 20, 0, 100);
     (page, per_page, offset)
 }
 

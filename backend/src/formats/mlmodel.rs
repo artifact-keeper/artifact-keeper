@@ -382,19 +382,17 @@ pub fn safetensors_header_len(
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| invalid("file is shorter than the 8-byte header length prefix"))?;
     let len = u64::from_le_bytes(raw);
-    if len == 0 {
-        return Err(invalid("declared header length is zero"));
-    }
-    if len > SAFETENSORS_MAX_HEADER_BYTES {
-        return Err(invalid(format!(
-            "declared header length {len} exceeds the {SAFETENSORS_MAX_HEADER_BYTES}-byte limit"
-        )));
-    }
-    if len > file_size.saturating_sub(8) {
-        return Err(invalid(format!(
-            "declared header length {len} exceeds the {file_size}-byte file"
-        )));
-    }
+    use ak_gates::bounds::HeaderLenError;
+    let len = ak_gates::bounds::checked_header_len(len, file_size, SAFETENSORS_MAX_HEADER_BYTES)
+        .map_err(|refusal| match refusal {
+            HeaderLenError::Zero => invalid("declared header length is zero"),
+            HeaderLenError::OverLimit => invalid(format!(
+                "declared header length {len} exceeds the {SAFETENSORS_MAX_HEADER_BYTES}-byte limit"
+            )),
+            HeaderLenError::OverFile => invalid(format!(
+                "declared header length {len} exceeds the {file_size}-byte file"
+            )),
+        })?;
     usize::try_from(len).map_err(|_| invalid("declared header length does not fit in memory"))
 }
 

@@ -24,11 +24,10 @@ pub fn router() -> Router<SharedState> {
         .route("/content", get(get_content))
 }
 
-/// The `permissions` action every route on this router performs. Both are
-/// `GET`s (`/` and `/content`), which `middleware::auth::action_for_method`
-/// maps to `read`; naming it keeps the public-read exemption below visibly
-/// read-only rather than an unconditional `is_public` short-circuit.
-const TREE_READ_ACTION: &str = "read";
+// Every route on this router is a `GET` (`/` and `/content`), which
+// `middleware::auth::action_for_method` maps to `read`: the public arm of
+// `tree_access_allowed` is a read exemption, not an unconditional `is_public`
+// short-circuit.
 
 /// Pure authorization decision for a tree/content read of a single repository.
 ///
@@ -69,31 +68,21 @@ fn tree_access_allowed(
     token_allows: bool,
     has_role_grant: bool,
 ) -> bool {
-    if crate::api::middleware::auth::public_read_satisfies_acl(visibility, TREE_READ_ACTION) {
-        return true;
-    }
-    if !token_allows {
-        return false;
-    }
-    if is_admin {
-        return true;
-    }
-    // An `internal` repository is readable by any resolved principal without a
-    // grant. It sits BELOW the token-scope check, unlike the public arm above:
-    // an anonymous caller is refused an `internal` repository outright, so there
-    // is no credential-free baseline for a scoped credential to have fallen
-    // below, and the ceiling must keep confining it (#3704 applies to `public`
-    // only).
-    if is_authed
-        && crate::api::middleware::auth::authenticated_read_satisfies_acl(
-            visibility,
-            TREE_READ_ACTION,
-        )
-    {
-        return true;
-    }
-    // Private repo: must be authenticated AND hold a role grant on it.
-    is_authed && has_role_grant
+    // The rule is `ak_gates::access::tree_access_allowed`, proved there to
+    // agree with the repository read gate (`read_baseline`) on every input.
+    // In order: a public repository reads; a token restricted away from the
+    // repository does not; an admin does; an `internal` repository reads for
+    // any resolved principal (below the token-scope check, unlike the public
+    // arm: an anonymous caller is refused an `internal` repository outright,
+    // so there is no credential-free baseline for a scoped credential to have
+    // fallen below, #3704); a private one needs a role grant.
+    ak_gates::access::tree_access_allowed(
+        is_admin,
+        visibility.into(),
+        is_authed,
+        token_allows,
+        has_role_grant,
+    )
 }
 
 /// Resolve and enforce read authorization for a tree/content request against a

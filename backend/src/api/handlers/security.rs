@@ -1798,9 +1798,11 @@ async fn list_scans(
     }
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(20),
+        100,
+    );
 
     let (scans, total) = list_scans_served(
         &state,
@@ -1990,9 +1992,11 @@ async fn list_findings(
     let scan = scan_visible_to(&state, &auth, scan, query.artifact_id).await?;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(200);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(50),
+        200,
+    );
 
     let (findings, total) = svc
         .list_findings(scan.id, &filters, offset, per_page)
@@ -3118,9 +3122,11 @@ async fn list_artifact_scans(
     check_artifact_visibility(&auth, artifact_id, &state.db, "read").await?;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(20),
+        100,
+    );
 
     let (scans, total) = list_scans_served(
         &state,
@@ -3175,9 +3181,11 @@ async fn list_repo_scans(
     let repo = repo.id;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = ak_gates::bounds::page_offset_i64(
+        query.page.unwrap_or(1),
+        query.per_page.unwrap_or(20),
+        100,
+    );
 
     let (scans, total) = list_scans_served(
         &state,
@@ -3440,9 +3448,7 @@ fn floor_scanned_at(
 
 /// Clamp paging input to `(page, per_page, offset)`.
 fn proxy_scan_paging(page: Option<i64>, per_page: Option<i64>) -> (i64, i64, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(50).clamp(1, 200);
-    (page, per_page, (page - 1) * per_page)
+    ak_gates::bounds::page_offset_i64(page.unwrap_or(1), per_page.unwrap_or(50), 200)
 }
 
 impl ProxyScanEntry {
