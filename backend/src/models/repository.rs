@@ -408,7 +408,7 @@ impl RepositoryVisibility {
     /// and the predicate the OCI anonymous gates and the anonymous listing and
     /// search filters ask.
     pub fn allows_anonymous_read(&self) -> bool {
-        matches!(self, Self::Public)
+        ak_gates::access::Visibility::from(*self).allows_anonymous_read()
     }
 
     /// Whether a caller whose credentials resolved to some principal may read
@@ -418,7 +418,18 @@ impl RepositoryVisibility {
     /// never end up with less read access than an anonymous one would have on
     /// the same repository.
     pub fn allows_authenticated_read(&self) -> bool {
-        matches!(self, Self::Public | Self::Internal)
+        ak_gates::access::Visibility::from(*self).allows_authenticated_read()
+    }
+}
+
+/// The visibility as the access decisions in `ak_gates::access` read it.
+impl From<RepositoryVisibility> for ak_gates::access::Visibility {
+    fn from(visibility: RepositoryVisibility) -> Self {
+        match visibility {
+            RepositoryVisibility::Public => Self::Public,
+            RepositoryVisibility::Internal => Self::Internal,
+            RepositoryVisibility::Private => Self::Private,
+        }
     }
 }
 
