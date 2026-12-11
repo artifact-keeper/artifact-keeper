@@ -125,7 +125,7 @@ bcrypt = "0.19"
 
 # Checksums
 sha2 = "0.10"
-sha3 = "0.10"
+sha3 = "0.11"
 md-5 = "0.10"
 # `oid` exposes `AssociatedOid` for Sha1, which `rsa::pkcs1v15::VerifyingKey<Sha1>`
 # needs for the PKCS#1 v1.5 DigestInfo prefix. Only the tests use it, to assert
