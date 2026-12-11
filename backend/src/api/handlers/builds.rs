@@ -64,7 +64,7 @@ async fn require_build_owner(
 }
 
 fn build_mutation_allowed(is_admin: bool, caller: Uuid, owner: Option<Uuid>) -> bool {
-    is_admin || owner == Some(caller)
+    ak_gates::access::build_mutation_allowed(is_admin, owner == Some(caller))
 }
 
 /// Whether `auth` may see a build's `metadata`, its VCS fields (`vcs_url`,
@@ -572,9 +572,8 @@ pub async fn list_builds(
 ) -> Result<Json<BuildListResponse>> {
     let auth = require_auth(auth)?;
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -1023,7 +1022,10 @@ pub const MAX_BULK_DELETE: usize = 100;
 /// name artifacts in any repository, so a repository-scoped token, even an
 /// administrator's, updates, attaches to and deletes only its own builds
 fn mutate_as_admin(auth: &AuthExtension) -> bool {
-    auth.is_admin && !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_))
+    ak_gates::access::unscoped_admin_allowed(
+        auth.is_admin,
+        !matches!(auth.allowed_repo_ids, AccessScope::Restricted(_)),
+    )
 }
 
 /// Delete a build record (DELETE /api/v1/builds/:id)

@@ -36,31 +36,6 @@
 
 use crate::error::{AppError, Result};
 
-/// IPv6 link-local prefix `fe80::/10`. The mask covers the top 10 bits.
-const IPV6_LINK_LOCAL_MASK: u16 = 0xffc0;
-const IPV6_LINK_LOCAL_PREFIX: u16 = 0xfe80;
-
-/// IPv6 unique-local prefix `fc00::/7`. The mask covers the top 7 bits.
-const IPV6_UNIQUE_LOCAL_MASK: u16 = 0xfe00;
-const IPV6_UNIQUE_LOCAL_PREFIX: u16 = 0xfc00;
-
-/// IPv4 carrier-grade NAT prefix `100.64.0.0/10` (RFC 6598). The mask
-/// covers the top 10 bits (full first octet 100, plus top 2 bits of the
-/// second octet = 0b01).
-const CGNAT_SECOND_OCTET_MASK: u8 = 0xc0;
-const CGNAT_SECOND_OCTET_PREFIX: u8 = 0x40;
-
-/// Cloud-provider metadata IPs that fall outside RFC1918 / link-local.
-/// Each entry is a single-IP block. The Alibaba metadata IP lives inside
-/// `100.64.0.0/10`; the whole CGNAT range is now blocked by default (see
-/// [`is_blocked_ipv4`]), but this single-IP entry is retained as a hard
-/// block so the metadata endpoint stays unreachable even when an operator
-/// allowlists a containing CGNAT CIDR.
-const CLOUD_METADATA_IPS: &[[u8; 4]] = &[
-    [192, 0, 0, 192],     // Oracle Cloud Infrastructure
-    [100, 100, 100, 200], // Alibaba Cloud
-];
-
 /// Hostname blocklist. Both the literal entry and `*.<entry>` forms are
 /// blocked. Lowercased before comparison. IP literals (e.g.
 /// `169.254.169.254`) are deliberately NOT here — the IP check below
@@ -145,7 +120,7 @@ pub enum OutboundUrlContext {
     /// in-cluster / private-network topology) WITHOUT requiring the
     /// `AK_SSRF_ALLOW_PRIVATE_CIDRS` allowlist or a per-surface blanket
     /// toggle. The cloud-metadata / loopback / link-local hard-blocks still
-    /// apply (see [`is_hard_blocked_ipv4`] and [`is_blocked_ipv6`]), so a
+    /// apply (see `ak_gates::net::is_hard_blocked_ipv4` and [`is_blocked_ipv6`]), so a
     /// misconfigured or redirect-pivoted internal client still cannot reach
     /// a metadata endpoint or the loopback interface. This context has no
     /// env var — the [`private_ip_allowed`] short-circuit permits private
@@ -220,7 +195,7 @@ pub fn validate_outbound_webhook_url(url_str: &str, label: &str) -> Result<()> {
 /// — which also reopens the remote-proxy upstream surface to arbitrary
 /// private IPs. This dedicated context lets the configured IdP at a private
 /// address be reachable without that side effect. The metadata / loopback /
-/// link-local hard-blocks still apply (see [`is_hard_blocked_ipv4`]).
+/// link-local hard-blocks still apply (see `ak_gates::net::is_hard_blocked_ipv4`).
 ///
 /// When a request is blocked because the target resolved to a private /
 /// internal address, the returned error names the config knobs the
@@ -647,56 +622,29 @@ fn is_blocked_ip_in(ip: std::net::IpAddr, ctx: OutboundUrlContext) -> bool {
     }
 }
 
-/// IPs that remain blocked even when the private-IP allowlist is on.
-/// These are SSRF / metadata-server targets, not "internal mirrors".
-/// Operators who genuinely need to reach loopback or link-local from
-/// the server itself can run a local proxy on a non-loopback interface
-/// and point upstreams at that.
-fn is_hard_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
-        return true;
-    }
-    let octets = v4.octets();
-    if CLOUD_METADATA_IPS.contains(&octets) {
-        return true;
-    }
-    false
-}
-
+/// Whether an outbound connection to `v4` is refused in this context.
+///
+/// Hard blocks come first: loopback, link-local, unspecified, broadcast and
+/// the cloud-metadata IPs outside those ranges (Oracle `192.0.0.192`, Alibaba
+/// `100.100.100.200`) are never unblocked by the private-IP allowlist toggle.
+/// These are SSRF / metadata-server targets, not "internal mirrors";
+/// operators who genuinely need to reach loopback or link-local from the
+/// server itself can run a local proxy on a non-loopback interface and point
+/// upstreams at that. RFC1918 and RFC 6598 carrier-grade NAT
+/// (`100.64.0.0/10`) are blocked by default (the latter closes the
+/// full-response SSRF where a webhook / upstream / peer URL points at a CGNAT
+/// address such as a Tailscale tailnet IP) but relaxable through the operator
+/// escape hatches (`AK_SSRF_ALLOW_PRIVATE_CIDRS`, the per-context blanket
+/// toggles). The classification is `ak_gates::net::classify_ipv4`; the
+/// allowlist is read only for an address that needs it.
 fn is_blocked_ipv4(v4: std::net::Ipv4Addr, ctx: OutboundUrlContext) -> bool {
-    // Hard blocks first: metadata IPs and loopback are never unblocked
-    // by the private-IP allowlist toggle.
-    if is_hard_blocked_ipv4(v4) {
-        return true;
-    }
-    if v4.is_private() {
-        return !private_ip_allowed(std::net::IpAddr::V4(v4), ctx);
-    }
-    // RFC 6598 carrier-grade NAT (`100.64.0.0/10`). Treated like RFC1918:
-    // blocked by default (closes the full-response SSRF where a webhook /
-    // upstream / peer URL points at a CGNAT address such as a Tailscale
-    // tailnet IP) but relaxable through the same operator escape hatches
-    // (`AK_SSRF_ALLOW_PRIVATE_CIDRS`, the per-context blanket toggles) so
-    // a deployment whose K8s pod CIDR or CGNAT-served network legitimately
-    // lives here can opt the relevant CIDR back in.
-    if is_cgnat_ipv4(v4) {
-        return !private_ip_allowed(std::net::IpAddr::V4(v4), ctx);
-    }
-    false
-}
-
-/// True when `v4` is in the RFC 6598 carrier-grade NAT range
-/// `100.64.0.0/10` (first octet 100, top two bits of the second octet
-/// `0b01`).
-fn is_cgnat_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    octets[0] == 100 && (octets[1] & CGNAT_SECOND_OCTET_MASK) == CGNAT_SECOND_OCTET_PREFIX
+    ak_gates::net::classify_ipv4(v4).is_blocked(|ip| private_ip_allowed(ip, ctx))
 }
 
 /// IPv6 cloud-metadata endpoints that must be unreachable in EVERY context,
 /// including [`OutboundUrlContext::TrustedInternal`].
 ///
-/// The IPv4 equivalents live in [`CLOUD_METADATA_IPS`] / [`is_hard_blocked_ipv4`].
+/// The IPv4 equivalents live in `ak_gates::net::CLOUD_METADATA_IPV4` / `ak_gates::net::is_hard_blocked_ipv4`.
 /// The IPv6 case needs its own hard block because AWS's IMDS IPv6 address sits
 /// inside the unique-local range `fc00::/7`, which `TrustedInternal` permits
 /// unconditionally (it is the IPv6 equivalent of RFC1918, and internal services
@@ -704,57 +652,20 @@ fn is_cgnat_ipv4(v4: std::net::Ipv4Addr) -> bool {
 /// the scanner adapter (#2389) or a per-repository egress proxy (#2469) —
 /// could be pointed at the metadata service over IPv6 even though the IPv4
 /// form is refused.
-const CLOUD_METADATA_IPS_V6: &[[u16; 8]] = &[
-    // AWS EC2 IMDS over IPv6: fd00:ec2::254
-    [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
-];
-
-/// True for an IPv6 address that is hard-blocked regardless of context or
-/// operator allowlist (cloud metadata). Mirrors [`is_hard_blocked_ipv4`].
-fn is_hard_blocked_ipv6(v6: std::net::Ipv6Addr) -> bool {
-    CLOUD_METADATA_IPS_V6.contains(&v6.segments())
-}
-
+///
+/// The address list is `ak_gates::net::CLOUD_METADATA_IPV6`.
+///
+/// Whether an outbound connection to `v6` is refused in this context.
+///
+/// IPv6's own properties are evaluated first, so `::1` is caught as IPv6
+/// loopback before the IPv4-alias fallthrough re-interprets it. Unique-local
+/// (`fc00::/7`) honours the same allowlist as IPv4 private addresses. An IPv4
+/// address written inside an IPv6 one (NAT64 `64:ff9b::/96`, IPv4-mapped,
+/// IPv4-compatible) obeys the IPv4 rules, so attackers cannot bypass them by
+/// the spelling; the NAT64 local-use prefix `64:ff9b:1::/48` is treated as
+/// private. The classification is `ak_gates::net::classify_ipv6`.
 fn is_blocked_ipv6(v6: std::net::Ipv6Addr, ctx: OutboundUrlContext) -> bool {
-    // Evaluate IPv6 own properties first so `::1` is caught as IPv6
-    // loopback before the IPv4-alias fallthrough re-interprets it.
-    if v6.is_loopback() || v6.is_unspecified() {
-        return true;
-    }
-    if is_hard_blocked_ipv6(v6) {
-        return true;
-    }
-    let segs = v6.segments();
-    if segs[0] & IPV6_LINK_LOCAL_MASK == IPV6_LINK_LOCAL_PREFIX {
-        return true;
-    }
-    if segs[0] & IPV6_UNIQUE_LOCAL_MASK == IPV6_UNIQUE_LOCAL_PREFIX {
-        // Unique-local (fc00::/7) is the IPv6 equivalent of RFC1918.
-        // Honor the same allowlist as IPv4 private addresses.
-        return !private_ip_allowed(std::net::IpAddr::V6(v6), ctx);
-    }
-    // The NAT64 well-known prefix `64:ff9b::/96` (RFC 6052) embeds an IPv4
-    // address in its last 32 bits, which a NAT64 gateway translates to: it
-    // obeys the IPv4 rules. The local-use prefix `64:ff9b:1::/48` (RFC 8215)
-    // carries site-chosen translations, so it is treated as private.
-    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let [.., hi, lo] = segs;
-        let v4 = std::net::Ipv4Addr::from(((hi as u32) << 16) | lo as u32);
-        return is_blocked_ipv4(v4, ctx);
-    }
-    if segs[..3] == [0x64, 0xff9b, 1] {
-        return !private_ip_allowed(std::net::IpAddr::V6(v6), ctx);
-    }
-    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d)
-    // forms must obey the IPv4 rules so attackers cannot bypass them
-    // by writing the v4 address inside a v6 literal.
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4, ctx);
-    }
-    if let Some(v4) = v6.to_ipv4() {
-        return is_blocked_ipv4(v4, ctx);
-    }
-    false
+    ak_gates::net::classify_ipv6(v6).is_blocked(|ip| private_ip_allowed(ip, ctx))
 }
 
 /// Whether the operator has opted the given private IP into the
@@ -946,21 +857,7 @@ fn cidr_contains(entry: &str, ip: std::net::IpAddr) -> std::result::Result<bool,
     }
 }
 
-fn ipv4_in_prefix(net: std::net::Ipv4Addr, ip: std::net::Ipv4Addr, prefix: u8) -> bool {
-    if prefix == 0 {
-        return true;
-    }
-    let mask: u32 = u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0);
-    (u32::from(net) & mask) == (u32::from(ip) & mask)
-}
-
-fn ipv6_in_prefix(net: std::net::Ipv6Addr, ip: std::net::Ipv6Addr, prefix: u8) -> bool {
-    if prefix == 0 {
-        return true;
-    }
-    let mask: u128 = u128::MAX.checked_shl(128 - prefix as u32).unwrap_or(0);
-    (u128::from(net) & mask) == (u128::from(ip) & mask)
-}
+use ak_gates::net::{ipv4_in_prefix, ipv6_in_prefix};
 
 /// The `surface` label of `ak_ssrf_blocks_total` for one validation (#4676):
 /// the plugin and peer endpoints validate in the upstream trust class but are

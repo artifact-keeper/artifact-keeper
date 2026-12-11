@@ -990,13 +990,7 @@ fn ensure_sync_authorized(is_admin: bool, has_sync_scope: bool) -> Result<(), Ap
 /// This is a mutation, so a public repository is no baseline here (#3704 is a
 /// read exemption). Without it a `trigger:sync` token restricted to one
 /// repository synced and published into any other (GHSA-8jr5-m466-gr96).
-fn sync_tenant_access_allowed(
-    token_allows: bool,
-    repo_is_public: bool,
-    has_repo_grant: bool,
-) -> bool {
-    token_allows && (repo_is_public || has_repo_grant)
-}
+use ak_gates::access::sync_tenant_access_allowed;
 
 /// Why `run_curation_sync_cycle` would skip this repository without doing
 /// anything (#5207), or `None` when a pass can run. Pure. Mirrors the sync's
