@@ -214,7 +214,11 @@ Expose the adapter only to trusted Artifact Keeper backends (network policy,
 and the scan-route token from #5948 to restrict who can call it). Filesystem
 scans are keyed by the remote IP unless the backend sends `X-Scan-Client`,
 so without that header they do not match a registry-host entry in the
-limits file (they get the `default` entry).
+limits file (they get the `default` entry). The backend sends it when its
+registry URL is configured (`TRIVY_ADAPTER_REGISTRY_URL`, or
+`AK_GRYPE_REGISTRY_HOST` / `PEER_PUBLIC_ENDPOINT`), set to the same key its
+image scans get (#6635). `testdata/client_key_vectors.json` pins that key
+for both sides.
 
 Limits keys only work for a backend whose `registry.url` is stable: set
 `TRIVY_ADAPTER_REGISTRY_URL` on each instance (a service DNS name). Without

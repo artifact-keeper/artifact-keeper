@@ -68,6 +68,29 @@ const _: () = {
     assert!(PRIORITY_REGRADE <= PRIORITY_RESCAN);
 };
 
+/// The `priority_band` label values of the queue metrics (#6634), one per
+/// claim band, see [`priority_band`].
+pub const PRIORITY_BANDS: [&str; 5] = ["client_waiting", "hosted", "backfill", "legacy", "rescan"];
+
+/// The claim band a job of `kind` at `priority` is taken in, as the
+/// `priority_band` label (#6634). `legacy` is a non-rescan job below the
+/// backfill (1.12.0 hosted scans), claimed as hosted but kept apart so the
+/// leftovers of an upgrade stay visible. `rescan` takes the proxy re-grades
+/// too, as the claim does.
+pub fn priority_band(kind: &str, priority: i16) -> &'static str {
+    if kind == ScanJobKind::Rescan.as_str() || priority <= PRIORITY_RESCAN {
+        "rescan"
+    } else if priority >= PRIORITY_CLIENT_WAITING {
+        "client_waiting"
+    } else if priority >= PRIORITY_HOSTED {
+        "hosted"
+    } else if priority >= PRIORITY_BACKFILL {
+        "backfill"
+    } else {
+        "legacy"
+    }
+}
+
 /// Default backfill aging window (#6032): how long a fail-open proxy scan
 /// waits before it competes with hosted scans on age alone.
 pub const DEFAULT_BACKFILL_AGING: std::time::Duration = std::time::Duration::from_secs(600);
@@ -458,6 +481,17 @@ impl ScanJob {
 pub struct ScanQueueDepth {
     pub kind: String,
     pub state: String,
+    pub jobs: i64,
+    pub oldest_pending_secs: Option<f64>,
+}
+
+/// Depth for one `(kind, state, priority)`, folded into
+/// [`priority_band`]s for the queue metrics (#6634).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScanQueuePriorityDepth {
+    pub kind: String,
+    pub state: String,
+    pub priority: i16,
     pub jobs: i64,
     pub oldest_pending_secs: Option<f64>,
 }
@@ -1291,6 +1325,30 @@ impl ScanQueue {
                 END)::DOUBLE PRECISION AS oldest_pending_secs
             FROM scan_queue
             GROUP BY kind, state
+            "#,
+        )
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// [`Self::depth`] split by priority too, for the per-band queue metrics
+    /// (#6634). Priorities are a handful of constants, so this stays a few
+    /// rows.
+    pub async fn depth_by_priority(&self) -> Result<Vec<ScanQueuePriorityDepth>> {
+        sqlx::query_as::<_, ScanQueuePriorityDepth>(
+            r#"
+            SELECT
+                kind,
+                state,
+                priority,
+                COUNT(*)::BIGINT AS jobs,
+                MAX(CASE
+                    WHEN state = 'pending' AND next_attempt_at <= NOW()
+                    THEN EXTRACT(EPOCH FROM (NOW() - created_at))
+                END)::DOUBLE PRECISION AS oldest_pending_secs
+            FROM scan_queue
+            GROUP BY kind, state, priority
             "#,
         )
         .fetch_all(&self.db)

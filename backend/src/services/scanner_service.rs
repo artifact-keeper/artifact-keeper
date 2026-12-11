@@ -6456,7 +6456,12 @@ async fn run_inline_proxy_scanners_target(
         if is_cve_authoritative {
             cve_scanner_applicable = true;
         }
-        match scanner.scan_target(target, None, content).await {
+        let outcome = {
+            let _in_flight =
+                crate::services::metrics_service::ScanInFlight::start(scanner.scan_type());
+            scanner.scan_target(target, None, content).await
+        };
+        match outcome {
             Ok(output) => {
                 any_ran = true;
                 if is_cve_authoritative {
@@ -11060,12 +11065,16 @@ impl ScannerService {
             // instead of the job budget dropping the whole scan with this row
             // and every later one left `running`. In-process scans run as
             // before.
-            match crate::services::scan_queue::within_job_deadline(
-                scanner.name(),
-                scanner.scan_target(&target, metadata.as_ref(), &content),
-            )
-            .await
-            {
+            let outcome = {
+                let _in_flight =
+                    crate::services::metrics_service::ScanInFlight::start(scanner.scan_type());
+                crate::services::scan_queue::within_job_deadline(
+                    scanner.name(),
+                    scanner.scan_target(&target, metadata.as_ref(), &content),
+                )
+                .await
+            };
+            match outcome {
                 Ok(ScanOutput {
                     findings,
                     packages,
@@ -29874,6 +29883,38 @@ tonic-build = "0.12"
             expected_component: None,
             require_nonempty_catalog: false,
             repository_format: None,
+        }
+    }
+
+    /// #6634: every scanner run of an inline proxy scan counts in
+    /// `ak_scans_in_flight` while it runs, and the gauge comes back down
+    /// whether the scanner succeeds, fails or panics.
+    #[tokio::test]
+    async fn test_inline_proxy_scan_counts_scans_in_flight_6634() {
+        use crate::services::metrics_service::scans_in_flight_probe::*;
+        use std::sync::Arc;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let probe = InFlightProbe::new(recorder.snapshotter());
+        // Current-thread runtime: the spawned scan runs on this thread.
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        for outcome in [Outcome::Clean, Outcome::Error, Outcome::Panic] {
+            let scanner = ProbeScanner::new(&probe, outcome);
+            let scanners: Vec<Arc<dyn Scanner>> = vec![scanner.clone()];
+            let joined = tokio::spawn(async move {
+                let artifact = inline_scan_artifact();
+                let _ = run_inline_proxy_scanners_target(
+                    &scanners,
+                    &inline_scan_target(&artifact),
+                    &Bytes::new(),
+                )
+                .await;
+            })
+            .await;
+            assert_eq!(joined.is_err(), matches!(outcome, Outcome::Panic));
+            assert_eq!(scanner.seen(), vec![1.0], "{outcome:?}");
+            assert_eq!(probe.read("malware"), 0.0, "{outcome:?}");
         }
     }
 

@@ -5,7 +5,9 @@
 # directions: a grouped `use crate::{api::x}`, a reference hidden by a
 # `#[cfg(test)]` item that blanks its neighbours, a reference counted that
 # only appears in a test, a comment or a string, a pending allowance that
-# leaks to another file, or one that turns builds red on a date. Each case
+# leaks to another file, one that turns builds red on a date, a decrease
+# left unlocked for a later change to fill back in, or a `write` that raises
+# an entry. Each case
 # runs against a throwaway src tree; ~2s.
 # shellcheck disable=SC2015 # `ok` and `ko` never fail
 set -euo pipefail
@@ -78,7 +80,7 @@ PY
 }
 
 echo "layering.py self-test"
-run write
+AK_LAYERING_ALLOW_RAISE=1 run write
 baseline_is 'doc["files"] == {"services/a.rs": {"api": 4}}' \
   "counts production references only: 4 (use, grouped use, a field, a path); none from tests, a #[cfg(test)] field or generic fn, comments, strings, downward, or lib.rs"
 
@@ -179,11 +181,59 @@ import json, sys
 p = sys.argv[1]; doc = json.load(open(p)); doc["pending"] = {}; json.dump(doc, open(p, "w"))
 PY
 
-# A decrease is a notice, never a failure.
+# A decrease fails until `write` locks it in (#6804), so a later change
+# cannot add the reference back up to the old number.
 sed -i.bak '/crate::api::more/d; /^use crate::api::AppState;$/d' "$src/services/a.rs"
 run check
-[ "$status" = 0 ] && grep -q "::notice title=Layering ratchet can tighten" "$tmp/out" \
-  && ok "fewer references pass, with a notice to tighten" || { ko "decrease: exit $status"; cat "$tmp/out"; }
+[ "$status" = 1 ] && grep -qF "backend/src/services/a.rs references crate::api 3 times in production code; the baseline still allows 5" "$tmp/out" \
+  && grep -qF "run \`python3 scripts/ci/layering.py write\`" "$tmp/out" \
+  && ok "fewer references fail, naming write as the fix" || { ko "decrease: exit $status"; cat "$tmp/out"; }
+run write
+baseline_is 'doc["files"]["services/a.rs"]["api"] == 3' "write lowers the entry to the tree"
+run check
+[ "$status" = 0 ] && ok "the lowered baseline passes" || { ko "after lowering: exit $status"; cat "$tmp/out"; }
+
+# A file that loses its last upward reference, or is deleted, leaves an
+# entry the tree no longer has: check fails, write drops it.
+printf 'pub fn k() { crate::api::x(); }\n' >"$src/services/c.rs"
+AK_LAYERING_ALLOW_RAISE=1 run write
+rm "$src/services/c.rs"
+run check
+[ "$status" = 1 ] && grep -qF "services/c.rs references crate::api 0 times" "$tmp/out" \
+  && ok "an entry for a file without references fails" || { ko "stale entry: exit $status"; cat "$tmp/out"; }
+run write
+baseline_is '"services/c.rs" not in doc["files"]' "write drops the entry"
+
+# A pending entry's file stays frozen: below its baseline it still passes.
+pending services/a.rs 1 2027-01-14
+sed -i.bak '/^use crate::models::Other;$/d; /crate::api::helper/d' "$src/services/a.rs"
+run check
+[ "$status" = 0 ] && ok "a pending entry's file below its baseline passes" \
+  || { ko "pending decrease: exit $status"; cat "$tmp/out"; }
+run write
+python3 - "$tmp/baseline.json" <<'PY'
+import json, sys
+p = sys.argv[1]; doc = json.load(open(p)); doc["pending"] = {}; json.dump(doc, open(p, "w"))
+PY
+
+# `write` never raises an entry above what check allows: it refuses and
+# leaves the baseline as it was. Absorbing a pending delta is within it.
+printf 'pub fn h() { crate::api::more(); }\n' >>"$src/services/a.rs"
+cp "$tmp/baseline.json" "$tmp/before.json"
+run write
+if [ "$status" = 1 ] && cmp -s "$tmp/baseline.json" "$tmp/before.json" \
+  && grep -qF "backend/src/services/a.rs -> crate::api: 2 -> 3" "$tmp/out"; then
+  ok "write refuses to raise an entry and leaves the baseline unchanged"
+else
+  ko "write raise: exit $status"; cat "$tmp/out"
+fi
+pending services/a.rs 1 2027-01-14
+run write
+baseline_is 'doc["files"]["services/a.rs"]["api"] == 3 and doc["pending"] == {}' \
+  "write absorbs a pending delta, which check already allows"
+printf 'pub fn i() { crate::api::more(); }\n' >>"$src/services/a.rs"
+AK_LAYERING_ALLOW_RAISE=1 run write
+baseline_is 'doc["files"]["services/a.rs"]["api"] == 4' "AK_LAYERING_ALLOW_RAISE=1 lets a reviewed raise through"
 
 # A top-level module in no layer fails, once per module.
 mkdir -p "$src/newmod"

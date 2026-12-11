@@ -22,6 +22,9 @@ The backend is being split into layered crates (#6736). Until then,
 from gaining references to higher ones (`api`, `grpc`, `cli`, `main`). If it
 fails on your change, move the item you need down a layer or pass it in as an
 argument; do not raise `scripts/ci/layering-baseline.json` to make it pass.
+When your change removes an upward reference, `check` fails until you lock the
+decrease in with `python3 scripts/ci/layering.py write` (it only lowers
+entries) and commit the baseline.
 The one sanctioned raise is absorbing a merged `pending` delta when `check`
 asks for it (`python3 scripts/ci/layering.py write`, never deleting the entry
 by hand); `pending` is otherwise frozen. CLAUDE.md, "Layering ratchet", has

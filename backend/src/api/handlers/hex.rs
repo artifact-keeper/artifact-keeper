@@ -4689,4 +4689,49 @@ mod db_cov_tests {
         }
         fx.teardown().await;
     }
+
+    /// A hosted registry is signed by an RSA-4096 key, and its resources
+    /// verify with SHA-512 against the key `/public_key` serves (#6814)
+    #[tokio::test]
+    async fn test_hosted_registry_is_signed_by_a_4096_bit_key_6814() {
+        use crate::formats::hex_registry::pb::signed::Signed;
+        use prost::Message;
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::signature::Verifier;
+        use rsa::traits::PublicKeyParts;
+
+        let Some(fx) = tdh::Fixture::setup("local", "hex").await else {
+            return;
+        };
+        let k = fx.repo_key.clone();
+        let (status, names) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/names")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, pem) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/public_key")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        fx.teardown().await;
+
+        let public = rsa::RsaPublicKey::from_public_key_pem(std::str::from_utf8(&pem).unwrap())
+            .expect("served public key");
+        assert_eq!(public.n().bits(), 4096);
+
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&names[..]), &mut raw)
+            .expect("gunzip /names");
+        let signed = Signed::decode(&raw[..]).expect("Signed envelope");
+        let signature = signed.signature.expect("signature");
+        rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(public)
+            .verify(
+                &signed.payload,
+                &rsa::pkcs1v15::Signature::try_from(signature.as_slice()).unwrap(),
+            )
+            .expect("/names verifies against /public_key");
+    }
 }

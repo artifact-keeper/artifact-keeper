@@ -42,11 +42,39 @@ use std::time::Duration;
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 
-use crate::api::validation::{self, BlockReason, HostVerdict, OutboundUrlContext};
+use crate::api::validation::{self, BlockReason, HostVerdict, OutboundUrlContext, UnresolvedCause};
 use crate::services::ssrf_dns::first_set_env;
 
 /// Longest a proxied destination's lookup may take before it is refused.
-pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Above glibc's default per-query timeout (`RES_TIMEOUT`, 5 s), so the
+/// resolver's own retry of one lost answer can land, and below the upstream
+/// clients' default connect timeout (10 s), which bounds this check and the
+/// proxy connect together (#6578). A connect timeout set at or below this
+/// budget cuts the check off first, see [`warn_if_connect_timeout_cuts_lookup`].
+pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Warn when the connect timeout read from `var` is not above
+/// [`LOOKUP_TIMEOUT`] while upstream requests go through the environment
+/// proxy: the connect timeout wraps the destination check, so a slow lookup
+/// then fails as a connect timeout, without the refusal's WARN or cause
+/// (#6578). Returns whether it warned.
+pub(crate) fn warn_if_connect_timeout_cuts_lookup(var: &str, connect: Duration) -> bool {
+    if connect > LOOKUP_TIMEOUT
+        || upstream_env_proxy_mode() == UpstreamEnvProxyMode::Ignore
+        || !EnvProxyGuard::from_env(OutboundUrlContext::Upstream).configured
+    {
+        return false;
+    }
+    tracing::warn!(
+        variable = var,
+        connect_secs = connect.as_secs(),
+        lookup_budget_secs = LOOKUP_TIMEOUT.as_secs(),
+        "{var} is not above the DNS check of destinations sent through the environment \
+         proxy: a slow lookup fails as a connect timeout, without the refusal's cause"
+    );
+    true
+}
 
 /// Environment variable selecting [`UpstreamEnvProxyMode`].
 pub const UPSTREAM_ENV_PROXY_VAR: &str = "AK_UPSTREAM_ENV_PROXY";
@@ -90,29 +118,23 @@ pub(crate) type Lookup = Arc<
         + Sync,
 >;
 
-/// Most proxied-destination lookups in flight at once. A lookup runs on the
-/// blocking pool and keeps its thread until the system resolver gives up,
-/// even after [`LOOKUP_TIMEOUT`] drops the future, so the count is bounded.
+/// Most proxied-destination lookups waiting on the system resolver at once.
+/// A slot is released when [`LOOKUP_TIMEOUT`] drops the lookup, while its
+/// blocking-pool thread keeps running until the resolver gives up, so this
+/// bounds the lookups in flight within the budget, not those threads.
 const MAX_CONCURRENT_LOOKUPS: usize = 32;
 
-/// The system resolver, bounded by [`LOOKUP_TIMEOUT`] (waiting for a lookup
-/// slot included) and [`MAX_CONCURRENT_LOOKUPS`]. A timeout is an error,
-/// which the check reads as a refusal.
+/// The system resolver, bounded by [`MAX_CONCURRENT_LOOKUPS`]. The check
+/// bounds it by [`LOOKUP_TIMEOUT`], so a lookup still waiting for a slot
+/// when the budget runs out is refused as timed out too.
 fn system_lookup() -> Lookup {
     static SLOTS: tokio::sync::Semaphore =
         tokio::sync::Semaphore::const_new(MAX_CONCURRENT_LOOKUPS);
     Arc::new(|host: String| {
         Box::pin(async move {
-            let lookup = async {
-                let _slot = SLOTS.acquire().await.map_err(std::io::Error::other)?;
-                let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
-                Ok::<_, std::io::Error>(addrs.map(|a| a.ip()).collect())
-            };
-            tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "lookup timed out")
-                })?
+            let _slot = SLOTS.acquire().await.map_err(std::io::Error::other)?;
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            Ok(addrs.map(|a| a.ip()).collect())
         })
     })
 }
@@ -200,13 +222,18 @@ impl EnvProxyGuard {
             HostVerdict::Allowed => return Ok(()),
             HostVerdict::Resolve(name) => name,
         };
-        match (self.lookup)(name).await {
-            Ok(ips) if !ips.is_empty() => match validation::first_blocked_ip(ips, self.ctx) {
-                Some(reason) => Err(reason),
-                None => Ok(()),
-            },
-            _ => Err(BlockReason::Unresolved(host.to_string())),
-        }
+        let cause = match tokio::time::timeout(LOOKUP_TIMEOUT, (self.lookup)(name)).await {
+            Err(_) => UnresolvedCause::TimedOut,
+            Ok(Ok(ips)) if !ips.is_empty() => {
+                return match validation::first_blocked_ip(ips, self.ctx) {
+                    Some(reason) => Err(reason),
+                    None => Ok(()),
+                };
+            }
+            Ok(Ok(_)) => UnresolvedCause::NoAddresses,
+            Ok(Err(err)) => UnresolvedCause::ResolverError(err.to_string()),
+        };
+        Err(BlockReason::Unresolved(host.to_string(), Some(cause)))
     }
 
     /// Log and count one refused proxied destination.
@@ -215,6 +242,7 @@ impl EnvProxyGuard {
             target: "security",
             destination = %destination,
             reason = reason.metric_label(),
+            cause = reason.unresolved_cause().map(tracing::field::display),
             surface = self.ctx.ssrf_surface(),
             "refusing to send a disallowed destination through the environment proxy"
         );
@@ -227,7 +255,7 @@ impl EnvProxyGuard {
 
     /// Check `url` as a destination the proxy would carry, recording a
     /// refusal. `Ok` when the proxy would not carry it.
-    async fn check_url(&self, url: &reqwest::Url) -> Result<(), BlockReason> {
+    pub(crate) async fn check_url(&self, url: &reqwest::Url) -> Result<(), BlockReason> {
         if !self.proxies(url) {
             return Ok(());
         }
@@ -330,7 +358,7 @@ where
             match dst {
                 None => {}
                 Some(None) => {
-                    let reason = BlockReason::Unresolved("<unreadable destination>".into());
+                    let reason = BlockReason::Unresolved("<unreadable destination>".into(), None);
                     guard.record_refusal("<unreadable destination>", &reason);
                     return Err(Box::new(refusal_error()) as BoxError);
                 }
@@ -338,7 +366,7 @@ where
                     let checked = match reqwest::Url::parse(&dst.to_string()) {
                         Ok(url) => guard.check_url(&url).await,
                         Err(_) => {
-                            let reason = BlockReason::Unresolved(dst.to_string());
+                            let reason = BlockReason::Unresolved(dst.to_string(), None);
                             guard.record_refusal("<unparseable destination>", &reason);
                             Err(reason)
                         }
