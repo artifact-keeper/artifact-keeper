@@ -6,12 +6,13 @@
 #   scanner CLIs that AK images ship and invoke:
 #     - /usr/local/bin/grype  (upstream tag v0.121.3, BUILT FROM SOURCE in
 #       docker/Dockerfile.backend{,.alpine} since #3352 — backend images)
-#     - /usr/local/bin/trivy  (ghcr.io/artifact-keeper/trivy, pinned by digest
-#       in docker/Dockerfile.scanner-adapter — scanner-adapter image only; the
-#       backend images do NOT bundle trivy)
+#     - /usr/local/bin/trivy  (upstream v0.76.0, BUILT FROM SOURCE with
+#       dependency overrides in docker/Dockerfile.scanner-adapter since #7053,
+#       previously ghcr.io/artifact-keeper/trivy pinned by digest;
+#       scanner-adapter image only; the backend images do NOT bundle trivy)
 #     - /usr/local/bin/buildctl  (moby/buildkit v0.33.1 with golang.org/x/net
-#       overridden to v0.62.0 since #5565 and containerd/v2 to v2.3.7 since
-#       #6394, BUILT FROM SOURCE in
+#       overridden to v0.62.0 since #5565, containerd/v2 to v2.3.7 since
+#       #6394 and klauspost/compress to v1.20.2 since #7053, BUILT FROM SOURCE in
 #       docker/Dockerfile.backend since 2026-10-10 — UBI backend image only)
 #   All are short-lived CLI subprocesses the services shell out to. They are
 #   NOT part of the network-reachable service surface (axum HTTP :8080 / gRPC

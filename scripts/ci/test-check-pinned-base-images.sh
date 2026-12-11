@@ -207,6 +207,16 @@ make_repo "$tmp/unpinned" ''
 check 'no digest pin found -> INFRA' 2 "$tmp/unpinned" \
   'INFRA' 'found no digest-pinned FROM'
 
+# --- 6b. no sibling image consumed at all -> OK (#7053) --------------------
+# trivy is now built from source in the adapter Dockerfile, so there is no
+# artifact-keeper image left to pin; that is not the floating-tag drift above.
+mkdir -p "$tmp/sourcebuilt/docker"
+echo '# residual CVEs' > "$tmp/sourcebuilt/.trivyignore"
+printf 'FROM golang:1.27-alpine AS trivy\nFROM alpine:3.24 AS runtime\n' \
+  > "$tmp/sourcebuilt/docker/Dockerfile.scanner-adapter"
+check 'no sibling image consumed -> OK' 0 "$tmp/sourcebuilt" \
+  'OK' 'no pinned base image to watch'
+
 # --- 7. the scan is handed THIS repository's .trivyignore ------------------
 # The gate it is pre-empting passes `trivyignores: '.trivyignore'`; scanning
 # without it would report suppressed CVEs the publish gate does not block on.
