@@ -301,20 +301,25 @@ allows, per file: core (config, error, util, telemetry, ...) < migrations <
 domain (models, services, storage, formats) < web (api, grpc) < app (cli,
 main, bin). The coarse crate split (#6741) needs these at zero.
 
-When it fails, move what the lower layer needs down a layer (as
+When it fails on an increase, move what the lower layer needs down a layer (as
 `util::request_context` did for the request task-locals), or pass it in as an
-argument. **Never run `layering.py write` to make an increase pass.** Its only
-sanctioned uses:
+argument. **Never run `layering.py write` to make an increase pass.** `write`
+refuses to write any count above what `check` allows (the baseline plus its
+pending deltas). Its uses:
 
+- a removal: `check` fails while a count is below its entry, so the change
+  that removes a reference runs `write` and commits the lowered baseline
+  (#6804). Two pull requests that lower the same or a neighbouring entry
+  conflict, or the merge queue fails the second one; rebase and run `write`
+  again;
 - absorbing a merged pending delta: when `check` warns that a pull request
   covered by a `pending` entry has merged, a pull request runs `write` to move
   that delta into `files` (never delete the pending entry by hand);
-- a rename or split that does not raise the total.
+- a rename or split that does not raise the total, with
+  `AK_LAYERING_ALLOW_RAISE=1`.
 
-A pull request that runs it says why in its description, and Check Rust shows
-every raised count on the pull request. A removal needs no `write`: the
-"can tighten" notice is enough, and leaving the JSON alone avoids churn across
-open pull requests.
+A pull request that raises an entry says why in its description, and Check
+Rust shows every raised count on the pull request.
 
 `pending` is frozen. Agents never add, widen or extend a pending entry; its
 `expires` date is advisory (past it, the delta still counts and `check` only
