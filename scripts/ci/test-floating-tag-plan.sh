@@ -96,6 +96,51 @@ check "older patch loses to 1.8.10" 1.8.9 $'v1.8.9\nv1.8.10\n' 0 ""
 # not change the verdict.
 check "duplicates tolerated" 1.8.2 $'v1.8.2\n1.8.2\nv1.8.1\n' 0 $'1.8\nlatest'
 
+# ── Patch on an older line after a newer minor (#6983) ────────────────────────
+# v1.12.7 and v1.11.15 were cut after v1.13.0. release.yml asks this script
+# twice: Create Release (before the release exists, so it appends the version
+# to the published list) decides `make_latest`, and the post-promote assert
+# decides whether backend/openscap `:latest` must equal this release or only
+# exist. Both must say "`:X.Y`, not `:latest`", or the backport takes GitHub's
+# Latest from 1.13.0 and the assert fails a correct promotion.
+LINES=$'v1.13.0\nv1.12.6\nv1.12.5\nv1.11.14\nv1.11.13\n'
+check "1.12.7 before its release exists (Create Release): :X.Y only" \
+  1.12.7 "${LINES}v1.12.7"$'\n' 0 "1.12"
+check "1.12.7 once published (assert): :X.Y only" \
+  1.12.7 $'v1.12.7\n'"${LINES}" 0 "1.12"
+check "1.11.15 after 1.13.0 and 1.12.7: :X.Y only" \
+  1.11.15 $'v1.11.15\nv1.12.7\n'"${LINES}" 0 "1.11"
+check "1.13.1 on the newest line still takes :latest" \
+  1.13.1 $'v1.13.1\nv1.12.7\n'"${LINES}" 0 $'1.13\nlatest'
+# Create Release on a first-ever release: the appended version is the set.
+check "first release (only the appended version) takes :latest" \
+  1.0.0 $'v1.0.0\n' 0 $'1.0\nlatest'
+
+# release.yml must actually consume the verdict in both places: Create Release
+# passes it as make_latest, and the assert guards `:latest` with it. A grep is
+# enough to catch the wiring being dropped in a refactor.
+RELEASE_YML="$HERE/../../.github/workflows/release.yml"
+wiring() { # <label> <fixed string>
+  if grep -qF -- "$2" "$RELEASE_YML"; then
+    echo "  ok   release.yml: $1"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL release.yml: $1 (missing: $2)"
+    fail=$((fail + 1))
+  fi
+}
+# shellcheck disable=SC1003,SC2016  # literal workflow text, not shell
+{
+wiring "Create Release passes make_latest from the plan" \
+  'make_latest: ${{ steps.latest.outputs.make_latest }}'
+wiring "make_latest is true only when the plan gives :latest" \
+  'if grep -qxF latest /tmp/release-owned.txt; then'
+wiring "assert plans backend/openscap with this script" \
+  '.github/scripts/floating-tag-plan.sh "${VERSION}" \'
+wiring "assert checks :latest for equality only when owned" \
+  'if [ "${tag}" = "${SERIES}" ] || release_owns "${tag}"; then'
+}
+
 # ── scanner-adapter (#3770) ──────────────────────────────────────────────────
 # The adapter's published set is the adapter VERSION each published backend
 # release ships, so it has duplicates (releases that did not bump it) and
