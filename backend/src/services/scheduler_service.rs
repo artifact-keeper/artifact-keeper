@@ -4245,12 +4245,12 @@ mod tests {
     /// control stays green.
     #[tokio::test]
     async fn test_storage_gc_tick_follow_on_abandons_remaining_workloads_on_lease_loss_3502() {
-        use crate::api::handlers::test_db_helpers as tdh;
-
-        let Some(pool) = tdh::try_pool().await else {
+        // The baseline rebuild scans every repository. Keep fixture teardown
+        // in other tests from deleting rows while this test rebuilds stats.
+        let Some(db) = crate::testing::try_isolated_pool().await else {
             return;
         };
-        let _guard = tdh::path_stats_serial_lock().await;
+        let pool = &db.pool;
 
         let registry = std::sync::Arc::new(crate::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
@@ -4269,7 +4269,7 @@ mod tests {
             sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
                 "SELECT computed_at FROM instance_storage_stats WHERE id = true",
             )
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .expect("instance_storage_stats row exists after a recompute")
         };
@@ -4279,7 +4279,7 @@ mod tests {
         let lease_lost = tokio_util::sync::CancellationToken::new();
         lease_lost.cancel();
 
-        run_storage_gc_tick_follow_on(&gc, &pool, &stats, false, 3600, Some(&lease_lost)).await;
+        run_storage_gc_tick_follow_on(&gc, pool, &stats, false, 3600, Some(&lease_lost)).await;
 
         assert_eq!(
             computed_at().await,
