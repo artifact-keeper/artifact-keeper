@@ -2450,10 +2450,14 @@ const OCI_UPLOAD_COMPLETION_LEASE_STALE_SECS: u64 = 5 * OCI_UPLOAD_COMPLETION_HE
 /// `None` when the session is owned by another live completion; the caller
 /// then waits for that completion or answers 409/503
 /// ([`claim_or_await_oci_upload_completion`]).
+///
+/// Only the session's owner can take the lease (#7024): for any other
+/// `user_id` the row does not match, as if the session did not exist.
 async fn claim_oci_upload_session_for_completion(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
     state_token: Uuid,
 ) -> Result<Option<OciUploadSessionRecord>, Response> {
     let row = sqlx::query(
@@ -2462,6 +2466,7 @@ async fn claim_oci_upload_session_for_completion(
         SET state = $4, state_token = $3, updated_at = NOW()
         WHERE id = $1
           AND repository_id = $2
+          AND user_id = $7
           AND (
             state = $5
             OR (state = $4 AND updated_at < NOW() - make_interval(secs => $6))
@@ -2485,6 +2490,7 @@ async fn claim_oci_upload_session_for_completion(
     .bind(UploadSessionState::Committing.as_str())
     .bind(UploadSessionState::Open.as_str())
     .bind(OCI_UPLOAD_COMPLETION_LEASE_STALE_SECS as f64)
+    .bind(user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| oci_db_error(&e))?;
@@ -2626,10 +2632,16 @@ fn completion_lease_lost_response() -> Response {
     upload_session_conflict("upload completion lease was lost")
 }
 
+/// Read an upload session of `repository_id` that `user_id` started.
+///
+/// The session id is scoped to the repository (#1317) and to its owner
+/// (#7024): a session in another repository, or one another user started,
+/// reads as `None`, so the caller answers it exactly as an unknown id.
 async fn fetch_oci_upload_session(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
 ) -> Result<Option<OciUploadSessionRecord>, Response> {
     let row = sqlx::query(
         r#"
@@ -2642,12 +2654,13 @@ async fn fetch_oci_upload_session(
             COALESCE(COUNT(p.id), 0)::BIGINT AS part_count
         FROM oci_upload_sessions s
         LEFT JOIN oci_upload_parts p ON p.upload_session_id = s.id
-        WHERE s.id = $1 AND s.repository_id = $2
+        WHERE s.id = $1 AND s.repository_id = $2 AND s.user_id = $3
         GROUP BY s.id
         "#,
     )
     .bind(session_id)
     .bind(repository_id)
+    .bind(user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| oci_db_error(&e))?;
@@ -9141,7 +9154,7 @@ async fn handle_patch_upload(
         }
     };
 
-    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id).await {
+    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id, claims.sub).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return oci_error(
@@ -9385,6 +9398,7 @@ async fn handle_cancel_upload(
         UPDATE oci_upload_sessions
         SET state = $4, state_token = $3, updated_at = NOW()
         WHERE id = $1 AND repository_id = $2
+          AND user_id = $6
           AND state = $5
         RETURNING storage_temp_key
         "#,
@@ -9394,16 +9408,19 @@ async fn handle_cancel_upload(
     .bind(cancel_state_token)
     .bind(UploadSessionState::Committing.as_str())
     .bind(UploadSessionState::Open.as_str())
+    .bind(claims.sub)
     .fetch_optional(&state.db)
     .await
     {
         Ok(Some(row)) => row,
         Ok(None) => {
+            // #7024: another user's session is not found, not "being modified".
             return match sqlx::query(
-                "SELECT state FROM oci_upload_sessions WHERE id = $1 AND repository_id = $2",
+                "SELECT state FROM oci_upload_sessions WHERE id = $1 AND repository_id = $2 AND user_id = $3",
             )
             .bind(session_id)
             .bind(repo.id)
+            .bind(claims.sub)
             .fetch_optional(&state.db)
             .await
             {
@@ -9598,7 +9615,7 @@ async fn handle_get_upload_status(
         return resp;
     }
 
-    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id).await {
+    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id, claims.sub).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return oci_error(
@@ -9717,6 +9734,7 @@ async fn handle_complete_upload(
         &state.db,
         session_id,
         repo.id,
+        claims.sub,
         completion_state_token,
         &digest,
         image_name,
@@ -9735,6 +9753,7 @@ async fn handle_complete_upload(
         digest,
         requested_digest,
         session_id,
+        user_id: claims.sub,
         session,
         completion_state_token,
         storage,
@@ -9751,6 +9770,8 @@ struct OciUploadCompletionJob {
     digest: String,
     requested_digest: Sha256Digest,
     session_id: Uuid,
+    /// The caller, who owns the session: the claim matched on it (#7024).
+    user_id: Uuid,
     session: OciUploadSessionRecord,
     completion_state_token: Uuid,
     storage: Arc<dyn crate::storage::StorageBackend>,
@@ -9779,6 +9800,9 @@ impl OciUploadCompletionOutcome {
 /// PUT can wait for its result instead of failing the claim with 409.
 struct InflightOciUploadCompletion {
     state_token: Uuid,
+    /// The session's owner. Only a retry by the same user is answered from
+    /// this completion (#7024).
+    user_id: Uuid,
     digest: String,
     outcome: tokio::sync::watch::Receiver<Option<OciUploadCompletionOutcome>>,
 }
@@ -9809,6 +9833,7 @@ impl InflightOciUploadCompletionRegistration {
     fn register(
         repository_id: Uuid,
         session_id: Uuid,
+        user_id: Uuid,
         state_token: Uuid,
         digest: &str,
         outcome: tokio::sync::watch::Receiver<Option<OciUploadCompletionOutcome>>,
@@ -9818,6 +9843,7 @@ impl InflightOciUploadCompletionRegistration {
             key,
             InflightOciUploadCompletion {
                 state_token,
+                user_id,
                 digest: digest.to_string(),
                 outcome,
             },
@@ -9922,11 +9948,18 @@ async fn oci_blob_is_published(
 /// - A session that is open again (the first completion failed and released
 ///   it) or whose lease went stale is claimed by this request.
 ///
+/// All of it is for the session's owner (#7024). For another user the claim
+/// and the read find no session and a completion running here is not theirs
+/// to wait for, so the answer is the one an unknown session id gets: 404, or
+/// 201 when the digest is already a published blob of the repository.
+///
 /// `Ok` carries the claimed session; `Err` is the response to send.
+#[allow(clippy::too_many_arguments)]
 async fn claim_or_await_oci_upload_completion(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
     state_token: Uuid,
     digest: &str,
     image_name: &str,
@@ -9934,15 +9967,21 @@ async fn claim_or_await_oci_upload_completion(
 ) -> Result<OciUploadSessionRecord, Response> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if let Some(session) =
-            claim_oci_upload_session_for_completion(db, session_id, repository_id, state_token)
-                .await?
+        if let Some(session) = claim_oci_upload_session_for_completion(
+            db,
+            session_id,
+            repository_id,
+            user_id,
+            state_token,
+        )
+        .await?
         {
             return Ok(session);
         }
 
         let inflight = inflight_oci_upload_completions()
             .get(&(repository_id, session_id))
+            .filter(|entry| entry.user_id == user_id)
             .map(|entry| (entry.digest.clone(), entry.outcome.clone()));
         if let Some((inflight_digest, mut outcome)) = inflight {
             if inflight_digest != digest {
@@ -9968,7 +10007,7 @@ async fn claim_or_await_oci_upload_completion(
             }
         }
 
-        match fetch_oci_upload_session(db, session_id, repository_id).await? {
+        match fetch_oci_upload_session(db, session_id, repository_id, user_id).await? {
             None => {
                 if oci_blob_is_published(db, repository_id, digest).await? {
                     info!(
@@ -10015,6 +10054,7 @@ async fn run_claimed_oci_upload_completion(job: OciUploadCompletionJob) -> Respo
     let registration = InflightOciUploadCompletionRegistration::register(
         repository_id,
         session_id,
+        job.user_id,
         state_token,
         &job.digest,
         outcome_rx,
@@ -10078,6 +10118,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
         digest,
         requested_digest,
         session_id,
+        user_id: _,
         session,
         completion_state_token,
         storage,
@@ -17160,10 +17201,13 @@ mod tests {
         let pool = crate::api::handlers::test_db_helpers::lazy_pool();
         pool.close().await;
 
-        let response = match fetch_oci_upload_session(&pool, Uuid::new_v4(), Uuid::new_v4()).await {
-            Ok(_) => panic!("a closed pool cannot read an upload session"),
-            Err(response) => response,
-        };
+        let response =
+            match fetch_oci_upload_session(&pool, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4())
+                .await
+            {
+                Ok(_) => panic!("a closed pool cannot read an upload session"),
+                Err(response) => response,
+            };
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -40346,6 +40390,196 @@ mod cross_repo_session_regression_tests {
         );
 
         cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+    }
+
+    /// #7024: an upload session belongs to the user who started it. A second
+    /// user with push access to the same repository gets the unknown-session
+    /// 404 on PATCH, GET, PUT and DELETE; the session is left as it was, and
+    /// its owner can still read and complete it.
+    #[tokio::test]
+    async fn upload_session_is_bound_to_its_owner_7024() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, owner_name, owner_password) = create_pushable_user(&pool).await;
+        let (other_id, other_name, other_password) = create_pushable_user(&pool).await;
+        let (repo_id, key, storage) = create_docker_repo(&pool, "owner").await;
+        let state = tdh::build_state(pool.clone(), storage.to_str().unwrap());
+        let owner = basic_auth(&owner_name, &owner_password);
+        let other = basic_auth(&other_name, &other_password);
+        let make_app = || router(None).with_state(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/{}/myimage/blobs/uploads/", key))
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let session_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM oci_upload_sessions WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("session row exists");
+        let session_url = format!("/{}/myimage/blobs/uploads/{}", key, session_id);
+
+        let chunk = b"owner-chunk".to_vec();
+        let digest = format!("sha256:{}", sha256_hex(&chunk));
+        let req = Request::builder()
+            .method("PATCH")
+            .uri(&session_url)
+            .header("Authorization", &owner)
+            .body(Body::from(chunk.clone()))
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+
+        let put_url = format!("{}?digest={}", session_url, digest);
+        for (method, uri, body) in [
+            ("PATCH", session_url.clone(), b"intruder".to_vec()),
+            ("GET", session_url.clone(), Vec::new()),
+            ("PUT", put_url.clone(), Vec::new()),
+            ("DELETE", session_url.clone(), Vec::new()),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", &other)
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                make_app().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "{method} on another user's upload session must be 404 (#7024)"
+            );
+            let (state_now, bytes_now): (String, i64) = sqlx::query_as(
+                "SELECT state, bytes_received FROM oci_upload_sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the session survives a foreign request");
+            assert_eq!(
+                (state_now.as_str(), bytes_now),
+                ("open", chunk.len() as i64),
+                "{method} by another user must leave the session untouched"
+            );
+        }
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(&session_url)
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::NO_CONTENT,
+            "the owner still reads the upload status"
+        );
+        let req = Request::builder()
+            .method("PUT")
+            .uri(&put_url)
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::CREATED,
+            "the owner still completes the upload"
+        );
+
+        cleanup_all(&pool, &[repo_id], owner_id, &[storage]).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(other_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// #7024: a completion running on this replica answers a retried PUT of
+    /// the same digest with its own result (#4902), but only for the user who
+    /// owns the session. Another user sending that PUT gets the unknown-session
+    /// 404, not the owner's response.
+    #[tokio::test]
+    async fn inflight_completion_is_not_replayed_to_another_user_7024() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, _, _) = create_pushable_user(&pool).await;
+        let (other_id, _, _) = create_pushable_user(&pool).await;
+        let (repo_id, _key, storage) = create_docker_repo(&pool, "inflight").await;
+        let session_id = Uuid::new_v4();
+        let state_token = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO oci_upload_sessions (id, repository_id, user_id, bytes_received, storage_temp_key, state, state_token) VALUES ($1, $2, $3, 0, $4, 'committing', $5)",
+        )
+        .bind(session_id)
+        .bind(repo_id)
+        .bind(owner_id)
+        .bind(upload_storage_key(&session_id))
+        .bind(state_token)
+        .execute(&pool)
+        .await
+        .expect("insert a session whose completion is running");
+
+        let digest = format!("sha256:{}", sha256_hex(b"never-published"));
+        let (_outcome_tx, outcome_rx) =
+            tokio::sync::watch::channel(Some(OciUploadCompletionOutcome {
+                status: StatusCode::CREATED,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            }));
+        let _registration = InflightOciUploadCompletionRegistration::register(
+            repo_id,
+            session_id,
+            owner_id,
+            state_token,
+            &digest,
+            outcome_rx,
+        );
+
+        let as_user = |user_id: Uuid| {
+            let pool = pool.clone();
+            let digest = digest.clone();
+            async move {
+                claim_or_await_oci_upload_completion(
+                    &pool,
+                    session_id,
+                    repo_id,
+                    user_id,
+                    Uuid::new_v4(),
+                    &digest,
+                    "myimage",
+                    Duration::ZERO,
+                )
+                .await
+                .map(|_| ())
+                .expect_err("the session is held by a running completion")
+                .status()
+            }
+        };
+        assert_eq!(
+            as_user(other_id).await,
+            StatusCode::NOT_FOUND,
+            "another user must not be answered from the owner's completion"
+        );
+        assert_eq!(
+            as_user(owner_id).await,
+            StatusCode::CREATED,
+            "the owner's retry is answered with the completion's result"
+        );
+
+        cleanup_all(&pool, &[repo_id], owner_id, &[storage]).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(other_id)
+            .execute(&pool)
+            .await;
     }
 }
 
