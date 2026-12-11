@@ -1357,7 +1357,32 @@ async fn get_session(
     .fetch_optional(db)
     .await
     .map_err(db_err)?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, "Upload session not found").into_response())
+    .ok_or_else(session_not_found)
+}
+
+fn session_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Upload session not found").into_response()
+}
+
+/// [`get_session`] for the handlers that change a session: the session must
+/// also belong to the caller (#6992).
+///
+/// The token scope and the random session id were the only things between
+/// two writers of one repository. Another user's session answers exactly as
+/// an unknown one does, the #1317 rule for a session in another repository,
+/// so these three methods do not tell a caller whether a session id is live.
+/// The progress `GET` still answers for any live id (#7025).
+async fn get_owned_session(
+    db: &PgPool,
+    session_id: Uuid,
+    repo_id: Uuid,
+    user_id: Uuid,
+) -> Result<UploadSession, Response> {
+    let session = get_session(db, session_id, repo_id).await?;
+    if session.user_id != user_id {
+        return Err(session_not_found());
+    }
+    Ok(session)
 }
 
 #[derive(sqlx::FromRow)]
@@ -1656,11 +1681,12 @@ async fn upload_chunk(
     body: Body,
 ) -> Result<Response, Response> {
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
-    let _user_id = require_auth_basic_scope(auth, "incus", "write:artifacts")?.user_id;
+    let user_id = require_auth_basic_scope(auth, "incus", "write:artifacts")?.user_id;
     // Issue #1317: scope the session lookup to the URL repo so a session
-    // created in repo A cannot be driven via repo B's URL.
+    // created in repo A cannot be driven via repo B's URL. #6992: and to the
+    // user who started it.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
-    let session = get_session(&state.db, session_id, repo.id).await?;
+    let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
     let temp_path = PathBuf::from(&session.storage_temp_path);
     let prefix = mount_prefix_from_uri(&original_uri);
 
@@ -2124,11 +2150,12 @@ async fn complete_chunked_upload(
     body: Body,
 ) -> Result<Response, Response> {
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
-    let _user_id = require_auth_basic_scope(auth, "incus", "write:artifacts")?.user_id;
+    let user_id = require_auth_basic_scope(auth, "incus", "write:artifacts")?.user_id;
     // Issue #1317: scope the session lookup to the URL repo so a session
-    // created in repo A cannot be finalized via repo B's URL.
+    // created in repo A cannot be finalized via repo B's URL. #6992: and to
+    // the user who started it.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
-    let session = get_session(&state.db, session_id, repo.id).await?;
+    let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
     // A shared-staging session (#4302) is assembled in THIS replica's staging
     // root, whichever replica started it; an earlier version's session keeps
     // the local file it recorded.
@@ -2400,17 +2427,12 @@ async fn cancel_chunked_upload(
     // Issue #1317: scope the session lookup to the URL repo so a session
     // created in repo A cannot be cancelled via repo B's URL.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
-    let session = get_session(&state.db, session_id, repo.id).await?;
-
     // Only the client that started the upload may cancel it. Defence in depth
-    // behind the token scope + random session id.
-    if session.user_id != user_id {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Upload session belongs to another user".to_string(),
-        )
-            .into_response());
-    }
+    // behind the token scope + random session id. #6992: another user's
+    // session answers 404 like an unknown one, as chunk and complete do; it
+    // answered 403 before, which told the caller the id was live. The
+    // progress GET still does (#7025).
+    let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
 
     // Cancel is claim-aware like every other transition on this row. A
     // session that already entered finalize is owned by that finalize: it is
@@ -7054,21 +7076,9 @@ mod streaming_pipeline_regression_tests {
         f.teardown().await;
     }
 
-    /// (4c) Cancel is owner-scoped: another account that holds the delete
-    /// scope and learns the session id cannot retire someone else's upload.
-    #[tokio::test]
-    async fn cancel_enforces_owner() {
-        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
-            return;
-        };
-        let session_id = insert_receiving_session(&f).await;
-        let temp_path = std::env::temp_dir().join(format!("ak-incus-lease-{session_id}"));
-        tokio::fs::write(&temp_path, b"staged")
-            .await
-            .expect("stage");
-
-        // Re-point the session at a different owner, then drive the cancel as
-        // the fixture user.
+    /// Re-point a session at a freshly inserted other user and return that
+    /// user's id, so a request by the fixture user is a non-owner's.
+    async fn repoint_session_to_other_owner(f: &tdh::Fixture, session_id: Uuid) -> Uuid {
         let other_owner = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO users (id, username, email, password_hash) \
@@ -7086,34 +7096,80 @@ mod streaming_pipeline_regression_tests {
             .execute(&f.pool)
             .await
             .expect("re-point owner");
+        other_owner
+    }
 
-        let app = f.router_with_auth(router());
+    /// (4c, #6992) Every request that changes a session is owner-scoped:
+    /// another account that holds the scope and learns the session id cannot
+    /// append to, complete or cancel someone else's upload. Each is answered
+    /// 404, as an unknown session is, and leaves the session and its staged
+    /// bytes as they were. The owner can still drive it afterwards.
+    #[tokio::test]
+    async fn chunk_complete_and_cancel_enforce_owner_6992() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let session_id = insert_receiving_session(&f).await;
+        let temp_path = std::env::temp_dir().join(format!("ak-incus-lease-{session_id}"));
+        tokio::fs::write(&temp_path, b"staged")
+            .await
+            .expect("stage");
+        let other_owner = repoint_session_to_other_owner(&f, session_id).await;
+
+        for method in ["PATCH", "PUT", "DELETE"] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/{}/uploads/{}", f.repo_key, session_id))
+                .body(Body::from(b"intruder".to_vec()))
+                .expect("build request");
+            let (status, body) = tdh::send(f.router_with_auth(router()), req).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} by a non-owner must answer as an unknown session does: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                "Upload session not found",
+                "{method}: the body must not say the session exists"
+            );
+
+            let (status_col, bytes_received): (String, i64) = sqlx::query_as(
+                "SELECT status, bytes_received FROM incus_upload_sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("a refused request must leave the session row");
+            assert_eq!(
+                (status_col.as_str(), bytes_received),
+                ("receiving", 0),
+                "{method}: a refused request must not move the session"
+            );
+            assert_eq!(
+                tokio::fs::read(&temp_path).await.expect("staged file"),
+                b"staged",
+                "{method}: a refused request must not touch the staged bytes"
+            );
+        }
+
+        // Back with its owner, the same session is still usable.
+        sqlx::query("UPDATE incus_upload_sessions SET user_id = $2 WHERE id = $1")
+            .bind(session_id)
+            .bind(f.user_id)
+            .execute(&f.pool)
+            .await
+            .expect("re-point to the fixture user");
         let req = axum::http::Request::builder()
             .method("DELETE")
             .uri(format!("/{}/uploads/{}", f.repo_key, session_id))
             .body(Body::empty())
             .expect("build DELETE");
-        let (status, _) = tdh::send(app, req).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "a non-owner must not cancel someone else's upload"
-        );
-
-        let survives: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("existence check");
-        assert!(survives, "a refused cancel must leave the session intact");
-        assert!(temp_path.exists(), "a refused cancel must not remove data");
+        let (status, _) = tdh::send(f.router_with_auth(router()), req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "the owner can still cancel");
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
-            .bind(session_id)
-            .execute(&f.pool)
-            .await;
         let _ = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(other_owner)
             .execute(&f.pool)
