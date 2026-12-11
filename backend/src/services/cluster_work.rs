@@ -195,11 +195,25 @@ fn renewal_interval(ttl_secs: f64) -> Duration {
     Duration::from_secs_f64((ttl_secs / 3.0).clamp(5.0, 300.0))
 }
 
+/// How long after its last successful renewal a claim is still safely held
+/// (#6973): the TTL less a safety margin of one renewal interval (at most a
+/// third of the TTL), so the job is told to stop before the lease lapses and
+/// another replica may reclaim the work.
+fn renewal_deadline_after(ttl_secs: f64, every: Duration) -> Duration {
+    let ttl = if ttl_secs.is_finite() && ttl_secs > 0.0 {
+        Duration::from_secs_f64(ttl_secs)
+    } else {
+        Duration::from_secs(1)
+    };
+    ttl.saturating_sub(every.min(ttl / 3))
+}
+
 /// Spawn a best-effort token-guarded heartbeat for a durable claim.
 ///
 /// `Ok(false)` means ownership was lost and stops the loop. Transient errors
-/// are logged and retried; the original TTL remains the failover boundary if
-/// the database stays unavailable.
+/// are logged and retried until the lease deadline (the last successful
+/// renewal plus the TTL, less a safety margin); past it the loop stops as if
+/// ownership were lost, because another replica may reclaim the work (#6973).
 pub fn spawn_renewal_loop<F, Fut>(label: impl Into<String>, ttl_secs: f64, renew: F) -> RenewalGuard
 where
     F: FnMut() -> Fut + Send + 'static,
@@ -216,8 +230,9 @@ where
 /// the work, so a long-running worker performing external side effects
 /// (archive writes, peer HTTP, SMTP) must observe this token between chunks
 /// and abort rather than finish the side effect a second owner is about to
-/// redo (#3084). Transient renewal errors do NOT cancel the token — the claim
-/// is still held until its TTL lapses — and dropping the [`RenewalGuard`]
+/// redo (#3084). Transient renewal errors cancel the token only once renewal
+/// has not succeeded before the lease deadline (#6973): until then the claim
+/// is still held. Dropping the [`RenewalGuard`]
 /// only stops the heartbeat, it never cancels the token.
 pub fn spawn_renewal_loop_with_cancellation<F, Fut>(
     label: impl Into<String>,
@@ -230,19 +245,38 @@ where
 {
     let label = label.into();
     let every = renewal_interval(ttl_secs);
+    let held_for = renewal_deadline_after(ttl_secs, every);
     let token = CancellationToken::new();
     let on_loss = token.clone();
     let handle = tokio::spawn(async move {
+        // The claim was taken (or last renewed) no later than now.
+        let mut deadline = tokio::time::Instant::now() + held_for;
         let mut ticker = tokio::time::interval(every);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ticker.tick().await;
 
         loop {
             ticker.tick().await;
-            match renew().await {
-                Ok(true) => {}
+            // A renewal that hangs (an unreachable database) must not hold
+            // the job past the deadline either.
+            let attempted_at = tokio::time::Instant::now();
+            let outcome = match tokio::time::timeout_at(deadline, renew()).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err("renewal did not complete before the lease deadline".to_string()),
+            };
+            match outcome {
+                Ok(true) => deadline = attempted_at + held_for,
                 Ok(false) => {
                     tracing::warn!(claim = %label, "claim renewal stopped because ownership was lost");
+                    on_loss.cancel();
+                    break;
+                }
+                Err(e) if tokio::time::Instant::now() >= deadline => {
+                    tracing::warn!(
+                        claim = %label, error = %e,
+                        "claim renewal has not succeeded before the lease deadline; stopping \
+                         the job, another replica may reclaim the work"
+                    );
                     on_loss.cancel();
                     break;
                 }
@@ -592,22 +626,132 @@ mod tests {
         drop(guard);
     }
 
+    #[test]
+    fn renewal_deadline_keeps_a_margin_before_the_ttl() {
+        assert_eq!(
+            renewal_deadline_after(15.0, renewal_interval(15.0)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            renewal_deadline_after(6.0 * 3600.0, renewal_interval(6.0 * 3600.0)),
+            Duration::from_secs(6 * 3600 - 300)
+        );
+        // A TTL shorter than the minimum interval keeps two thirds of it.
+        assert_eq!(
+            renewal_deadline_after(3.0, renewal_interval(3.0)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            renewal_deadline_after(f64::NAN, renewal_interval(f64::NAN)),
+            Duration::from_secs(1) - Duration::from_secs(1) / 3
+        );
+    }
+
+    /// #6973: a transient error that is followed by a successful renewal
+    /// before the lease deadline leaves the job running.
     #[tokio::test(start_paused = true)]
-    async fn transient_renewal_errors_do_not_cancel_the_token() {
+    async fn a_transient_renewal_error_then_success_does_not_cancel_the_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
         let (guard, cancel) =
-            spawn_renewal_loop_with_cancellation("flaky claim", 15.0, move || async move {
+            spawn_renewal_loop_with_cancellation("flaky claim", 15.0, move || {
+                let attempt = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt.is_multiple_of(2) {
+                        Err("temporary database error".to_string())
+                    } else {
+                        Ok(true)
+                    }
+                }
+            });
+
+        tokio::task::yield_now().await;
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 8);
+        assert!(
+            !cancel.is_cancelled(),
+            "an error followed by a renewal inside the deadline keeps the claim held"
+        );
+        drop(guard);
+    }
+
+    /// #6973 (RL1): renewal that keeps failing (an owner partitioned from
+    /// the database) must stop the job before its lease lapses, as ownership
+    /// loss does, rather than retry forever while another replica reclaims.
+    #[tokio::test(start_paused = true)]
+    async fn renewal_errors_past_the_lease_deadline_cancel_the_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let (guard, cancel) =
+            spawn_renewal_loop_with_cancellation("partitioned claim", 15.0, move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async { Err("database unreachable".to_string()) }
+            });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !cancel.is_cancelled(),
+            "one error inside the deadline is retried"
+        );
+
+        // Deadline: 15 s TTL less a 5 s margin.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            cancel.is_cancelled(),
+            "renewal failing past the lease deadline must stop the job"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the heartbeat stops too"
+        );
+        drop(guard);
+    }
+
+    /// #6973: a renewal that hangs (the database never answers) is cut off
+    /// at the lease deadline and stops the job.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_renewal_cancels_the_token_at_the_lease_deadline() {
+        let (guard, cancel) = spawn_renewal_loop_with_cancellation("hung claim", 15.0, move || {
+            std::future::pending::<std::result::Result<bool, String>>()
+        });
+
+        tokio::time::sleep(Duration::from_millis(9_900)).await;
+        assert!(!cancel.is_cancelled());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            cancel.is_cancelled(),
+            "a renewal that never completes must not outlive the lease deadline"
+        );
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_guard_does_not_cancel_the_token() {
+        let (guard, cancel) =
+            spawn_renewal_loop_with_cancellation("dropped claim", 15.0, move || async move {
                 Err("temporary database error".to_string())
             });
 
         tokio::task::yield_now().await;
-        for _ in 0..3 {
-            tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !cancel.is_cancelled(),
-            "transient errors leave the claim held until its TTL; work must continue"
-        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(!cancel.is_cancelled());
 
         // Dropping the guard stops the heartbeat but must not cancel work.
         drop(guard);
