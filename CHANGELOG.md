@@ -9,6 +9,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.13.1] - 2026-12-11
+
+**1.13.1 is a patch release on 1.13: four fixes contributed by community members, and lettre 0.11.26 for three RustSec advisories against the mail library. No migrations, no API removals.** Upgrade from 1.13.0 directly; no configuration change is needed. Remote downloads now carry the upstream's `Last-Modified` header, and new chunked uploads to Generic repositories get a package name and version from their path; older uploads are repaired with the admin backfill (#6928).
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Thank You
+
+Thanks to the external contributors and issue reporters who shaped this release.
+
+**Contributed code**
+
+- **[@lalten](https://github.com/lalten)**: generic chunked uploads registered in the package catalog, with the admin backfill that repairs older uploads (#6928).
+- **[@macmoonshine](https://github.com/macmoonshine)**: the upstream's `Last-Modified` on Remote downloads (#6922).
+- **[@imanlotfimahyari](https://github.com/imanlotfimahyari)**: Dependency-Track findings for servers that do not paginate them (#6840).
+- **[@vkhilin-top](https://github.com/vkhilin-top)**: Remote Debian pool downloads through the metadata cache (#6651).
+
+**Reported the issues this release closes**
+
+- **[@lalten](https://github.com/lalten)** (generic chunked uploads missing from Packages, #6919), **[@macmoonshine](https://github.com/macmoonshine)** (Remote repositories dropping `Last-Modified`, #6921), **[@imanlotfimahyari](https://github.com/imanlotfimahyari)** (Dependency-Track findings stalling at 500 or more, #6839) and **[@vkhilin-top](https://github.com/vkhilin-top)** (a storage read per cached Debian index on every pool download, #6650).
+
+### Fixed
+
+- **A pool download from a Remote Debian repository no longer reads every cached `Packages` sidecar from storage first** (#6650, #6651, #6956, #7045). Before serving a `.deb`, the checksum lookup read the `__cache_meta__.json` of each cached `Packages` index of the file's component and architecture from storage. With apt fetching indexes by hash those indexes are almost always expired, so the lookup found nothing and spent one storage round trip per index on every download: eight for an Ubuntu `main/amd64` package, close to a second per package on S3 storage. It now reads the sidecars through the in-process metadata LRU, as the main proxy read path does.
+
+- **Dependency-Track project findings load for large projects** (#6839, #6840, #7045). Artifact Keeper stops after one request when Dependency-Track has already returned the full findings collection.
+
+- **Chunked uploads to a generic repository now appear in Packages under the same name and version as ordinary uploads** (#6919, #6928, #7045). Both read `<name>/<version>/<file...>` when coordinates are omitted. Explicit coordinates still win, and shorter paths remain unversioned unless a version is supplied.
+
+  To repair older uploads without transferring their bytes again, run `POST /api/v1/admin/packages/backfill?repository_key=<key>`. The repair uses completed upload sessions to distinguish affected files from intentionally unversioned ones.
+
+- **Remote (proxy) repositories serve the upstream's `Last-Modified` next to the `ETag`** (#6921, #6922, #7045). The streaming download path forwarded the upstream `ETag` but had no field for the modification date, so a file came back without `Last-Modified` on a fresh fetch and on a cache hit, although the cache sidecar stored the value. A client that versions a file by its modification date (a service that refreshes a database over HTTP, a cache validator) saw a file with no version. `StreamingFetchResult` now carries the date, filled from the upstream response and from the sidecar, and the response builder sets the header; a stored value that is no valid header value is dropped instead of failing the download.
+
+### Security
+
+- **`lettre` updated to 0.11.26** (#7006, #7007, #7045), which fixes RUSTSEC-2026-0665, RUSTSEC-2026-0668 and RUSTSEC-2026-0669 (header injection, SMTP command injection and a file-transport path traversal in the mail library).
+
 ## [1.13.0] - 2026-12-06
 
 **1.13.0 is a minor release: 162 entries across about 166 merged pull requests since 1.12.4, including four security fixes with GitHub security advisories (GHSA-cq62-w9h8-9q63, GHSA-755g-4f83-vxj7, GHSA-m5cg-2v6v-hf7w, GHSA-r9h6-3vp3-mpx9), and 22 migrations (401 to 459).** It also contains every fix shipped in 1.12.5, including GHSA-jx5x-9mjr-9hfj, GHSA-w5vm-m86f-xwmj and GHSA-8jr5-m466-gr96. Several security fixes refuse requests that 1.12.x accepted (API tokens without an artifact read or write scope, cross-site `Basic` mutations, artifacts served as active content), and several defaults change (the database admission gate, the upstream circuit breaker, `503` instead of `404` from virtual walks during a member outage, retention passes); the upgrade notes in `.github/release-notes/1.13.0.md` list each one with the setting that restores the old behaviour. The scanner adapter image moves to 1.7.3, a version bump for a test-only change (#6613).
