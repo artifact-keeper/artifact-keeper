@@ -3640,17 +3640,18 @@ async fn serve_file(
         &[filename],
     )?;
     // Find artifact by filename (last path segment matches)
+    // Bind a reversed, escaped suffix to use the partial index on reverse(path).
     let artifact = sqlx::query!(
         r#"
         SELECT id, path, name, size_bytes, checksum_sha256, content_type, storage_key
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
-          AND path LIKE '%/' || $2 ESCAPE '\'
+          AND reverse(path) LIKE $2 || '%' ESCAPE '\'
         LIMIT 1
         "#,
         repo.id,
-        super::escape_filename_for_like(filename)
+        proxy_helpers::reverse_suffix_for_like(filename.trim_start_matches('/'))
     )
     .fetch_optional(&state.db)
     .await
@@ -19629,6 +19630,20 @@ mod tests {
             allowed_metadata,
             "the unblocked version must serve its own METADATA"
         );
+    }
+
+    #[test]
+    fn test_serve_file_uses_indexable_artifact_suffix_6989() {
+        let (_, serve_file) = include_str!("pypi.rs")
+            .split_once("async fn serve_file(")
+            .expect("serve_file must exist");
+        let (lookup, _) = serve_file
+            .split_once(".fetch_optional(")
+            .expect("serve_file must look up the local artifact");
+
+        // The left-anchored predicate can use idx_artifacts_repo_reverse_path.
+        assert!(lookup.contains("reverse(path) LIKE $2 || '%'"));
+        assert!(lookup.contains("reverse_suffix_for_like("));
     }
 
     #[test]
