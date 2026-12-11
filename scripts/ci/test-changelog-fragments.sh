@@ -25,7 +25,12 @@
 #   - refusals: an existing `## [X.Y.Z]` without --append (a Cargo.toml nobody
 #     bumped names the version that already SHIPPED -- the #3433 shape, by
 #     tool), --append once the tag exists, a prerelease version, nothing to
-#     assemble, an invalid fragment -- each leaving the tree untouched.
+#     assemble, an invalid fragment -- each leaving the tree untouched;
+#   - the upgrade-risk sidecar (#6953): written beside the curated notes at
+#     .github/release-notes/X.Y.Z.changes.json with every fragment's section,
+#     lead, issues and four risk fields (defaults where optional), in
+#     CHANGELOG order, merged on --append, never written by --check or by a
+#     refused run, and identical to what render-sidecar previews.
 #
 # Usage: bash scripts/ci/test-changelog-fragments.sh
 set -uo pipefail
@@ -68,8 +73,15 @@ tree() {
 }
 
 frag() { # <name> <section> <issue> [lead]
-  printf -- '---\nsection: %s\nissues: [#%s]\n---\n- **%s** (#%s). Body.\n' \
-    "$2" "$3" "${4:-entry $3}" "$3" > "$d/changes/unreleased/$1"
+  # Changed / Removed / Security / Deprecated must carry the upgrade-risk
+  # fields (#6953); the other sections are left to their defaults.
+  local risk=""
+  case "$2" in
+    Changed | Removed | Security | Deprecated)
+      risk=$'risk: behavior-change\nmigration: online\naffects: [docker, storage]\naction_required: true\n' ;;
+  esac
+  printf -- '---\nsection: %s\nissues: [#%s]\n%s---\n- **%s** (#%s). Body.\n' \
+    "$2" "$3" "$risk" "${4:-entry $3}" "$3" > "$d/changes/unreleased/$1"
 }
 
 asm() { # [extra args...] -- runs the tool against $d
@@ -272,7 +284,7 @@ rc=0; asm 1.10.0-rc.1 --date 2026-09-23 --check > /dev/null 2>&1 || rc=$?
 tree <<< ""
 frag 4000-x.md Fixed 4000
 mkdir -p "$d/scripts/ci" "$d/scripts/release"
-cp "$TOOL" "$d/scripts/ci/"
+cp "$TOOL" "$HERE/fragment-affects-keys.txt" "$d/scripts/ci/"
 cp "$WRAPPER" "$d/scripts/release/"
 printf '[workspace]\nmembers = ["backend"]\n\n[workspace.package]\nversion = "1.10.0"\n\n[workspace.dependencies]\nfoo = { version = "9.9.9" }\n' > "$d/Cargo.toml"
 got="$(bash "$d/scripts/release/assemble-changelog.sh" --check --date 2026-09-23 2> /dev/null | head -1)"
@@ -282,6 +294,81 @@ git -C "$d" init -q . && git -C "$d" -c user.email=t@t -c user.name=t commit -q 
   && git -C "$d" tag v1.9.0
 rc=0; bash "$d/scripts/release/assemble-changelog.sh" --append 1.9.0 > /dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] && pass "wrapper refuses --append for a tagged version" || fail "wrapper --append tagged: rc=$rc"
+
+# 15. The sidecar: written at the default path beside the curated notes,
+#     schema and values exact, defaults filled in where the fields are
+#     optional, entries in CHANGELOG order (section, then number).
+tree <<< ""
+frag 4300-sec.md Security 4300 "a security fix"
+frag 30-fix.md Fixed 30 "a plain fix"
+printf -- '---\nsection: Added\nissues: [#4302, #4299]\nrisk: low\nmigration: online\naffects: [api, database]\naction_required: false\n---\n- **a new thing** (#4302, #4299). Body.\n' \
+  > "$d/changes/unreleased/4302-add.md"
+want_entries='[
+  {"fragment": "4302-add.md", "section": "Added", "lead": "a new thing", "issues": [4302, 4299],
+   "risk": "low", "migration": "online", "affects": ["api", "database"], "action_required": false},
+  {"fragment": "30-fix.md", "section": "Fixed", "lead": "a plain fix", "issues": [30],
+   "risk": "none", "migration": "none", "affects": [], "action_required": false},
+  {"fragment": "4300-sec.md", "section": "Security", "lead": "a security fix", "issues": [4300],
+   "risk": "behavior-change", "migration": "online", "affects": ["docker", "storage"],
+   "action_required": true}
+]'
+preview="$(python3 "$TOOL" render-sidecar 1.10.0 --date 2026-09-23 --dir "$d/changes/unreleased" 2> /dev/null)"
+sc="$d/.github/release-notes/1.10.0.changes.json"
+asm 1.10.0 --date 2026-09-23 --check > /dev/null 2>&1
+[ ! -e "$sc" ] && pass "--check writes no sidecar" || fail "--check wrote $sc"
+if asm 1.10.0 --date 2026-09-23 2> /dev/null && [ -f "$sc" ]; then
+  if python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+want = json.loads(sys.argv[2])
+ok = (doc.get("schema_version") == 1 and doc.get("version") == "1.10.0"
+      and doc.get("date") == "2026-09-23" and doc.get("entries") == want)
+if not ok:
+    print(json.dumps(doc, indent=2), file=sys.stderr)
+sys.exit(0 if ok else 1)
+' "$sc" "$want_entries"; then
+    pass "sidecar at .github/release-notes/X.Y.Z.changes.json holds every entry, exact"
+  else
+    fail "sidecar content differs from what the fragments say"
+  fi
+  [ "$preview" = "$(cat "$sc")" ] \
+    && pass "render-sidecar previews exactly what assemble writes" \
+    || fail "render-sidecar differs from the written sidecar"
+else
+  fail "assemble wrote no sidecar at $sc"
+fi
+
+# 16. --append merges late fragments into the sidecar, keeping the first
+#     pass's entries and the section's date.
+frag 4001-late.md Changed 4001 "a late change"
+if asm 1.10.0 --date 2026-09-24 --append 2> /dev/null; then
+  got="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["date"], " ".join(e["fragment"] for e in d["entries"]))' "$sc")"
+  [ "$got" = "2026-09-23 4302-add.md 4001-late.md 30-fix.md 4300-sec.md" ] \
+    && pass "--append merges into the sidecar in CHANGELOG order, date kept" \
+    || fail "--append sidecar: got '$got'"
+else
+  fail "--append refused"
+fi
+
+# 17. A refused run (here a Removed fragment without the risk fields) writes
+#     no sidecar either.
+tree <<< ""
+frag 4000-x.md Fixed 4000
+printf -- '---\nsection: Removed\nissues: [#4001]\n---\n- **gone** (#4001).\n' > "$d/changes/unreleased/4001-y.md"
+rc=0; asm 1.10.0 --date 2026-09-23 > /dev/null 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$d/.github/release-notes/1.10.0.changes.json" ] \
+  && pass "Removed fragment without risk fields -> refused, no sidecar" \
+  || fail "refused run: rc=$rc"
+
+# 18. --sidecar overrides the path.
+tree <<< ""
+frag 4000-x.md Fixed 4000
+asm 1.10.0 --date 2026-09-23 --sidecar "$d/custom.json" 2> /dev/null
+[ -f "$d/custom.json" ] && [ ! -e "$d/.github/release-notes/1.10.0.changes.json" ] \
+  && pass "--sidecar writes to the given path instead" || fail "--sidecar ignored"
 
 # 14. The live tree: every fragment on this branch renders. A release-prep tip
 #     has already rendered and deleted them (RELEASING.md step 3) and holds no

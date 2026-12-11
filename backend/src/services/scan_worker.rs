@@ -98,6 +98,7 @@ pub fn spawn_scan_worker(state: SharedState, shutdown: CancellationToken) {
     if !state.config.scan_queue_enabled {
         return;
     }
+    spawn_queue_gauges(ScanQueue::new(state.db.clone()), shutdown.clone());
     if !state.config.scan_worker_enabled {
         tracing::info!(
             "Scan worker disabled (SCAN_WORKER_ENABLED=false); this instance serves requests \
@@ -172,24 +173,6 @@ pub fn spawn_scan_worker(state: SharedState, shutdown: CancellationToken) {
                     Err(e) => tracing::warn!(error = %e, "scan-job claim recovery failed"),
                 }
 
-                // Scaling signal: one grouped query.
-                match queue.depth().await {
-                    Ok(rows) => {
-                        let (depths, oldest) = queue_gauges(&rows);
-                        for (kind, state, jobs) in depths {
-                            crate::services::metrics_service::record_scan_queue_depth(
-                                kind, state, jobs,
-                            );
-                        }
-                        for (kind, age) in oldest {
-                            crate::services::metrics_service::record_scan_queue_oldest_pending(
-                                kind, age,
-                            );
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "failed to publish scan queue depth"),
-                }
-
                 // #6300: how far behind the re-grades after a DB update are,
                 // against the grace window they have to finish in.
                 match queue.oldest_pending_regrade_secs().await {
@@ -223,16 +206,11 @@ pub fn spawn_scan_worker(state: SharedState, shutdown: CancellationToken) {
                     Err(e) => tracing::warn!(error = %e, "failed to read the re-grade backlog"),
                 }
 
-                // Live consumers (cluster-wide) and this pod's own slot
-                // occupancy. Together they answer "is the queue backed up
-                // because nothing is consuming it, or because everything is
-                // consuming it flat out", which have opposite remedies.
-                match queue.consumers().await {
-                    Ok(n) => {
-                        crate::services::metrics_service::record_scan_queue_consumers(n as f64)
-                    }
-                    Err(e) => tracing::warn!(error = %e, "failed to publish scan queue consumers"),
-                }
+                // This pod's own slot occupancy, next to the cluster-wide
+                // consumers ([`publish_queue_gauges`]). Together they answer
+                // "is the queue backed up because nothing is consuming it, or
+                // because everything is consuming it flat out", which have
+                // opposite remedies.
                 crate::services::metrics_service::record_scan_worker_slots(
                     (concurrency - permits.available_permits()) as f64,
                     concurrency as f64,
@@ -327,6 +305,7 @@ pub fn spawn_scan_worker(state: SharedState, shutdown: CancellationToken) {
                 let waited = (Utc::now() - job.created_at).num_milliseconds();
                 crate::services::metrics_service::record_scan_queue_wait(
                     &job.kind,
+                    crate::services::scan_queue::priority_band(&job.kind, job.priority),
                     waited as f64 / 1000.0,
                 );
                 let permit = match Arc::clone(&permits).try_acquire_owned() {
@@ -834,29 +813,79 @@ fn classify_inconclusive(
 const QUEUE_KINDS: [ScanJobKind; 5] = ScanJobKind::ALL;
 const QUEUE_STATES: [&str; 3] = ["pending", "running", "failed"];
 
-/// `(kind, state, jobs)` depths and `(kind, seconds)` oldest-pending ages
+/// `(kind, band, state, jobs)` depths and `(kind, band, seconds)`
+/// oldest-pending ages
 type QueueGauges = (
+    Vec<(&'static str, &'static str, &'static str, f64)>,
     Vec<(&'static str, &'static str, f64)>,
-    Vec<(&'static str, f64)>,
 );
+
+/// Publish the cluster-wide queue gauges from every replica with the queue
+/// on, worker or not (#6634): with the workers scaled to zero they are what
+/// an autoscaler wakes them on. Every replica reads the same rows, so
+/// dashboards aggregate them with `max()`.
+fn spawn_queue_gauges(queue: ScanQueue, shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            publish_queue_gauges(&queue).await;
+        }
+    });
+}
+
+/// Depth and oldest-pending age per kind and priority band, and the live
+/// consumers.
+async fn publish_queue_gauges(queue: &ScanQueue) {
+    match queue.depth_by_priority().await {
+        Ok(rows) => {
+            let (depths, oldest) = queue_gauges(&rows);
+            for (kind, band, state, jobs) in depths {
+                crate::services::metrics_service::record_scan_queue_depth(kind, band, state, jobs);
+            }
+            for (kind, band, age) in oldest {
+                crate::services::metrics_service::record_scan_queue_oldest_pending(kind, band, age);
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "failed to publish scan queue depth"),
+    }
+    match queue.consumers().await {
+        Ok(n) => crate::services::metrics_service::record_scan_queue_consumers(n as f64),
+        Err(e) => tracing::warn!(error = %e, "failed to publish scan queue consumers"),
+    }
+}
 
 /// Every depth and oldest-pending gauge for one sweep, zero where the depth
 /// query returned no row. It only returns groups that have rows, and a gauge
 /// nobody sets keeps its last value, so an emptied queue used to keep
-/// reporting its last backlog
-fn queue_gauges(rows: &[crate::services::scan_queue::ScanQueueDepth]) -> QueueGauges {
+/// reporting its last backlog. A `rescan` job is only ever in the rescan band,
+/// so its other bands are not published.
+fn queue_gauges(rows: &[crate::services::scan_queue::ScanQueuePriorityDepth]) -> QueueGauges {
+    use crate::services::scan_queue::{priority_band, PRIORITY_BANDS};
     let mut depths = Vec::new();
     let mut oldest = Vec::new();
     for kind in QUEUE_KINDS.map(ScanJobKind::as_str) {
-        let of_kind = || rows.iter().filter(move |r| r.kind == kind);
-        for state in QUEUE_STATES {
-            let jobs = of_kind().find(|r| r.state == state).map_or(0, |r| r.jobs);
-            depths.push((kind, state, jobs as f64));
+        for band in PRIORITY_BANDS {
+            if kind == ScanJobKind::Rescan.as_str() && band != "rescan" {
+                continue;
+            }
+            let of_band = || {
+                rows.iter()
+                    .filter(move |r| r.kind == kind && priority_band(kind, r.priority) == band)
+            };
+            for state in QUEUE_STATES {
+                let jobs: i64 = of_band().filter(|r| r.state == state).map(|r| r.jobs).sum();
+                depths.push((kind, band, state, jobs as f64));
+            }
+            let age = of_band()
+                .filter_map(|r| r.oldest_pending_secs)
+                .fold(0.0, f64::max);
+            oldest.push((kind, band, age));
         }
-        let age = of_kind()
-            .filter_map(|r| r.oldest_pending_secs)
-            .fold(0.0, f64::max);
-        oldest.push((kind, age));
     }
     (depths, oldest)
 }
@@ -866,36 +895,74 @@ fn queue_gauges(rows: &[crate::services::scan_queue::ScanQueueDepth]) -> QueueGa
 mod tests {
     use super::*;
 
+    fn depth_row(
+        kind: &str,
+        state: &str,
+        priority: i16,
+        jobs: i64,
+        oldest: Option<f64>,
+    ) -> crate::services::scan_queue::ScanQueuePriorityDepth {
+        crate::services::scan_queue::ScanQueuePriorityDepth {
+            kind: kind.to_string(),
+            state: state.to_string(),
+            priority,
+            jobs,
+            oldest_pending_secs: oldest,
+        }
+    }
+
     #[test]
     fn queue_gauges_zero_the_groups_the_query_did_not_return() {
-        let row =
-            |kind: &str, state: &str, jobs, oldest| crate::services::scan_queue::ScanQueueDepth {
-                kind: kind.to_string(),
-                state: state.to_string(),
-                jobs,
-                oldest_pending_secs: oldest,
-            };
-        let (depths, oldest) = queue_gauges(&[row("proxy_file", "pending", 442, Some(49.0))]);
-        assert_eq!(depths.len(), 15);
-        assert!(depths.contains(&("proxy_file", "pending", 442.0)));
-        assert!(depths.contains(&("proxy_file", "running", 0.0)));
-        assert!(depths.contains(&("hosted_artifact", "pending", 0.0)));
-        assert!(depths.contains(&("hosted_upload", "pending", 0.0)));
-        assert!(depths.contains(&("hosted_image", "failed", 0.0)));
-        assert_eq!(
-            oldest,
-            vec![
-                ("proxy_file", 49.0),
-                ("hosted_artifact", 0.0),
-                ("hosted_upload", 0.0),
-                ("hosted_image", 0.0),
-                ("rescan", 0.0)
-            ]
-        );
+        let (depths, oldest) =
+            queue_gauges(&[depth_row("proxy_file", "pending", 50, 442, Some(49.0))]);
+        // 4 kinds x 5 bands x 3 states, plus `rescan` in its own band only.
+        assert_eq!(depths.len(), 63);
+        assert_eq!(oldest.len(), 21);
+        assert!(depths.contains(&("proxy_file", "backfill", "pending", 442.0)));
+        assert!(depths.contains(&("proxy_file", "client_waiting", "pending", 0.0)));
+        assert!(depths.contains(&("proxy_file", "backfill", "running", 0.0)));
+        assert!(depths.contains(&("hosted_artifact", "hosted", "pending", 0.0)));
+        assert!(depths.contains(&("hosted_image", "legacy", "failed", 0.0)));
+        assert!(depths.contains(&("rescan", "rescan", "pending", 0.0)));
+        assert!(!depths
+            .iter()
+            .any(|(k, b, ..)| *k == "rescan" && *b != "rescan"));
+        assert!(oldest.contains(&("proxy_file", "backfill", 49.0)));
+        assert!(oldest
+            .iter()
+            .all(|(k, b, age)| (*k, *b) == ("proxy_file", "backfill") || *age == 0.0));
 
         let (depths, oldest) = queue_gauges(&[]);
-        assert!(depths.iter().all(|(_, _, jobs)| *jobs == 0.0), "{depths:?}");
-        assert!(oldest.iter().all(|(_, age)| *age == 0.0), "{oldest:?}");
+        assert!(depths.iter().all(|(.., jobs)| *jobs == 0.0), "{depths:?}");
+        assert!(oldest.iter().all(|(.., age)| *age == 0.0), "{oldest:?}");
+    }
+
+    /// #6634: hosted scans waiting behind a proxy backfill are told apart, and
+    /// priorities that share a band add up.
+    #[test]
+    fn queue_gauges_split_proxy_jobs_by_priority_band() {
+        let (depths, oldest) = queue_gauges(&[
+            depth_row("proxy_file", "pending", 100, 2, Some(3.0)),
+            depth_row("proxy_file", "pending", 50, 400, Some(900.0)),
+            depth_row("proxy_file", "pending", 5, 7, Some(60.0)),
+            depth_row("hosted_upload", "pending", 75, 3, Some(120.0)),
+            depth_row("hosted_upload", "pending", 90, 1, Some(10.0)),
+            depth_row("hosted_upload", "pending", 10, 4, Some(4000.0)),
+        ]);
+        let depth = |k, b| {
+            depths
+                .iter()
+                .find(|(dk, db, ds, _)| (*dk, *db, *ds) == (k, b, "pending"))
+                .map(|d| d.3)
+        };
+        assert_eq!(depth("proxy_file", "client_waiting"), Some(2.0));
+        assert_eq!(depth("proxy_file", "backfill"), Some(400.0));
+        assert_eq!(depth("proxy_file", "rescan"), Some(7.0));
+        assert_eq!(depth("hosted_upload", "hosted"), Some(4.0));
+        assert_eq!(depth("hosted_upload", "legacy"), Some(4.0));
+        assert!(oldest.contains(&("hosted_upload", "hosted", 120.0)));
+        assert!(oldest.contains(&("hosted_upload", "legacy", 4000.0)));
+        assert!(oldest.contains(&("proxy_file", "backfill", 900.0)));
     }
 
     /// #5942: a scan that finished with a scanner stopped by a time limit is
@@ -1018,6 +1085,19 @@ mod tests {
     }
 
     async fn engine_fixture(down: usize) -> Option<EngineFixture> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = Arc::new(FlakyEngine {
+            down: std::sync::atomic::AtomicUsize::new(down),
+            calls: Arc::clone(&calls),
+        });
+        let mut fixture = engine_fixture_with(engine).await?;
+        fixture.calls = calls;
+        Some(fixture)
+    }
+
+    async fn engine_fixture_with(
+        scanner: Arc<dyn crate::services::scanner_service::Scanner>,
+    ) -> Option<EngineFixture> {
         use crate::api::handlers::test_db_helpers as tdh;
         let fx = tdh::Fixture::setup("local", "generic").await?;
         sqlx::query(
@@ -1049,22 +1129,151 @@ mod tests {
             &digest,
         )
         .await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let storage_path = fx.storage_dir.to_string_lossy().into_owned();
-        let state = tdh::build_scan_state_with_leaf_scanners(
-            &fx,
-            &storage_path,
-            vec![Arc::new(FlakyEngine {
-                down: std::sync::atomic::AtomicUsize::new(down),
-                calls: Arc::clone(&calls),
-            })],
-        );
+        let state = tdh::build_scan_state_with_leaf_scanners(&fx, &storage_path, vec![scanner]);
         Some(EngineFixture {
             fx,
             artifact_id,
-            calls,
+            calls: Arc::default(),
             state,
         })
+    }
+
+    /// #6634: a hosted scan run in-process (`POST /security/scan`, an admin
+    /// rescan, the fallback when an enqueue fails) counts its scanner in
+    /// `ak_scans_in_flight` while it runs, back to zero after success and
+    /// failure.
+    #[tokio::test]
+    async fn an_in_process_scan_counts_scans_in_flight_6634() {
+        use crate::services::metrics_service::scans_in_flight_probe::*;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let probe = InFlightProbe::new(recorder.snapshotter());
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        for outcome in [Outcome::Clean, Outcome::Error] {
+            let scanner = ProbeScanner::new(&probe, outcome);
+            let Some(f) = engine_fixture_with(scanner.clone()).await else {
+                return;
+            };
+            let _ = f
+                .state
+                .scanner_service
+                .as_ref()
+                .expect("scanner service")
+                .scan_artifact(f.artifact_id)
+                .await;
+            f.fx.teardown().await;
+            assert_eq!(scanner.seen(), vec![1.0], "{outcome:?}");
+            assert_eq!(probe.read("malware"), 0.0, "{outcome:?}");
+        }
+    }
+
+    /// #6634: queue gauges come from an instance whose worker is off, so an
+    /// autoscaler sees them with the workers at zero, and a hosted upload is
+    /// told apart from the proxy backfill. Other tests may queue jobs at the
+    /// same time, so the counts are lower bounds.
+    #[tokio::test]
+    async fn queue_gauges_are_published_with_the_worker_off_by_band_queued() {
+        use crate::services::scan_queue::*;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let Some(mut f) = engine_fixture(0).await else {
+            return;
+        };
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let (repo, artifact) = (f.fx.repo_id, f.artifact_id);
+        let q = ScanQueue::new(f.fx.pool.clone());
+        q.enqueue_hosted_upload(artifact, PRIORITY_HOSTED)
+            .await
+            .expect("hosted upload");
+        q.enqueue_hosted_image(repo, "band6634legacy", PRIORITY_HOSTED_1_12_0)
+            .await
+            .expect("1.12.0 hosted");
+        for (i, priority) in [
+            PRIORITY_BACKFILL,
+            PRIORITY_BACKFILL,
+            PRIORITY_CLIENT_WAITING,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            q.enqueue_proxy_file(
+                repo,
+                &format!("p{i}"),
+                &format!("band6634proxy{i}"),
+                None,
+                1,
+                None,
+                priority,
+            )
+            .await
+            .expect("proxy");
+        }
+
+        let config = &mut Arc::get_mut(&mut f.state).expect("unshared").config;
+        config.scan_queue_enabled = true;
+        config.scan_worker_enabled = false;
+        let shutdown = CancellationToken::new();
+        spawn_scan_worker(f.state.clone(), shutdown.clone());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let gauges = loop {
+            let snapshot = snapshotter.snapshot().into_vec();
+            let gauges: Vec<(String, String, String, f64)> = snapshot
+                .into_iter()
+                .filter(|(k, ..)| k.key().name() == "ak_scan_queue_depth")
+                .filter_map(|(k, _, _, v)| {
+                    let label = |n: &str| {
+                        k.key()
+                            .labels()
+                            .find(|l| l.key() == n)
+                            .map(|l| l.value().to_string())
+                            .unwrap_or_default()
+                    };
+                    match v {
+                        DebugValue::Gauge(g) => Some((
+                            label("kind"),
+                            label("priority_band"),
+                            label("state"),
+                            g.into_inner(),
+                        )),
+                        _ => None,
+                    }
+                })
+                .collect();
+            if !gauges.is_empty() {
+                break gauges;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an instance with the worker off published no queue depth"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        shutdown.cancel();
+        sqlx::query("DELETE FROM scan_queue WHERE repository_id = $1 OR artifact_id = $2")
+            .bind(repo)
+            .bind(artifact)
+            .execute(&f.fx.pool)
+            .await
+            .expect("clear own jobs");
+        f.fx.teardown().await;
+
+        let pending = |kind: &str, band: &str| {
+            gauges
+                .iter()
+                .find(|(k, b, s, _)| {
+                    (k.as_str(), b.as_str(), s.as_str()) == (kind, band, "pending")
+                })
+                .map_or(0.0, |g| g.3)
+        };
+        assert!(pending("hosted_upload", "hosted") >= 1.0, "{gauges:?}");
+        assert!(pending("hosted_image", "legacy") >= 1.0, "{gauges:?}");
+        assert!(pending("proxy_file", "backfill") >= 2.0, "{gauges:?}");
+        assert!(pending("proxy_file", "client_waiting") >= 1.0, "{gauges:?}");
     }
 
     async fn scan_statuses(pool: &sqlx::PgPool, artifact_id: uuid::Uuid) -> Vec<String> {

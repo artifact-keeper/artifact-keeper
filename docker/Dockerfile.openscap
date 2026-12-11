@@ -39,8 +39,8 @@
 # ---------------------------------------------------------------------------
 FROM registry.access.redhat.com/ubi9/ubi:9.9 AS curl-builder
 
-ARG CURL_VERSION=8.23.0
-ARG CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+ARG CURL_VERSION=8.24.0
+ARG CURL_SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 
 RUN dnf install -y --nodocs gcc make diffutils openssl-devel zlib-devel perl xz \
     && dnf clean all

@@ -1365,14 +1365,13 @@ fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "Upload session not found").into_response()
 }
 
-/// [`get_session`] for the handlers that change a session: the session must
-/// also belong to the caller (#6992).
+/// [`get_session`] for every handler on an existing session: the session
+/// must also belong to the caller (#6992, #7025).
 ///
 /// The token scope and the random session id were the only things between
 /// two writers of one repository. Another user's session answers exactly as
 /// an unknown one does, the #1317 rule for a session in another repository,
-/// so these three methods do not tell a caller whether a session id is live.
-/// The progress `GET` still answers for any live id (#7025).
+/// so no method tells a caller whether a session id is live.
 async fn get_owned_session(
     db: &PgPool,
     session_id: Uuid,
@@ -2431,8 +2430,7 @@ async fn cancel_chunked_upload(
     // Only the client that started the upload may cancel it. Defence in depth
     // behind the token scope + random session id. #6992: another user's
     // session answers 404 like an unknown one, as chunk and complete do; it
-    // answered 403 before, which told the caller the id was live. The
-    // progress GET still does (#7025).
+    // answered 403 before, which told the caller the id was live.
     let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
 
     // Cancel is claim-aware like every other transition on this row. A
@@ -2502,12 +2500,20 @@ async fn cancel_chunked_upload(
 
 async fn get_upload_progress(
     State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
     AxumPath((repo_key, session_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Response, Response> {
+    // #7025: progress is for the client that started the upload, which polls
+    // it after the 202 from its own PUT with the credentials it uploaded
+    // with. `write:artifacts`, as PATCH and PUT require: write does not imply
+    // read, so a push-only token must still be able to poll its own upload.
+    // Checked before any lookup, so an anonymous caller gets the same 401
+    // whether or not the id exists.
+    let user_id = require_auth_basic_scope(auth, "incus", "write:artifacts")?.user_id;
     // Issue #1317: scope the session lookup to the URL repo so progress for
     // a session in repo A cannot be probed via repo B's URL.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
-    let session = get_session(&state.db, session_id, repo.id).await?;
+    let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -7104,11 +7110,12 @@ mod streaming_pipeline_regression_tests {
         other_owner
     }
 
-    /// (4c, #6992) Every request that changes a session is owner-scoped:
+    /// (4c, #6992, #7025) Every request on a session is owner-scoped:
     /// another account that holds the scope and learns the session id cannot
-    /// append to, complete or cancel someone else's upload. Each is answered
-    /// 404, as an unknown session is, and leaves the session and its staged
-    /// bytes as they were. The owner can still drive it afterwards.
+    /// read the progress of, append to, complete or cancel someone else's
+    /// upload. Each is answered 404, as an unknown session is, and leaves the
+    /// session and its staged bytes as they were. The owner can still drive
+    /// it afterwards.
     #[tokio::test]
     async fn chunk_complete_and_cancel_enforce_owner_6992() {
         let Some(f) = tdh::Fixture::setup("local", "incus").await else {
@@ -7121,7 +7128,7 @@ mod streaming_pipeline_regression_tests {
             .expect("stage");
         let other_owner = repoint_session_to_other_owner(&f, session_id).await;
 
-        for method in ["PATCH", "PUT", "DELETE"] {
+        for method in ["GET", "PATCH", "PUT", "DELETE"] {
             let req = axum::http::Request::builder()
                 .method(method)
                 .uri(format!("/{}/uploads/{}", f.repo_key, session_id))
@@ -7166,6 +7173,30 @@ mod streaming_pipeline_regression_tests {
             .execute(&f.pool)
             .await
             .expect("re-point to the fixture user");
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/{}/uploads/{}", f.repo_key, session_id))
+            .body(Body::empty())
+            .expect("build GET");
+        let (status, _) = tdh::send(f.router_with_auth(router()), req).await;
+        assert_eq!(status, StatusCode::OK, "the owner can still read progress");
+
+        // #7025: an anonymous progress read is refused before any lookup, so
+        // a live id and an unknown one get the same 401.
+        for id in [session_id, Uuid::new_v4()] {
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/{}/uploads/{}", f.repo_key, id))
+                .body(Body::empty())
+                .expect("build anonymous GET");
+            let (status, _) = tdh::send(f.router_anon(router()), req).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "an anonymous progress read must be 401 for any id"
+            );
+        }
+
         let req = axum::http::Request::builder()
             .method("DELETE")
             .uri(format!("/{}/uploads/{}", f.repo_key, session_id))

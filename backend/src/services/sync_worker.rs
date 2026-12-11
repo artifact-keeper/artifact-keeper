@@ -7,7 +7,7 @@
 //! For artifacts larger than `SYNC_CHUNKED_THRESHOLD_BYTES`, the worker creates
 //! a resumable upload session on the remote peer instead of sending the full
 //! file in a single HTTP request. This prevents timeouts and memory exhaustion
-//! when syncing large Docker images, ML models, etc.
+//! when syncing large artifacts. OCI layers use their own streaming path.
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
@@ -32,6 +32,10 @@ const PEER_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
 /// Default timeout for one peer liveness probe request.
 const PEER_HEARTBEAT_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum time an OCI request can spend without yielding more body bytes or
+/// receiving its response headers. This applies per window, not per object.
+const OCI_TRANSFER_PROGRESS_WINDOW: Duration = Duration::from_secs(300);
 
 /// How many ticks (10s each) between stale peer detection runs.
 /// 6 ticks = 60 seconds.
@@ -370,6 +374,10 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut tick = interval(Duration::from_secs(TICK_INTERVAL_SECS));
         let connect_timeout = peer_connect_timeout_secs();
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "SYNC_PEER_CONNECT_TIMEOUT_SECS",
+            Duration::from_secs(connect_timeout),
+        );
         // Heartbeat probes are GETs and may follow redirects; transfers use
         // the same settings without them (#6724).
         let client = crate::services::http_client::base_client_builder()
@@ -385,6 +393,10 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
             .connect_timeout(Duration::from_secs(connect_timeout))
             .build()
             .expect("Failed to build the replication HTTP client for sync worker");
+        let oci_client = replication_client_builder()
+            .connect_timeout(Duration::from_secs(connect_timeout))
+            .build()
+            .expect("Failed to build the OCI replication HTTP client");
 
         let mut tick_count: u64 = 0;
         let stale_interval_ticks = stale_check_interval_ticks();
@@ -479,6 +491,7 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
                 if let Err(e) = process_pending_tasks(
                     &db,
                     &transfer_client,
+                    &oci_client,
                     storage_registry.clone(),
                     retry_policy,
                 )
@@ -1274,24 +1287,22 @@ async fn recover_expired_sync_task_claims(db: &PgPool) -> Result<u64, String> {
     Ok(recovered.max(0) as u64)
 }
 
-/// Extend the caller's claim on a task. Chunked transfers call this after
-/// every uploaded chunk so a healthy long transfer keeps its lease while a
-/// crashed one lapses within one TTL. Best-effort: a lost claim surfaces at
-/// the token-guarded finalize, not here.
+const RENEW_SYNC_TASK_CLAIM: &str = r#"
+    UPDATE sync_tasks
+    SET claim_expires_at = NOW() + make_interval(secs => $3)
+    WHERE id = $1 AND status = 'in_progress' AND claim_token = $2
+"#;
+
+/// Chunked transfers extend the claim after each uploaded chunk. The
+/// token-guarded finalizer handles a lost claim on that path.
 async fn extend_sync_task_claim(db: &PgPool, task: &Claimed<TaskRow>, claim_ttl_secs: f64) {
-    let _ = sqlx::query(
-        r#"
-        UPDATE sync_tasks
-        SET claim_expires_at = NOW() + make_interval(secs => $2)
-        WHERE id = $1
-          AND status = 'in_progress'
-          AND claim_token = $3
-        "#,
+    let _ = crate::services::cluster_work::renew_row_claim(
+        db,
+        RENEW_SYNC_TASK_CLAIM,
+        task.id,
+        task.claim_token(),
+        claim_ttl_secs,
     )
-    .bind(task.id)
-    .bind(claim_ttl_secs)
-    .bind(task.claim_token())
-    .execute(db)
     .await;
 }
 
@@ -1301,6 +1312,7 @@ async fn extend_sync_task_claim(db: &PgPool, task: &Claimed<TaskRow>, claim_ttl_
 async fn process_pending_tasks(
     db: &PgPool,
     client: &reqwest::Client,
+    oci_client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
 ) -> Result<(), String> {
@@ -1313,7 +1325,7 @@ async fn process_pending_tasks(
     }
 
     // The worker does not wait for the transfers it spawns.
-    dispatch_pending_tasks(db, client, storage_registry, retry_policy, None)
+    dispatch_pending_tasks(db, client, oci_client, storage_registry, retry_policy, None)
         .await
         .map(|_transfers| ())
 }
@@ -1324,6 +1336,7 @@ async fn process_pending_tasks(
 async fn dispatch_pending_tasks(
     db: &PgPool,
     client: &reqwest::Client,
+    oci_client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
     only_peer: Option<Uuid>,
@@ -1485,6 +1498,7 @@ async fn dispatch_pending_tasks(
 
             let db = db.clone();
             let client = client.clone();
+            let oci_client = oci_client.clone();
             let peer_name = peer.name.clone();
             let storage_registry = storage_registry.clone();
 
@@ -1492,6 +1506,7 @@ async fn dispatch_pending_tasks(
                 if let Err(e) = execute_transfer(
                     &db,
                     &client,
+                    &oci_client,
                     storage_registry,
                     &task,
                     &peer_endpoint,
@@ -1690,9 +1705,11 @@ pub(crate) fn sync_task_redrive_max_secs() -> u64 {
 /// Takes [`Claimed<TaskRow>`], not a bare row: the caller must have won the
 /// atomic claim (which already flipped the task `in_progress`), and every
 /// finalizer below re-asserts the claim token before writing.
+#[allow(clippy::too_many_arguments)]
 async fn execute_transfer(
     db: &PgPool,
     client: &reqwest::Client,
+    oci_client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
@@ -1752,16 +1769,23 @@ async fn execute_transfer(
     // blob closure (config + layers, and child manifests for an index) through
     // the blob-aware receive path, blobs first and the manifest last.
     if is_oci_manifest_task(task) {
-        return execute_oci_transfer(
-            db,
-            client,
-            &storage_registry,
-            task,
-            peer_endpoint,
-            peer_api_key,
-            retry_policy,
-        )
-        .await;
+        // Healthy OCI requests can now span multiple claim TTLs. Stop the
+        // transfer if this worker can no longer renew its claim.
+        let (_renewal, lost) = crate::services::cluster_work::spawn_row_claim_renewal(
+            db.clone(),
+            format!("OCI replication task {}", task.id),
+            RENEW_SYNC_TASK_CLAIM,
+            task.id,
+            task.claim_token(),
+            sync_task_claim_ttl_secs() as f64,
+        );
+        return tokio::select! {
+            biased;
+            _ = lost.cancelled() => Err(format!("Lost claim on OCI replication task {}", task.id)),
+            result = execute_oci_transfer(
+                db, oci_client, &storage_registry, task, peer_endpoint, peer_api_key, retry_policy,
+            ) => result,
+        };
     }
 
     // #4916: a protobuf `_labels` row written before #4889 is an empty pointer
@@ -2215,20 +2239,22 @@ async fn execute_oci_transfer(
             });
         let sent = body.sent_bytes();
         let storage_error = body.storage_error();
-        match request.body(body.into_body()).send().await {
-            Ok(response) if response.status().is_success() => {
+        let response = request.body(body.into_body()).send();
+        match wait_for_oci_response(response, &sent, OCI_TRANSFER_PROGRESS_WINDOW).await {
+            Ok(Ok(response)) if response.status().is_success() => {
                 total_bytes = total_bytes
                     .saturating_add(sent.load(std::sync::atomic::Ordering::Relaxed) as i64);
             }
-            Ok(response) => {
+            Ok(Ok(response)) => {
                 let status = response.status();
                 // Redirects are not followed (#6724): name one instead of
                 // reporting it as an ordinary refusal.
                 let redirect = peer_redirect_failure(&url, status, response.headers());
-                let body = response
-                    .text()
+                let body = tokio::time::timeout(OCI_TRANSFER_PROGRESS_WINDOW, response.text())
                     .await
-                    .unwrap_or_else(|_| unreadable_response_body());
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or_else(unreadable_response_body);
                 let msg = if let Some(read_error) = oci_storage_read_error(item, &storage_error) {
                     // The peer answered while the body was failing here.
                     read_error
@@ -2240,7 +2266,7 @@ async fn execute_oci_transfer(
                 handle_transfer_failure(db, task, &msg, retry_policy).await;
                 return Err(msg);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 // A read that failed part-way through the body surfaces as a
                 // send error; name it as the storage failure it is.
                 if let Some(msg) = oci_storage_read_error(item, &storage_error) {
@@ -2250,6 +2276,11 @@ async fn execute_oci_transfer(
                 let msg = format!("HTTP request failed: {e}");
                 let scope = failure_scope_for_send_error(&e);
                 handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
+                return Err(msg);
+            }
+            Err(_) => {
+                let msg = format!("OCI replication made no progress for {}", item.digest);
+                handle_transfer_failure(db, task, &msg, retry_policy).await;
                 return Err(msg);
             }
         }
@@ -2338,6 +2369,28 @@ fn oci_storage_read_error(
         "Storage read error for {} ({}): {read_error}",
         item.digest, item.storage_key
     ))
+}
+
+/// Wait for a response as long as each window sees bytes pulled by the HTTP
+/// client. If the socket is blocked, the client eventually stops polling the
+/// body and the next window expires. The same limit bounds the response wait
+/// after the last bytes have been read.
+async fn wait_for_oci_response<F: std::future::Future>(
+    response: F,
+    sent: &std::sync::atomic::AtomicU64,
+    window: Duration,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    use std::sync::atomic::Ordering;
+    tokio::pin!(response);
+    let mut previous = sent.load(Ordering::Relaxed);
+    loop {
+        let result = tokio::time::timeout(window, response.as_mut()).await;
+        let current = sent.load(Ordering::Relaxed);
+        if result.is_ok() || current == previous {
+            return result;
+        }
+        previous = current;
+    }
 }
 
 /// A storage stream as an OCI replication request body (#6637), counting the
@@ -4166,6 +4219,43 @@ fn parse_utc_offset_secs(tz: &str) -> i64 {
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn oci_transfer_can_exceed_one_window_when_progressing_7034() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let bytes = AtomicU64::new(0);
+        let window = Duration::from_secs(4);
+        let upload = async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                bytes.fetch_add(4096, Ordering::Relaxed);
+            }
+            "response"
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            super::wait_for_oci_response(upload, &bytes, window)
+                .await
+                .unwrap(),
+            "response"
+        );
+        assert!(start.elapsed() > window);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oci_transfer_times_out_after_progress_stops_7034() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let bytes = AtomicU64::new(0);
+        let window = Duration::from_secs(4);
+        let upload = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            bytes.fetch_add(4096, Ordering::Relaxed);
+            std::future::pending::<()>().await;
+        };
+        assert!(super::wait_for_oci_response(upload, &bytes, window)
+            .await
+            .is_err());
+    }
+
     use super::*;
     use crate::services::repo_selector_service::RepoSelector;
     use crate::services::sync_policy_service::{
@@ -6984,6 +7074,7 @@ mod tests {
         execute_transfer(
             &f.pool,
             &reqwest::Client::new(),
+            &reqwest::Client::new(),
             registry,
             &claimed[0],
             &server.uri(),
@@ -7229,6 +7320,7 @@ mod tests {
         Some(
             execute_transfer(
                 &f.pool,
+                &reqwest::Client::new(),
                 &reqwest::Client::new(),
                 registry,
                 task,
@@ -7816,6 +7908,7 @@ mod tests {
         let server = accepting_peer("DELETE").await;
         let result = execute_transfer(
             &outage.pool,
+            &reqwest::Client::new(),
             &reqwest::Client::new(),
             fs_registry(),
             &task,
@@ -9284,6 +9377,7 @@ mod tests {
             execute_transfer(
                 pool,
                 &client,
+                &client,
                 registry.clone(),
                 task,
                 endpoint,
@@ -9464,6 +9558,7 @@ mod tests {
         execute_transfer(
             &f.pool,
             client,
+            client,
             fs_registry(),
             task,
             endpoint,
@@ -9515,6 +9610,7 @@ mod tests {
     async fn dispatch_fixture_peer(f: &ClaimFixture) -> usize {
         let transfers = dispatch_pending_tasks(
             &f.pool,
+            &reqwest::Client::new(),
             &reqwest::Client::new(),
             fs_registry(),
             fast_retry_policy(),
@@ -10754,6 +10850,7 @@ mod tests {
         assert_eq!(date_pending_for_push(&db, &task).await, None);
         let err = execute_transfer(
             &db,
+            &reqwest::Client::new(),
             &reqwest::Client::new(),
             fs_registry(),
             &with_row(&task, |row| row.artifact_index_pending = false),

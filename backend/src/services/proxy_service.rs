@@ -7106,6 +7106,10 @@ impl ProxyService {
         mut self,
         timeouts: crate::config::ProxyUpstreamSettings,
     ) -> Self {
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS",
+            timeouts.connect(),
+        );
         self.upstream_client = Arc::new(
             UpstreamClient::new(self.db.clone(), build_upstream_http_client(&timeouts))
                 .with_timeouts(timeouts)

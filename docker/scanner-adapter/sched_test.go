@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -534,5 +536,42 @@ func TestClientKeys(t *testing.T) {
 	}
 	if got := fsClientKey("", "[fd00::1]:5555"); got != "fd00::1" {
 		t.Errorf("fs client from IPv6 remote address = %q", got)
+	}
+}
+
+// TestClientKeyVectors pins clientKey to the vectors the backend tests too
+// (#6635): a filesystem upload's X-Scan-Client must land on the client its
+// image scans use.
+func TestClientKeyVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/client_key_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			URL    string  `json:"url"`
+			Key    string  `json:"key"`
+			Header *string `json:"header"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Vectors) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, v := range file.Vectors {
+		if got := clientKey(v.URL); got != v.Key {
+			t.Errorf("clientKey(%q) = %q, want %q", v.URL, got, v.Key)
+		}
+		if v.Header == nil {
+			continue
+		}
+		if *v.Header != v.Key {
+			t.Errorf("%q: header %q differs from the image scan key %q", v.URL, *v.Header, v.Key)
+		}
+		if got := fsClientKey(*v.Header, "10.0.0.9:5555"); got != v.Key {
+			t.Errorf("%q: fsClientKey(%q) = %q, want the image scan key %q", v.URL, *v.Header, got, v.Key)
+		}
 	}
 }

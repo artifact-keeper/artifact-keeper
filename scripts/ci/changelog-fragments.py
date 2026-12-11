@@ -20,6 +20,10 @@ FRAGMENT FORMAT
     ---
     section: Fixed
     issues: [#4145, #4129]
+    risk: low
+    migration: none
+    affects: [conda_native, remote]
+    action_required: false
     ---
     - **Bold lead sentence** (#4145, #4129). The why and the what, exactly as
       the bullet would read in CHANGELOG.md.
@@ -35,6 +39,51 @@ FRAGMENT FORMAT
   * body       exactly ONE top-level `- ` bullet, byte for byte what would
                have gone into CHANGELOG.md, continuation paragraphs allowed.
 
+UPGRADE-RISK FIELDS (#6953)
+---------------------------
+Four fields tell the website's "Should I Upgrade" page, per entry, what an
+upgrade across it costs. They are REQUIRED in Changed, Removed, Security and
+Deprecated fragments and optional elsewhere, where a missing field takes the
+default shown first:
+
+  * risk             none | low | behavior-change | breaking
+  * migration        none | online | one-way
+  * affects          [] or a list of keys from fragment-affects-keys.txt
+                     (format keys mirrored from the site's formats.ts, then
+                     feature keys); `all` stands alone
+  * action_required  false | true
+
+The front matter is dropped from CHANGELOG.md, so `assemble` also writes them,
+with each entry's section, lead sentence and issues, to the JSON sidecar
+`.github/release-notes/<VERSION>.changes.json` next to the curated notes
+(SIDECAR SCHEMA below). Bullets still under `## [Unreleased]` carry no fields
+and are not in the sidecar.
+
+SIDECAR SCHEMA (schema_version 1)
+---------------------------------
+    {
+      "schema_version": 1,
+      "version": "1.14.0",
+      "date": "2026-12-20",
+      "entries": [
+        {
+          "fragment": "6352-artifact-list-sort.md",
+          "section": "Added",
+          "lead": "The artifact list can be sorted by ...",
+          "issues": [6352, 5040],
+          "risk": "none",
+          "migration": "online",
+          "affects": ["api", "web-ui", "database"],
+          "action_required": false
+        }
+      ]
+    }
+
+Entries come in CHANGELOG order (section, then file-name number, then name).
+`lead` is the bold text that opens the bullet (the first sentence of the line
+when there is none), Markdown kept. `--append` merges new entries into an
+existing sidecar by `fragment`.
+
 TRANSITION
 ----------
 Bullets still written under `## [Unreleased]` in CHANGELOG.md (a PR opened
@@ -48,9 +97,15 @@ SUBCOMMANDS (exit 0 ok, 1 invalid input or refused, 2 usage/infra)
   validate [--dir D] [FILE...]    validate every fragment in D (default
                                   changes/unreleased), or just FILEs
   render-fragments [--dir D]      print the fragments as `### Section` lists
+  render-sidecar VERSION [--date D] [--dir D]
+                                  print the sidecar JSON the fragments would
+                                  produce; changes nothing
   assemble VERSION [--date D] [--changelog F] [--dir D] [--check] [--append]
                                   write the `## [VERSION]` section into F and
-                                  delete the fragments; --check prints the
+                                  its sidecar (default .github/release-notes/
+                                  VERSION.changes.json beside F, --sidecar to
+                                  override), then delete the fragments;
+                                  --check prints the
                                   section and changes nothing; --append merges
                                   into an existing, untagged `## [VERSION]`
                                   directly below [Unreleased]
@@ -58,6 +113,7 @@ SUBCOMMANDS (exit 0 ok, 1 invalid input or refused, 2 usage/infra)
 
 import argparse
 import datetime
+import json
 import os
 import re
 import sys
@@ -74,21 +130,149 @@ ISSUE_LIST_RE = re.compile(r"^\[\s*(#[0-9]+(?:\s*,\s*#[0-9]+)*)?\s*\]$")
 REF_RE = re.compile(r"#[0-9]{2,}")
 ALLOWED_EXTRA = {".gitkeep"}
 
+# Upgrade-risk fields (#6953). The first value of each is the default where
+# the field is optional.
+RISK_VALUES = ["none", "low", "behavior-change", "breaking"]
+MIGRATION_VALUES = ["none", "online", "one-way"]
+BOOL_VALUES = {"false": False, "true": True}
+RISK_FIELDS = ["risk", "migration", "affects", "action_required"]
+RISK_REQUIRED_SECTIONS = ["Changed", "Removed", "Security", "Deprecated"]
+KNOWN_KEYS = ["section", "issues"] + RISK_FIELDS
+SIDECAR_SCHEMA_VERSION = 1
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+AFFECTS_FILE = os.path.join(HERE, "fragment-affects-keys.txt")
+
+_affects_keys = None
+
+
+def affects_keys():
+    """The valid `affects:` keys, in file order, or None if the list is
+    missing. Read on first use only: a fragment with no `affects` needs no
+    list, and fixture trees that copy just this script stay usable."""
+    global _affects_keys
+    if _affects_keys is None:
+        try:
+            with open(AFFECTS_FILE, encoding="utf-8") as fh:
+                _affects_keys = [ln.strip() for ln in fh
+                                 if ln.strip() and not ln.lstrip().startswith("#")]
+        except OSError:
+            return None
+    return _affects_keys
+
+
+def wrap_list(items, width=78, indent="    "):
+    """Comma-separated items wrapped to `width` columns, each line indented."""
+    lines, cur = [], indent
+    for i, item in enumerate(items):
+        piece = item + ("," if i < len(items) - 1 else "")
+        if len(cur) + len(piece) + 1 > width and cur.strip():
+            lines.append(cur.rstrip())
+            cur = indent
+        cur += piece + " "
+    if cur.strip():
+        lines.append(cur.rstrip())
+    return "\n".join(lines)
 
 
 class Fragment:
-    def __init__(self, path, number, section, issues, body):
+    def __init__(self, path, number, section, issues, body, risk="none",
+                 migration="none", affects=(), action_required=False):
         self.path = path
         self.name = os.path.basename(path)
         self.number = number
         self.section = section
         self.issues = issues
         self.body = body
+        self.risk = risk
+        self.migration = migration
+        self.affects = list(affects)
+        self.action_required = action_required
 
     def sort_key(self):
         return (self.number, self.name)
+
+    def lead(self):
+        """The bold text that opens the bullet, or failing that the first
+        sentence of the `- ` line."""
+        first = self.body.split("\n", 1)[0]
+        text = first[2:] if first.startswith("- ") else first
+        m = re.match(r"^\*\*(.+?)\*\*", text)
+        if m:
+            return m.group(1).strip()
+        m = re.match(r"^(.+?[.!?])(?:\s|$)", text)
+        return (m.group(1) if m else text).strip()
+
+    def sidecar_entry(self):
+        return {
+            "fragment": self.name,
+            "section": self.section,
+            "lead": self.lead(),
+            "issues": [int(i.lstrip("#")) for i in self.issues],
+            "risk": self.risk,
+            "migration": self.migration,
+            "affects": self.affects,
+            "action_required": self.action_required,
+        }
+
+
+def parse_risk_fields(meta, section):
+    """Return ({field: value}, [errors]) for the four upgrade-risk fields."""
+    errors = []
+    required = section in RISK_REQUIRED_SECTIONS
+    missing = [k for k in RISK_FIELDS if k not in meta]
+    if required and missing:
+        errors.append(
+            f"a '{section}' fragment must say what upgrading across it costs; missing "
+            f"{', '.join(repr(k + ':') for k in missing)} (required in "
+            f"{', '.join(RISK_REQUIRED_SECTIONS)}; see changes/README.md, "
+            "'Upgrade-risk fields')")
+    out = {"risk": RISK_VALUES[0], "migration": MIGRATION_VALUES[0],
+           "affects": [], "action_required": False}
+
+    for key, allowed in (("risk", RISK_VALUES), ("migration", MIGRATION_VALUES)):
+        if key in meta:
+            if meta[key] in allowed:
+                out[key] = meta[key]
+            else:
+                errors.append(f"{key} '{meta[key]}' is not one of {' | '.join(allowed)}")
+
+    if "action_required" in meta:
+        v = meta["action_required"]
+        if v in BOOL_VALUES:
+            out["action_required"] = BOOL_VALUES[v]
+        else:
+            errors.append(f"action_required '{v}' is not one of true | false")
+
+    if "affects" in meta:
+        raw = meta["affects"]
+        if not (raw.startswith("[") and raw.endswith("]")):
+            errors.append(f"affects must be a list like '[maven, storage]' or '[]', got {raw!r}")
+        else:
+            inner = raw[1:-1].strip()
+            items = [s.strip() for s in inner.split(",")] if inner else []
+            if any(not s for s in items):
+                errors.append(f"affects has an empty item: {raw!r}")
+            items = [s for s in items if s]
+            dupes = sorted({s for s in items if items.count(s) > 1})
+            if dupes:
+                errors.append(f"affects lists {', '.join(dupes)} more than once")
+            valid = affects_keys() if items else []
+            if valid is None:
+                errors.append(f"cannot read the affects key list {AFFECTS_FILE}; it ships "
+                              "next to this script")
+            else:
+                unknown = [s for s in items if s not in valid]
+                if unknown:
+                    errors.append(
+                        f"affects key(s) {', '.join(repr(s) for s in unknown)} not known. "
+                        f"Valid keys (scripts/ci/fragment-affects-keys.txt):\n"
+                        + wrap_list(valid))
+                if "all" in items and len(items) > 1:
+                    errors.append("affects: 'all' already covers every key; list it alone")
+            out["affects"] = items
+    return out, errors
 
 
 def strip_blank_edges(lines):
@@ -145,10 +329,10 @@ def parse_fragment(path, text=None):
         if key in meta:
             errors.append(f"front-matter key '{key}' appears twice")
         meta[key] = value
-    unknown = sorted(set(meta) - {"section", "issues"})
+    unknown = sorted(set(meta) - set(KNOWN_KEYS))
     if unknown:
         errors.append(f"unknown front-matter key(s): {', '.join(unknown)} "
-                      "(only 'section' and 'issues' are read)")
+                      f"(only {', '.join(repr(k) for k in KNOWN_KEYS)} are read)")
 
     section = meta.get("section")
     if section is None:
@@ -168,6 +352,11 @@ def parse_fragment(path, text=None):
             issues = [s.strip() for s in im.group(1).split(",")]
         if im and not issues:
             errors.append("issues is empty: an entry must cite the issue or PR it is about")
+
+    risk = {}
+    if section in SECTIONS:
+        risk, risk_errors = parse_risk_fields(meta, section)
+        errors += risk_errors
 
     body_lines = strip_blank_edges(lines[close + 1:])
     body = "\n".join(body_lines)
@@ -192,7 +381,7 @@ def parse_fragment(path, text=None):
 
     if errors:
         return None, errors, warnings
-    return Fragment(path, int(m.group(1)), section, issues, body), errors, warnings
+    return Fragment(path, int(m.group(1)), section, issues, body, **risk), errors, warnings
 
 
 def list_dir(frag_dir):
@@ -374,7 +563,37 @@ def merge(sources, fragments):
     return out
 
 
-def assemble(version, date, changelog, frag_dir, check, append=False):
+# ── upgrade-risk sidecar (#6953) ───────────────────────────────────────────
+
+
+def default_sidecar(changelog, version):
+    """`.github/release-notes/<version>.changes.json` in the tree that holds
+    `changelog`: beside the curated notes, inside the path set a release-prep
+    commit may touch, and overlaid with them onto a certified candidate."""
+    root = os.path.dirname(os.path.abspath(changelog))
+    return os.path.join(root, ".github", "release-notes", f"{version}.changes.json")
+
+
+def sidecar_doc(version, date, entries):
+    order = {s: i for i, s in enumerate(SECTIONS)}
+
+    def key(e):
+        m = NAME_RE.match(e["fragment"])
+        return (order.get(e["section"], len(SECTIONS)), int(m.group(1)) if m else 0, e["fragment"])
+
+    return {
+        "schema_version": SIDECAR_SCHEMA_VERSION,
+        "version": version,
+        "date": date,
+        "entries": sorted(entries, key=key),
+    }
+
+
+def dump_sidecar(doc):
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def assemble(version, date, changelog, frag_dir, check, append=False, sidecar=None):
     if not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version):
         # Prereleases carry no CHANGELOG section (RELEASING.md); assembling
         # into one would strand the entries under an -rc heading.
@@ -435,17 +654,43 @@ def assemble(version, date, changelog, frag_dir, check, append=False):
         print("\n".join(section))
         return 0
 
+    sidecar = sidecar or default_sidecar(changelog, version)
+    entries = {}
+    if existing and os.path.exists(sidecar):
+        try:
+            with open(sidecar, encoding="utf-8") as fh:
+                prior = json.load(fh)
+            entries = {e["fragment"]: e for e in prior["entries"]}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"::error::--append: cannot read the existing sidecar {sidecar}: {exc}. "
+                  "Fix or delete it (it is regenerated from the fragments only on the first "
+                  "pass) before appending.", file=sys.stderr)
+            return 1
+    elif existing:
+        print(f"::warning::--append: no sidecar at {sidecar}; it will hold only the "
+              f"{len(frags)} fragment(s) appended now, not the entries of the first pass.",
+              file=sys.stderr)
+    for f in frags:
+        entries[f.name] = f.sidecar_entry()
+    hm = re.match(r"^## \[[^\]]+\] - ([0-9]{4}-[0-9]{2}-[0-9]{2})", heading)
+    doc = sidecar_doc(version, hm.group(1) if hm else date, list(entries.values()))
+
     out = header + ["## [Unreleased]", "", POINTER, ""] + section + [""]
     for h, b in rest:
         out.append(h)
         out.extend(b)
     with open(changelog, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out) + "\n")
+    os.makedirs(os.path.dirname(os.path.abspath(sidecar)), exist_ok=True)
+    with open(sidecar, "w", encoding="utf-8") as fh:
+        fh.write(dump_sidecar(doc))
     for f in frags:
         os.remove(f.path)
     print(f"{changelog}: wrote '{heading}' from {len(frags)} fragment(s)"
           f"{' and the entries under [Unreleased]' if unreleased[1] or unreleased[0] else ''}; "
           f"deleted {len(frags)} fragment file(s).", file=sys.stderr)
+    print(f"{sidecar}: wrote {len(doc['entries'])} entry(ies) of upgrade-risk metadata.",
+          file=sys.stderr)
     return 0
 
 
@@ -460,6 +705,11 @@ def main(argv):
     r = sub.add_parser("render-fragments")
     r.add_argument("--dir", default=os.path.join(ROOT, "changes", "unreleased"))
 
+    j = sub.add_parser("render-sidecar")
+    j.add_argument("version")
+    j.add_argument("--date", default=datetime.date.today().isoformat())
+    j.add_argument("--dir", default=os.path.join(ROOT, "changes", "unreleased"))
+
     a = sub.add_parser("assemble")
     a.add_argument("version")
     a.add_argument("--date", default=datetime.date.today().isoformat())
@@ -467,6 +717,9 @@ def main(argv):
     a.add_argument("--dir", default=os.path.join(ROOT, "changes", "unreleased"))
     a.add_argument("--check", action="store_true")
     a.add_argument("--append", action="store_true")
+    a.add_argument("--sidecar", default=None,
+                   help="sidecar JSON path (default: .github/release-notes/"
+                        "VERSION.changes.json beside --changelog)")
 
     args = ap.parse_args(argv)
     if args.cmd == "validate":
@@ -484,12 +737,19 @@ def main(argv):
         if body:
             print("\n".join(body))
         return 0
+    if args.cmd == "render-sidecar":
+        frags, nerr = load_all(args.dir, out=sys.stderr)
+        if nerr:
+            return 1
+        sys.stdout.write(dump_sidecar(sidecar_doc(
+            args.version, args.date, [f.sidecar_entry() for f in frags])))
+        return 0
     if args.cmd == "assemble":
         if not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", args.date):
             print(f"usage: --date must be YYYY-MM-DD (got {args.date!r})", file=sys.stderr)
             return 2
         return assemble(args.version, args.date, args.changelog, args.dir, args.check,
-                        args.append)
+                        args.append, args.sidecar)
     return 2
 
 

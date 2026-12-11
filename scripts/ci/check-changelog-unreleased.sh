@@ -161,9 +161,14 @@ if ! python3 "$FRAGMENT_TOOL" validate --dir "$CHANGELOG_FRAGMENTS_DIR"; then
   echo "  ---"
   echo "  section: Fixed          # Added|Changed|Deprecated|Removed|Fixed|Security"
   echo "  issues: [#1234]"
+  echo "  risk: low               # none|low|behavior-change|breaking"
+  echo "  migration: none         # none|online|one-way"
+  echo "  affects: [maven]        # scripts/ci/fragment-affects-keys.txt, or []"
+  echo "  action_required: false  # true|false"
   echo "  ---"
   echo "  - **Bold lead sentence** (#1234). The why and the what."
   echo
+  echo "The last four are required for Changed, Removed, Security and Deprecated."
   echo "See changes/README.md."
   exit 1
 fi

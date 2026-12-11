@@ -507,7 +507,7 @@ fn parse_optional_repo_key(value: Option<&str>) -> Option<String> {
 /// `false`. Used for safety-critical opt-ins like blob GC where the
 /// default MUST be off and only an explicit, recognized affirmative
 /// enables it. Pure so the truth table is unit-testable without env.
-fn parse_opt_in_flag(value: Option<&str>) -> bool {
+pub(crate) fn parse_opt_in_flag(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_lowercase()).as_deref(),
         Some("true" | "1")
@@ -4610,6 +4610,38 @@ mod tests {
                 !(t.starts_with("cache:") || t.starts_with("cache-dependency-path:")),
                 "release.yml must not turn on a setup action's cache: {line} (#6178)"
             );
+        }
+    }
+
+    /// #6765: a `docker login` run script takes the token and the actor from
+    /// step `env:`, never from `${{ }}`. Expanding them writes the secret into
+    /// the rendered script and puts `github.actor` into shell text (zizmor
+    /// `template-injection`).
+    #[test]
+    fn docker_login_steps_take_no_template_expressions_6765() {
+        for (name, workflow) in [
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            (
+                "scheduled-tests.yml",
+                include_str!("../../.github/workflows/scheduled-tests.yml"),
+            ),
+        ] {
+            let logins: Vec<&str> = workflow
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| line.contains("docker login"))
+                .collect();
+            assert!(
+                !logins.is_empty(),
+                "{name} has no `docker login` line, this test lost its subject"
+            );
+            for line in logins {
+                assert!(
+                    !line.contains("${{"),
+                    "{name} expands an expression into a docker login script, \
+                     pass it through env (#6765): {line}"
+                );
+            }
         }
     }
 

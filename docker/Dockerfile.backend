@@ -994,8 +994,8 @@ RUN set -eu; \
 # stage (and go back to the curl-minimal RPM) once UBI 9 ships a fixed
 # krb5-libs.
 FROM registry.access.redhat.com/ubi9/ubi:9.9 AS curl-bin
-ARG CURL_VERSION=8.23.0
-ARG CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+ARG CURL_VERSION=8.24.0
+ARG CURL_SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 ARG CURL_KEY_FINGERPRINT=27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2
 RUN dnf install -y --nodocs gcc make binutils diffutils perl xz gnupg2 \
       openssl-devel zlib-devel libnghttp2-devel \
