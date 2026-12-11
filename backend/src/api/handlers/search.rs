@@ -929,9 +929,8 @@ pub async fn advanced_search(
         }));
     }
 
-    let page = params.page.unwrap_or(1).max(1);
-    let per_page = params.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(params.page, params.per_page, 20, 1, 100);
 
     let accessible_repo_ids: Option<Vec<Uuid>> =
         resolve_accessible_repos(&state.db, &auth).await?.into();

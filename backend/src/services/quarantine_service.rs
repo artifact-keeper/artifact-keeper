@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryType;
 use crate::models::security::QuarantineStatus;
+use ak_gates::quarantine::{download_decision, DownloadDecision};
 
 // NOTE: `std::time::Duration` is referenced fully-qualified below to avoid
 // clashing with `chrono::Duration` imported above.
@@ -106,48 +107,17 @@ const DEFAULT_DURATION_MINUTES: i64 = 60;
 /// answer a scan-policy hold with the policy 403 instead of the quarantine
 /// 409 without matching on the free-text reason (an administrator can type
 /// `Policy '...'` too).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldSource {
-    /// The upload-time quarantine period ([`apply_upload_hold`]); always timed.
-    Upload,
-    /// An administrator's quarantine-now ([`quarantine_now`]).
-    Admin,
-    /// A scan policy refused the artifact after a scan.
-    ScanPolicy,
-}
-
-impl HoldSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Upload => "upload",
-            Self::Admin => "admin",
-            Self::ScanPolicy => "scan_policy",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "upload" => Some(Self::Upload),
-            "admin" => Some(Self::Admin),
-            "scan_policy" => Some(Self::ScanPolicy),
-            _ => None,
-        }
-    }
-}
-
-/// How the download gate answers an ACTIVE `quarantined` hold (#4510).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldAnswer {
-    /// 409: held pending review (upload period, administrator).
-    Quarantine,
-    /// 403: the repository's scan policy refuses the artifact.
-    ScanPolicy,
-    /// The recorded source does not settle it (no source: a hold written by
-    /// a scanner before #5153, by a 1.11 replica during a rolling upgrade, or
-    /// before migration 299; or a source that contradicts the row): ask the scan
-    /// policy, the same evaluation the gate's policy half runs.
-    AskPolicy,
-}
+///
+/// `HoldSource` is `Upload` (the upload-time quarantine period,
+/// [`apply_upload_hold`]; always timed), `Admin` (an administrator's
+/// quarantine-now, [`quarantine_now`]) or `ScanPolicy`. `HoldAnswer` is how
+/// the gate answers an active hold: `Quarantine` (409), `ScanPolicy` (403) or
+/// `AskPolicy` when the recorded source does not settle it (no source: a hold
+/// written by a scanner before #5153, by a 1.11 replica during a rolling
+/// upgrade, or before migration 299; or a source that contradicts the row).
+/// Both are defined in `ak_gates::quarantine`, next to the proof of
+/// `classify_hold_source`.
+pub use ak_gates::quarantine::{HoldAnswer, HoldSource};
 
 /// Pure classification of an active hold by its recorded source (#4510).
 ///
@@ -156,17 +126,7 @@ pub enum HoldAnswer {
 /// hold into a permanent policy hold does not rewrite the source, so
 /// `upload` with no expiry is a stale label, not an upload hold.
 pub fn classify_hold_source(source: Option<&str>, until: Option<DateTime<Utc>>) -> HoldAnswer {
-    // The lint denied in this module does not look inside `Option`, so the
-    // match is over the bare enum.
-    let Some(source) = source.and_then(HoldSource::parse) else {
-        return HoldAnswer::AskPolicy;
-    };
-    match source {
-        HoldSource::ScanPolicy => HoldAnswer::ScanPolicy,
-        HoldSource::Admin => HoldAnswer::Quarantine,
-        HoldSource::Upload if until.is_some() => HoldAnswer::Quarantine,
-        HoldSource::Upload => HoldAnswer::AskPolicy,
-    }
+    ak_gates::quarantine::classify_hold_source(source.and_then(HoldSource::parse), until.is_some())
 }
 
 /// The 403 a scan-policy refusal answers, shared by the policy half of the
@@ -229,7 +189,17 @@ pub fn supports_quarantine(repo_type: &RepositoryType) -> bool {
 
 /// Calculate the quarantine expiry timestamp from now.
 pub fn quarantine_until(config: &QuarantineConfig, now: DateTime<Utc>) -> DateTime<Utc> {
-    now + Duration::minutes(config.duration_minutes)
+    add_hold_window(now, config.duration_minutes)
+}
+
+/// `from` plus a configured hold duration. The duration is a number an
+/// administrator typed: `ak_gates::quarantine::hold_window_millis` clamps it
+/// to one hundred years, so the addition cannot overflow for any setting
+/// (the unbounded `now + Duration::minutes(..)` it replaces could).
+fn add_hold_window(from: DateTime<Utc>, duration_minutes: i64) -> DateTime<Utc> {
+    let window = Duration::milliseconds(ak_gates::quarantine::hold_window_millis(duration_minutes));
+    from.checked_add_signed(window)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Calculate the quarantine expiry from the upstream release date.
@@ -245,7 +215,7 @@ pub fn quarantine_until_from_release(
     release_date: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    release_date.unwrap_or(now) + Duration::minutes(config.duration_minutes)
+    add_hold_window(release_date.unwrap_or(now), config.duration_minutes)
 }
 
 /// Leave out of an npm packument the versions whose files the policy still
@@ -308,16 +278,16 @@ pub fn check_download_allowed(
 /// Returns `Ok(())` if the download is allowed, or `Err` with a 409 Conflict
 /// if the artifact is still quarantined.
 ///
-/// Fails closed: only NULL and the statuses that carry no hold (`released`,
+/// The decision is [`ak_gates::quarantine::download_decision`], which Kani
+/// checks (#6830); this function only turns each refusal into its HTTP error.
+/// It fails closed: only NULL and the statuses that carry no hold (`released`,
 /// `clean`, `unscanned`, `flagged`) download. A value this build does not
 /// recognise ([`QuarantineStatus::Unknown`]) blocks with 409, so a status a
 /// newer node writes during a rolling upgrade, or any value written with the
 /// column's CHECK constraint dropped, cannot turn into a download (the same
-/// rule as `classify_scan_state`, #5715). NULL is answered first; the match
-/// over the status names every variant (`clippy::wildcard_enum_match_arm` is
-/// denied in this module, and it applies to a match over the bare enum, not
-/// over an `Option` of it), so a variant added later does not pass clippy
-/// until it is given an answer here.
+/// rule as `classify_scan_state`, #5715). The match below names every
+/// decision (`clippy::wildcard_enum_match_arm` is denied in this module), so a
+/// decision added later does not pass clippy until it is given an answer here.
 ///
 /// Deliberately does **not** include `quarantine_reason` in the error message.
 /// Format download routes sit behind `repo_visibility_middleware`, which permits
@@ -331,49 +301,23 @@ pub fn download_gate(
     quarantine_until_ts: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    // NULL: never held. The match below is over the bare enum, not the
-    // `Option`, so the lint denied in this module applies to it.
-    let Some(status) = quarantine_status else {
-        return Ok(());
-    };
-    match status {
-        QuarantineStatus::Quarantined => {
-            // If the quarantine period has expired, allow the download.
-            // The background job or next scan will transition the status,
-            // but we should not block reads past the hold window.
-            if let Some(until) = quarantine_until_ts {
-                if now >= until {
-                    return Ok(());
-                }
-            }
-            Err(AppError::Conflict(
-                "Artifact is quarantined and pending security review".to_string(),
-            ))
-        }
-        QuarantineStatus::Rejected => Err(AppError::Authorization(
+    match download_decision(quarantine_status, quarantine_until_ts, now) {
+        DownloadDecision::Allow => Ok(()),
+        DownloadDecision::Held => Err(AppError::Conflict(
+            "Artifact is quarantined and pending security review".to_string(),
+        )),
+        DownloadDecision::Rejected => Err(AppError::Authorization(
             "Artifact was rejected during security review".to_string(),
         )),
-        QuarantineStatus::Released
-        | QuarantineStatus::Clean
-        | QuarantineStatus::Unscanned
-        | QuarantineStatus::Flagged => Ok(()),
-        QuarantineStatus::Unknown => Err(AppError::Conflict(
+        DownloadDecision::UnknownStatus => Err(AppError::Conflict(
             "Artifact has a quarantine status this server does not recognise".to_string(),
         )),
     }
 }
 
-/// Determine the new quarantine status after a scan completes.
-///
-/// `has_findings` indicates whether the scan found any issues (true = findings
-/// exist, false = clean scan).
-pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
-    if has_findings {
-        QuarantineStatus::Rejected
-    } else {
-        QuarantineStatus::Released
-    }
-}
+/// The quarantine status a completed scan leaves: findings reject the
+/// artifact, a clean scan releases it.
+pub use ak_gates::quarantine::status_after_scan;
 
 // ---------------------------------------------------------------------------
 // Database helpers (I/O layer)
@@ -903,23 +847,9 @@ pub async fn release_cleared_scan_policy_hold_bound(
     Ok(released)
 }
 
-/// Pure legality check for the admin quarantine-now action (#2912).
-/// Only a rejection refuses: a hold landing on any other status, an
-/// unrecognised one included, blocks the download, which is always safe.
-pub fn admin_quarantine_allowed(current: Option<QuarantineStatus>) -> bool {
-    let Some(current) = current else {
-        return true;
-    };
-    match current {
-        QuarantineStatus::Rejected => false,
-        QuarantineStatus::Unscanned
-        | QuarantineStatus::Clean
-        | QuarantineStatus::Flagged
-        | QuarantineStatus::Quarantined
-        | QuarantineStatus::Released
-        | QuarantineStatus::Unknown => true,
-    }
-}
+/// Pure legality check for the admin quarantine-now action (#2912): only a
+/// rejection refuses. Defined in `ak-gates`, where Kani checks it (#6830).
+pub use ak_gates::quarantine::admin_quarantine_allowed;
 
 /// Admin-initiated quarantine (#2912).
 ///
