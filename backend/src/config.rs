@@ -4613,6 +4613,38 @@ mod tests {
         }
     }
 
+    /// #6765: a `docker login` run script takes the token and the actor from
+    /// step `env:`, never from `${{ }}`. Expanding them writes the secret into
+    /// the rendered script and puts `github.actor` into shell text (zizmor
+    /// `template-injection`).
+    #[test]
+    fn docker_login_steps_take_no_template_expressions_6765() {
+        for (name, workflow) in [
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            (
+                "scheduled-tests.yml",
+                include_str!("../../.github/workflows/scheduled-tests.yml"),
+            ),
+        ] {
+            let logins: Vec<&str> = workflow
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| line.contains("docker login"))
+                .collect();
+            assert!(
+                !logins.is_empty(),
+                "{name} has no `docker login` line, this test lost its subject"
+            );
+            for line in logins {
+                assert!(
+                    !line.contains("${{"),
+                    "{name} expands an expression into a docker login script, \
+                     pass it through env (#6765): {line}"
+                );
+            }
+        }
+    }
+
     /// #6193: a release.yml job with no `timeout-minutes` inherits GitHub's
     /// 6-hour default, so a hung cross-build or poll holds the release for
     /// hours before anything turns red. Every job must state its own
