@@ -2566,21 +2566,29 @@ async fn a_decision_that_already_reaches_the_target_opens_its_gate_for_anyone() 
 async fn a_lapsed_or_revoked_decision_opens_no_promotion_gate() {
     let mut fx = Fx::new().await;
     let rig = gate_rig(&mut fx).await;
-    fx.svc
+    let acknowledgement_id = fx
+        .svc
         .acknowledge_finding(
             rig.finding,
             &fx.actor(),
-            "short",
+            "everywhere",
             AcknowledgeOptions {
                 scope: AcknowledgementScope::AllRepositories,
-                expires_at: Some(Utc::now() + Duration::milliseconds(300)),
                 ..Default::default()
             },
         )
         .await
-        .expect("acknowledge");
+        .expect("acknowledge")
+        .acknowledgement_id
+        .expect("decision");
     assert_eq!(gates(&fx, &rig, false).await, (true, true));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    sqlx::query(
+        "UPDATE finding_acknowledgements SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+    )
+    .bind(acknowledgement_id)
+    .execute(&fx.pool)
+    .await
+    .expect("expire the decision");
     assert_eq!(gates(&fx, &rig, true).await, (false, false), "expired");
 
     fx.svc
