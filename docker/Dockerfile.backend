@@ -773,19 +773,50 @@ RUN set -eu; \
 # github.com/containerd/containerd/v2 >= v2.3.7 (v0.34.2 and later do):
 #   git show <tag>:go.mod | grep containerd/containerd/v2
 # The guard fails the build when the source stops pinning ${CONTAINERD_FROM}.
+#
+# KLAUSPOST/COMPRESS OVERRIDE v1.19.2 -> v1.20.2 (2026-12-11, #7053). Docker
+# Publish's gate failed on main (run 48842513589, 9fa7cd73) and on the 1.13.1
+# prep merge (run 48852134857, 3fb82295) with one HIGH, fixed finding against
+# usr/local/bin/buildctl:
+#   github.com/klauspost/compress v1.19.2  CVE-2026-116591
+#     fixed in 1.20.2 (denial of service via crafted zstd compressed input)
+# Lever 1 does not reach it on this line: v0.33.1 is still the newest v0.33.x
+# release and pins v1.19.2. v0.34.2, v0.35.1 and master pin v1.20.2, but they
+# are minor releases, which this stage does not take for a CVE fix. There is no
+# fixed v1.19.x release, so the override goes to v1.20.2, the exact version
+# upstream BuildKit itself moved to on its newer lines. REACHABILITY:
+# `go list -deps ./cmd/buildctl` lists github.com/klauspost/compress/zstd, so
+# zstd decoding is linked (buildctl handles zstd-compressed image layers and
+# cache blobs), and we make no unreachability claim.
+#
+# MVS consequences, measured 2026-12-11 on the v0.33.1 tree after the x/net and
+# containerd overrides: none. `go get github.com/klauspost/compress@v1.20.2`
+# moves only that module, so the declared set in the guard gains exactly it.
+# COMPRESS_MIN is asserted on the build info below, like CONTAINERD_MIN.
+#
+# REMOVAL CONDITION for the compress override: delete it, and the
+# COMPRESS_FROM/COMPRESS_TO ARGs (keep COMPRESS_MIN), when BUILDKIT_VERSION
+# moves to a release whose go.mod pins github.com/klauspost/compress >= v1.20.2
+# (v0.34.2 and later do):
+#   git show <tag>:go.mod | grep klauspost/compress
+# The guard fails the build when the source stops pinning ${COMPRESS_FROM}.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS buildkit-bin
 ARG TARGETOS
 ARG TARGETARCH
 ARG BUILDKIT_VERSION=0.33.1
 ARG BUILDKIT_COMMIT=8c91502cf280bd70a0c50912ce251c46a8881d9f
 ARG GO_MIN_PATCH=1.27.3
-# The two declared divergences from upstream buildkit at this tag.
+# The three declared divergences from upstream buildkit at this tag.
 ARG XNET_FROM=v0.58.0
 ARG XNET_TO=v0.62.0
 ARG CONTAINERD_FROM=v2.3.6
 ARG CONTAINERD_TO=v2.3.7
+ARG COMPRESS_FROM=v1.19.2
+ARG COMPRESS_TO=v1.20.2
 # Floor for the vendored containerd (#4780, #6394), asserted on the build info below.
 ARG CONTAINERD_MIN=v2.3.7
+# Floor for klauspost/compress (CVE-2026-116591, #7053), asserted the same way.
+ARG COMPRESS_MIN=v1.20.2
 
 RUN apk add --no-cache git ca-certificates
 
@@ -841,19 +872,34 @@ RUN set -eu; \
       echo "ERROR: override did not take: go.mod pins github.com/containerd/containerd/v2 ${got}." >&2; \
       exit 1; \
     fi; \
+    kc_pin() { sed -n 's|^[[:space:]]*github\.com/klauspost/compress \(v[^ ]*\).*|\1|p' go.mod | head -n1; }; \
+    have="$(kc_pin)"; \
+    if [ "${have}" != "${COMPRESS_FROM}" ]; then \
+      echo "ERROR: buildkit v${BUILDKIT_VERSION} pins github.com/klauspost/compress ${have}, not ${COMPRESS_FROM}." >&2; \
+      echo "       This override was written against ${COMPRESS_FROM}. If upstream now" >&2; \
+      echo "       ships >= ${COMPRESS_TO}, DELETE the compress override in this stage." >&2; \
+      echo "       If it moved to some other version, re-review it." >&2; \
+      exit 1; \
+    fi; \
+    go get "github.com/klauspost/compress@${COMPRESS_TO}"; \
+    got="$(kc_pin)"; \
+    if [ "${got}" != "${COMPRESS_TO}" ]; then \
+      echo "ERROR: override did not take: go.mod pins github.com/klauspost/compress ${got}." >&2; \
+      exit 1; \
+    fi; \
     moved="$(git --no-pager diff --unified=0 go.mod \
              | sed -n 's|^+[[:space:]]*\([^ ]*\) v.*|\1|p' | sort -u | tr '\n' ' ')"; \
-    expected="github.com/containerd/containerd/v2 golang.org/x/crypto golang.org/x/mod golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/term golang.org/x/text "; \
+    expected="github.com/containerd/containerd/v2 github.com/klauspost/compress golang.org/x/crypto golang.org/x/mod golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/term golang.org/x/text "; \
     if [ "${moved}" != "${expected}" ]; then \
       echo "ERROR: go get moved an undeclared set of modules." >&2; \
       echo "       expected: ${expected}" >&2; \
       echo "       actual:   ${moved}" >&2; \
-      echo "       Re-review the x/net and containerd overrides and update the declared set." >&2; \
+      echo "       Re-review the x/net, containerd and compress overrides and update the declared set." >&2; \
       exit 1; \
     fi; \
     go mod verify; \
     go mod vendor; \
-    echo "buildctl build: overrides applied — golang.org/x/net ${XNET_FROM} -> ${XNET_TO}, containerd/v2 ${CONTAINERD_FROM} -> ${CONTAINERD_TO}"
+    echo "buildctl build: overrides applied: golang.org/x/net ${XNET_FROM} -> ${XNET_TO}, containerd/v2 ${CONTAINERD_FROM} -> ${CONTAINERD_TO}, klauspost/compress ${COMPRESS_FROM} -> ${COMPRESS_TO}"
 
 # ldflags are upstream's (moby/buildkit Dockerfile, `buildkit-version` stage),
 # with the version and revision the clean tag would have produced.
@@ -894,7 +940,16 @@ RUN set -eu; \
       echo "       below the ${CONTAINERD_MIN} floor (CVE-2026-53493, -53495, -95838, #4780; CVE-2026-95839, #6394)." >&2; \
       exit 1; \
     fi; \
-    echo "buildctl build: build info verified — $(printf '%s\n' "${info}" | head -n1 | sed 's|^/buildctl: ||'), golang.org/x/net ${xnet}, containerd/v2 ${ctrd} across ${deps} deps"
+    kc="$(printf '%s\n' "${info}" \
+          | sed -n 's|^[[:space:]]*dep[[:space:]]*github\.com/klauspost/compress[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+          | head -n1)"; \
+    lowest="$(printf '%s\n%s\n' "${kc#v}" "${COMPRESS_MIN#v}" | sort -V | head -n1)"; \
+    if [ -z "${kc}" ] || [ "${lowest}" != "${COMPRESS_MIN#v}" ]; then \
+      echo "ERROR: compiled buildctl records github.com/klauspost/compress '${kc}'," >&2; \
+      echo "       below the ${COMPRESS_MIN} floor (CVE-2026-116591, #7053)." >&2; \
+      exit 1; \
+    fi; \
+    echo "buildctl build: build info verified: $(printf '%s\n' "${info}" | head -n1 | sed 's|^/buildctl: ||'), golang.org/x/net ${xnet}, containerd/v2 ${ctrd}, klauspost/compress ${kc} across ${deps} deps"
 
 # ---------- Stage 5a: unsquashfs for the Incus scanner (#4469) ----------
 # incus_scanner.rs extracts SquashFS rootfs images with `unsquashfs`, on both
