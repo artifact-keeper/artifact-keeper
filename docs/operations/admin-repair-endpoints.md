@@ -1,4 +1,4 @@
-# Admin repair endpoints: storage reindex and Debian backfill
+# Admin repair endpoints
 
 Two admin endpoints repair a repository whose `artifacts` rows have drifted
 from what its storage holds:
@@ -166,6 +166,27 @@ A dry run checks the destination of each move the way the real run does
 the same call would move into, so a package whose destination is taken is
 counted in `artifacts_failed` with the same reason by both. A row written
 between the dry run and the real run can still change the outcome.
+
+## Missing generic packages after a chunked upload
+
+After upgrading, an administrator can repair a hosted generic repository without
+uploading the files again:
+
+```http
+POST /api/v1/admin/packages/backfill?repository_key=my-generic-repo
+```
+
+The repair looks for live, listable files at `<name>/<version>/<file...>` whose
+stored name is the filename and whose version is null. It changes the artifact
+coordinates and registers the package version together, without touching the
+file. It requires a matching completed, non-replication upload session that
+supplied neither coordinate. File size alone is not evidence of a chunked upload.
+If the session is gone or the artifact no longer matches it, confirm the
+intended coordinates and re-upload the file rather than guessing.
+
+`packages_registered` counts repaired versions and `artifacts_failed` reports
+errors. Repeating the request leaves repaired rows alone. Omitting
+`repository_key` does not repair generic repositories.
 
 ## Paging
 

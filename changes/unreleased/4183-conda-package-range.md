@@ -1,5 +1,0 @@
----
-section: Fixed
-issues: [#4183]
----
-- **Conda package downloads honour `Range` and advertise `Accept-Ranges: bytes`, so an installer can resume an interrupted package instead of starting over** (#4183). The package route ignored `Range` and answered every request `200` with the whole file. Hosted, Remote and Virtual package serves now answer `206` with `Content-Range` for a byte range, `416 bytes */N` past the end, honour `If-Range` against the package's sha256 ETag, and a `HEAD` reports the whole file, the same way the Alpine, Hugging Face and generic download routes do. A hosted package's sub-range is read with the storage backend's ranged read, and every ranged serve stops reading once its window is sent, so `bytes=0-9` of a 300 MB package no longer reads 300 MB (this also applies to the shared range helper those routes use). A resume, a range that does not start at byte 0, is not counted as another download. Measured behind the stock Caddy, keep-alive was already honoured end to end (1,000 GETs at 50 in parallel used 50 client connections and about 20 to the backend) and HTTP/2 is negotiated over TLS; neither needed a change.

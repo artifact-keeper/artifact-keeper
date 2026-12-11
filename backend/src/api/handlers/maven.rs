@@ -875,6 +875,7 @@ async fn maven_local_fetch_snapshot(
         // maven-snapshot member download is recorded exactly once (#2260).
         artifact_id: Some(resolved.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
@@ -4368,7 +4369,7 @@ async fn serve_maven_prefixes_bytes(
 /// appear here, which matters: a GA-level `maven-metadata.xml` has one segment
 /// too few and would collapse `/com/acme` to `/com`.
 ///
-/// Served by `idx_artifacts_repo_path` (migration 110). This is one row per
+/// Served by `idx_artifacts_repo_path_pattern` (migration 110). This is one row per
 /// artifact file rather than one per component, but it stays an index scan
 /// with no `artifact_metadata` jsonb probe, and the result is cached for 60s
 /// by [`MAVEN_PREFIXES_CACHE`].

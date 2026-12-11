@@ -2,11 +2,23 @@
 
 ## Supported Versions
 
+We support the **three newest minor release lines**. When a new minor version
+ships, the oldest of the three reaches end of life. There is no time limit
+inside that window.
+
 | Version | Supported |
 |---------|-----------|
 | `main` (development) | Yes |
-| Latest release tag | Yes |
-| Older releases | No |
+| 1.13.x (latest) | Yes: every fix |
+| 1.12.x | Security fixes and severe (S1/S2) bug fixes |
+| 1.11.x | Security fixes and severe (S1/S2) bug fixes |
+| 1.10.x and older | No |
+
+- Security fixes are backported to every supported line. If a fix cannot be
+  backported safely to an older supported line, its advisory says so and names
+  the release that fixes it, and the upgrade is the remedy.
+- Older supported lines never get new features.
+- Run the latest patch of your line; fixes ship only as new patch releases.
 
 ## Reporting a Vulnerability
 

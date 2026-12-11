@@ -1500,13 +1500,13 @@ egress services/oci_rootfs.rs::resolve_image_manifest internal-read
 egress services/promotion_rule_service.rs::update not-a-storage-read
 egress services/proxy_cache_cap.rs::cap_bytes not-a-storage-read
 egress services/proxy_cache_recatalog.rs::read_sidecar internal-read
+egress services/proxy_service.rs::cached_artifact_by_path route-helper
 egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
 egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
 egress services/proxy_service.rs::fetch_dists_with_revalidation route-helper
 egress services/proxy_service.rs::forget_cached_sidecar_miss not-a-storage-read
 egress services/proxy_service.rs::get_cache_ttl_override not-a-storage-read
 egress services/proxy_service.rs::get_cached route-helper
-egress services/proxy_service.rs::get_cached_artifact_by_path route-helper
 egress services/proxy_service.rs::get_cached_artifact_by_path_ignoring_expiry route-helper
 egress services/proxy_service.rs::get_inner route-helper
 egress services/proxy_service.rs::get_stale_if_error_grace_override not-a-storage-read

@@ -621,6 +621,11 @@ pub struct StreamingFetchResult {
     /// Forwarded verbatim on the outbound response so clients that require
     /// an ETag on the resolve HEAD (e.g. `huggingface_hub`) get one.
     pub etag: Option<String>,
+    /// Upstream `Last-Modified` when known, verbatim: forwarded with the
+    /// `ETag` so a client that versions a file by its modification date sees
+    /// the upstream's, on a fresh fetch and on a cache hit. `None` for local
+    /// artifact reads, which have no upstream date.
+    pub last_modified: Option<String>,
     /// Upstream `Content-Encoding` when the cached/streamed bytes are content
     /// coded — see [`UpstreamResponse::content_encoding`]. Must be forwarded
     /// with the body on every serve (fresh, cache hit, stale-if-error) or the
@@ -651,6 +656,7 @@ impl From<StreamHandle> for StreamingFetchResult {
             // Remote/cache stream: not a local artifact row, so unrecorded.
             artifact_id: None,
             etag: handle.headers.etag,
+            last_modified: handle.headers.last_modified,
             content_encoding: handle.headers.content_encoding,
             commit_sha: handle.headers.commit_sha,
             stale_since: handle.headers.stale_since,
@@ -2159,6 +2165,7 @@ fn head_only_result(headers: UpstreamHeaders) -> StreamingFetchResult {
         content_length: headers.content_length,
         artifact_id: None,
         etag: headers.etag,
+        last_modified: headers.last_modified,
         content_encoding: headers.content_encoding,
         commit_sha: headers.commit_sha,
         stale_since: None,
@@ -7313,14 +7320,45 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
     ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, false).await
+    }
+
+    /// [`Self::get_cached_artifact_by_path`] with the sidecar read through the
+    /// in-process metadata LRU (#2301), for a caller that checks the same
+    /// cached paths on every request (#6650: the Debian pool checksum lookup).
+    /// A sidecar then costs one storage read per LRU window instead of one per
+    /// call, expired entries included.
+    pub(crate) async fn get_cached_artifact_by_path_memoised(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, true).await
+    }
+
+    async fn cached_artifact_by_path(
+        &self,
+        repo_key: &str,
+        path: &str,
+        memoised: bool,
+    ) -> Result<Option<CachedBody>> {
         // #4506: the Remote's origin policy applies to its cached content too.
         self.ensure_origin_policy_allows_for(RemoteRef::Key(repo_key))
             .await?;
         let cache_key = Self::cache_storage_key(&self.cache_scope, repo_key, path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        // A memoised `None` is not passed down: the read then goes to storage,
+        // so a sidecar written since is still observed (#3335).
+        let metadata = if memoised {
+            self.load_cache_metadata(&metadata_key)
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
         let mutability = self.effective_mutability_by_key(repo_key, path).await;
         self.cache_store
-            .get(&cache_key, &metadata_key, false, None, mutability)
+            .get(&cache_key, &metadata_key, false, metadata, mutability)
             .await
     }
 
@@ -9557,6 +9595,7 @@ impl ProxyService {
                 // Proxy-cache stream: not our artifact row (#1278), unrecorded.
                 artifact_id: None,
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 // Replay the coding the bytes were stored under, or a hit serves
                 // compressed data labelled as identity.
                 content_encoding: metadata.content_encoding.clone(),
@@ -9751,6 +9790,7 @@ impl ProxyService {
             content_type: upstream.content_type.clone(),
             content_length: upstream.content_length,
             etag: upstream.etag.clone(),
+            last_modified: upstream.last_modified.clone(),
             content_encoding: upstream.content_encoding.clone(),
             commit_sha: upstream.commit_sha.clone(),
             // A fresh upstream open is never a stale serve (#4581).
@@ -10114,6 +10154,7 @@ impl ProxyService {
                 content_type: metadata.content_type.clone(),
                 content_length: Some(metadata.size_bytes as u64),
                 etag: metadata.upstream_etag.clone(),
+                last_modified: metadata.last_modified.clone(),
                 content_encoding: metadata.content_encoding.clone(),
                 commit_sha: metadata.upstream_commit_sha.clone(),
                 // #4581: mark the stale serve so the response carries
@@ -10166,6 +10207,7 @@ impl ProxyService {
                     content_type: result.content_type,
                     content_length: result.content_length,
                     etag: result.etag,
+                    last_modified: result.last_modified,
                     content_encoding: result.content_encoding,
                     commit_sha: result.commit_sha,
                     // #4640: a kept copy carries no #4581 stale marker.
@@ -22600,10 +22642,23 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         assert_eq!(r.content_length, Some(12345));
         assert_eq!(r.content_type.as_deref(), Some("application/octet-stream"));
+    }
+
+    /// A cold `HEAD` answers with the upstream's modification date too, so it
+    /// describes the same file as the `GET` that follows.
+    #[test]
+    fn test_head_only_result_carries_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let result = head_only_result(UpstreamHeaders {
+            last_modified: Some(date.to_string()),
+            ..UpstreamHeaders::default()
+        });
+        assert_eq!(result.last_modified.as_deref(), Some(date));
     }
 
     /// Many small chunks should not regress to the buffering antipattern.
@@ -27516,6 +27571,78 @@ mod tests {
         assert_eq!(drain_stream(served.body).await, BODY);
 
         tdh::cleanup(&pool, repo.id, repo.id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The upstream's `Last-Modified` reaches the caller on the cache miss
+    /// (the fresh fill) and on the cache hit (replayed from the sidecar), next
+    /// to the `ETag`. A client that versions a file by its modification date
+    /// otherwise sees a file with no version (#6921).
+    ///
+    /// Drives the real streaming path (tee + filesystem `put_stream` +
+    /// metadata sidecar) against a wiremock upstream.
+    #[tokio::test]
+    async fn test_streaming_proxy_serves_upstream_last_modified_on_miss_and_hit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        const LAST_MODIFIED: &str = "Tue, 01 Dec 2026 06:48:08 GMT";
+        const ETAG: &str = "\"6b0e6da8-38bb916\"";
+        let body = b"a file whose version is its modification date";
+        let file_path = "free/dbip-city-lite-2026-12.mmdb.gz";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{file_path}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("etag", ETAG)
+                    .insert_header("last-modified", LAST_MODIFIED)
+                    .set_body_bytes(body.as_ref()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("ak-6921-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let repo_key = format!("generic-remote-{}", Uuid::new_v4());
+        let repo = remote_repo_for(&repo_key, &server.uri(), tmp.to_str().unwrap());
+
+        let miss = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("streaming fetch must succeed on a 200 upstream");
+        assert_eq!(miss.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            miss.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a fresh fill must carry the upstream's Last-Modified"
+        );
+        assert_eq!(&drain_stream(miss.body).await[..], body.as_ref());
+
+        tdh::wait_for_cache_commit(&tmp, body.len() as u64).await;
+
+        let hit = proxy
+            .fetch_artifact_streaming(&repo, file_path)
+            .await
+            .expect("cache hit must succeed");
+        assert_eq!(hit.etag.as_deref(), Some(ETAG));
+        assert_eq!(
+            hit.last_modified.as_deref(),
+            Some(LAST_MODIFIED),
+            "a cache hit must replay the upstream's Last-Modified from the sidecar"
+        );
+        assert_eq!(&drain_stream(hit.body).await[..], body.as_ref());
+
+        server.verify().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

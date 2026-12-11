@@ -379,6 +379,7 @@ enum GcSweep {
     OciCandidates,
     MavenFlat,
     AbandonedUploads,
+    TrashPurge,
 }
 
 impl GcSweep {
@@ -389,6 +390,7 @@ impl GcSweep {
             Self::OciCandidates => "oci_candidates",
             Self::MavenFlat => "maven_flat",
             Self::AbandonedUploads => "abandoned_uploads",
+            Self::TrashPurge => "trash_purge",
         }
     }
 }
@@ -1831,62 +1833,25 @@ impl StorageGcService {
 
         let mut claimed = Vec::new();
         if !is_cache_object {
-            // Row-less Maven checksum sidecars (`.md5`, `.sha1`, ...) are
-            // written with no `artifacts` row of their own, so this sweep
-            // never enumerates them; reclaim them together with their base
-            // object or they leak on storage forever (#2668). Their
-            // attribution rows go with the base key's, here, and their
-            // objects are journaled with it, so a failure anywhere after this
-            // commit is retried by the candidate sweep.
-            let mut keys = vec![storage_key.clone()];
-            match maven_sidecars_to_reclaim(&mut tx, &storage_key, &storage_backend).await {
-                Ok(sidecars) => keys.extend(sidecars),
-                Err(e) => {
+            // Sidecars ride along (#2668); see `claim_key_with_sidecars`.
+            match claim_key_with_sidecars(
+                &mut tx,
+                &storage,
+                &location,
+                &storage_key,
+                GcSweep::OrphanKeys,
+                bytes,
+            )
+            .await
+            {
+                Ok(keys) => claimed.extend(keys),
+                Err((operation, e)) => {
                     let _ = tx.rollback().await;
-                    let msg =
-                        format_gc_error("collect maven sidecars", &storage_key, &e.to_string());
+                    let msg = format_gc_error(operation, &storage_key, &e.to_string());
                     tracing::warn!("{}", msg);
                     result.errors.push(msg);
                     return None;
                 }
-            }
-            if let Err(e) = drop_maven_attribution_rows(&mut tx, &storage_backend, &keys).await {
-                let _ = tx.rollback().await;
-                let msg = format_gc_error(
-                    "delete maven attribution rows",
-                    &storage_key,
-                    &e.to_string(),
-                );
-                tracing::warn!("{}", msg);
-                result.errors.push(msg);
-                return None;
-            }
-            let scope = oci_gc_candidate_scope(&location);
-            let journal = match journal_gc_candidates(&mut tx, &scope, &keys).await {
-                Ok(ids) => ids,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    let msg = format_gc_error("journal gc delete", &storage_key, &e.to_string());
-                    tracing::warn!("{}", msg);
-                    result.errors.push(msg);
-                    return None;
-                }
-            };
-            for (key, id, leased_at) in journal {
-                let is_base = key == storage_key;
-                claimed.push(ClaimedDelete {
-                    sweep: GcSweep::OrphanKeys,
-                    storage: storage.clone(),
-                    scope: scope.clone(),
-                    storage_key: key,
-                    journal: DeleteJournal::Candidate {
-                        id,
-                        orphan_key: true,
-                        leased_at,
-                    },
-                    bytes: if is_base { bytes } else { 0 },
-                    counts_as_key: is_base,
-                });
             }
         } else {
             tracing::debug!(
@@ -1976,6 +1941,27 @@ impl StorageGcService {
         }
     }
 
+    /// Phase 2 of a trash purge (#6968), after its transaction committed:
+    /// the GC delete phase for the claimed keys. Whether the base object was
+    /// deleted; a key found referenced is kept, and a failed delete is left
+    /// journaled for the candidate sweep to retry.
+    pub(crate) async fn finish_trash_purge(&self, claim: TrashPurgeClaim) -> bool {
+        let mut base_deleted = false;
+        for c in &claim.claimed {
+            match self.finish_one_claimed_delete(c).await {
+                DeleteOutcome::Deleted { journal_error } => {
+                    base_deleted |= c.counts_as_key;
+                    if let Some(msg) = journal_error {
+                        tracing::warn!("{}", msg);
+                    }
+                }
+                DeleteOutcome::StillReferenced => {}
+                DeleteOutcome::Failed(msg) => tracing::warn!("Trash purge: {}", msg),
+            }
+        }
+        base_deleted
+    }
+
     /// Re-check, delete and finish one claimed delete (see
     /// [`Self::finish_claimed_deletes`]).
     async fn finish_one_claimed_delete(&self, c: &ClaimedDelete) -> DeleteOutcome {
@@ -2040,11 +2026,19 @@ impl StorageGcService {
     /// or the key found live again).
     async fn finish_journal(&self, c: &ClaimedDelete) -> sqlx::Result<()> {
         match c.journal {
-            DeleteJournal::Candidate { id, .. } => {
-                sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
-                    .bind(id)
-                    .execute(&self.db)
-                    .await?;
+            // Only the lease this claim stamped (#6968): another writer of
+            // the same slot (a GC claim, a trash purge) may have taken it
+            // over, and dropping its row would let an upload commit a row for
+            // bytes that writer is about to delete. It drops the row itself.
+            DeleteJournal::Candidate { id, leased_at, .. } => {
+                sqlx::query(
+                    "DELETE FROM oci_gc_candidates \
+                     WHERE id = $1 AND leased_at IS NOT DISTINCT FROM $2",
+                )
+                .bind(id)
+                .bind(leased_at)
+                .execute(&self.db)
+                .await?;
             }
             DeleteJournal::CleanupKey { id, token } => {
                 sqlx::query(
@@ -3894,7 +3888,7 @@ impl StorageGcService {
     /// Attribution rows exist only for shared cloud namespaces
     /// (S3/GCS/Azure); filesystem repositories keep an isolated key space and
     /// have their sidecars reclaimed inline by the main sweep
-    /// ([`reclaim_maven_sidecars`]) and their remaining metadata at
+    /// ([`claim_key_with_sidecars`]) and their remaining metadata at
     /// repository deletion.
     async fn cleanup_orphan_maven_flat_objects(
         &self,
@@ -4361,57 +4355,6 @@ impl OciCleanupKeyFamily {
     }
 }
 
-/// Delete the row-less checksum sidecars of a reclaimed Maven storage key and
-/// drop the attribution rows of the key + its sidecars (#2668).
-///
-/// Called inside the reclaiming transaction (the orphan sweep's per-key
-/// transaction, or a trash purge), after the base object has been deleted and
-/// the `artifacts` rows hard-deleted. Maven checksum sidecars (`.md5`,
-/// `.sha1`, `.sha256`, `.sha512`) are row-less puts, so they are never orphan
-/// candidates themselves; deriving them from the base key at reclaim time is
-/// what keeps them from leaking on storage.
-///
-/// Safety:
-/// - No-op for non-Maven keys.
-/// - A derived sidecar key that has its own `artifacts` row (any state, same
-///   backend) is skipped: a row-backed object is owned by the artifacts
-///   sweep, never blind-deleted here.
-/// - Sidecars inherit their base object's owner by construction
-///   (`maven_flat_attribution::strip_checksum_suffix` resolution + the
-///   flat-key write guard), so once the base key is provably unreferenced —
-///   the caller has just re-verified that under row locks — no other
-///   repository can legitimately serve these sidecars.
-/// - Storage deletes tolerate absent objects (NotFound => Ok); most bases
-///   have fewer than four sidecars.
-/// - The attribution-row cleanup keeps a hard-deleted key from staying
-///   claimed forever, which would otherwise lock the coordinate against
-///   every other tenant on the backend after the data is gone.
-///
-/// Any error propagates so the caller rolls back and retries the whole key
-/// on the next pass (the base storage delete is idempotent).
-pub(crate) async fn reclaim_maven_sidecars(
-    tx: &mut Transaction<'_, Postgres>,
-    storage: &dyn StorageBackend,
-    storage_key: &str,
-    storage_backend: &str,
-) -> Result<()> {
-    if !storage_key.starts_with(MAVEN_FLAT_KEY_PREFIX) {
-        return Ok(());
-    }
-
-    // The base key's attribution row is dropped unconditionally: its object
-    // and rows are already gone.
-    let mut attribution_keys: Vec<String> = vec![storage_key.to_string()];
-    for sidecar_key in maven_sidecars_to_reclaim(tx, storage_key, storage_backend).await? {
-        match storage.delete(&sidecar_key).await {
-            Ok(()) | Err(AppError::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
-        attribution_keys.push(sidecar_key);
-    }
-    drop_maven_attribution_rows(tx, storage_backend, &attribution_keys).await
-}
-
 /// The row-less Maven checksum sidecars of `storage_key` to reclaim with it
 /// (#2668): every `<key><suffix>` that no `artifacts` row on this backend
 /// (live or soft-deleted) names, since a row-backed key belongs to the
@@ -4508,6 +4451,120 @@ async fn journal_gc_candidates(
             ))
         })
         .collect()
+}
+
+/// Phase 1 of a row-backed key's delete, inside the caller's transaction
+/// (#2524), shared by the orphan-key sweep and the trash purge (#6968).
+///
+/// Row-less Maven checksum sidecars (`.md5`, `.sha1`, ...) are written with
+/// no `artifacts` row of their own, so no sweep enumerates them; they are
+/// reclaimed with their base object or they leak forever (#2668). Their
+/// attribution rows go with the base key's, here, and their objects are
+/// journaled with it, so a failure anywhere after the commit is retried by
+/// the candidate sweep. The error names the step that failed.
+async fn claim_key_with_sidecars(
+    tx: &mut Transaction<'_, Postgres>,
+    storage: &Arc<dyn StorageBackend>,
+    location: &StorageLocation,
+    storage_key: &str,
+    sweep: GcSweep,
+    bytes: i64,
+) -> std::result::Result<Vec<ClaimedDelete>, (&'static str, AppError)> {
+    let mut keys = vec![storage_key.to_string()];
+    keys.extend(
+        maven_sidecars_to_reclaim(tx, storage_key, &location.backend)
+            .await
+            .map_err(|e| ("collect maven sidecars", e))?,
+    );
+    drop_maven_attribution_rows(tx, &location.backend, &keys)
+        .await
+        .map_err(|e| ("delete maven attribution rows", e))?;
+    let scope = oci_gc_candidate_scope(location);
+    let journal = journal_gc_candidates(tx, &scope, &keys)
+        .await
+        .map_err(|e| ("journal gc delete", e))?;
+    Ok(journal
+        .into_iter()
+        .map(|(key, id, leased_at)| {
+            let is_base = key == storage_key;
+            ClaimedDelete {
+                sweep,
+                storage: storage.clone(),
+                scope: scope.clone(),
+                storage_key: key,
+                journal: DeleteJournal::Candidate {
+                    id,
+                    orphan_key: true,
+                    leased_at,
+                },
+                bytes: if is_base { bytes } else { 0 },
+                counts_as_key: is_base,
+            }
+        })
+        .collect())
+}
+
+/// The trash purge's object delete, run the way GC runs its own (#6968).
+///
+/// [`TrashPurgeClaim::journal`] takes the key's `oci_gc_candidates` slot in
+/// the purge transaction BEFORE the purge checks for other references, so an
+/// upload of the same bytes either committed first (and the check sees its
+/// row) or finds the slot leased and does not trust the object. Nothing is
+/// deleted inside the transaction: [`StorageGcService::finish_trash_purge`]
+/// runs after the commit, re-checks for a reference, deletes and drops the
+/// slot. A rolled-back purge therefore deletes nothing (G2), and a reference
+/// that appears meanwhile keeps the object (G1).
+pub(crate) struct TrashPurgeClaim {
+    claimed: Vec<ClaimedDelete>,
+}
+
+impl TrashPurgeClaim {
+    /// Lease the slot of `storage_key` in the purge transaction.
+    pub(crate) async fn journal(
+        tx: &mut Transaction<'_, Postgres>,
+        storage: Arc<dyn StorageBackend>,
+        location: &StorageLocation,
+        storage_key: &str,
+    ) -> Result<Self> {
+        let scope = oci_gc_candidate_scope(location);
+        let journal = journal_gc_candidates(tx, &scope, &[storage_key.to_string()]).await?;
+        let claimed = journal
+            .into_iter()
+            .map(|(key, id, leased_at)| ClaimedDelete {
+                sweep: GcSweep::TrashPurge,
+                storage: storage.clone(),
+                scope: scope.clone(),
+                storage_key: key,
+                journal: DeleteJournal::Candidate {
+                    id,
+                    orphan_key: true,
+                    leased_at,
+                },
+                bytes: 0,
+                counts_as_key: true,
+            })
+            .collect();
+        Ok(Self { claimed })
+    }
+
+    /// Once the purge found no other reference: claim the key's row-less
+    /// Maven sidecars with it. The base key's slot is upserted again in the
+    /// same transaction, which keeps the lease [`Self::journal`] took.
+    pub(crate) async fn with_sidecars(
+        &mut self,
+        tx: &mut Transaction<'_, Postgres>,
+        location: &StorageLocation,
+    ) -> Result<()> {
+        let Some(base) = self.claimed.first() else {
+            return Ok(());
+        };
+        let (storage, key) = (base.storage.clone(), base.storage_key.clone());
+        self.claimed =
+            claim_key_with_sidecars(tx, &storage, location, &key, GcSweep::TrashPurge, 0)
+                .await
+                .map_err(|(_, e)| e)?;
+        Ok(())
+    }
 }
 
 /// Re-verify the orphaned-flat-object predicate for a single

@@ -2599,6 +2599,13 @@ jobs:
       # name. Stubs `gh`; offline.
       - name: Check the stale Docker Publish run finder
         run: bash scripts/ci/test-find-stale-docker-publish-runs.sh
+
+      # #6948: the weekly triage report (triage-report.yml) counts and lists
+      # what it must, leaves pull requests, bots and its own issues out,
+      # never writes a live @mention, and edits the week's issue instead of
+      # opening a second one. Stubs `gh`; offline.
+      - name: Check the weekly triage report
+        run: bash scripts/ci/test-triage-report.sh
       - name: Check the branch floating-tag guard
         run: bash scripts/ci/test-decide-branch-floating-tags.sh
 
