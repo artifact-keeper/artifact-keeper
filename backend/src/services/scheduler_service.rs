@@ -492,7 +492,18 @@ impl ScheduledJob for MetricsSnapshotJob {
     }
 }
 
-/// Prometheus gauge metrics updater.
+/// Sample the request pool independently of any database queries.
+struct DbPoolMetricsJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for DbPoolMetricsJob {
+    async fn tick(&mut self) {
+        metrics_service::set_db_pool_gauges(&self.db);
+    }
+}
+
+/// Prometheus gauges backed by database queries.
 struct GaugeMetricsJob {
     db: PgPool,
 }
@@ -1656,6 +1667,12 @@ pub fn spawn_all(
         },
     ));
     tokio::spawn(run_on_interval(
+        Duration::ZERO,
+        secs(5),
+        Skip,
+        DbPoolMetricsJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
         secs(10),
         secs(300),
         Burst,
@@ -2785,7 +2802,6 @@ async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
 
     metrics_service::set_storage_gauge(stats.storage, stats.artifacts, stats.repos);
     metrics_service::set_user_gauge(stats.users);
-    metrics_service::set_db_pool_gauges(db);
 
     // #6565: the signal behind "this peer keeps failing" is already stored;
     // publish it per peer without adding a status value or a migration.
@@ -6880,6 +6896,7 @@ mod tests {
         }
         .tick()
         .await;
+        DbPoolMetricsJob { db: db.clone() }.tick().await;
         GaugeMetricsJob { db: db.clone() }.tick().await;
         LapsedAcknowledgementsJob {
             service: crate::services::finding_acknowledgements::FindingAcknowledgementService::new(
@@ -7174,12 +7191,12 @@ mod tests {
             std::env::remove_var(name);
         }
 
-        // 26 unconditional jobs, plus scrub, password expiry and (unless the
+        // 27 unconditional jobs, plus scrub, password expiry and (unless the
         // environment turns them off) LDAP sync, the proxy re-catalog and the
         // SSO session and exchange-code cleanups, the health log retention and
         // the metric snapshot retention.
         let started = metrics.num_alive_tasks() - before;
-        assert!(started >= 28, "only {started} background jobs are running");
+        assert!(started >= 29, "only {started} background jobs are running");
 
         // Without SMTP the password-expiry job is not started.
         let before = metrics.num_alive_tasks();
