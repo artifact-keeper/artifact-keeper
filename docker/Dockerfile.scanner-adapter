@@ -95,7 +95,7 @@ COPY docker/scanner-adapter/*.go ./
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/scanner-adapter .
 
-# ---------- Stage 2: pull the matching trivy binary ----------
+# ---------- Stage 2: build the matching trivy binary ----------
 # Our own build of upstream trivy v0.76.0 (artifact-keeper/trivy): the same
 # upstream source tag, built with our pinned Go toolchain plus the documented
 # dependency overrides in that repo's overrides.yaml.
@@ -268,7 +268,147 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # docker/scanner-adapter/VERSION moves 1.5.3 -> 1.5.4, because 1.5.3 shipped
 # with 1.11.14 and exact versions are never republished
 # (scripts/ci/check-version-pin-bump.sh).
-FROM ghcr.io/artifact-keeper/trivy@sha256:7fedaaffb5d8702d312f3361707b2528004c33ae6dc57fc5c96d06492ac32bd8 AS trivy
+#
+# 0.76.0-r6 -> BUILT HERE FROM SOURCE (#7053). Docker Publish's gate reported
+# HIGH CVE-2026-116591 (denial of service via crafted zstd input;
+# github.com/klauspost/compress v1.20.1, fixed in 1.20.2) in the bundled
+# trivy on main (run 48842513589) and on the 1.13.1 prep merge (run
+# 48852134857), alongside the same advisory in the backend image's buildctl.
+# Upstream v0.76.0, v0.76.1 and v0.76.2 all pin v1.20.1; v0.77.0 pins v1.20.3
+# and main v1.20.4, but the adapter must run the same Trivy release as its
+# 0.76.0 server sidecar. There is no artifact-keeper/trivy build newer than
+# r6. So this stage now builds upstream v0.76.0 itself, the way buildkit-bin
+# in docker/Dockerfile.backend builds buildctl: the pinned upstream tag and
+# commit, the four overrides r6 carries (go-jose v4.1.6, x/net v0.62.0,
+# containerd/v2 v2.4.2, and the compress fix), the same ldflags and
+# GOEXPERIMENT as artifact-keeper/trivy's Dockerfile, and the build info
+# checked before the binary is copied out. REACHABILITY: `go list -deps
+# ./cmd/trivy` lists github.com/klauspost/compress/zstd (trivy decodes
+# zstd-compressed image layers), so the fix is a rebuild, not a suppression.
+#
+# Each entry in TRIVY_OVERRIDES is module@from@to. `from` must be what the
+# v0.76.0 go.mod pins, so the build fails once a tag move makes an entry
+# stale; `to` must then be what the compiled binary records. MVS, measured
+# 2026-12-11 on the v0.76.0 tree: compress moves only itself, and the full set
+# that moves is TRIVY_MOVED (x/net drags x/crypto, x/sys, x/term and x/text to
+# the versions r6 recorded). Compared with r6's build info, the only dependency
+# line that differs is klauspost/compress.
+#
+# REMOVAL CONDITION: when the adapter and its server sidecar move to a Trivy
+# release whose go.mod pins every TRIVY_OVERRIDES module at or above its `to`
+# (v0.77.0 does for compress, containerd and go-jose), drop the overrides that
+# release covers; the guard below fails the build until you do. If
+# artifact-keeper/trivy publishes a build that carries all four, this stage
+# can return to a digest pin on it.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS trivy
+ARG TARGETOS
+ARG TARGETARCH
+ARG TRIVY_VERSION=0.76.0
+ARG TRIVY_COMMIT=531360e5d2a88e732373f1614ba99a38738538b8
+# r6 was built on go1.27.4 (CVE-2026-97054, #6320); never build below it.
+ARG TRIVY_GO_MIN_PATCH=1.27.4
+ARG TRIVY_OVERRIDES="github.com/go-jose/go-jose/v4@v4.1.5@v4.1.6 golang.org/x/net@v0.60.0@v0.62.0 github.com/containerd/containerd/v2@v2.4.1@v2.4.2 github.com/klauspost/compress@v1.20.1@v1.20.2"
+ARG TRIVY_MOVED="github.com/containerd/containerd/v2 github.com/go-jose/go-jose/v4 github.com/klauspost/compress golang.org/x/crypto golang.org/x/net golang.org/x/sys golang.org/x/term golang.org/x/text "
+
+RUN apk add --no-cache git ca-certificates
+
+RUN set -eu; \
+    have="$(go env GOVERSION | sed 's/^go//')"; \
+    oldest="$(printf '%s\n%s\n' "${have}" "${TRIVY_GO_MIN_PATCH}" | sort -V | head -n1)"; \
+    if [ "${have}" != "${TRIVY_GO_MIN_PATCH}" ] && [ "${oldest}" != "${TRIVY_GO_MIN_PATCH}" ]; then \
+      echo "ERROR: Go toolchain go${have} is older than the required go${TRIVY_GO_MIN_PATCH}." >&2; \
+      exit 1; \
+    fi; \
+    echo "trivy build: go${have} satisfies the go${TRIVY_GO_MIN_PATCH} floor"
+
+WORKDIR /src
+
+# Tag is mutable, commit is not.
+RUN set -eu; \
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "v${TRIVY_VERSION}" \
+      https://github.com/aquasecurity/trivy.git .; \
+    actual="$(git rev-parse HEAD)"; \
+    if [ "${actual}" != "${TRIVY_COMMIT}" ]; then \
+      echo "ERROR: trivy v${TRIVY_VERSION} resolved to ${actual}, expected ${TRIVY_COMMIT}" >&2; \
+      exit 1; \
+    fi
+
+RUN set -eu; \
+    pin() { m="$(printf '%s' "$1" | sed 's/\./\\./g')"; \
+            sed -n "s|^[[:space:]]*${m} \(v[^ ]*\).*|\1|p" go.mod | head -n1; }; \
+    for o in ${TRIVY_OVERRIDES}; do \
+      mod="${o%%@*}"; rest="${o#*@}"; from="${rest%@*}"; to="${rest#*@}"; \
+      have="$(pin "${mod}")"; \
+      if [ "${have}" != "${from}" ]; then \
+        echo "ERROR: trivy v${TRIVY_VERSION} pins ${mod} ${have}, not ${from}." >&2; \
+        echo "       If upstream now ships >= ${to}, DELETE this override; otherwise re-review it." >&2; \
+        exit 1; \
+      fi; \
+      go get "${mod}@${to}"; \
+      got="$(pin "${mod}")"; \
+      if [ "${got}" != "${to}" ]; then \
+        echo "ERROR: override did not take: go.mod pins ${mod} ${got}." >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    moved="$(git --no-pager diff --unified=0 go.mod \
+             | sed -n 's|^+[[:space:]]*\([^ ]*\) v.*|\1|p' | sort -u | tr '\n' ' ')"; \
+    if [ "${moved}" != "${TRIVY_MOVED}" ]; then \
+      echo "ERROR: go get moved an undeclared set of modules." >&2; \
+      echo "       expected: ${TRIVY_MOVED}" >&2; \
+      echo "       actual:   ${moved}" >&2; \
+      exit 1; \
+    fi; \
+    go mod verify; \
+    mkdir -p /licenses/trivy; \
+    { echo "Upstream: https://github.com/aquasecurity/trivy v${TRIVY_VERSION} (${TRIVY_COMMIT})"; \
+      echo "Modified by artifact-keeper: dependency overrides only (module from -> to):"; \
+      for o in ${TRIVY_OVERRIDES}; do r="${o#*@}"; echo "  ${o%%@*} ${r%@*} -> ${r#*@}"; done; \
+      echo; echo "Resulting go.mod / go.sum diff:"; git --no-pager diff go.mod go.sum; \
+    } > /licenses/trivy/MODIFICATIONS.txt; \
+    d="$(git log -1 --format=%cI)"; \
+    GIT_AUTHOR_DATE="${d}" GIT_COMMITTER_DATE="${d}" \
+      git -c user.name='artifact-keeper build' -c user.email='build@artifact-keeper.invalid' \
+      commit -qam "artifact-keeper: apply dependency overrides (see /licenses/trivy/MODIFICATIONS.txt)"; \
+    git tag -f "v${TRIVY_VERSION}" >/dev/null; \
+    test -z "$(git status --porcelain)"; \
+    echo "trivy build: overrides applied: ${TRIVY_OVERRIDES}"
+
+# Same flags as artifact-keeper/trivy's Dockerfile. The override commit is
+# re-tagged above so the build info's main module still reads v${TRIVY_VERSION}
+# and scanners can match trivy's own advisories against it.
+RUN set -eu; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" GOEXPERIMENT=jsonv2 \
+      go build -trimpath \
+        -ldflags "-s -w -extldflags '-static' -X github.com/aquasecurity/trivy/pkg/version/app.ver=${TRIVY_VERSION}" \
+        -o /usr/local/bin/trivy ./cmd/trivy; \
+    install -m644 LICENSE /licenses/trivy/LICENSE; \
+    install -m644 NOTICE /licenses/trivy/NOTICE
+
+# Prove the overrides reached the artifact: the Go build info is exactly what
+# the Trivy gate reads.
+RUN set -eu; \
+    info="$(go version -m /usr/local/bin/trivy)"; \
+    printf '%s\n' "${info}" > /licenses/trivy/BUILDINFO.txt; \
+    deps="$(printf '%s\n' "${info}" | grep -c '^[[:space:]]*dep[[:space:]]')"; \
+    if [ "${deps}" -lt 100 ]; then \
+      echo "ERROR: trivy reports only ${deps} dependency records; the overrides are unverified." >&2; \
+      exit 1; \
+    fi; \
+    main="$(printf '%s\n' "${info}" | sed -n 's|^[[:space:]]*mod[[:space:]]*github\.com/aquasecurity/trivy[[:space:]]*\(v[^[:space:]]*\).*|\1|p')"; \
+    if [ "${main}" != "v${TRIVY_VERSION}" ]; then \
+      echo "ERROR: build info records the trivy main module as '${main}', want v${TRIVY_VERSION}." >&2; \
+      exit 1; \
+    fi; \
+    for o in ${TRIVY_OVERRIDES}; do \
+      mod="${o%%@*}"; to="${o##*@}"; \
+      got="$(printf '%s\n' "${info}" | awk -v m="${mod}" '$1 == "dep" && $2 == m { print $3; exit }')"; \
+      if [ "${got}" != "${to}" ]; then \
+        echo "ERROR: compiled trivy records ${mod} '${got}', want ${to}." >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    echo "trivy build: build info verified: $(printf '%s\n' "${info}" | head -n1 | sed 's|^/usr/local/bin/trivy: ||'), ${deps} deps, overrides linked"
 
 # ---------- Stage 3: minimal runtime ----------
 # alpine 3.20 reached EOL; 3.24 is the current stable with active security
@@ -321,10 +461,11 @@ RUN apk upgrade --no-cache \
 
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 # Apache-2.0 §4(a)/(b): the trivy binary we ship is built from upstream source
-# with a documented dependency override, so the licence, NOTICE, build info and
-# the modification record must travel with it. They are assembled in the
-# artifact-keeper/trivy image; copy them through rather than leaving a modified
-# Apache-2.0 binary in the runtime with no accompanying notice.
+# with documented dependency overrides, so the licence, NOTICE, build info and
+# the modification record must travel with it. The trivy stage above assembles
+# them (#7053; before that, the artifact-keeper/trivy image did); copy them
+# through rather than leaving a modified Apache-2.0 binary in the runtime with
+# no accompanying notice.
 COPY --from=trivy /licenses/trivy /licenses/trivy
 COPY --from=build /out/scanner-adapter /usr/local/bin/scanner-adapter
 
