@@ -2631,6 +2631,20 @@ fn check_quarantine_until(quarantine_until: Option<DateTime<Utc>>) -> Result<()>
     }
 }
 
+/// Same gate as [`check_quarantine_until`], except Go protocol documents
+/// (`.info`, `@v/list`, `@latest`) are never held. A stored sidecar can still
+/// carry a hold from before that rule; ignoring it here is what lets an
+/// already-cached `.info` be served.
+fn check_quarantine_until_for_path(
+    path: &str,
+    quarantine_until: Option<DateTime<Utc>>,
+) -> Result<()> {
+    if cache_classifier::is_go_protocol_metadata(path) {
+        return Ok(());
+    }
+    check_quarantine_until(quarantine_until)
+}
+
 /// Parse an HTTP `Last-Modified` header value (RFC 7231 IMF-fixdate, which is
 /// RFC 2822-compatible) into a UTC timestamp. Returns `None` for absent or
 /// unparseable values so callers fall back to ingestion time (#1771).
@@ -7555,7 +7569,7 @@ impl ProxyService {
             .await
             .unwrap_or(None)
         {
-            check_quarantine_until(metadata.quarantine_until)?;
+            check_quarantine_until_for_path(path, metadata.quarantine_until)?;
         }
         Ok(())
     }
@@ -8256,7 +8270,7 @@ impl ProxyService {
                 // hold is evaluated against the SAME sidecar revision the
                 // body was verified against.
                 if let Some(metadata) = &metadata {
-                    check_quarantine_until(metadata.quarantine_until)?;
+                    check_quarantine_until_for_path(cache_path, metadata.quarantine_until)?;
                 }
                 return Ok(cached);
             }
@@ -8641,7 +8655,7 @@ impl ProxyService {
                 // bytes too — the policy must block the FIRST response,
                 // not only later cache hits, and must hold even when
                 // the best-effort cache write above failed.
-                check_quarantine_until(quarantine_until)?;
+                check_quarantine_until_for_path(cache_path, quarantine_until)?;
 
                 Ok(CachedBody::fresh(
                     resp.content,
@@ -9372,7 +9386,7 @@ impl ProxyService {
                 // Package Age Policy (#1770): a held entry must 409 — checked
                 // AFTER freshness evaluation; the error propagates and is
                 // never degraded to a Miss (which would refetch upstream).
-                check_quarantine_until(metadata.quarantine_until)?;
+                check_quarantine_until_for_path(cache_path, metadata.quarantine_until)?;
                 match self
                     .open_cached_stream_prefetched(
                         cache_key,
@@ -9404,7 +9418,7 @@ impl ProxyService {
                     | RevalidationVerdict::KeepOnUpstreamNotFound => {
                         // Package Age Policy (#1770): gate the revalidated /
                         // stale-if-error body the same way as a fresh hit.
-                        check_quarantine_until(metadata.quarantine_until)?;
+                        check_quarantine_until_for_path(cache_path, metadata.quarantine_until)?;
                         // #4581: a stale-if-error serve is marked with the
                         // entry's stamped expiry; a 304 extended the TTL, so
                         // that body is fresh again and carries no marker. A
@@ -10121,7 +10135,7 @@ impl ProxyService {
         // `ServeStaleIfError` revalidation arm both apply this before streaming
         // a cached body. Applying it here too stops a held entry being handed
         // out precisely because upstream happened to be unreachable.
-        check_quarantine_until(metadata.quarantine_until)?;
+        check_quarantine_until_for_path(path, metadata.quarantine_until)?;
 
         // #4581: enforce the repository's configured stale-if-error grace
         // window, measured from the entry's stamped expiry (matching
@@ -12251,7 +12265,8 @@ impl ProxyService {
                 // Package Age Policy (#1770): a held entry must 409 — checked
                 // AFTER freshness evaluation, and the error propagates rather
                 // than degrading to a Miss (which would refetch upstream).
-                check_quarantine_until(
+                check_quarantine_until_for_path(
+                    cache_path,
                     metadata
                         .as_ref()
                         .expect("fresh implies metadata present")
@@ -12306,7 +12321,7 @@ impl ProxyService {
                 // (Miss) is NOT gated here — the upstream refetch records and
                 // enforces its own hold window.
                 if matches!(outcome, CacheReadOutcome::Hit(..)) {
-                    check_quarantine_until(stale_metadata.quarantine_until)?;
+                    check_quarantine_until_for_path(cache_path, stale_metadata.quarantine_until)?;
                 }
                 Ok(outcome)
             }
@@ -12344,7 +12359,8 @@ impl ProxyService {
         let entry = metadata.as_ref().map(|m| m.as_cache_entry(mutability));
         match cache_classifier::evaluate(entry.as_ref(), Utc::now()) {
             cache_classifier::Freshness::Fresh => {
-                check_quarantine_until(
+                check_quarantine_until_for_path(
+                    cache_path,
                     metadata
                         .as_ref()
                         .expect("fresh implies metadata present")
@@ -13032,6 +13048,12 @@ impl ProxyService {
     ) -> Option<DateTime<Utc>> {
         let config = quarantine_service::resolve_config(&self.db, repo.id).await;
         if !quarantine_service::should_quarantine(&config) {
+            return None;
+        }
+        // Go `.info` / `@v/list` / `@latest` have no Last-Modified on
+        // proxy.golang.org, so a missing release date would hold them from
+        // the first fetch while the `.mod` (which has one) is already served.
+        if cache_classifier::is_go_protocol_metadata(path) {
             return None;
         }
         // The handlers' buffered fetches pass a Generic stand-in, so classify
