@@ -1,6 +1,10 @@
 ---
 section: Security
 issues: [#6814]
+risk: low
+migration: none
+affects: [hex]
+action_required: false
 ---
 - **New Hex registry signing keys are RSA-4096 instead of RSA-2048** (#6814). A hosted Hex repository signs its registry resources with a key it creates itself, and that key is now 4096 bits, above the RSA-3072 floor for signatures. `mix` verifies any RSA size, and the signature stays RSA SHA-512.
 

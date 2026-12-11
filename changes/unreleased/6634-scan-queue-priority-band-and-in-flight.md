@@ -1,6 +1,10 @@
 ---
 section: Changed
 issues: [#6634]
+risk: behavior-change
+migration: none
+affects: [scanning, metrics, helm-chart]
+action_required: true
 ---
 - **The scan queue metrics now tell hosted scans from the proxy backfill and keep reporting with the scan workers scaled to zero, a new `ak_scans_in_flight` gauge counts every running scan, and a filesystem scan refused because the Trivy scanner adapter is not ready now counts as a failed health check** (#6634). `ak_scan_queue_depth`, `ak_scan_queue_oldest_pending_seconds` and `ak_scan_queue_wait_seconds` mixed the claim bands within a kind, so `kind="proxy_file"` added client-waiting pulls to the fail-open backfill and the effect of the backfill aging could not be seen. They now carry a `priority_band` label (`client_waiting`, `hosted`, `backfill`, `legacy` for hosted scans 1.12.0 queued below the backfill, and `rescan`, which takes the proxy re-grades too). The depth, oldest-pending and consumers gauges were published only by pods running the worker loop, so nothing reported them with the workers at zero. Every instance with `SCAN_QUEUE_ENABLED` now publishes them, `SCAN_WORKER_ENABLED=false` API pods included, each running two grouped queries over `scan_queue` every 30 seconds. `ak_scan_worker_slots_in_flight` counted queued jobs only. The new per-pod `ak_scans_in_flight{scanner}` counts each scanner run on every scan path (queued, in-process, proxy pulls, `POST /api/v1/security/scan` and the admin rescan), labelled by scan type, including the time a scan waits for the scanner adapter to become ready. Only image scans recorded a failed adapter `/probe/ready` attempt: a proxy download whose filesystem scan found the adapter down or starting was refused under `fail_closed` without any metric moving. Every failed readiness attempt on the filesystem path now counts in `ak_scanner_health_check_failures_total{scanner="trivy"}` with the same `reason` values as the image path (`unreachable` or `unhealthy`).
 
