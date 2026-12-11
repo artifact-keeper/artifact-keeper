@@ -1460,6 +1460,44 @@ jobs:
             echo "generate=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Is this the repository's Latest release? (#6983) The action's
+      # `make_latest` defaults to GitHub's "true", so a patch on an older line
+      # cut after a newer minor (v1.12.7 and v1.11.15 after v1.13.0) took
+      # Latest away from the newest release. The answer comes from the rule
+      # promote-floating-tags moves `:latest` by, floating-tag-plan.sh over
+      # the published stable releases, with this version added because its
+      # release does not exist yet. A prerelease is never Latest. A failed
+      # read of the release list stops here, before anything is published,
+      # and a re-run of the job retries it.
+      - name: Decide whether this release is Latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Prerelease ${VERSION}: not Latest."
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+                 --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+                 > /tmp/published-releases.txt; then
+            echo "::error title=Could not list published releases::Latest cannot be decided without them. Nothing was published; re-run this job."
+            exit 1
+          fi
+          echo "v${VERSION}" >> /tmp/published-releases.txt
+          .github/scripts/floating-tag-plan.sh "${VERSION}" \
+            < /tmp/published-releases.txt > /tmp/release-owned.txt
+          if grep -qxF latest /tmp/release-owned.txt; then
+            echo "${VERSION} is the newest published release: Latest."
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${VERSION} is not the newest published release: Latest stays where it is."
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v2
         with:
@@ -1475,6 +1513,7 @@ jobs:
           generate_release_notes: ${{ steps.notes.outputs.generate }}
           draft: false
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           files: release-assets/*
           fail_on_unmatched_files: true
           overwrite_files: false
@@ -1710,9 +1749,27 @@ jobs:
           fi
           adapter_owns() { grep -qxF -- "$1" /tmp/adapter-owned.txt; }
 
+          # Backend and openscap `:latest` follow the same rule (#6983): a
+          # patch on an older line cut after a newer minor (v1.12.7 after
+          # v1.13.0) moves `:X.Y` and leaves `:latest` on the newer release.
+          # So `:latest` is asserted equal only when floating-tag-plan.sh,
+          # over the published set the promotion read, gives it to this
+          # version, and present otherwise. `:${SERIES}` is always equal.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+                 --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+                 > /tmp/published-releases.txt; then
+            echo "::error::could not list the published releases"; exit 1
+          fi
+          if ! .github/scripts/floating-tag-plan.sh "${VERSION}" \
+                 < /tmp/published-releases.txt > /tmp/release-owned.txt; then
+            echo "::error::floating-tag-plan.sh refused ${VERSION}, yet this release is published"; exit 1
+          fi
+          release_owns() { grep -qxF -- "$1" /tmp/release-owned.txt; }
+
           echo "gate-tested backend digest : ${EXPECTED_BACKEND}"
           echo "published openscap digest  : ${EXPECTED_OPENSCAP}"
           echo "published adapter digest   : ${EXPECTED_ADAPTER} (scanner-adapter ${ADAPTER_VERSION}; owns: $(tr '\n' ' ' < /tmp/adapter-owned.txt))"
+          echo "backend/openscap ${VERSION} owns: $(tr '\n' ' ' < /tmp/release-owned.txt)"
           echo ""
 
           bad=0
@@ -1725,30 +1782,37 @@ jobs:
             fi
           }
 
-          for tag in "latest" "${SERIES}"; do
-            assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
-            assert "hub  backend:${tag}"   "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
-            assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
-            assert "hub  openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
-          done
           # A tag this version does not own must still EXIST (the #3775
-          # shape was an absent `adapter:latest`); it legitimately names the
-          # newer adapter version, which is logged rather than asserted.
-          present() { # <label> <actual>
+          # shape was an absent `adapter:latest`); it legitimately names a
+          # newer published version, which is logged rather than asserted.
+          present() { # <label> <actual> <owner>
             if [ -n "$2" ]; then
-              echo "  ok  $1 == $2 (not owned by scanner-adapter ${ADAPTER_VERSION}; a newer published adapter version holds it)"
+              echo "  ok  $1 == $2 (not owned by $3; a newer published version holds it)"
             else
               echo "::error title=Floating tag missing::$1 does not resolve at all."
               bad=1
             fi
           }
+          for tag in "latest" "${SERIES}"; do
+            if [ "${tag}" = "${SERIES}" ] || release_owns "${tag}"; then
+              assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
+              assert "hub  backend:${tag}"   "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
+              assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
+              assert "hub  openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
+            else
+              present "ghcr backend:${tag}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")" "${VERSION}"
+              present "hub  backend:${tag}"  "$(hub_digest artifactkeeper/backend "${tag}")" "${VERSION}"
+              present "ghcr openscap:${tag}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")" "${VERSION}"
+              present "hub  openscap:${tag}" "$(hub_digest artifactkeeper/openscap "${tag}")" "${VERSION}"
+            fi
+          done
           for tag in "latest" "${ADAPTER_VERSION%.*}" "${ADAPTER_VERSION%%.*}"; do
             if adapter_owns "${tag}"; then
               assert "ghcr scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")"
               assert "hub  scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(hub_digest artifactkeeper/scanner-adapter "${tag}")"
             else
-              present "ghcr scanner-adapter:${tag}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")"
-              present "hub  scanner-adapter:${tag}" "$(hub_digest artifactkeeper/scanner-adapter "${tag}")"
+              present "ghcr scanner-adapter:${tag}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")" "scanner-adapter ${ADAPTER_VERSION}"
+              present "hub  scanner-adapter:${tag}" "$(hub_digest artifactkeeper/scanner-adapter "${tag}")" "scanner-adapter ${ADAPTER_VERSION}"
             fi
           done
 
@@ -1760,7 +1824,7 @@ jobs:
           {
             echo "### Floating tags promoted"
             echo ""
-            echo "\`:latest\` and \`:${SERIES}\` now resolve to the digest the release gate tested:"
+            echo "Floating tags owned by ${VERSION} ($(tr '\n' ' ' < /tmp/release-owned.txt)) now resolve to the digest the release gate tested:"
             echo ""
             echo "- backend \`${EXPECTED_BACKEND}\`"
             echo "- openscap \`${EXPECTED_OPENSCAP}\`"
