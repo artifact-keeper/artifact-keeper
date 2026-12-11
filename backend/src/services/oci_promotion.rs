@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
-    classify_manifest, extract_blob_refs, extract_child_digests, manifest_storage_key,
-    manifest_total_size, persist_tag_and_refs_in_tx, resolve_manifest_content_type,
-    upsert_manifest_artifact, ManifestClass,
+    classify_manifest, extract_blob_refs, extract_child_digests, index_child_artifact_size_sum,
+    manifest_storage_key, manifest_total_size, oci_reference_is_tag, persist_tag_and_refs_in_tx,
+    resolve_manifest_content_type, upsert_manifest_artifact, ManifestClass,
 };
 use crate::error::{AppError, Result};
 use crate::storage::StorageBackend;
@@ -272,6 +272,36 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Match native OCI pushes: catalog tags only, and include the child
+    /// manifests in the displayed size of a multi-platform index.
+    pub(crate) async fn register_package(
+        &self,
+        db: &PgPool,
+        repository_id: Uuid,
+        artifact: &crate::models::artifact::Artifact,
+    ) {
+        if !oci_reference_is_tag(&self.reference) {
+            return;
+        }
+        let child_size = match self.manifests.first() {
+            Some(root) if matches!(root.class, ManifestClass::Index) => {
+                index_child_artifact_size_sum(db, repository_id, &root.digest).await
+            }
+            _ => 0,
+        };
+        crate::services::package_service::PackageService::new(db.clone())
+            .try_create_or_update_from_artifact(
+                repository_id,
+                &self.image,
+                &self.reference,
+                artifact.size_bytes.saturating_add(child_size),
+                &artifact.checksum_sha256,
+                None,
+                Some(serde_json::json!({ "format": "docker" })),
+            )
+            .await;
+    }
+
     /// Every object key this image wrote (or found) in the target storage:
     /// each manifest and each blob. What a promotion that fails after
     /// [`prepare`] journals for storage GC.
