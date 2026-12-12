@@ -190,7 +190,7 @@ jobs:
           shared-key: cli-${{ matrix.target }}
 
       - name: Install SBOM tooling
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           # Exact versions, equal to release.yml's (#6178).
           tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.10,cargo-audit@0.23.0
