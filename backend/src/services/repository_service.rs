@@ -8945,6 +8945,127 @@ mod tests {
             cleanup_repo(&pool, repo.id).await;
         }
 
+        /// #6745 / PR #6996: a commit-time flush must not land between
+        /// reconcile's live-sum read and its absolute write.
+        ///
+        /// Interleaving (bug): reconciler reads live sums (raw writer not yet
+        /// committed) -> raw writer commits and its flush applies +delta to the
+        /// ledger row -> reconciler writes stale absolute sums, dropping the
+        /// delta. Holding the ledger row `FOR UPDATE` before reading sums makes
+        /// the flush block until reconcile commits, then apply its delta on top.
+        #[tokio::test]
+        async fn test_usage_ledger_reconcile_does_not_overwrite_raw_flush_6745() {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = crate::testing::try_pool_with(4).await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let suffix = format!("{}", uuid::Uuid::new_v4().simple());
+            let repo = service
+                .create(make_create_req(&suffix, RepositoryFormat::Generic))
+                .await
+                .expect("create repo");
+
+            // Baseline: committed artifact, ledger settled.
+            insert_artifact(
+                &pool,
+                repo.id,
+                "reconcile-6745/base",
+                "cas/reconcile-6745/base",
+                100,
+            )
+            .await;
+            assert_eq!(ledger_row(&pool, repo.id).await.0, 100);
+
+            // Raw writer inserts but does not commit: artifact row exists only
+            // in this tx and its +500 delta is queued for commit flush.
+            let mut raw_tx = pool.begin().await.expect("begin raw");
+            insert_artifact_in_tx(&mut raw_tx, repo.id, "reconcile-6745/raw", 500)
+                .await
+                .expect("raw insert");
+
+            // Reconciler transaction mirrors reconcile_usage_ledger_in_tx:
+            // advisory lock, ensure row, row FOR UPDATE, then read live sums.
+            let mut recon_tx = pool.begin().await.expect("begin recon");
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
+            )
+            .bind(repo.id)
+            .execute(&mut *recon_tx)
+            .await
+            .expect("advisory lock");
+            sqlx::query(
+                "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
+                 ON CONFLICT (repository_id) DO NOTHING",
+            )
+            .bind(repo.id)
+            .execute(&mut *recon_tx)
+            .await
+            .expect("ensure row");
+            sqlx::query_scalar::<_, i64>(
+                "SELECT hosted_bytes FROM repository_usage_ledger \
+                 WHERE repository_id = $1 FOR UPDATE",
+            )
+            .bind(repo.id)
+            .fetch_one(&mut *recon_tx)
+            .await
+            .expect("for update");
+            let (hosted, proxy, oci) =
+                RepositoryService::live_usage_sums_clearing_pending_in_tx(&mut recon_tx, repo.id)
+                    .await
+                    .expect("sums");
+            assert_eq!(
+                hosted + proxy + oci,
+                100,
+                "raw writer must not be visible before commit"
+            );
+
+            // Raw commit flush must block on the ledger row lock held by recon_tx.
+            let raw_commit =
+                tokio::spawn(async move { raw_tx.commit().await.map_err(|e| e.to_string()) });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                !raw_commit.is_finished(),
+                "raw flush must block on reconciler row lock"
+            );
+
+            // Reconciler writes absolute sums, then commits and releases row lock.
+            sqlx::query(
+                "UPDATE repository_usage_ledger \
+                    SET hosted_bytes = $2, proxy_bytes = $3, oci_bytes = $4, updated_at = now() \
+                  WHERE repository_id = $1",
+            )
+            .bind(repo.id)
+            .bind(hosted)
+            .bind(proxy)
+            .bind(oci)
+            .execute(&mut *recon_tx)
+            .await
+            .expect("reconcile update");
+            recon_tx.commit().await.expect("recon commit");
+
+            raw_commit.await.expect("join").expect("raw commit");
+
+            let (ledger_hosted, _, _) = ledger_row(&pool, repo.id).await;
+            let artifact_sum: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
+                 WHERE repository_id = $1 AND is_deleted = false \
+                   AND storage_key NOT LIKE 'proxy-cache/%' \
+                   AND storage_key NOT LIKE 'oci-manifests/%'",
+            )
+            .bind(repo.id)
+            .fetch_one(&pool)
+            .await
+            .expect("sum");
+            assert_eq!(artifact_sum, 600, "both artifacts must exist");
+            assert_eq!(
+                ledger_hosted, artifact_sum,
+                "reconcile must not overwrite a committed raw-writer delta"
+            );
+
+            cleanup_repo(&pool, repo.id).await;
+        }
+
         /// #2992: in-place overwrites (the `ON CONFLICT (repository_id, path)
         /// DO UPDATE` upsert shape) charge the net size delta, and a
         /// reclassification to a proxy-cache storage key removes the row from
