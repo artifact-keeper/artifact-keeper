@@ -29,6 +29,7 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
     ON CONFLICT (peer_instance_id, artifact_id, task_type)
     DO UPDATE SET
         status = 'pending',
+        created_at = NOW(),
         priority = GREATEST(sync_tasks.priority, 0),
         retry_count = 0,
         redrive_count = 0,
@@ -112,6 +113,7 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
       AND prs.replication_mode::text IN ('push', 'mirror')
     ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
         status = 'pending',
+        created_at = NOW(),
         retry_count = 0,
         redrive_count = 0,
         redrive_after = NULL,
@@ -158,6 +160,7 @@ const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
           AND a.is_deleted = false
         ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
             status = 'pending',
+            created_at = NOW(),
             retry_count = 0,
             unreachable_since = NULL,
             error_message = NULL,
@@ -259,6 +262,7 @@ pub struct PublishedArtifact<'a> {
 const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
     UPDATE sync_tasks st
     SET status = 'pending',
+        created_at = NOW(),
         retry_count = 0,
         redrive_count = 0,
         redrive_after = NULL,
@@ -2109,6 +2113,9 @@ mod tests {
     /// #6723: every re-queue of a sync task resets its re-drive state, so a
     /// re-queued delete is never treated as a re-drive (which the sync worker
     /// checks against newer pushes) and a re-queued push starts a fresh wait.
+    /// #6789: also covers the policy-engine re-queue statements (steps 7/8)
+    /// and requires the queue time to be refreshed so a re-queued delete is
+    /// not blocked from re-drive by an older push (created_at comparison).
     #[test]
     fn every_requeue_resets_the_redrive_state_6723() {
         for (name, sql) in [
@@ -2130,9 +2137,18 @@ mod tests {
                 "ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL",
                 crate::services::artifact_service::ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL,
             ),
+            (
+                "QUEUE_POLICY_PUSH_SYNC_TASK_SQL",
+                crate::services::sync_policy_service::QUEUE_POLICY_PUSH_SYNC_TASK_SQL,
+            ),
+            (
+                "QUEUE_POLICY_DELETE_SYNC_TASK_SQL",
+                crate::services::sync_policy_service::QUEUE_POLICY_DELETE_SYNC_TASK_SQL,
+            ),
         ] {
             assert!(sql.contains("redrive_count = 0"), "{name}");
             assert!(sql.contains("redrive_after = NULL"), "{name}");
+            assert!(sql.contains("created_at = NOW()"), "{name}");
         }
     }
 

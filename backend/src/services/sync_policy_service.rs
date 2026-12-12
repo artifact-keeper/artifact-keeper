@@ -276,6 +276,65 @@ const MANUAL_SUBSCRIPTIONS_SQL: &str = r#"
       AND pi.is_local = false
     "#;
 
+/// Re-queue a push for a policy-selected peer that should hold an artifact but
+/// does not (evaluate_for_artifact step 7). On conflict with an existing row it
+/// clears the re-drive and claim state so a re-queued task is never treated as a
+/// superseded re-drive (#6723/#6789).
+pub(crate) const QUEUE_POLICY_PUSH_SYNC_TASK_SQL: &str = r#"
+                INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority, task_type)
+                VALUES ($1, $2, 0, 'push')
+                ON CONFLICT (peer_instance_id, artifact_id, task_type)
+                DO UPDATE SET
+                    status = 'pending',
+                    created_at = NOW(),
+                    priority = GREATEST(sync_tasks.priority, 0),
+                    retry_count = 0,
+                    redrive_count = 0,
+                    redrive_after = NULL,
+                    unreachable_since = NULL,
+                    error_message = NULL,
+                    started_at = NULL,
+                    completed_at = NULL,
+                    claimed_by = NULL,
+                    claim_token = NULL,
+                    claim_expires_at = NULL
+                WHERE sync_tasks.status != 'in_progress'
+                "#;
+
+/// Re-queue a delete for a peer that no longer should hold an artifact but
+/// still has a completed push (evaluate_for_artifact step 8). On conflict it
+/// clears the re-drive and claim state so a re-queued delete is never treated
+/// as a superseded re-drive (#6723/#6789).
+pub(crate) const QUEUE_POLICY_DELETE_SYNC_TASK_SQL: &str = r#"
+                INSERT INTO sync_tasks (
+                    peer_instance_id, artifact_id, priority, task_type,
+                    target_repository_id, target_repository_key, target_path
+                )
+                SELECT $1, a.id, 0, 'delete', r.id, r.key, a.path
+                FROM artifacts a
+                JOIN repositories r ON r.id = a.repository_id
+                WHERE a.id = $2
+                ON CONFLICT (peer_instance_id, artifact_id, task_type)
+                DO UPDATE SET
+                    status = 'pending',
+                    created_at = NOW(),
+                    priority = GREATEST(sync_tasks.priority, 0),
+                    retry_count = 0,
+                    redrive_count = 0,
+                    redrive_after = NULL,
+                    unreachable_since = NULL,
+                    error_message = NULL,
+                    started_at = NULL,
+                    completed_at = NULL,
+                    claimed_by = NULL,
+                    claim_token = NULL,
+                    claim_expires_at = NULL,
+                    target_repository_id = EXCLUDED.target_repository_id,
+                    target_repository_key = EXCLUDED.target_repository_key,
+                    target_path = EXCLUDED.target_path
+                WHERE sync_tasks.status != 'in_progress'
+                "#;
+
 /// The peers that should hold an artifact once manual subscriptions are taken
 /// into account (#5625): a peer with a manual subscription to the artifact's
 /// repository is decided by that subscription alone (kept when it
@@ -962,31 +1021,11 @@ impl SyncPolicyService {
             .await;
 
             // Queue push
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority, task_type)
-                VALUES ($1, $2, 0, 'push')
-                ON CONFLICT (peer_instance_id, artifact_id, task_type)
-                DO UPDATE SET
-                    status = 'pending',
-                    priority = GREATEST(sync_tasks.priority, 0),
-                    retry_count = 0,
-                    redrive_count = 0,
-                    redrive_after = NULL,
-                    unreachable_since = NULL,
-                    error_message = NULL,
-                    started_at = NULL,
-                    completed_at = NULL,
-                    claimed_by = NULL,
-                    claim_token = NULL,
-                    claim_expires_at = NULL
-                WHERE sync_tasks.status != 'in_progress'
-                "#,
-            )
-            .bind(peer_id)
-            .bind(artifact_id)
-            .execute(&self.db)
-            .await;
+            let _ = sqlx::query(QUEUE_POLICY_PUSH_SYNC_TASK_SQL)
+                .bind(peer_id)
+                .bind(artifact_id)
+                .execute(&self.db)
+                .await;
         }
 
         // 8. Queue delete tasks for peers that shouldn't have it but do
@@ -1008,40 +1047,11 @@ impl SyncPolicyService {
             .await;
 
             // Queue delete, addressed so it survives a purge of the row (#5624)
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO sync_tasks (
-                    peer_instance_id, artifact_id, priority, task_type,
-                    target_repository_id, target_repository_key, target_path
-                )
-                SELECT $1, a.id, 0, 'delete', r.id, r.key, a.path
-                FROM artifacts a
-                JOIN repositories r ON r.id = a.repository_id
-                WHERE a.id = $2
-                ON CONFLICT (peer_instance_id, artifact_id, task_type)
-                DO UPDATE SET
-                    status = 'pending',
-                    priority = GREATEST(sync_tasks.priority, 0),
-                    retry_count = 0,
-                    redrive_count = 0,
-                    redrive_after = NULL,
-                    unreachable_since = NULL,
-                    error_message = NULL,
-                    started_at = NULL,
-                    completed_at = NULL,
-                    claimed_by = NULL,
-                    claim_token = NULL,
-                    claim_expires_at = NULL,
-                    target_repository_id = EXCLUDED.target_repository_id,
-                    target_repository_key = EXCLUDED.target_repository_key,
-                    target_path = EXCLUDED.target_path
-                WHERE sync_tasks.status != 'in_progress'
-                "#,
-            )
-            .bind(peer_id)
-            .bind(artifact_id)
-            .execute(&self.db)
-            .await;
+            let _ = sqlx::query(QUEUE_POLICY_DELETE_SYNC_TASK_SQL)
+                .bind(peer_id)
+                .bind(artifact_id)
+                .execute(&self.db)
+                .await;
         }
 
         Ok(())
