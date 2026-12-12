@@ -1,7 +1,7 @@
 # Red team security testing container
 # Usage: docker compose -f docker-compose.test.yml --profile redteam up --build
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 # Core tools from Alpine repos
 RUN apk add --no-cache \
