@@ -21,21 +21,24 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Deserializer};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
-use crate::models::security::{RawFinding, RawPackage, Severity};
+use crate::models::security::{RawFinding, RawPackage, Severity, VulnDbProvenance};
 use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
     cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
-    is_oci_image_artifact, join_oci_image_ref, parse_oci_manifest_path, resolve_scan_reference,
-    validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
-    ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
+    is_oci_image_artifact, join_oci_image_ref, parse_grype_db_status, parse_oci_manifest_path,
+    resolve_scan_reference, validate_trivy_purl, CatalogedComponent, ScanOutput,
+    ScanReferenceResolution, ScanTarget, ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
+    VERSION_CACHE_MISS_TTL,
 };
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 use crate::storage::StorageBackend;
@@ -713,10 +716,7 @@ pub struct GrypeScanner {
     /// does not pay an extra subprocess; failed probes expire after 60s so
     /// the field starts populating once the binary becomes available.
     cached_version: VersionCache,
-    /// Raw `grype db status` output (#3014), cached on the same hit/miss TTLs
-    /// as `cached_version` and parsed into the scan's vulnerability-database
-    /// provenance by [`crate::services::scanner_service::parse_grype_db_status`].
-    cached_db_status: VersionCache,
+    cached_db_status: GrypeDbStatusCache,
     /// Optional token minter for private-repo registry pulls (#2093). When
     /// wired, a registry-mode scan of a known repository injects a short-lived,
     /// single-repo-scoped JWT into grype's child process via
@@ -975,11 +975,117 @@ fn grype_db_env() -> Vec<(&'static str, String)> {
     env
 }
 
-/// TTL for a successful `grype db status` provenance probe (#3014). Much
-/// shorter than the binary-version TTL: an air-gapped operator can import a
-/// new DB without restarting the backend, and scans should stop being
-/// stamped with the old vintage within minutes, not an hour.
-const GRYPE_DB_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+// Grype checks the database checksum when it reports status. A stat lets
+// scans share the checked provenance until the database changes. Retain the
+// short refresh window if Grype does not report a usable path.
+const GRYPE_DB_STATUS_TTL: Duration = Duration::from_secs(300);
+const GRYPE_DB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct GrypeDbStatusCache {
+    entry: tokio::sync::Mutex<Option<GrypeDbStatus>>,
+}
+
+struct GrypeDbStatus {
+    checked_at: Instant,
+    ttl: Option<Duration>,
+    provenance: Option<VulnDbProvenance>,
+    file: Option<GrypeDbFile>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GrypeDbFile {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+    // An atomic import can preserve size and mtime while replacing the inode.
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl GrypeDbFile {
+    async fn read(path: PathBuf) -> Option<Self> {
+        let metadata = tokio::fs::metadata(&path).await.ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+fn grype_db_status_path(raw: &str) -> Option<PathBuf> {
+    let path = if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) {
+        PathBuf::from(json.get("path")?.as_str()?)
+    } else {
+        PathBuf::from(raw.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case("Path")
+                .then(|| value.trim())
+        })?)
+    };
+    path.is_absolute().then_some(path)
+}
+
+impl GrypeDbStatusCache {
+    async fn get(&self, probe: impl Future<Output = Option<String>>) -> Option<VulnDbProvenance> {
+        // Hold the lock through a refresh so concurrent scans never run the
+        // expensive status command for the same database at the same time.
+        let mut entry = self.entry.lock().await;
+        let previous_file = entry.as_ref().and_then(|cached| cached.file.as_ref());
+        let before = match previous_file {
+            Some(file) => GrypeDbFile::read(file.path.clone()).await,
+            None => None,
+        };
+        if let Some(cached) = entry.as_ref() {
+            if cached.file == before
+                && cached
+                    .ttl
+                    .is_none_or(|ttl| cached.checked_at.elapsed() < ttl)
+            {
+                return cached.provenance.clone();
+            }
+        }
+
+        let started_at = SystemTime::now();
+        let raw = probe.await;
+        let provenance = raw.as_deref().and_then(parse_grype_db_status);
+        let mut ttl = Some(VERSION_CACHE_MISS_TTL);
+        let mut file = None;
+        if provenance.is_some() {
+            ttl = Some(GRYPE_DB_STATUS_TTL);
+            if let Some(path) = raw.as_deref().and_then(grype_db_status_path) {
+                if let Some(after) = GrypeDbFile::read(path).await {
+                    let changed_during_probe = after.modified > started_at
+                        || previous_file.is_some_and(|previous| {
+                            previous.path == after.path && before.as_ref() != Some(&after)
+                        });
+                    if changed_during_probe {
+                        ttl = Some(VERSION_CACHE_MISS_TTL);
+                    } else {
+                        file = Some(after);
+                        ttl = None;
+                    }
+                }
+            }
+        }
+        *entry = Some(GrypeDbStatus {
+            checked_at: Instant::now(),
+            ttl,
+            provenance: provenance.clone(),
+            file,
+        });
+        provenance
+    }
+}
 
 /// Decide what `GRYPE_DB_CACHE_DIR` the grype child should be given, if any.
 ///
@@ -1020,7 +1126,7 @@ impl GrypeScanner {
         Self {
             scan_workspace,
             cached_version: VersionCache::new(),
-            cached_db_status: VersionCache::new(),
+            cached_db_status: GrypeDbStatusCache::default(),
             auth: None,
             scan_identity: None,
             scan_token_ttl_seconds: 300,
@@ -2064,32 +2170,32 @@ impl Scanner for GrypeScanner {
     /// that predate `-o json`. `None` when no valid DB is installed.
     async fn vuln_db(&self) -> Option<crate::models::security::VulnDbProvenance> {
         let binary = self.probe_binary()?;
-        let raw = crate::services::scanner_service::cached_cli_version_with_hit_ttl(
-            &self.cached_db_status,
-            GRYPE_DB_STATUS_TTL,
-            || async {
+        use crate::services::scanner_service::capture_cli_output_with_timeout;
+
+        self.cached_db_status
+            .get(async {
                 let env = grype_db_env();
-                match crate::services::scanner_service::capture_cli_output_with_env(
+                match capture_cli_output_with_timeout(
                     &binary,
                     &["db", "status", "-o", "json"],
+                    GRYPE_DB_STATUS_TIMEOUT,
                     &env,
                 )
                 .await
                 {
                     Some(json) => Some(json),
                     None => {
-                        crate::services::scanner_service::capture_cli_output_with_env(
+                        capture_cli_output_with_timeout(
                             &binary,
                             &["db", "status"],
+                            GRYPE_DB_STATUS_TIMEOUT,
                             &env,
                         )
                         .await
                     }
                 }
-            },
-        )
-        .await?;
-        crate::services::scanner_service::parse_grype_db_status(&raw)
+            })
+            .await
     }
 
     async fn scan(
@@ -2242,6 +2348,55 @@ impl GrypeScanner {
 mod tests {
     use super::*;
     use crate::services::scanner_service::test_helpers::make_test_artifact;
+
+    #[tokio::test]
+    async fn test_grype_db_status_reuses_provenance_until_import_6937() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vulnerability.db");
+        tokio::fs::write(&path, b"old database").await.unwrap();
+        let cache = GrypeDbStatusCache::default();
+        let probe = |schema| {
+            let path = &path;
+            async move {
+                Some(
+                    serde_json::json!({"schemaVersion": schema, "path": path, "valid": true})
+                        .to_string(),
+                )
+            }
+        };
+        let initial = cache.get(probe("v6.0.1")).await.unwrap();
+        assert_eq!(initial.version, "grype-db-v6.0.1");
+
+        // Simulate an entry older than the previous five-minute refresh
+        // interval so the assertion proves the database stamp is used.
+        cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
+        let warm = cache
+            .get(async { panic!("unchanged database must not be checked again") })
+            .await;
+        assert_eq!(warm, Some(initial));
+
+        let replacement = dir.path().join("import.db");
+        tokio::fs::write(&replacement, b"new database data")
+            .await
+            .unwrap();
+        tokio::fs::rename(replacement, &path).await.unwrap();
+        let imported = cache.get(probe("v6.0.2")).await.unwrap();
+        assert_eq!(imported.version, "grype-db-v6.0.2");
+
+        tokio::fs::remove_file(path).await.unwrap();
+        assert!(cache.get(async { None }).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_grype_db_status_without_path_expires_6937() {
+        let cache = GrypeDbStatusCache::default();
+        let probe = |schema| async move { Some(format!("Schema: {schema}\nStatus: valid")) };
+        let initial = cache.get(probe("5")).await.unwrap();
+        assert_eq!(initial.version, "grype-db-v5");
+        cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
+        let refreshed = cache.get(probe("6")).await.unwrap();
+        assert_eq!(refreshed.version, "grype-db-v6");
+    }
 
     fn make_artifact(name: &str, content_type: &str) -> Artifact {
         make_test_artifact(name, content_type, &format!("test/{}", name))
