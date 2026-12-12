@@ -1859,12 +1859,13 @@ impl ArtifactService {
 
         // Atomic quota admission (#2523). The authoritative quota check runs
         // here, in the same transaction as the artifact INSERT, holding a
-        // `FOR UPDATE` lock on the repository's usage-ledger row. This closes
-        // the over-admission race: the preflight `check_quota` above is an
+        // transaction advisory lock keyed by repository id. This closes the
+        // over-admission race: the preflight `check_quota` above is an
         // unlocked best-effort early reject, so two concurrent near-limit
         // uploads can both pass it; here the second admission blocks on the
-        // first's lock and, once the first's INSERT commits, observes those
-        // bytes and is rejected when the quota would be exceeded.
+        // first's lock and, once the first commits, observes the charged bytes
+        // and is rejected when the quota would be exceeded (#6745 avoids
+        // taking a ledger row lock that would deadlock with commit flush).
         //
         // #4980: the transaction opens with the storage GC commit guard, so
         // the bytes under `storage_key` cannot be collected between the write
