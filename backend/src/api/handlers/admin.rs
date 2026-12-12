@@ -794,6 +794,13 @@ pub struct SystemSettings {
     /// applied hourly, `0` = off. `0..=100000`.
     #[serde(default)]
     pub build_retention_keep_last: i32,
+    /// Template for the "request an exception" link every gate refusal carries
+    /// (`security.exception_request_url`). Absent/empty falls back to the
+    /// AK-native deep link, which needs `AK_EXTERNAL_URL`; where that is unset
+    /// the fallback yields nothing and refusals carry no link at all, so this
+    /// is the only way to turn the link on for such a deployment.
+    #[serde(default)]
+    pub exception_request_url: Option<String>,
 }
 
 /// `POST /api/v1/admin/settings` body (#5652). Every field is optional: an
@@ -813,6 +820,8 @@ pub struct UpdateSystemSettingsRequest {
     pub edge_stale_threshold_minutes: Option<i32>,
     pub build_retention_days: Option<i32>,
     pub build_retention_keep_last: Option<i32>,
+    /// Exception request link template; an empty string clears it.
+    pub exception_request_url: Option<String>,
 }
 
 /// Fields removed from `POST /api/v1/admin/settings` (#5652), with the reason
@@ -905,11 +914,24 @@ pub async fn get_settings(State(state): State<SharedState>) -> Result<Json<Syste
         edge_stale_threshold_minutes: 0,
         build_retention_days: 0,
         build_retention_keep_last: 0,
+        exception_request_url: None,
     };
 
     let build_retention = crate::services::build_retention::configured_policy(&state.db).await?;
     result.build_retention_days = build_retention.days.unwrap_or(0);
     result.build_retention_keep_last = build_retention.keep_last.unwrap_or(0);
+    // Read separately and WITHOUT the macro on purpose: widening the key list
+    // in the `query_as!` above would invalidate its committed `.sqlx` entry,
+    // and regenerating that cache is lossy.
+    result.exception_request_url = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT value FROM system_settings WHERE key = $1",
+    )
+    .bind(crate::services::exception_queue::EXCEPTION_URL_SETTING_KEY)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| v.as_str().map(str::to_string));
 
     for row in settings {
         match row.key.as_str() {
@@ -977,6 +999,9 @@ fn validate_settings_update(
                 "{key} must be between {min} and {max}, got {v}"
             )));
         }
+    }
+    if let Some((_, after)) = changed_exception_request_url(request, current) {
+        crate::services::exception_queue::validate_url_template(&after)?;
     }
     if let Some(v) = request.edge_stale_threshold_minutes {
         if stale_threshold_pinned && v != current.edge_stale_threshold_minutes {
@@ -1098,7 +1123,45 @@ pub async fn update_settings(
         .await;
     }
 
+    if let Some((before, after)) = changed_exception_request_url(&request, &current) {
+        let key = crate::services::exception_queue::EXCEPTION_URL_SETTING_KEY;
+        sqlx::query(
+            "INSERT INTO system_settings (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()",
+        )
+        .bind(key)
+        .bind(serde_json::json!(after))
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        audit_setting_changed(
+            &state,
+            &auth,
+            key,
+            serde_json::json!({
+                "key": key,
+                "old_value": before,
+                "new_value": after,
+                "setting": key,
+                "from": before,
+                "to": after,
+            }),
+        )
+        .await;
+    }
+
     get_settings(State(state)).await
+}
+
+/// `(before, after)` when the update changes the exception request link. The
+/// value is trimmed, and an unset link reads as the empty string.
+fn changed_exception_request_url(
+    request: &UpdateSystemSettingsRequest,
+    current: &SystemSettings,
+) -> Option<(String, String)> {
+    let after = request.exception_request_url.as_deref()?.trim().to_string();
+    let before = current.exception_request_url.clone().unwrap_or_default();
+    (after != before).then_some((before, after))
 }
 
 // ---------------------------------------------------------------------------
@@ -3395,6 +3458,7 @@ mod tests {
             edge_stale_threshold_minutes: 5,
             build_retention_days: 0,
             build_retention_keep_last: 0,
+            exception_request_url: None,
         }
     }
 
@@ -3416,6 +3480,49 @@ mod tests {
             json.contains("\"environment\":\"production\""),
             "settings response must expose environment: {json}"
         );
+    }
+
+    #[test]
+    fn exception_request_url_is_written_only_when_it_changes() {
+        let set = SystemSettings {
+            exception_request_url: Some("https://help.example/{package}".to_string()),
+            ..sample_settings()
+        };
+        let update = |v: Option<&str>| UpdateSystemSettingsRequest {
+            exception_request_url: v.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(changed_exception_request_url(&update(None), &set), None);
+        assert_eq!(
+            changed_exception_request_url(&update(Some(" https://help.example/{package} ")), &set),
+            None
+        );
+        assert_eq!(
+            changed_exception_request_url(&update(Some("")), &set),
+            Some(("https://help.example/{package}".to_string(), String::new()))
+        );
+        assert_eq!(
+            changed_exception_request_url(&update(Some("https://y.example")), &sample_settings()),
+            Some((String::new(), "https://y.example".to_string()))
+        );
+        let posted_back = serde_json::to_value(&set).unwrap();
+        assert_eq!(
+            parse_update(&posted_back).exception_request_url.as_deref(),
+            Some("https://help.example/{package}")
+        );
+        assert!(validate(posted_back, false).is_ok());
+        // Handed to every refused client to click, so only an absolute http(s) URL is stored
+        for bad in [
+            "javascript:alert(1)//{package}",
+            "/exceptions/request",
+            "https://help.example/{package}\r\nX-Evil: 1",
+        ] {
+            assert!(
+                validate(serde_json::json!({ "exception_request_url": bad }), false).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(validate(serde_json::json!({ "exception_request_url": "" }), false).is_ok());
     }
 
     /// #5652: `allow_anonymous_download` (never enforced) is gone from the
