@@ -45676,14 +45676,28 @@ mod conditional_put_and_serve_verification_tests {
             return;
         };
         let (repo_id, key) = fx.repo("local", "generic", false).await;
+        // The GC journal uses a content address shared across repositories.
+        let original = format!("if-match-original-{repo_id}").into_bytes();
+        let replacement = format!("if-match-replacement-{repo_id}").into_bytes();
+        let stale_write = format!("if-match-stale-{repo_id}").into_bytes();
 
-        let (created, _, _) = fx.put(&key, "index.yaml", b"v1", &[]).await;
-        let v1 = quoted(b"v1");
+        let (created, _, _) = fx.put(&key, "index.yaml", &original, &[]).await;
+        let original_etag = quoted(&original);
         let (swapped, swap_body, _) = fx
-            .put(&key, "index.yaml", b"v2", &[("if-match", &v1)])
+            .put(
+                &key,
+                "index.yaml",
+                &replacement,
+                &[("if-match", &original_etag)],
+            )
             .await;
         let (stale, stale_body, _) = fx
-            .put(&key, "index.yaml", b"v3", &[("if-match", &v1)])
+            .put(
+                &key,
+                "index.yaml",
+                &stale_write,
+                &[("if-match", &original_etag)],
+            )
             .await;
         let (dl, bytes, dl_headers) = {
             let resp = tower::ServiceExt::oneshot(
@@ -45706,7 +45720,7 @@ mod conditional_put_and_serve_verification_tests {
         .bind(repo_id)
         .bind(
             crate::services::artifact_service::ArtifactService::storage_key_from_checksum(&sha(
-                b"v1",
+                &original,
             )),
         )
         .fetch_one(&fx.pool)
@@ -45728,10 +45742,10 @@ mod conditional_put_and_serve_verification_tests {
             String::from_utf8_lossy(&stale_body)
         );
         assert_eq!(dl, StatusCode::OK);
-        assert_eq!(&bytes[..], b"v2");
+        assert_eq!(&bytes[..], replacement.as_slice());
         assert_eq!(
             dl_headers.get("etag").and_then(|v| v.to_str().ok()),
-            Some(quoted(b"v2").as_str())
+            Some(quoted(&replacement).as_str())
         );
         assert_eq!(candidate, 1, "the replaced object is handed to storage GC");
     }
@@ -45746,8 +45760,12 @@ mod conditional_put_and_serve_verification_tests {
             return;
         };
         let (repo_id, key) = fx.repo("local", "generic", false).await;
+        let original = format!("gc-refresh-original-{repo_id}").into_bytes();
+        let replacement = format!("gc-refresh-replacement-{repo_id}").into_bytes();
+        let original_etag = quoted(&original);
+        let replacement_etag = quoted(&replacement);
         let v1_key = crate::services::artifact_service::ArtifactService::storage_key_from_checksum(
-            &sha(b"v1"),
+            &sha(&original),
         );
         let stamp = |pool: sqlx::PgPool, k: String| async move {
             sqlx::query_scalar::<_, bool>(
@@ -45761,9 +45779,14 @@ mod conditional_put_and_serve_verification_tests {
             .expect("candidate")
         };
 
-        let (created, _, _) = fx.put(&key, "index.yaml", b"v1", &[]).await;
+        let (created, _, _) = fx.put(&key, "index.yaml", &original, &[]).await;
         let (to_v2, _, _) = fx
-            .put(&key, "index.yaml", b"v2", &[("if-match", &quoted(b"v1"))])
+            .put(
+                &key,
+                "index.yaml",
+                &replacement,
+                &[("if-match", &original_etag)],
+            )
             .await;
         // The v1 candidate has waited out most of its grace window.
         sqlx::query(
@@ -45777,10 +45800,20 @@ mod conditional_put_and_serve_verification_tests {
         .expect("age the candidate");
         let aged = stamp(fx.pool.clone(), v1_key.clone()).await;
         let (to_v1, _, _) = fx
-            .put(&key, "index.yaml", b"v1", &[("if-match", &quoted(b"v2"))])
+            .put(
+                &key,
+                "index.yaml",
+                &original,
+                &[("if-match", &replacement_etag)],
+            )
             .await;
         let (to_v2_again, _, _) = fx
-            .put(&key, "index.yaml", b"v2", &[("if-match", &quoted(b"v1"))])
+            .put(
+                &key,
+                "index.yaml",
+                &replacement,
+                &[("if-match", &original_etag)],
+            )
             .await;
         let refreshed = stamp(fx.pool.clone(), v1_key.clone()).await;
         fx.teardown().await;
