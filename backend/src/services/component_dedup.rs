@@ -972,6 +972,27 @@ mod tests {
         }
     }
 
+    /// #5179: merged findings keep the strongest match basis.
+    #[test]
+    fn merge_keeps_the_strongest_match_basis() {
+        let scope = numpy_scope();
+        let mut weak = finding(Severity::High, "CVE-2024-4242", "numpy", "1.26.4", "grype");
+        weak.match_basis = crate::models::security::MatchBasis::EngineReported;
+        let mut strong = finding(Severity::High, "CVE-2024-4242", "numpy", "1.26.4", "osv");
+        strong.match_basis = crate::models::security::MatchBasis::VersionEvaluated;
+        for order in [
+            vec![weak.clone(), strong.clone()],
+            vec![strong.clone(), weak.clone()],
+        ] {
+            let merged = merge_artifact_self_findings(order, &scope);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                merged[0].match_basis,
+                crate::models::security::MatchBasis::VersionEvaluated
+            );
+        }
+    }
+
     #[test]
     fn finding_merge_is_order_independent() {
         let scope = numpy_scope();

@@ -6020,6 +6020,101 @@ mod tests {
             scan.id
         }
 
+        /// #5179: match_basis persists on insert, survives copy, and is filterable.
+        #[tokio::test]
+        async fn match_basis_persists_copies_and_filters_db() {
+            let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let (artifact_id, checksum) = insert_test_artifact(&pool, repo_id, "1").await;
+
+            let scan = svc
+                .create_scan_result(artifact_id, repo_id, "dependency")
+                .await
+                .expect("create scan");
+            svc.create_findings(
+                scan.id,
+                artifact_id,
+                &[RawFinding {
+                    severity: Severity::High,
+                    title: "CVE-test".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2024-0001".to_string()),
+                    affected_component: Some("lib".to_string()),
+                    affected_version: Some("1.0.0".to_string()),
+                    fixed_version: Some("1.1.0".to_string()),
+                    source: Some("osv".to_string()),
+                    source_url: None,
+                    finding_class: crate::models::security::FindingClass::Vulnerability,
+                    match_basis: crate::models::security::MatchBasis::VersionEvaluated,
+                }],
+            )
+            .await
+            .expect("create findings");
+            svc.complete_scan(
+                scan.id,
+                1,
+                0,
+                1,
+                0,
+                0,
+                0,
+                Some("test"),
+                chrono::Utc::now(),
+                "complete",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("complete");
+
+            let (findings, total) = svc
+                .list_findings(
+                    scan.id,
+                    &FindingListFilter {
+                        match_basis: Some("version_evaluated"),
+                        ..Default::default()
+                    },
+                    0,
+                    100,
+                )
+                .await
+                .expect("list");
+            assert_eq!(total, 1);
+            assert_eq!(findings[0].match_basis, "version_evaluated");
+
+            let (_none, total_none) = svc
+                .list_findings(
+                    scan.id,
+                    &FindingListFilter {
+                        match_basis: Some("no_version_bounds"),
+                        ..Default::default()
+                    },
+                    0,
+                    100,
+                )
+                .await
+                .expect("list none");
+            assert_eq!(total_none, 0);
+
+            let (artifact2, _checksum2) = insert_test_artifact(&pool, repo_id, "2").await;
+            let copied = svc
+                .copy_scan_results(scan.id, artifact2, repo_id, "dependency", &checksum, None)
+                .await
+                .expect("copy");
+            let (copied_findings, _) = svc
+                .list_findings(copied.id, &FindingListFilter::default(), 0, 100)
+                .await
+                .expect("list copied");
+            assert_eq!(copied_findings.len(), 1);
+            assert_eq!(copied_findings[0].match_basis, "version_evaluated");
+
+            cleanup_repo(&pool, repo_id).await;
+        }
+
         /// #1058 coverage: copy_scan_results runs end-to-end inside the
         /// transaction wrap. Exercises tx.begin, the FOR SHARE SELECT on
         /// scan_results, both INSERTs against `&mut *tx`, and tx.commit.

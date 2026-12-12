@@ -11540,6 +11540,18 @@ mod tests {
         assert_eq!(query.per_page, Some(100));
     }
 
+    #[test]
+    fn test_list_findings_query_validates_match_basis() {
+        let json = serde_json::json!({"match_basis": "version_evaluated"});
+        let query: ListFindingsQuery = serde_json::from_value(json).unwrap();
+        let filter = query.validated_filters().unwrap();
+        assert_eq!(filter.match_basis, Some("version_evaluated"));
+
+        let bad = serde_json::json!({"match_basis": "nope"});
+        let query: ListFindingsQuery = serde_json::from_value(bad).unwrap();
+        assert!(query.validated_filters().is_err());
+    }
+
     // -----------------------------------------------------------------------
     // ScoreResponse construction
     // -----------------------------------------------------------------------

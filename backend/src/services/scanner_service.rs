@@ -25408,6 +25408,122 @@ tonic-build = "0.12"
         assert!(result.fixed_version.is_none());
     }
 
+    #[test]
+    fn test_match_basis_parse_round_trip() {
+        for b in crate::models::security::MatchBasis::ALL {
+            assert_eq!(
+                crate::models::security::MatchBasis::parse(b.as_str()),
+                Some(b)
+            );
+        }
+        assert_eq!(crate::models::security::MatchBasis::parse("bogus"), None);
+        assert_eq!(
+            crate::models::security::MatchBasis::parse("Version_Evaluated"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_version_range_is_evaluated() {
+        let dep = Dependency {
+            name: "lodash".to_string(),
+            version: Some("4.17.20".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "lodash", "ecosystem": "npm"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_git_only_range_is_no_bounds() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"},
+                "ranges": [{"type": "GIT", "events": [{"introduced": "abc"}]}]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::NoVersionBounds
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_missing_ranges_is_no_bounds() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"}
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::NoVersionBounds
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_explicit_versions_is_evaluated() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"},
+                "versions": ["1.0.0", "1.0.1"]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+    }
+
+    #[test]
+    fn test_parse_github_advisory_match_basis_follows_fixed_version() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let with_fix = serde_json::json!({
+            "ghsa_id": "GHSA-fix-1",
+            "vulnerabilities": [{"first_patched_version": {"identifier": "1.2.3"}}]
+        });
+        let without_fix = serde_json::json!({
+            "ghsa_id": "GHSA-nofix-1"
+        });
+        let fixed = AdvisoryClient::parse_github_advisory(&with_fix, &dep).unwrap();
+        let unfixed = AdvisoryClient::parse_github_advisory(&without_fix, &dep).unwrap();
+        assert_eq!(
+            fixed.match_basis,
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+        assert_eq!(
+            unfixed.match_basis,
+            crate::models::security::MatchBasis::EngineReported
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Dependency with various ecosystems
     // -----------------------------------------------------------------------
