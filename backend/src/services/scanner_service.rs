@@ -5009,6 +5009,9 @@ pub(crate) fn convert_trivy_findings(
                     source: Some(source_label.to_string()),
                     source_url: vuln.primary_url.clone(),
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    // Trivy already evaluated the version match; we only see the
+                    // resulting finding, not the range evidence.
+                    match_basis: crate::models::security::MatchBasis::EngineReported,
                 })
         })
         .collect()
@@ -6377,6 +6380,7 @@ pub fn retain_proxy_findings(findings: &[RawFinding]) -> Vec<ProxyFinding> {
             package_version: f.affected_version.clone(),
             fixed_version: f.fixed_version.clone(),
             title: (!f.title.trim().is_empty()).then(|| f.title.clone()),
+            match_basis: f.match_basis.as_str().to_string(),
         });
     }
     out
@@ -7650,6 +7654,9 @@ pub struct AdvisoryMatch {
     pub fixed_version: Option<String>,
     pub source: String,
     pub source_url: Option<String>,
+    /// How firmly the match was established (#5179).
+    #[serde(default)]
+    pub match_basis: crate::models::security::MatchBasis,
 }
 
 /// An advisory lookup's result: matches kept per dependency, plus whether the
@@ -8328,6 +8335,7 @@ impl AdvisoryClient {
             .unwrap_or_default();
 
         let fixed_version = Self::osv_fixed_version(vuln, dep);
+        let match_basis = Self::osv_match_basis(vuln, dep);
 
         AdvisoryMatch {
             id: id.clone(),
@@ -8339,6 +8347,7 @@ impl AdvisoryClient {
             fixed_version,
             source: "osv.dev".to_string(),
             source_url: Some(format!("https://osv.dev/vulnerability/{}", id)),
+            match_basis,
         }
     }
 
@@ -8352,6 +8361,71 @@ impl AdvisoryClient {
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))?;
         Some(line.chars().take(MAX_CHARS).collect())
+    }
+
+    /// How firmly an OSV/GHSA match was established (#5179).
+    fn osv_match_basis(
+        vuln: &serde_json::Value,
+        dep: Option<&Dependency>,
+    ) -> crate::models::security::MatchBasis {
+        let Some(affected) = vuln.get("affected").and_then(|v| v.as_array()) else {
+            return crate::models::security::MatchBasis::NoVersionBounds;
+        };
+        let matching = dep.and_then(|d| {
+            let want = Self::normalize_package_name(&d.name);
+            affected.iter().find(|a| {
+                let pkg = a.get("package");
+                let name = pkg.and_then(|p| p.get("name")).and_then(|n| n.as_str());
+                let eco = pkg
+                    .and_then(|p| p.get("ecosystem"))
+                    .and_then(|e| e.as_str());
+                let same_eco = match eco {
+                    Some(e) if d.ecosystem != ECOSYSTEM_UNSCOPED => {
+                        e.eq_ignore_ascii_case(&d.ecosystem)
+                    }
+                    _ => true,
+                };
+                name.is_some_and(|n| Self::normalize_package_name(n) == want) && same_eco
+            })
+        });
+        let Some(entry) = matching.or_else(|| affected.first()) else {
+            return crate::models::security::MatchBasis::NoVersionBounds;
+        };
+        let has_version_range =
+            entry
+                .get("ranges")
+                .and_then(|r| r.as_array())
+                .is_some_and(|ranges| {
+                    ranges.iter().any(|r| {
+                        let is_git = r
+                            .get("type")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("GIT"));
+                        if is_git {
+                            return false;
+                        }
+                        r.get("events")
+                            .and_then(|e| e.as_array())
+                            .is_some_and(|events| {
+                                events.iter().any(|e| {
+                                    e.get("introduced").is_some()
+                                        || e.get("fixed").is_some()
+                                        || e.get("last_affected").is_some()
+                                })
+                            })
+                    })
+                });
+        if has_version_range {
+            return crate::models::security::MatchBasis::VersionEvaluated;
+        }
+        if entry
+            .get("versions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|v| !v.is_empty())
+        {
+            return crate::models::security::MatchBasis::VersionEvaluated;
+        }
+        crate::models::security::MatchBasis::NoVersionBounds
     }
 
     /// The `fixed` event of the `affected` entry that describes `dep`.
@@ -8647,6 +8721,11 @@ impl AdvisoryClient {
                 })
             });
 
+        let match_basis = if fixed_version.is_some() {
+            crate::models::security::MatchBasis::VersionEvaluated
+        } else {
+            crate::models::security::MatchBasis::EngineReported
+        };
         Some(AdvisoryMatch {
             id: ghsa_id,
             summary,
@@ -8657,6 +8736,7 @@ impl AdvisoryClient {
             fixed_version,
             source: "github".to_string(),
             source_url: html_url,
+            match_basis,
         })
     }
 }
@@ -9682,6 +9762,23 @@ impl DependencyScanner {
                         .finding_class
                         .most_severe(Self::class_of(&advisory_match));
                     survivor.severity = survivor.finding_class.graded_severity(survivor.severity);
+                    // #5179: keep the strongest match basis across duplicates.
+                    survivor.match_basis = {
+                        fn rank(b: crate::models::security::MatchBasis) -> u8 {
+                            match b {
+                                crate::models::security::MatchBasis::VersionEvaluated => 4,
+                                crate::models::security::MatchBasis::EngineReported => 3,
+                                crate::models::security::MatchBasis::NoVersionBounds => 2,
+                                crate::models::security::MatchBasis::AmbiguousIdentity => 1,
+                                crate::models::security::MatchBasis::Unknown => 0,
+                            }
+                        }
+                        if rank(advisory_match.match_basis) > rank(survivor.match_basis) {
+                            advisory_match.match_basis
+                        } else {
+                            survivor.match_basis
+                        }
+                    };
                     for id in std::iter::once(&advisory_match.id).chain(&advisory_match.aliases) {
                         seen_ids.entry(dep_key(id)).or_insert(idx);
                     }
@@ -9770,6 +9867,7 @@ impl DependencyScanner {
                     source: Some(source),
                     source_url: advisory_match.source_url,
                     finding_class,
+                    match_basis: advisory_match.match_basis,
                 });
             }
         }
@@ -13038,6 +13136,7 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+                            match_basis: crate::models::security::MatchBasis::Unknown,
                         }],
                         ..Default::default()
                     })
@@ -13059,6 +13158,7 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+                            match_basis: crate::models::security::MatchBasis::Unknown,
                         }],
                     ))
                 }
@@ -19328,6 +19428,7 @@ mod tests {
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let package = |name: &str, version: &str| RawPackage {
             name: name.to_string(),
@@ -21064,6 +21165,7 @@ tonic-build = "0.12"
             fixed_version: Some("1.0.1".to_string()),
             source: "osv.dev".to_string(),
             source_url: Some("https://osv.dev/vulnerability/GHSA-1234".to_string()),
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(m.id, "GHSA-1234");
         assert_eq!(m.severity, "high");
@@ -21083,6 +21185,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert!(m.summary.is_none());
         assert!(m.aliases.is_empty());
@@ -21100,6 +21203,7 @@ tonic-build = "0.12"
             fixed_version: Some("1.1".to_string()),
             source: "github".to_string(),
             source_url: Some("https://example.com".to_string()),
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let cloned = m.clone();
         assert_eq!(m.id, cloned.id);
@@ -21607,6 +21711,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let expired = Instant::now() - (cache_ttl + Duration::from_secs(60));
         let mut seed = HashMap::new();
@@ -21688,6 +21793,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
@@ -23309,6 +23415,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
@@ -23457,6 +23564,7 @@ tonic-build = "0.12"
             source: source.map(str::to_string),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
@@ -24049,6 +24157,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(
             extract_cve_from_advisory(&m),
@@ -24068,6 +24177,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(
             extract_cve_from_advisory(&m),
@@ -24087,6 +24197,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "github".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(extract_cve_from_advisory(&m), None);
     }
@@ -24103,6 +24214,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(
             extract_cve_from_advisory(&m),
@@ -24126,6 +24238,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(build_finding_title(&m), "Prototype Pollution");
     }
@@ -24142,6 +24255,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         assert_eq!(build_finding_title(&m), "Vulnerability GHSA-5678");
     }
@@ -24162,6 +24276,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let gh = vec![AdvisoryMatch {
             id: "GHSA-2222".to_string(),
@@ -24173,6 +24288,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "github".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let result = dedup_advisories(osv, gh);
         assert_eq!(result.len(), 2);
@@ -24190,6 +24306,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let gh = vec![AdvisoryMatch {
             id: "GHSA-1111".to_string(),
@@ -24201,6 +24318,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "github".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let result = dedup_advisories(osv, gh);
         assert_eq!(result.len(), 1);
@@ -24219,6 +24337,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let gh = vec![AdvisoryMatch {
             id: "CVE-2024-0001".to_string(),
@@ -24230,6 +24349,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "github".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let result = dedup_advisories(osv, gh);
         assert_eq!(result.len(), 1);
@@ -24254,6 +24374,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let result = dedup_advisories(osv, vec![]);
         assert_eq!(result.len(), 1);
@@ -24271,6 +24392,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "github".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let result = dedup_advisories(vec![], gh);
         assert_eq!(result.len(), 1);
@@ -24288,6 +24410,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let gh = vec![
             AdvisoryMatch {
@@ -24300,6 +24423,7 @@ tonic-build = "0.12"
                 fixed_version: None,
                 source: "github".to_string(),
                 source_url: None,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             },
             AdvisoryMatch {
                 id: "CVE-2024-0001".to_string(),
@@ -24311,6 +24435,7 @@ tonic-build = "0.12"
                 fixed_version: None,
                 source: "github".to_string(),
                 source_url: None,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             },
         ];
         let result = dedup_advisories(osv, gh);
@@ -24740,6 +24865,7 @@ tonic-build = "0.12"
             source: Some("trivy".to_string()),
             source_url: Some("https://trivy.dev/vuln/CVE-2024-0001".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "critical");
@@ -24765,6 +24891,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "info");
@@ -24810,6 +24937,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: Some("https://example.com".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let cloned = finding.clone();
         assert_eq!(cloned.severity, finding.severity);
@@ -24839,6 +24967,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         let debug = format!("{:?}", m);
         assert!(debug.contains("AdvisoryMatch"));
@@ -25277,6 +25406,122 @@ tonic-build = "0.12"
         });
         let result = AdvisoryClient::parse_github_advisory(&adv, &dep).unwrap();
         assert!(result.fixed_version.is_none());
+    }
+
+    #[test]
+    fn test_match_basis_parse_round_trip() {
+        for b in crate::models::security::MatchBasis::ALL {
+            assert_eq!(
+                crate::models::security::MatchBasis::parse(b.as_str()),
+                Some(b)
+            );
+        }
+        assert_eq!(crate::models::security::MatchBasis::parse("bogus"), None);
+        assert_eq!(
+            crate::models::security::MatchBasis::parse("Version_Evaluated"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_version_range_is_evaluated() {
+        let dep = Dependency {
+            name: "lodash".to_string(),
+            version: Some("4.17.20".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "lodash", "ecosystem": "npm"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_git_only_range_is_no_bounds() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"},
+                "ranges": [{"type": "GIT", "events": [{"introduced": "abc"}]}]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::NoVersionBounds
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_missing_ranges_is_no_bounds() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"}
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::NoVersionBounds
+        );
+    }
+
+    #[test]
+    fn test_osv_match_basis_explicit_versions_is_evaluated() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let vuln = serde_json::json!({
+            "affected": [{
+                "package": {"name": "pkg", "ecosystem": "npm"},
+                "versions": ["1.0.0", "1.0.1"]
+            }]
+        });
+        assert_eq!(
+            AdvisoryClient::osv_match_basis(&vuln, Some(&dep)),
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+    }
+
+    #[test]
+    fn test_parse_github_advisory_match_basis_follows_fixed_version() {
+        let dep = Dependency {
+            name: "pkg".to_string(),
+            version: Some("1.0.0".to_string()),
+            ecosystem: "npm".to_string(),
+        };
+        let with_fix = serde_json::json!({
+            "ghsa_id": "GHSA-fix-1",
+            "vulnerabilities": [{"first_patched_version": {"identifier": "1.2.3"}}]
+        });
+        let without_fix = serde_json::json!({
+            "ghsa_id": "GHSA-nofix-1"
+        });
+        let fixed = AdvisoryClient::parse_github_advisory(&with_fix, &dep).unwrap();
+        let unfixed = AdvisoryClient::parse_github_advisory(&without_fix, &dep).unwrap();
+        assert_eq!(
+            fixed.match_basis,
+            crate::models::security::MatchBasis::VersionEvaluated
+        );
+        assert_eq!(
+            unfixed.match_basis,
+            crate::models::security::MatchBasis::EngineReported
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -25730,6 +25975,7 @@ tonic-build = "0.12"
             fixed_version: None,
             source: "osv.dev".to_string(),
             source_url: None,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let gh = vec![
             AdvisoryMatch {
@@ -25742,6 +25988,7 @@ tonic-build = "0.12"
                 fixed_version: None,
                 source: "github".to_string(),
                 source_url: None,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             },
             AdvisoryMatch {
                 id: "GHSA-yyy".to_string(),
@@ -25753,6 +26000,7 @@ tonic-build = "0.12"
                 fixed_version: None,
                 source: "github".to_string(),
                 source_url: None,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             },
         ];
         let result = dedup_advisories(osv, gh);
@@ -28839,6 +29087,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }];
         let out = ScanOutput::findings_only(findings);
         assert_eq!(out.findings.len(), 1);
@@ -29708,6 +29957,7 @@ tonic-build = "0.12"
                         source: Some("grype".to_string()),
                         source_url: None,
                         finding_class: crate::models::security::FindingClass::Vulnerability,
+                        match_basis: crate::models::security::MatchBasis::Unknown,
                     }])),
                 }
             }
@@ -30231,6 +30481,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }],
         })];
         let artifact = conda_artifact();
@@ -30292,6 +30543,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }],
         })];
         let verdict = run_inline_proxy_scanners_target(
@@ -31774,6 +32026,7 @@ tonic-build = "0.12"
                         source: None,
                         source_url: None,
                         finding_class: Default::default(),
+                        match_basis: crate::models::security::MatchBasis::Unknown,
                     }],
                     packages: vec![RawPackage {
                         name: "libretry".to_string(),
@@ -32887,6 +33140,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
         // Three catalog entries for the uploaded component (pin + shipped
         // lockfile + staged shrinkwrap) plus one genuine transitive at a
@@ -32971,6 +33225,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         };
 
         let scanner = Arc::new(PinRecordingScanner::new(vec![dup(), dup(), dup()]));
@@ -33103,6 +33358,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         })
         .collect();
 
@@ -33270,6 +33526,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }],
         });
         let service = scanner_service_with(&fx, scanner.clone());
@@ -34797,6 +35054,7 @@ tonic-build = "0.12"
                 source: Some("test".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }
         }
 
@@ -36749,6 +37007,7 @@ tonic-build = "0.12"
                 source: Some("osv (conda alias)".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }
         }
 
@@ -36766,6 +37025,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                match_basis: crate::models::security::MatchBasis::Unknown,
             }
         }
 

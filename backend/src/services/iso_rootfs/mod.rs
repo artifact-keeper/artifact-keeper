@@ -99,16 +99,6 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Wall-clock limit on the selective extraction.
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Address-space rlimit on each `unsquashfs` child. With one processor and
-/// 32 MiB data and fragment queues it needs well under 256 MiB for a full
-/// desktop image; the cap stops a crafted image whose metadata tables
-/// decompress to far more than the image itself from exhausting the pod.
-const UNSQUASHFS_ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// CPU-time rlimit on each `unsquashfs` child, in seconds: a backstop to the
-/// wall-clock timeouts that also holds when the host is heavily loaded.
-const UNSQUASHFS_CPU_SECONDS: u64 = 300;
-
 /// `-da` / `-fr` queue sizes (MiB) for the extraction. The defaults are
 /// 256 MiB each; the package database is small.
 const UNSQUASHFS_QUEUE_MIB: &str = "32";

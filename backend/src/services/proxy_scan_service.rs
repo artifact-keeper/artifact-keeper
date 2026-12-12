@@ -1818,17 +1818,18 @@ impl ProxyScanService {
             findings.iter().map(|f| f.package_version.clone()).collect();
         let fixed: Vec<Option<String>> = findings.iter().map(|f| f.fixed_version.clone()).collect();
         let titles: Vec<Option<String>> = findings.iter().map(|f| f.title.clone()).collect();
+        let match_bases: Vec<String> = findings.iter().map(|f| f.match_basis.clone()).collect();
 
         sqlx::query(
             r#"
             INSERT INTO proxy_scan_findings (
                 checksum_sha256, scan_type, cve_id, severity,
-                package_name, package_version, fixed_version, title, recorded_at
+                package_name, package_version, fixed_version, title, match_basis, recorded_at
             )
             SELECT $1, $2, u.cve_id, u.severity,
-                   u.package_name, u.package_version, u.fixed_version, u.title, now()
-            FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
-                AS u(cve_id, severity, package_name, package_version, fixed_version, title)
+                   u.package_name, u.package_version, u.fixed_version, u.title, u.match_basis, now()
+            FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[])
+                AS u(cve_id, severity, package_name, package_version, fixed_version, title, match_basis)
             ON CONFLICT (
                 checksum_sha256, scan_type, cve_id,
                 COALESCE(package_name, ''), COALESCE(package_version, '')
@@ -1837,6 +1838,7 @@ impl ProxyScanService {
                 severity = EXCLUDED.severity,
                 fixed_version = COALESCE(EXCLUDED.fixed_version, proxy_scan_findings.fixed_version),
                 title = COALESCE(EXCLUDED.title, proxy_scan_findings.title),
+                match_basis = EXCLUDED.match_basis,
                 recorded_at = now()
             "#,
         )
@@ -1848,6 +1850,7 @@ impl ProxyScanService {
         .bind(&versions)
         .bind(&fixed)
         .bind(&titles)
+        .bind(&match_bases)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1878,9 +1881,10 @@ impl ProxyScanService {
             Option<String>,
             Option<String>,
             Option<String>,
+            String,
         )> = sqlx::query_as(
             r#"
-            SELECT cve_id, severity, package_name, package_version, fixed_version, title
+            SELECT cve_id, severity, package_name, package_version, fixed_version, title, match_basis
             FROM proxy_scan_findings
             WHERE checksum_sha256 = $1 AND scan_type = $2
             ORDER BY CASE severity
@@ -1905,7 +1909,15 @@ impl ProxyScanService {
         Ok(rows
             .into_iter()
             .map(
-                |(cve_id, severity, package_name, package_version, fixed_version, title)| {
+                |(
+                    cve_id,
+                    severity,
+                    package_name,
+                    package_version,
+                    fixed_version,
+                    title,
+                    match_basis,
+                )| {
                     crate::models::security::ProxyFinding {
                         cve_id,
                         severity,
@@ -1913,6 +1925,7 @@ impl ProxyScanService {
                         package_version,
                         fixed_version,
                         title,
+                        match_basis,
                     }
                 },
             )
@@ -2720,6 +2733,7 @@ mod tests {
             package_version: Some("0.15.0".to_string()),
             fixed_version: Some("0.15.3".to_string()),
             title: Some(format!("{cve} in {pkg}")),
+            match_basis: "unknown".to_string(),
         };
 
         assert!(
