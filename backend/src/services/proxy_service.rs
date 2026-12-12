@@ -3522,6 +3522,13 @@ pub struct UpstreamModuleLocation {
     pub effective_url: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheReadMode {
+    Fresh,
+    Stale,
+    Auxiliary,
+}
+
 #[derive(Clone)]
 pub(crate) struct CacheStore {
     storage: Arc<StorageService>,
@@ -3593,7 +3600,11 @@ impl CacheStore {
         self.get_inner(
             cache_key,
             metadata_key,
-            allow_stale,
+            if allow_stale {
+                CacheReadMode::Stale
+            } else {
+                CacheReadMode::Fresh
+            },
             preloaded_metadata,
             mutability,
             None,
@@ -3610,21 +3621,21 @@ impl CacheStore {
         &self,
         cache_key: &str,
         metadata_key: &str,
-        allow_stale: bool,
+        mode: CacheReadMode,
         preloaded_metadata: Option<CacheMetadata>,
         mutability: Option<cache_classifier::Mutability>,
         prefetched_body: Option<Result<Bytes>>,
     ) -> Result<Option<CachedBody>> {
-        // Per-branch proxy-cache observability (#1263 follow-up / PR #1284).
-        // Only the FRESH lookup (`allow_stale == false`) is counted: that is
-        // the single per-request cache-read decision the original PR
-        // instrumented on `get_cached_artifact`. The stale fallback
-        // (`allow_stale == true`) is a *second* body read that only runs
-        // after the fresh read already recorded a `miss_*`/`error` outcome
-        // for the same request (via `revalidate_stale`), so counting it too
-        // would double-count. The repo label is derived from the cache_key
-        // prefix; see `repo_key_from_cache_key`.
+        let allow_stale = mode == CacheReadMode::Stale;
+        // Count the primary cache decision once. Stale fallbacks and optional
+        // response enrichment reads (such as Maven's cached SHA1) are not
+        // additional artifact requests.
         let repo_label = repo_key_from_cache_key(&self.scope, cache_key);
+        let record_lookup = |outcome| {
+            if mode == CacheReadMode::Fresh {
+                record_proxy_cache_lookup(repo_label, outcome);
+            }
+        };
 
         // Load metadata — or reuse the caller's sidecar (#3951). Fresh treats
         // a read/parse error as a miss (B6); stale propagates it via `?` to
@@ -3640,12 +3651,14 @@ impl CacheStore {
             match self.load_metadata(metadata_key).await {
                 Ok(Some(m)) => m,
                 Ok(None) => {
-                    tracing::debug!(
-                        cache_key = %cache_key,
-                        metadata_key = %metadata_key,
-                        "Proxy cache miss: metadata sidecar absent"
-                    );
-                    record_proxy_cache_lookup(repo_label, "miss_no_metadata");
+                    if mode == CacheReadMode::Fresh {
+                        tracing::debug!(
+                            cache_key = %cache_key,
+                            metadata_key = %metadata_key,
+                            "Proxy cache miss: metadata sidecar absent"
+                        );
+                    }
+                    record_lookup("miss_no_metadata");
                     return Ok(None);
                 }
                 Err(e) => {
@@ -3654,7 +3667,7 @@ impl CacheStore {
                         error = %e,
                         "proxy cache metadata read failed; treating as miss and refetching upstream"
                     );
-                    record_proxy_cache_lookup(repo_label, "error");
+                    record_lookup("error");
                     return Ok(None);
                 }
             }
@@ -3667,7 +3680,7 @@ impl CacheStore {
                 expires_at = %metadata.expires_under(mutability),
                 "Proxy cache miss: entry expired"
             );
-            record_proxy_cache_lookup(repo_label, "miss_expired");
+            record_lookup("miss_expired");
             return Ok(None);
         }
 
@@ -3695,7 +3708,7 @@ impl CacheStore {
                             actual = %actual_checksum,
                             "Proxy cache miss: checksum mismatch (cache will be refilled)"
                         );
-                        record_proxy_cache_lookup(repo_label, "miss_checksum_mismatch");
+                        record_lookup("miss_checksum_mismatch");
                     }
                     return Ok(None);
                 }
@@ -3708,7 +3721,7 @@ impl CacheStore {
                     );
                 } else {
                     tracing::debug!(cache_key = %cache_key, "Proxy cache hit");
-                    record_proxy_cache_lookup(repo_label, "hit");
+                    record_lookup("hit");
                 }
                 // #4581: a stale read (`allow_stale`) is marked with the
                 // entry's stamped expiry; a fresh read carries no marker. The
@@ -3733,7 +3746,7 @@ impl CacheStore {
                         cache_key = %cache_key,
                         "Proxy cache miss: content object absent (metadata existed)"
                     );
-                    record_proxy_cache_lookup(repo_label, "miss_no_content");
+                    record_lookup("miss_no_content");
                 }
                 Ok(None)
             }
@@ -3757,7 +3770,7 @@ impl CacheStore {
                         error = %e,
                         "proxy cache read failed; treating as miss and refetching upstream"
                     );
-                    record_proxy_cache_lookup(repo_label, "error");
+                    record_lookup("error");
                     Ok(None)
                 }
             }
@@ -7324,7 +7337,19 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
     ) -> Result<Option<CachedBody>> {
-        self.cached_artifact_by_path(repo_key, path, false).await
+        self.cached_artifact_by_path(repo_key, path, false, CacheReadMode::Fresh)
+            .await
+    }
+
+    /// Read optional response metadata using the same cache validation as
+    /// the artifact read, without counting it as a separate cache lookup.
+    pub(crate) async fn get_auxiliary_cached_artifact_by_path(
+        &self,
+        repo_key: &str,
+        path: &str,
+    ) -> Result<Option<CachedBody>> {
+        self.cached_artifact_by_path(repo_key, path, false, CacheReadMode::Auxiliary)
+            .await
     }
 
     /// [`Self::get_cached_artifact_by_path`] with the sidecar read through the
@@ -7337,7 +7362,8 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
     ) -> Result<Option<CachedBody>> {
-        self.cached_artifact_by_path(repo_key, path, true).await
+        self.cached_artifact_by_path(repo_key, path, true, CacheReadMode::Fresh)
+            .await
     }
 
     async fn cached_artifact_by_path(
@@ -7345,6 +7371,7 @@ impl ProxyService {
         repo_key: &str,
         path: &str,
         memoised: bool,
+        mode: CacheReadMode,
     ) -> Result<Option<CachedBody>> {
         // #4506: the Remote's origin policy applies to its cached content too.
         self.ensure_origin_policy_allows_for(RemoteRef::Key(repo_key))
@@ -7362,7 +7389,7 @@ impl ProxyService {
         };
         let mutability = self.effective_mutability_by_key(repo_key, path).await;
         self.cache_store
-            .get(&cache_key, &metadata_key, false, metadata, mutability)
+            .get_inner(&cache_key, &metadata_key, mode, metadata, mutability, None)
             .await
     }
 
@@ -12274,7 +12301,7 @@ impl ProxyService {
                     .get_inner(
                         cache_key,
                         metadata_key,
-                        false,
+                        CacheReadMode::Fresh,
                         metadata.clone(),
                         None,
                         prefetched_body,
@@ -13426,6 +13453,47 @@ pub(crate) fn build_stale_cache_headers() -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_auxiliary_cache_miss_does_not_count_as_artifact_lookup_7051() {
+        use crate::services::storage_service::FilesystemBackend;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
+            dir.path().to_path_buf(),
+        ))));
+        let store = CacheStore::new(storage, ProxyCacheScope::unscoped());
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+
+        for (path, mode) in [
+            ("artifact.jar.sha1", CacheReadMode::Auxiliary),
+            ("artifact.jar", CacheReadMode::Fresh),
+        ] {
+            let cache_key = format!("proxy-cache/maven-remote/{path}");
+            let metadata_key = format!("{cache_key}/__cache_meta__.json");
+            let cached = store
+                .get_inner(&cache_key, &metadata_key, mode, None, None, None)
+                .await
+                .unwrap();
+            assert!(cached.is_none());
+            let metric_count = handle
+                .render()
+                .lines()
+                .filter(|line| line.starts_with("ak_proxy_cache_lookups_total{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                })
+                .sum::<u64>();
+            assert_eq!(metric_count, u64::from(mode == CacheReadMode::Fresh));
+        }
+    }
 
     #[test]
     fn json_post_endpoint_accepts_only_clean_non_rooted_relative_targets() {
