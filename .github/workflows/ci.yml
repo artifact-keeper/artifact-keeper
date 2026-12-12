@@ -1259,7 +1259,7 @@ jobs:
       # the other install-action steps; check-action-pins.sh refuses an
       # unversioned entry.
       - name: Install cargo-llvm-cov, cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
@@ -1666,7 +1666,7 @@ jobs:
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
       - name: Install cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
 
@@ -2196,7 +2196,7 @@ jobs:
         run: python3 scripts/ci/test-shards.py check
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest@0.9.152
 
@@ -4252,7 +4252,7 @@ jobs:
           toolchain: 1.98.0
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           # Exact version (#6180), the one release.yml pins (#6178).
           tool: cargo-audit@0.23.0
