@@ -183,7 +183,7 @@ metrics-exporter-prometheus = "0.18"
 # `layers::Fanout` puts the Prometheus and OTel recorders side by side (#4337);
 # it needs no feature. The backend's dev-dependencies add `debugging` for the
 # `DebuggingRecorder` tests.
-metrics-util = { version = "0.20", default-features = false }
+metrics-util = { version = "0.21", default-features = false }
 
 # Error handling
 thiserror = "2.0"
