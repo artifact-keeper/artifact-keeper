@@ -87,7 +87,7 @@ pub const OCI_BLOB_DEDUP_PREFIX: &str = "oci-blobs/";
 /// purpose — it is the column `RepositoryService::check_quota` sums, so
 /// rewriting it would silently loosen every OCI repository's quota.
 ///
-/// [`PATH_REF_UNION_SQL`] deliberately keeps its `oci-manifests/%` rows: that
+/// [`path_ref_union_sql`] deliberately keeps its `oci-manifests/%` rows: that
 /// relation drives the *logical* per-path tree, where an image node is expected
 /// to weigh the image, and layer blobs are excluded from it entirely (they
 /// carry no path), so no double count arises there.
@@ -146,19 +146,32 @@ const _: () = assert!(crate::storage::keys::prefix_matches("oci-manifests/"));
 /// unattributed_bytes` still reconciles with the repo-level logical total.
 /// OCI *manifests* do have paths (`v2/<image>/manifests/<ref>` artifact rows),
 /// so the tree still groups per image name at `v2/<image>/`.
-const PATH_REF_UNION_SQL: &str = concat!(
-    r#"
+fn path_ref_union_sql(repo_filter: Option<&str>) -> String {
+    let artifacts_where = match repo_filter {
+        Some(param) => format!(
+            "repository_id = {param}\n       AND is_deleted = false\n       AND storage_key NOT LIKE 'proxy-cache/%'"
+        ),
+        None => "is_deleted = false\n       AND storage_key NOT LIKE 'proxy-cache/%'".to_string(),
+    };
+    let cache_where = match repo_filter {
+        Some(param) => format!(
+            "repository_id = {param}\n       AND {}",
+            crate::services::proxy_catalog::not_placeholder_sql!()
+        ),
+        None => crate::services::proxy_catalog::not_placeholder_sql!().to_string(),
+    };
+    format!(
+        r#"
     SELECT repository_id, path, storage_key AS dedup_key, size_bytes
       FROM artifacts
-     WHERE is_deleted = false
-       AND storage_key NOT LIKE 'proxy-cache/%'
+     WHERE {artifacts_where}
     UNION ALL
     SELECT repository_id, path, storage_key AS dedup_key, size_bytes
       FROM proxy_cache_artifacts
-     WHERE "#,
-    crate::services::proxy_catalog::not_placeholder_sql!(),
-    "\n"
-);
+     WHERE {cache_where}
+"#
+    )
+}
 
 /// Maximum directory depth materialized into `repository_path_storage_stats`.
 ///
@@ -338,14 +351,12 @@ impl StorageStatsService {
         }
     }
 
-    /// Run the single heavy aggregate: normalise the three sources into
-    /// `repo_object`, then per `(repository_id, dedup_key)` compute the object
-    /// size, in-repo reference count, and global distinct-repo count.
-    async fn load_repo_object_rows(&self) -> Result<Vec<RepoObjectRow>> {
-        // `MAX(size_bytes)` per (repo, key) mirrors the proven GC `per_digest`
-        // pattern: identical-size content-addressed rows collapse to one
-        // physical size. `repo_count` is the global distinct-repo count for the
-        // key (the single expensive cross-repo pass, bounded by object count).
+    /// Run the heavy aggregate in Postgres and return one row per repository.
+    ///
+    /// This keeps backend memory bounded to O(repositories) instead of
+    /// O(distinct (repository, dedup key)) rows. The cross-repo key counts
+    /// are computed in SQL; only the per-repo totals are fetched.
+    async fn load_repo_aggregates(&self) -> Result<ComputedStats> {
         let sql = format!(
             r#"
             WITH repo_object AS ({union}),
@@ -364,12 +375,13 @@ impl StorageStatsService {
                 GROUP BY dedup_key
             )
             SELECT prk.repository_id,
-                   prk.dedup_key,
-                   prk.size_bytes,
-                   prk.ref_count,
-                   krc.repo_count
+                   COALESCE(SUM(prk.size_bytes * prk.ref_count), 0)::BIGINT AS logical_bytes,
+                   COALESCE(SUM(prk.size_bytes), 0)::BIGINT                  AS physical_bytes,
+                   COALESCE(SUM(prk.size_bytes) FILTER (WHERE krc.repo_count <= 1), 0)::BIGINT AS unique_bytes,
+                   COUNT(*)::BIGINT                                           AS blob_count
             FROM per_repo_key prk
             JOIN key_repo_count krc ON krc.dedup_key = prk.dedup_key
+            GROUP BY prk.repository_id
             "#,
             union = REPO_OBJECT_UNION_SQL,
         );
@@ -379,21 +391,67 @@ impl StorageStatsService {
             .await
             .map_err(AppError::Sqlx)?;
 
-        rows.into_iter()
-            .map(|row| {
-                Ok(RepoObjectRow {
-                    repository_id: row
-                        .try_get("repository_id")
-                        .map_err(|e| AppError::Database(e.to_string()))?,
-                    dedup_key: row
-                        .try_get("dedup_key")
-                        .map_err(|e| AppError::Database(e.to_string()))?,
-                    size_bytes: row.try_get("size_bytes").unwrap_or(0),
-                    ref_count: row.try_get("ref_count").unwrap_or(0),
-                    repo_count: row.try_get("repo_count").unwrap_or(0),
-                })
-            })
-            .collect()
+        let mut per_repo: HashMap<Uuid, RepoStats> = HashMap::new();
+        let mut filesystem_instance_unique_bytes: i64 = 0;
+
+        for row in rows {
+            let repository_id: Uuid = row
+                .try_get("repository_id")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let logical_bytes: i64 = row.try_get("logical_bytes").unwrap_or(0);
+            let physical_bytes: i64 = row.try_get("physical_bytes").unwrap_or(0);
+            let unique_bytes_instance: i64 = row.try_get("unique_bytes").unwrap_or(0);
+            let blob_count: i64 = row.try_get("blob_count").unwrap_or(0);
+
+            let unique_bytes = match self.scope {
+                DedupScope::PerRepo => physical_bytes,
+                DedupScope::Instance => unique_bytes_instance,
+            };
+            filesystem_instance_unique_bytes += physical_bytes;
+            per_repo.insert(
+                repository_id,
+                RepoStats {
+                    logical_bytes,
+                    physical_bytes,
+                    unique_bytes,
+                    shared_bytes: physical_bytes - unique_bytes,
+                    blob_count,
+                },
+            );
+        }
+
+        let instance_unique_bytes = match self.scope {
+            DedupScope::PerRepo => filesystem_instance_unique_bytes,
+            DedupScope::Instance => self.load_instance_unique_bytes().await?,
+        };
+
+        Ok(ComputedStats {
+            per_repo,
+            instance_unique_bytes,
+        })
+    }
+
+    /// Global distinct-key physical footprint, computed in SQL (one row).
+    async fn load_instance_unique_bytes(&self) -> Result<i64> {
+        let sql = format!(
+            r#"
+            WITH repo_object AS ({union}),
+            key_size AS (
+                SELECT dedup_key, MAX(size_bytes) AS size_bytes
+                FROM repo_object
+                GROUP BY dedup_key
+            )
+            SELECT COALESCE(SUM(size_bytes), 0)::BIGINT AS instance_unique_bytes
+            FROM key_size
+            "#,
+            union = REPO_OBJECT_UNION_SQL,
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            .fetch_one(&self.db)
+            .await
+            .map_err(AppError::Sqlx)?;
+        row.try_get("instance_unique_bytes")
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Full refresh: recompute every repository's footprint + the instance
@@ -474,92 +532,77 @@ impl StorageStatsService {
     }
 
     async fn recompute_all_once(&self) -> Result<()> {
-        let rows = self.load_repo_object_rows().await?;
-        let computed = compute_stats(&rows, self.scope);
+        let computed = self.load_repo_aggregates().await?;
         self.persist(&computed).await?;
-        // `recompute_path_stats_once`, not `recompute_path_stats`: the retry
-        // is already wrapped around this whole method, and nesting the two
-        // would multiply the attempt budget instead of bounding it.
         self.recompute_path_stats_once().await
     }
 
     /// Rebuild `repository_path_storage_stats` (#2601): one row per
     /// (repository, path prefix) with logical/physical/file/blob figures.
     ///
-    /// Runs entirely set-based in Postgres — the path-bearing union is
-    /// exploded into its ancestor prefixes (capped at
-    /// [`MAX_MATERIALIZED_PATH_DEPTH`]) with a `generate_series` lateral,
-    /// deduplicated per `(repo, prefix, dedup_key)`, aggregated per node, and
-    /// inserted in one statement. Nothing is shipped to the app; API reads are
-    /// then index lookups on the materialized rows (#2516 readiness).
-    ///
-    /// Delete + reinsert inside one transaction: readers never observe a
-    /// partially-rebuilt tree, and pruned paths cannot leave stale rows. A
-    /// transaction-scoped advisory lock serializes concurrent rebuilds (the
-    /// cron tick can overlap a GC-triggered refresh) — the loser simply
-    /// rebuilds again, which is idempotent. An incremental (trigger-maintained)
-    /// variant is the deferred 1.7.0 perf follow-up alongside the P1 keyset
-    /// recompute (#2056).
+    /// Runs entirely set-based in Postgres. Each repository is rebuilt in its
+    /// own short transaction so peak transaction duration is bounded by one
+    /// repository instead of the whole instance. A per-repository advisory lock
+    /// serializes concurrent rebuilds for the same repository.
     pub async fn recompute_path_stats(&self) -> Result<()> {
-        // The whole rebuild is one transaction and is idempotent, so a lost
-        // lock race is simply re-run (#4004). See
-        // [`recompute_path_stats_once`] for why the race is now rare.
-        crate::db::retry_on_deadlock("storage-stats path rebuild", || {
-            self.recompute_path_stats_once()
-        })
-        .await
+        let repo_ids = self.list_repository_ids().await?;
+        for repo_id in &repo_ids {
+            crate::db::retry_on_deadlock("storage-stats path rebuild", || {
+                self.recompute_path_stats_for_repo(*repo_id)
+            })
+            .await?;
+        }
+        self.prune_stale_path_stats(&repo_ids).await?;
+        Ok(())
     }
 
     async fn recompute_path_stats_once(&self) -> Result<()> {
+        self.recompute_path_stats().await
+    }
+
+    async fn list_repository_ids(&self) -> Result<Vec<Uuid>> {
+        let rows = sqlx::query("SELECT id FROM repositories ORDER BY id")
+            .fetch_all(&self.db)
+            .await
+            .map_err(AppError::Sqlx)?;
+        rows.into_iter()
+            .map(|row| {
+                row.try_get("id")
+                    .map_err(|e| AppError::Database(e.to_string()))
+            })
+            .collect()
+    }
+
+    async fn recompute_path_stats_for_repo(&self, repo_id: Uuid) -> Result<()> {
         let mut tx = self.db.begin().await.map_err(AppError::Sqlx)?;
 
-        // Serialize whole-table rebuilds: without this, two overlapping
-        // refreshers both DELETE against the same snapshot and then collide on
-        // the PK during reinsert. Released automatically at commit/rollback.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('repository_path_storage_stats_rebuild'))",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::Sqlx)?;
-
-        // Lock the parent rows FIRST, before anything in this transaction
-        // touches a table that carries `repositories(id)` (#4004).
-        //
-        // The rebuild's natural order is child-then-parent: it DELETEs every
-        // `repository_path_storage_stats` row, then re-INSERTs them, and the
-        // INSERT's referential-integrity trigger takes a KEY SHARE lock on the
-        // referenced `repositories` row. `DELETE FROM repositories` runs the
-        // opposite way — it locks the repository row, then CASCADEs into
-        // `repository_path_storage_stats`. Overlap the two and Postgres has a
-        // cycle: the delete waits for a path-stats row this transaction
-        // deleted, this transaction waits for the repository row the delete
-        // holds, and 40P01 aborts one of them (the delete, in the CI failure
-        // that surfaced this).
-        //
-        // Taking the same locks the INSERT would take anyway, up front and in
-        // a deterministic order, makes both sides acquire `repositories`
-        // before `repository_path_storage_stats`, which is precisely what a
-        // cycle needs to not exist. KEY SHARE is the weakest lock that
-        // conflicts with a DELETE of the row: concurrent UPDATEs of a
-        // repository's non-key columns, and concurrent writers of any other
-        // child table, are unaffected. A repository DELETE that arrives mid
-        // rebuild now WAITS for it instead of deadlocking, which is the
-        // intended trade — the table is small and the rebuild is short.
-        sqlx::query("SELECT id FROM repositories ORDER BY id FOR KEY SHARE")
+        // Serialize rebuilds for this repository so two refreshers do not
+        // collide on the (repository_id, prefix) primary key.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('repository_path_storage_stats_rebuild'), hashtext($1::text))")
+            .bind(repo_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::Sqlx)?;
 
-        sqlx::query("DELETE FROM repository_path_storage_stats")
+        // Lock the parent row before touching the child table to keep the lock
+        // order consistent with repository deletion (#4004).
+        let repo_exists = sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE")
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::Sqlx)?
+            .is_some();
+        if !repo_exists {
+            tx.rollback().await.map_err(AppError::Sqlx)?;
+            return Ok(());
+        }
+
+        sqlx::query("DELETE FROM repository_path_storage_stats WHERE repository_id = $1")
+            .bind(repo_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::Sqlx)?;
 
-        // Explode each path-bearing reference into its ancestor prefixes:
-        // depth 0 is the root (''), depth g is the first g segments joined by
-        // '/'. The file's own full path is never a prefix node (g stops at
-        // cardinality - 1), so leaves aggregate into their parent directory.
         let insert_sql = format!(
             r#"
             WITH path_ref AS ({union}),
@@ -598,34 +641,23 @@ impl StorageStatsService {
               FROM per_prefix_key
              GROUP BY repository_id, prefix, depth
             "#,
-            union = PATH_REF_UNION_SQL,
+            union = path_ref_union_sql(Some("$1")),
             max_depth = MAX_MATERIALIZED_PATH_DEPTH,
         );
         sqlx::query(sqlx::AssertSqlSafe(&*insert_sql))
+            .bind(repo_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::Sqlx)?;
 
         // OCI layer bytes have no logical path; record them on the root row so
         // the tree total still reconciles with the repo-level logical total.
-        // The upsert also creates the root row for blob-only repositories.
-        // The `EXISTS` guard skips repositories deleted mid-recompute (#3957):
-        // this table carries the same `repositories(id)` FK, and skipping is
-        // correct because the rows cascade away with the repository.
-        //
-        // Like the per-repo upsert in `persist`, the guard leaves a window the
-        // RI trigger can still trip (see [`is_fk_violation`]), so a 23503 is
-        // retried once and then skipped for this tick rather than failing the
-        // rebuild — the next tick recomputes it. Each attempt runs inside its
-        // own SAVEPOINT: a failed statement aborts the whole transaction, and
-        // rolling back to the savepoint is what lets the tree rebuild above
-        // still commit.
         let root_row_sql = r#"
             INSERT INTO repository_path_storage_stats
                 (repository_id, prefix, depth, unattributed_bytes, computed_at)
             SELECT b.repository_id, '', 0, SUM(b.size_bytes)::BIGINT, now()
               FROM oci_blobs b
-             WHERE EXISTS (SELECT 1 FROM repositories r WHERE r.id = b.repository_id)
+             WHERE b.repository_id = $1
              GROUP BY b.repository_id
             ON CONFLICT (repository_id, prefix) DO UPDATE
                SET unattributed_bytes = EXCLUDED.unattributed_bytes,
@@ -633,7 +665,11 @@ impl StorageStatsService {
             "#;
         for attempt in 1..=OCI_ROOT_ROW_FK_ATTEMPTS {
             let mut savepoint = tx.begin().await.map_err(AppError::Sqlx)?;
-            match sqlx::query(root_row_sql).execute(&mut *savepoint).await {
+            match sqlx::query(root_row_sql)
+                .bind(repo_id)
+                .execute(&mut *savepoint)
+                .await
+            {
                 Ok(_) => {
                     savepoint.commit().await.map_err(AppError::Sqlx)?;
                     break;
@@ -642,8 +678,9 @@ impl StorageStatsService {
                     savepoint.rollback().await.map_err(AppError::Sqlx)?;
                     if attempt == OCI_ROOT_ROW_FK_ATTEMPTS {
                         tracing::warn!(
-                            "Repository deleted mid-recompute, skipping the OCI root-row \
+                            "Repository {} was deleted mid-recompute, skipping its OCI root-row \
                              stats upsert for this tick: {}",
+                            repo_id,
                             e
                         );
                     }
@@ -656,6 +693,17 @@ impl StorageStatsService {
         }
 
         tx.commit().await.map_err(AppError::Sqlx)
+    }
+
+    async fn prune_stale_path_stats(&self, live_repo_ids: &[Uuid]) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM repository_path_storage_stats WHERE NOT (repository_id = ANY($1))",
+        )
+        .bind(live_repo_ids)
+        .execute(&self.db)
+        .await
+        .map_err(AppError::Sqlx)?;
+        Ok(())
     }
 
     /// Persist a computed snapshot: upsert every repo row, prune repos that no
@@ -835,9 +883,10 @@ mod tests {
         );
         // The path tree is a LOGICAL view and intentionally keeps manifests:
         // layer blobs carry no path, so it has no double count to fix.
+        let path_union = path_ref_union_sql(None);
         assert!(
-            !PATH_REF_UNION_SQL.contains("oci-manifests"),
-            "PATH_REF_UNION_SQL must keep OCI manifest rows so the per-image tree \
+            !path_union.contains("oci-manifests"),
+            "path tree union must keep OCI manifest rows so the per-image tree \
              node still weighs the image"
         );
     }
@@ -969,9 +1018,10 @@ mod tests {
         // The tree union must never include oci_blobs (no logical path): those
         // bytes are surfaced as root `unattributed_bytes` instead. Guard the
         // SQL fragment against a drive-by "add the third source for parity".
-        assert!(!PATH_REF_UNION_SQL.contains("oci_blobs"));
-        assert!(PATH_REF_UNION_SQL.contains("FROM artifacts"));
-        assert!(PATH_REF_UNION_SQL.contains("proxy_cache_artifacts"));
+        let union = path_ref_union_sql(None);
+        assert!(!union.contains("oci_blobs"));
+        assert!(union.contains("FROM artifacts"));
+        assert!(union.contains("proxy_cache_artifacts"));
     }
 
     #[test]
