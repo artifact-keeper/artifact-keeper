@@ -3512,21 +3512,25 @@ impl RepositoryService {
     }
 
     /// Recompute one repository's usage-ledger components from the
-    /// authoritative source tables and write them, inside `tx`, holding the
-    /// ledger row's `FOR UPDATE` lock for the remainder of the transaction.
-    /// Creates the row if the repository predates the ledger.
+    /// authoritative source tables and write them, inside `tx`. Creates the row
+    /// if the repository predates the ledger.
     ///
-    /// Lock ordering matters: the row is locked BEFORE the source tables are
-    /// read. Locking first blocks behind any in-flight quota admission, so
-    /// the sums computed here include that admission's committed rows;
-    /// computing the sums first and upserting after (as the pre-#2516
-    /// reconciler did, unlocked on the pool) could overwrite a concurrent
-    /// admission's just-committed charge with stale values.
+    /// Lock ordering matters: the ledger row is locked `FOR UPDATE` BEFORE the
+    /// source tables are read. Locking first blocks behind any in-flight
+    /// quota admission and behind a raw writer's commit-time flush (migration
+    /// 446), so the sums computed here include committed rows and the flush's
+    /// delta; computing sums first and writing after could overwrite a
+    /// concurrent admission's or flush's just-committed charge with stale
+    /// values.
     ///
-    /// The lock is the same transaction-scoped advisory lock used by quota
-    /// admission (#6745). It serializes with other admissions without taking a
-    /// `repository_usage_ledger` row lock that would deadlock against a raw
-    /// writer's commit-time flush.
+    /// Two locks are taken, in this order:
+    /// - the transaction-scoped advisory lock used by quota admission (#6745),
+    ///   which serializes with admissions without taking a ledger row lock that
+    ///   would deadlock with a raw writer's commit-time flush;
+    /// - the ledger row's `FOR UPDATE` lock, which serializes with the
+    ///   commit-time flush that also updates this row. Reconcile never holds an
+    ///   artifact row lock, so taking the row lock here cannot form the
+    ///   admission/artifact-row/flush cycle (#6745).
     ///
     /// Returns the reconciled `(hosted, proxy, oci)` components.
     async fn reconcile_usage_ledger_in_tx(
@@ -3534,8 +3538,7 @@ impl RepositoryService {
         repo_id: Uuid,
     ) -> Result<(i64, i64, i64)> {
         // #6745: serialize with quota admission using the same advisory
-        // lock key domain as the commit-time ledger flush, instead of taking
-        // a ledger row lock that can deadlock with a raw writer's flush.
+        // lock key domain.
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
         )
@@ -3549,6 +3552,17 @@ impl RepositoryService {
             repo_id
         )
         .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        // Lock the row before reading source sums so a raw writer's commit
+        // flush (which updates this row under its row lock) cannot apply a
+        // delta between our read and our absolute write.
+        sqlx::query_scalar!(
+            "SELECT hosted_bytes FROM repository_usage_ledger \
+             WHERE repository_id = $1 FOR UPDATE",
+            repo_id
+        )
+        .fetch_one(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -3701,7 +3715,7 @@ impl RepositoryService {
 
     /// Recompute one repository's usage-ledger components from the
     /// authoritative source tables and upsert them, in a transaction that
-    /// takes the same per-repository ledger-row lock quota admission holds
+    /// serializes with quota admission and commit-time flushes
     /// (see [`Self::reconcile_usage_ledger_in_tx`] for the lock-ordering
     /// rationale). Returns the reconciled total (`hosted + proxy + oci`).
     /// Used by the background reconciler, by quota configuration, and by
