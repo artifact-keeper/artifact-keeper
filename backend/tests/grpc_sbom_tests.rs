@@ -67,6 +67,7 @@ fn mint_token(is_admin: bool, scopes: Option<Vec<String>>) -> String {
         family_id: None,
         scan_pull_repo: None,
         scopes,
+        replication_peer_id: None,
     };
     encode(
         &Header::default(),

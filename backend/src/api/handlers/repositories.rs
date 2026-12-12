@@ -194,6 +194,15 @@ async fn tenant_write_gate(
     repo: &crate::models::repository::Repository,
     repo_service: &RepositoryService,
 ) -> Result<()> {
+    tenant_write_gate_with_replication(auth, repo, repo_service, false).await
+}
+
+async fn tenant_write_gate_with_replication(
+    auth: &AuthExtension,
+    repo: &crate::models::repository::Repository,
+    repo_service: &RepositoryService,
+    replication_exempt: bool,
+) -> Result<()> {
     require_repo_access(auth, repo.id)?;
     // `internal` behaves EXACTLY as `private` here -- this is the one place the
     // shorthand `visibility != Private` would be actively wrong, and the reason
@@ -207,7 +216,14 @@ async fn tenant_write_gate(
     // `internal` would therefore switch the tenant pre-gate off across most of
     // the instance, leaving `require_repo_action` as the only remaining check
     // on every path that pairs the two.
-    if repo.visibility.allows_anonymous_read() || auth.is_admin {
+    // #5516: a marked peer credential is the receiver-side replica identity on
+    // a pinned replication receive path. Its repository allow-list was checked
+    // by `require_repo_access` above; it does not bypass tenant gates on
+    // unrelated endpoints.
+    let trusted_peer = replication_exempt
+        && auth.replication_marked
+        && super::trusted_peer_replication_marked(auth, auth.replication_marked);
+    if repo.visibility.allows_anonymous_read() || auth.is_admin || trusted_peer {
         return Ok(());
     }
     // TENANT-GATE-ONLY (#3331). Deliberately action-blind: this is the tenant
@@ -264,9 +280,34 @@ pub(crate) async fn require_repo_action(
     action: &str,
     permission_service: &crate::services::permission_service::PermissionService,
 ) -> Result<()> {
+    require_repo_action_with_replication(auth, repo_id, action, permission_service, false).await
+}
+
+/// [`require_repo_action`] with an explicit replication-exemption opt-in.
+///
+/// Only pinned replication receive paths may pass `replication_exempt=true`;
+/// every other call site must keep it false so a marked peer credential cannot
+/// bypass ordinary repo-role checks on unrelated write/delete endpoints (#5516).
+pub(crate) async fn require_repo_action_with_replication(
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    action: &str,
+    permission_service: &crate::services::permission_service::PermissionService,
+    replication_exempt: bool,
+) -> Result<()> {
     // Repository-scoped API tokens must still allow this repo (#504) — enforced
     // even for admins, matching `require_repo_write_access`.
     require_repo_access(auth, repo_id)?;
+    // #5516: the peer credential carries replication authority instead of a
+    // repo role only on pinned replication receive paths. The allow-list check
+    // above confines it to this repository; the shared decision refuses a
+    // header-only caller.
+    let trusted_peer = replication_exempt
+        && auth.replication_marked
+        && super::trusted_peer_replication_marked(auth, auth.replication_marked);
+    if trusted_peer && matches!(action, "write" | "delete") {
+        return Ok(());
+    }
     let allowed = permission_service
         .check_repository_action(auth.user_id, repo_id, action, auth.is_admin)
         .await
@@ -12153,11 +12194,15 @@ pub async fn upload_artifact(
     body: Body,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
     // Artifact write: the resource-specific `write:artifacts` (repo-scoped
     // token vocabulary, #2989); bare `write` still satisfies via the
-    // parent rule in `scopes_grant_access`.
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
+    // parent rule in `scopes_grant_access`. A trusted peer replication
+    // credential is authorized by the pinned replication gates instead (#5516).
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
 
     // Validate the composed artifact path against traversal, null bytes,
     // backslashes, percent-encoded traversal, absolute paths, etc. This
@@ -12168,7 +12213,11 @@ pub async fn upload_artifact(
     upload_service::validate_artifact_path(&path)
         .map_err(|e| AppError::Validation(e.to_string()).into_response())?;
 
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // #4186: refuse a conditional PUT whose precondition already fails
@@ -12984,14 +13033,43 @@ pub(crate) async fn authorize_generic_upload(
     auth: &AuthExtension,
     key: &str,
 ) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
+    authorize_generic_upload_with_replication(state, auth, key, false).await
+}
+
+pub(crate) async fn authorize_generic_upload_for_replication(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
+    authorize_generic_upload_with_replication(
+        state,
+        auth,
+        key,
+        super::trusted_peer_replication_marked(auth, auth.replication_marked),
+    )
+    .await
+}
+
+async fn authorize_generic_upload_with_replication(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+    replication_exempt: bool,
+) -> std::result::Result<(RepositoryService, crate::models::repository::Repository), Response> {
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service
         .get_by_key(key)
         .await
         .map_err(|e| e.into_response())?;
-    require_repo_write_access(auth, &repo, &repo_service)
-        .await
-        .map_err(|e| e.into_response())?;
+    if replication_exempt {
+        tenant_write_gate_with_replication(auth, &repo, &repo_service, true)
+            .await
+            .map_err(|e| e.into_response())?;
+    } else {
+        require_repo_write_access(auth, &repo, &repo_service)
+            .await
+            .map_err(|e| e.into_response())?;
+    }
     // Action gate (#2603 G1): the tenant gate above admits any grantee (incl. a
     // read-only one) and any authed caller on a public repo, collapsing
     // read/write. Route the `write` decision through the canonical
@@ -12999,7 +13077,14 @@ pub(crate) async fn authorize_generic_upload(
     // visibility and rules-less repositories never confer write.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let write = require_repo_action(auth, repo.id, "write", &state.permission_service).await;
+    let write = require_repo_action_with_replication(
+        auth,
+        repo.id,
+        "write",
+        &state.permission_service,
+        replication_exempt,
+    )
+    .await;
     hide_write_denial_from_non_readers(write, auth, &repo, &repo_service)
         .await
         .map_err(|e| e.into_response())?;
@@ -13590,9 +13675,16 @@ async fn upload_artifact_multipart_with_path(
     multipart: Multipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // The URL path is the artifact path unless empty, when the uploaded file
@@ -13640,9 +13732,16 @@ async fn upload_artifact_multipart(
     multipart: Multipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
-    auth.require_scope("write:artifacts")
-        .map_err(|e| e.into_response())?;
-    let (repo_service, repo) = authorize_generic_upload(&state, &auth, &key).await?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    if !replication {
+        auth.require_scope("write:artifacts")
+            .map_err(|e| e.into_response())?;
+    }
+    let (repo_service, repo) = if replication {
+        authorize_generic_upload_for_replication(&state, &auth, &key).await?
+    } else {
+        authorize_generic_upload(&state, &auth, &key).await?
+    };
     reject_generic_write_to_mcp(&repo.format, &auth, &headers)?;
 
     // The artifact path may arrive in a `path` field after the file, so the
@@ -15186,17 +15285,14 @@ pub async fn download_artifact(
 /// A delete is blocked when the coordinates classify as
 /// [`cache_classifier::Mutability::Immutable`] (the same structural rule the
 /// upload and proxy-cache paths use, extended to the hosted npm and cargo
-/// stored layouts the request path is resolved to, #5626) and the caller is
-/// not an admin. Admins
-/// keep an explicit retraction escape hatch; mutable paths (e.g. Maven
-/// SNAPSHOT directories, indexes) are always deletable.
-///
-/// Peer replication mirrors an upstream delete under the administrator's
-/// token a peer link carries, so it needs no separate exemption: the
-/// replication header adds nothing here (#5455,
-/// [`super::trusted_peer_replication`] implies an admin).
-fn delete_blocked_by_immutability(format: &RepositoryFormat, path: &str, is_admin: bool) -> bool {
-    !is_admin && cache_classifier::classify_stored(format, path).is_immutable()
+/// stored layouts the request path is resolved to, #5626) and the caller has
+/// neither the admin retraction escape hatch nor a trusted peer replication
+/// decision (#5516). Mutable paths (e.g. Maven SNAPSHOT directories, indexes)
+/// are always deletable. The caller passes the result of
+/// [`super::trusted_peer_replication`] folded into `authorized`: the raw
+/// header alone never grants the exemption.
+fn delete_blocked_by_immutability(format: &RepositoryFormat, path: &str, authorized: bool) -> bool {
+    !authorized && cache_classifier::classify_stored(format, path).is_immutable()
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -15235,13 +15331,24 @@ pub async fn delete_artifact(
     headers: HeaderMap,
 ) -> Result<()> {
     let auth = require_auth(auth)?;
-    auth.require_scope("delete:artifacts")?;
+    let replication = super::trusted_peer_replication_marked(&auth, auth.replication_marked);
+    // A peer replication credential carries the narrow `replicate` scope and is
+    // authorized by the pinned receive gates instead of `delete:artifacts`
+    // (#5516). Skipping the scope check here mirrors the upload/multipart
+    // handlers so a mirrored delete is not refused before the exemptions below.
+    if !replication {
+        auth.require_scope("delete:artifacts")?;
+    }
     if query.permanent {
         auth.require_admin()?;
     }
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
-    require_repo_write_access(&auth, &repo, &repo_service).await?;
+    if replication {
+        tenant_write_gate_with_replication(&auth, &repo, &repo_service, true).await?;
+    } else {
+        require_repo_write_access(&auth, &repo, &repo_service).await?;
+    }
     // Action gate (#2603 G1): the tenant gate above admits any grantee (incl. a
     // write-only or read-only one), collapsing write/delete. Route the `delete`
     // decision through the canonical `check_repository_action` choke-point
@@ -15249,12 +15356,22 @@ pub async fn delete_artifact(
     // rules-less/public repo confers no delete. Mirrors the upload `write` gate.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let delete = require_repo_action(&auth, repo.id, "delete", &state.permission_service).await;
+    let delete = require_repo_action_with_replication(
+        &auth,
+        repo.id,
+        "delete",
+        &state.permission_service,
+        replication,
+    )
+    .await;
     hide_write_denial_from_non_readers(delete, &auth, &repo, &repo_service).await?;
     // After the access gates (nothing is said about a repository the caller
     // cannot delete from): MCP versions are deleted through the namespace-
     // gated MCP route only.
     mcp_generic_mutation_refusal(&repo.format, &auth, &headers, MCP_GENERIC_DELETE_REFUSED)?;
+    // #5516: one shared decision for the two mirrored-delete exemptions below.
+    // The raw marker is still used later purely for sync-loop suppression.
+    let trusted_peer = super::trusted_peer_replication(&auth, &headers);
     // Refused before the soft delete so a request never ends half done, and
     // after the access gates so it says nothing about a repository the caller
     // cannot write to.
@@ -15281,12 +15398,13 @@ pub async fn delete_artifact(
     // the release-approvers (approve_promotion requires is_admin) and keep the
     // retraction escape hatch. Service accounts are exempt as well: a
     // standing service-account policy shared with the native npm and pacman
-    // deletes, independent of the replication header (which grants nothing
-    // here, #5455). The promotion service writes via its own RAW SQL path and
-    // is unaffected.
+    // deletes, independent of the replication header. A trusted peer
+    // replication decision (#5516) is the other exemption; a bare header from
+    // an ordinary writer grants nothing. The promotion service writes via its
+    // own RAW SQL path and is unaffected.
     if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(
         repo.promotion_only,
-        auth.is_admin || auth.is_service_account,
+        auth.is_admin || auth.is_service_account || trusted_peer,
     ) {
         return Err(AppError::Authorization(
             "Direct deletes are disabled for this release repository; retract via an approver/promotion workflow".to_string(),
@@ -15300,12 +15418,12 @@ pub async fn delete_artifact(
     // the SAME structural classification the proxy-cache and upload paths use.
     // Admins retain an explicit escape hatch for genuine retractions (a peer
     // mirroring an upstream delete runs under one); mutable paths (e.g. Maven
-    // SNAPSHOT directories) are unaffected. The client-supplied replication
-    // header grants nothing here (#5455): a service account sending it is an
+    // SNAPSHOT directories) are unaffected. A trusted peer token (#5516)
+    // mirrors an upstream delete; a service account sending the header is an
     // ordinary writer. The raw `is_replication` marker is used below purely
     // for sync-loop suppression.
     let is_replication = is_replication_request(&headers);
-    if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin) {
+    if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin || trusted_peer) {
         return Err(AppError::Conflict(
             "Cannot delete an immutable/released artifact".to_string(),
         ));
@@ -21247,6 +21365,8 @@ mod tests {
     #[test]
     fn test_require_auth_some() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "test".to_string(),
             email: "test@example.com".to_string(),
@@ -23061,6 +23181,8 @@ mod tests {
 
     fn make_auth_ext(repo_ids: Option<Vec<Uuid>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "tester".to_string(),
             email: "test@example.com".to_string(),
@@ -30185,6 +30307,8 @@ mod tests {
 
     fn make_auth(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
@@ -35412,6 +35536,8 @@ mod tests {
     #[tokio::test]
     async fn test_multipart_upload_handlers_reject_read_scoped_token() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "reader".to_string(),
             email: "reader@example.com".to_string(),
@@ -35969,6 +36095,8 @@ mod tests {
     /// `create_repository` is bypassed without needing a database permission row.
     fn admin_auth(user_id: Uuid, username: &str) -> crate::api::middleware::auth::AuthExtension {
         crate::api::middleware::auth::AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: username.to_string(),
             email: format!("{}@test.local", username),
@@ -39737,6 +39865,8 @@ mod tests {
         username: &str,
     ) -> crate::api::middleware::auth::AuthExtension {
         crate::api::middleware::auth::AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: username.to_string(),
             email: format!("{}@test.local", username),
@@ -39846,8 +39976,8 @@ mod tests {
             false, // not admin
         ));
 
-        // Same coordinates: an admin retraction (or a peer mirroring the
-        // delete under its administrator's token) is allowed.
+        // Same coordinates: an admin retraction or a trusted peer mirroring
+        // the delete is allowed.
         assert!(!delete_blocked_by_immutability(
             &RepositoryFormat::Maven,
             immutable_path,
@@ -39924,13 +40054,42 @@ mod tests {
         }
 
         // A peer link runs under an instance administrator's token carrying
-        // the marker -> the exemption is honored.
+        // the marker -> the deprecated fallback still honors the exemption.
         assert!(trusted_peer_replication(&principal(true, false), &marked));
         assert!(trusted_peer_replication(&principal(true, true), &marked));
         assert!(trusted_peer_replication_marked(
             &principal(true, false),
             true
         ));
+
+        // #5516: a bound `replicate` credential takes the exemption only when
+        // the auth middleware saw the marker on this request. The header alone
+        // is routing-only; a session marker cannot promote an unmarked peer
+        // token, and an exchanged JWT carries no peer identity.
+        let peer_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let peer = |marked_by_middleware: bool| AuthExtension {
+            is_admin: false,
+            scopes: Some(vec!["replicate".to_string()]),
+            allowed_repo_ids: AccessScope::Restricted(vec![repo_id]),
+            replication_peer_id: Some(peer_id),
+            replication_marked: marked_by_middleware,
+            ..Default::default()
+        };
+        assert!(trusted_peer_replication(&peer(true), &marked));
+        assert!(!trusted_peer_replication(&peer(true), &HeaderMap::new()));
+        assert!(!trusted_peer_replication(&peer(false), &marked));
+        assert!(trusted_peer_replication_marked(&peer(true), true));
+        assert!(!trusted_peer_replication_marked(&peer(true), false));
+        assert!(!trusted_peer_replication_marked(&peer(false), true));
+
+        let exchanged = AuthExtension {
+            scopes: Some(vec!["replicate".to_string()]),
+            replication_marked: true,
+            ..Default::default()
+        };
+        assert!(!trusted_peer_replication(&exchanged, &marked));
+        assert!(!trusted_peer_replication_marked(&exchanged, true));
     }
 
     #[test]

@@ -1613,6 +1613,8 @@ mod tests {
 
     fn make_auth(is_admin: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),

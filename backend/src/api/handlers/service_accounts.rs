@@ -674,6 +674,7 @@ pub async fn create_token(
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
     auth.require_admin()?;
+    auth.refuse_peer_replication_credential_mint()?;
 
     // Validate mutual exclusivity
     validate_create_token_exclusivity(&payload.repo_selector, &payload.repository_ids)?;
@@ -1160,6 +1161,8 @@ mod tests {
 
     fn admin_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -1174,6 +1177,8 @@ mod tests {
 
     fn non_admin_auth() -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@example.com".to_string(),

@@ -411,6 +411,8 @@ pub async fn create_repo_token(
     // mint `*`, `delete:artifacts`, `delete:repositories`, and
     // `write:users` via this repo-scoped endpoint. See
     // `token_service::ADMIN_ONLY_SCOPES` for the policy list and rationale.
+    auth.refuse_peer_replication_credential_mint()?;
+
     crate::services::token_service::enforce_admin_only_scopes(&payload.scopes, auth.is_admin)
         .map_err(AppError::Authorization)?;
 
@@ -741,6 +743,8 @@ mod tests {
 
     fn make_auth(is_admin: bool, scopes: Option<Vec<String>>) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "tester".to_string(),
             email: "test@example.com".to_string(),

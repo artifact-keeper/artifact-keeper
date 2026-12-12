@@ -96,6 +96,8 @@ async fn create_access_token(
     // Other admin-only scopes (`delete:artifacts`, `delete:repositories`,
     // `write:users`) cover destructive/admin-class operations — see
     // `token_service::ADMIN_ONLY_SCOPES`.
+    auth.refuse_peer_replication_credential_mint()?;
+
     crate::services::token_service::enforce_admin_only_scopes(&scopes, auth.is_admin)
         .map_err(crate::error::AppError::Authorization)?;
 
@@ -293,6 +295,8 @@ mod tests {
     #[test]
     fn test_auth_extension_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -310,6 +314,8 @@ mod tests {
     #[test]
     fn test_auth_extension_api_token_user() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "ci-bot".to_string(),
             email: "ci@example.com".to_string(),

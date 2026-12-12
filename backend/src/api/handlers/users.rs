@@ -1196,6 +1196,8 @@ async fn create_api_token_inner(
     // `POST /api/v1/profile/access-tokens` so a non-admin can't reach
     // either route to mint a token with `*`/`admin`/`delete:*`/
     // `write:users`.
+    auth.refuse_peer_replication_credential_mint()?;
+
     crate::services::token_service::enforce_admin_only_scopes(&payload.scopes, auth.is_admin)
         .map_err(AppError::Authorization)?;
 
