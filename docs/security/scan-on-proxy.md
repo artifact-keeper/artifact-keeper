@@ -23,6 +23,7 @@ The settings live in the repository's scan configuration
 | `scan_on_proxy` | Run the gate on this repository's proxied downloads. Off by default. |
 | `proxy_scan_action` | `fail_open` (default), `fail_closed` or `record_only`. See [Actions](#actions). |
 | `block_on_policy_violation` | Off (default): any finding blocks. On: only findings at or above `severity_threshold` block. |
+| `block_only_if_fix_available` | Off (default): a finding that passes the severity gate blocks. On: it blocks only when the scanner reported an available fix; see [Fix-available policy](#fix-available-policy). |
 | `severity_threshold` | `critical`, `high`, `medium`, `low` or `info`. Used only with `block_on_policy_violation`. |
 
 A Virtual repository has its own scan configuration too. See
@@ -45,7 +46,7 @@ weakens it:
   `fail_open`, or either to `record_only`);
 - loosening the severity gate: turning `block_on_policy_violation` on (from
   "any finding blocks") or raising `severity_threshold` (for example `high`
-  to `critical`).
+  to `critical`), or turning `block_only_if_fix_available` on.
 
 A repository administrator who sends `instance_locked` at all gets `403`.
 `scan_enabled` and `scan_on_upload` are not governed by the lock. Existing
@@ -83,6 +84,45 @@ Responses:
 | Scan still queued or running under fail-closed, npm tarball routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
 | Scan configuration unreadable (database fault) | `503` | Retry later; never served unscanned |
 | Requested through the generic download route instead of the format route | `403` | `{"error": "scan_on_proxy_route_required", "file": ..., "handler": ...}`; see [The generic download route](#the-generic-download-route) |
+
+### Fix-available policy
+
+Each finding carries two evidence fields alongside its severity and fixed
+version: `fix_state` (the scanner's `vulnerability.fix.state`) and `match_type`
+(the first `matchDetails[].type`, for example `exact-direct-match` or
+`cpe-match`). They are normalized to lowercase; a scanner that reports neither
+gets the explicit value `unknown`. Both are returned by the findings API and
+accepted by the external-findings ingest, so an operator can tell an exact
+distro match with a backport from a CPE guess with no available fix.
+
+`block_only_if_fix_available` is an opt-in that narrows enforcement without
+changing what a verdict means. With it off, the default, a finding that passes
+the severity gate blocks exactly as before. With it on, a `vulnerable` verdict
+also has to have an available fix to block:
+
+- a fix is available when Grype reports `fix.state = fixed` or a non-empty
+  `fixed_version`; explicit negative states such as `wont-fix`, `not-fixed`
+  and `no-fix` mean there is no fix;
+- the answer is recorded once per digest as `has_fix_available` and reused by
+  the cached verdict, inline scan, OCI blob and referrer checks, and the
+  `proxy-blocked` and `would_block` views; the highest severity among fixable or
+  unknown-fix findings is recorded as `max_fixable_severity` so an explicit
+  no-fix critical does not keep a fixable-low digest blocked;
+- the verdict blocks only when both conditions hold: the scan did not explicitly
+  rule out a fix, and the severity passes the gate. An explicit "no fix
+  available" answer, or a finding below the severity threshold, releases the
+  artifact. An unknown fix answer, including verdicts recorded before this field
+  existed, fails closed and keeps blocking when the severity passes. If any
+  finding has a fix, the verdict still blocks.
+- the legacy `ProxyScanService::record_verdict` writer predates fix evidence; it
+  clears `has_fix_available` and `max_fixable_severity` when it replaces a
+  verdict, so a rescan recorded through it loses the opt-in evidence and fails
+  closed. Callers that can supply fix evidence should use
+  `record_verdict_with_catalog`.
+
+This setting never turns record-only into enforcement, and it is part of the
+instance-locked policy above. Verdicts themselves are unchanged: `vulnerable`
+still means the package has a blocking-severity finding.
 
 **Identity.** The gate takes the package coordinate from the request (for
 example the NuGet id and version in the URL) and checks it against the

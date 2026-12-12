@@ -418,6 +418,25 @@ pub fn merge_artifact_self_findings(
             .iter()
             .filter_map(|&i| findings[i].source_url.clone())
             .next();
+        // #5233: keep the evidence for display, and let a fix reported by ANY
+        // member win so a merge cannot launder a fixable finding into a verdict
+        // that looks unfixable.
+        let fix_state = ranked
+            .iter()
+            .find(|&&i| crate::models::security::finding_fix_available(&findings[i]) == Some(true))
+            .or_else(|| {
+                ranked.iter().find(|&&i| {
+                    crate::models::security::finding_fix_available(&findings[i]) == Some(false)
+                })
+            })
+            .map(|&i| findings[i].fix_state.clone())
+            .unwrap_or_else(|| base.fix_state.clone());
+        let match_type = ranked
+            .iter()
+            .map(|&i| &findings[i].match_type)
+            .find(|token| token.as_str() != crate::models::security::UNKNOWN_EVIDENCE)
+            .cloned()
+            .unwrap_or_else(|| base.match_type.clone());
 
         let base_source = base.source.as_deref().unwrap_or("").trim().to_string();
         let other_paths: Vec<&String> = sources.iter().filter(|s| **s != base_source).collect();
@@ -443,6 +462,8 @@ pub fn merge_artifact_self_findings(
             affected_component: Some(scope.canonical_name.clone()),
             affected_version: Some(scope.version.clone()),
             fixed_version,
+            fix_state,
+            match_type,
             source: (!sources.is_empty()).then(|| sources.join(" + ")),
             source_url,
             // #3013: a merge must never launder a malicious finding into an
@@ -545,6 +566,7 @@ mod tests {
             source: Some(source.to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         }
     }
 
@@ -904,6 +926,48 @@ mod tests {
         assert!(description.contains("Also discovered via"), "{description}");
         // The fix version the less-severe path lacked fills from the other.
         assert_eq!(survivor.fixed_version.as_deref(), Some("9.9.9"));
+    }
+
+    /// #5233: a dedup merge must keep the scanner's evidence, and a fix
+    /// reported by a lower-ranked member must survive the fold so the verdict
+    /// cannot look unfixable.
+    #[test]
+    fn merge_keeps_fix_and_match_evidence_from_any_member() {
+        let scope = numpy_scope();
+        let mut critical = finding(
+            Severity::Critical,
+            "CVE-2024-4242",
+            "numpy",
+            "1.26.4",
+            "grype",
+        );
+        critical.fixed_version = None;
+        critical.fix_state = "wont-fix".to_string();
+        critical.match_type = "cpe-match".to_string();
+        let mut high = finding(
+            Severity::High,
+            "CVE-2024-4242",
+            "numpy",
+            "1.26.4",
+            "osv (conda alias)",
+        );
+        high.fixed_version = None;
+        high.fix_state = "fixed".to_string();
+        high.match_type = "exact-direct-match".to_string();
+
+        for order in [
+            vec![critical.clone(), high.clone()],
+            vec![high.clone(), critical.clone()],
+        ] {
+            let merged = merge_artifact_self_findings(order, &scope);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].fix_state, "fixed");
+            assert_eq!(merged[0].match_type, "cpe-match");
+            assert_eq!(
+                crate::models::security::finding_fix_available(&merged[0]),
+                Some(true)
+            );
+        }
     }
 
     #[test]

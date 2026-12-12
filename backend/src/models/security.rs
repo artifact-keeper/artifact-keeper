@@ -625,6 +625,12 @@ pub struct ScanConfig {
     /// see `ProxySeverityGate`. Hosted-artifact enforcement remains the
     /// separate `scan_policies` table (`PolicyService::evaluate_artifact`).
     pub block_on_policy_violation: bool,
+    /// Opt-in to #5233's fix-available policy on the inline proxy/OCI gate.
+    /// Default `false` preserves the existing block-on-any posture. When
+    /// `true`, a `vulnerable` verdict only blocks when the recorded findings
+    /// had an available fix; verdicts recorded before evidence existed are
+    /// treated as unknown and still block.
+    pub block_only_if_fix_available: bool,
     /// The severity floor the inline proxy scan gate blocks at, LIVE only when
     /// `block_on_policy_violation` is set (#3243 stage 3 / #3246); inert on
     /// the default-`false` opt-out, so the column default (`'high'`) cannot
@@ -704,6 +710,12 @@ pub struct ScanFinding {
     pub affected_component: Option<String>,
     pub affected_version: Option<String>,
     pub fixed_version: Option<String>,
+    /// Scanner-reported `fix.state`, normalized to lowercase. `unknown` when
+    /// the scanner did not report one (#5233).
+    pub fix_state: String,
+    /// Scanner-reported match type, normalized to lowercase. `unknown` when
+    /// the scanner did not report one (#5233).
+    pub match_type: String,
     pub source: Option<String>,
     pub source_url: Option<String>,
     pub is_acknowledged: bool,
@@ -1135,6 +1147,80 @@ impl VulnDbProvenance {
     }
 }
 
+/// Token used when a scanner does not report fix state or match type (#5233).
+pub const UNKNOWN_EVIDENCE: &str = "unknown";
+
+/// Normalize a scanner's evidence token for storage and display (#5233).
+///
+/// Scanner JSON is untrusted text: strip NULs (the wire protocol rejects them),
+/// trim, lowercase, and fall back to an explicit `unknown` rather than an empty
+/// string so a missing field is distinguishable from a reported empty one.
+pub fn normalize_evidence_token(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| *c != '\0').collect();
+    let token = cleaned.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        UNKNOWN_EVIDENCE.to_string()
+    } else {
+        token
+    }
+}
+
+/// Whether one scanner finding says a fix is available (#5233).
+///
+/// A reported fixed version is authoritative even when the scanner left
+/// `fix.state` blank. `fixed` is the other positive form. Grype's explicit
+/// negative states rule out a fix; anything else, including `unknown`, is
+/// genuinely unknown and must fail closed under the opt-in policy.
+pub fn finding_fix_available(finding: &RawFinding) -> Option<bool> {
+    if finding
+        .fixed_version
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Some(true);
+    }
+    match finding.fix_state.as_str() {
+        "fixed" => Some(true),
+        "not-fixed" | "wont-fix" | "won't-fix" | "no-fix" | "unfixable" => Some(false),
+        _ => None,
+    }
+}
+
+/// The digest-level fix answer derived from a scan's findings (#5233).
+///
+/// Only findings that can make the verdict vulnerable (`Info` is excluded,
+/// matching `ProxyScanVerdict::is_vulnerable`) take part. One fixable or
+/// unknown finding is enough to keep the verdict blocking; `Some(false)` is
+/// returned only when every such finding explicitly rules out a fix. No
+/// relevant findings means unknown, never "no fix".
+pub fn findings_fix_available(findings: &[RawFinding]) -> Option<bool> {
+    let mut all_without_fix = false;
+    for finding in findings.iter().filter(|f| f.severity != Severity::Info) {
+        match finding_fix_available(finding) {
+            Some(true) => return Some(true),
+            Some(false) => all_without_fix = true,
+            None => return None,
+        }
+    }
+    all_without_fix.then_some(false)
+}
+
+/// The highest severity among blocking findings that are fixable or have
+/// unknown fix evidence (#5233 review). This is the severity the
+/// fix-available opt-in gates on: an explicit no-fix finding cannot justify
+/// blocking, so it must not contribute its severity. `None` means no such
+/// finding exists (all blocking findings explicitly report no fix, or there
+/// are no blocking findings) and the caller should fail closed only when the
+/// digest-level evidence is unknown/legacy.
+pub fn findings_max_fixable_severity(findings: &[RawFinding]) -> Option<Severity> {
+    findings
+        .iter()
+        .filter(|f| f.severity != Severity::Info)
+        .filter(|f| finding_fix_available(f) != Some(false))
+        .map(|f| f.severity)
+        .min()
+}
+
 /// A raw finding produced by a scanner before it is persisted.
 #[derive(Debug, Clone, Serialize)]
 pub struct RawFinding {
@@ -1145,10 +1231,35 @@ pub struct RawFinding {
     pub affected_component: Option<String>,
     pub affected_version: Option<String>,
     pub fixed_version: Option<String>,
+    /// Scanner-reported `fix.state`, e.g. `fixed` / `not-fixed` / `wont-fix`
+    /// (#5233). `unknown` when the scanner reported none.
+    pub fix_state: String,
+    /// Scanner-reported match type, e.g. `exact-direct-match` / `cpe-match`
+    /// (#5233). `unknown` when the scanner reported none.
+    pub match_type: String,
     pub source: Option<String>,
     pub source_url: Option<String>,
     /// What kind of finding this is (#3013).
     pub finding_class: FindingClass,
+}
+
+impl Default for RawFinding {
+    fn default() -> Self {
+        Self {
+            severity: Severity::Info,
+            title: String::new(),
+            description: None,
+            cve_id: None,
+            affected_component: None,
+            affected_version: None,
+            fixed_version: None,
+            fix_state: UNKNOWN_EVIDENCE.to_string(),
+            match_type: UNKNOWN_EVIDENCE.to_string(),
+            source: None,
+            source_url: None,
+            finding_class: FindingClass::Vulnerability,
+        }
+    }
 }
 
 /// A CVE-identified finding retained from an inline proxy scan so it can be
@@ -1178,7 +1289,26 @@ pub struct ProxyFinding {
     /// Version that resolves it, when the scanner reported one — the single
     /// most actionable field for an operator whose build was just blocked.
     pub fixed_version: Option<String>,
+    /// Scanner-reported `fix.state` (#5233); `unknown` when absent.
+    pub fix_state: String,
+    /// Scanner-reported match type (#5233); `unknown` when absent.
+    pub match_type: String,
     pub title: Option<String>,
+}
+
+impl Default for ProxyFinding {
+    fn default() -> Self {
+        Self {
+            cve_id: String::new(),
+            severity: "unknown".to_string(),
+            package_name: None,
+            package_version: None,
+            fixed_version: None,
+            fix_state: UNKNOWN_EVIDENCE.to_string(),
+            match_type: UNKNOWN_EVIDENCE.to_string(),
+            title: None,
+        }
+    }
 }
 
 /// A package observed by a scanner during inventory enumeration, regardless
@@ -1549,6 +1679,7 @@ mod tests {
             scan_on_upload: true,
             scan_on_proxy: false,
             block_on_policy_violation: true,
+            block_only_if_fix_available: false,
             severity_threshold: "critical".to_string(),
             proxy_scan_action: "fail_open".to_string(),
             created_at: chrono::Utc::now(),
@@ -1566,6 +1697,7 @@ mod tests {
             scan_on_upload: false,
             scan_on_proxy: false,
             block_on_policy_violation: false,
+            block_only_if_fix_available: false,
             severity_threshold: "garbage".to_string(),
             proxy_scan_action: "fail_open".to_string(),
             created_at: chrono::Utc::now(),
@@ -1920,5 +2052,62 @@ mod tests {
         assert_eq!(stale.status(), GradeStatus::Incomplete);
         assert!(stale.coverage().is_none());
         assert_eq!(stale.display_grade().as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn evidence_tokens_are_normalized_and_never_empty() {
+        assert_eq!(
+            normalize_evidence_token("  EXACT-DIRECT-MATCH\0"),
+            "exact-direct-match"
+        );
+        assert_eq!(normalize_evidence_token(""), UNKNOWN_EVIDENCE);
+        assert_eq!(normalize_evidence_token("\0  "), UNKNOWN_EVIDENCE);
+    }
+
+    #[test]
+    fn fix_availability_uses_fixed_version_or_explicit_state() {
+        let mut finding = RawFinding::default();
+        assert_eq!(finding_fix_available(&finding), None);
+
+        finding.fix_state = "fixed".to_string();
+        assert_eq!(finding_fix_available(&finding), Some(true));
+
+        finding.fix_state = "not-fixed".to_string();
+        assert_eq!(finding_fix_available(&finding), Some(false));
+
+        finding.fix_state = "unknown".to_string();
+        finding.fixed_version = Some("1.2.3".to_string());
+        assert_eq!(finding_fix_available(&finding), Some(true));
+    }
+
+    #[test]
+    fn aggregate_fix_availability_fails_closed_for_info_and_unknown() {
+        let mut fixable = RawFinding {
+            severity: Severity::High,
+            ..RawFinding::default()
+        };
+        fixable.fix_state = "fixed".to_string();
+        let mut unfixable = RawFinding {
+            severity: Severity::High,
+            ..RawFinding::default()
+        };
+        unfixable.fix_state = "wont-fix".to_string();
+        let unknown = RawFinding {
+            severity: Severity::High,
+            ..RawFinding::default()
+        };
+        let info = RawFinding {
+            severity: Severity::Info,
+            ..RawFinding::default()
+        };
+
+        assert_eq!(findings_fix_available(&[unfixable.clone()]), Some(false));
+        assert_eq!(
+            findings_fix_available(&[unfixable.clone(), fixable]),
+            Some(true)
+        );
+        assert_eq!(findings_fix_available(&[unfixable, unknown]), None);
+        assert_eq!(findings_fix_available(&[info]), None);
+        assert_eq!(findings_fix_available(&[]), None);
     }
 }

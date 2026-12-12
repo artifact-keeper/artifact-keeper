@@ -4040,6 +4040,8 @@ impl crate::services::scanner_service::Scanner for FindingProbeScanner {
                 source: Some("finding-probe".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+
+                ..Default::default()
             }],
             ..Default::default()
         })

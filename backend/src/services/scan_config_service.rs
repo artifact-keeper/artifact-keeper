@@ -64,6 +64,12 @@ pub struct UpsertScanConfigRequest {
     /// `proxy_scan_action = record_only`.
     #[serde(default)]
     pub block_on_policy_violation: Option<bool>,
+    /// Opt-in to #5233's fix-available policy on the inline proxy/OCI gate.
+    /// `false` (the default) keeps the historical block-on-any posture. When
+    /// `true`, a `vulnerable` verdict blocks only if the scanner recorded an
+    /// available fix; unknown evidence fails closed and still blocks.
+    #[serde(default)]
+    pub block_only_if_fix_available: Option<bool>,
     /// Severity floor for the inline proxy scan gate, live only when
     /// `block_on_policy_violation` is set (#3243/#3246).
     #[serde(default)]
@@ -111,8 +117,8 @@ impl ScanConfigService {
             ScanConfig,
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
-                   block_on_policy_violation, severity_threshold, proxy_scan_action,
-                   created_at, updated_at
+                   block_on_policy_violation, block_only_if_fix_available,
+                   severity_threshold, proxy_scan_action, created_at, updated_at
             FROM scan_configs
             WHERE repository_id = $1
             "#,
@@ -217,8 +223,8 @@ impl ScanConfigService {
         let existing: Option<ScanConfig> = sqlx::query_as(
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
-                   block_on_policy_violation, severity_threshold, proxy_scan_action,
-                   created_at, updated_at
+                   block_on_policy_violation, block_only_if_fix_available,
+                   severity_threshold, proxy_scan_action, created_at, updated_at
             FROM scan_configs
             WHERE repository_id = $1
             FOR UPDATE
@@ -263,21 +269,22 @@ impl ScanConfigService {
         let current: ScanConfig = sqlx::query_as(
             r#"
             INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
-                                      block_on_policy_violation, severity_threshold,
-                                      proxy_scan_action)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                      block_on_policy_violation, block_only_if_fix_available,
+                                      severity_threshold, proxy_scan_action)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (repository_id)
             DO UPDATE SET
                 scan_enabled = EXCLUDED.scan_enabled,
                 scan_on_upload = EXCLUDED.scan_on_upload,
                 scan_on_proxy = EXCLUDED.scan_on_proxy,
                 block_on_policy_violation = EXCLUDED.block_on_policy_violation,
+                block_only_if_fix_available = EXCLUDED.block_only_if_fix_available,
                 severity_threshold = EXCLUDED.severity_threshold,
                 proxy_scan_action = EXCLUDED.proxy_scan_action,
                 updated_at = NOW()
             RETURNING id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
-                      block_on_policy_violation, severity_threshold, proxy_scan_action,
-                      created_at, updated_at
+                      block_on_policy_violation, block_only_if_fix_available,
+                      severity_threshold, proxy_scan_action, created_at, updated_at
             "#,
         )
         .bind(repository_id)
@@ -285,6 +292,7 @@ impl ScanConfigService {
         .bind(m.scan_on_upload)
         .bind(m.scan_on_proxy)
         .bind(m.block_on_policy_violation)
+        .bind(m.block_only_if_fix_available)
         .bind(&m.severity_threshold)
         .bind(&m.proxy_scan_action)
         .fetch_one(&mut *tx)
@@ -341,8 +349,8 @@ impl ScanConfigService {
             ScanConfig,
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
-                   block_on_policy_violation, severity_threshold, proxy_scan_action,
-                   created_at, updated_at
+                   block_on_policy_violation, block_only_if_fix_available,
+                   severity_threshold, proxy_scan_action, created_at, updated_at
             FROM scan_configs
             WHERE scan_enabled = true
             ORDER BY created_at DESC
@@ -415,8 +423,9 @@ impl ScanConfigService {
         &self,
         repository_id: Uuid,
     ) -> Result<crate::services::proxy_scan_service::ProxySeverityGate> {
-        let row: Option<(bool, String, String)> = sqlx::query_as(
-            r#"SELECT block_on_policy_violation, severity_threshold, proxy_scan_action
+        let row: Option<(bool, bool, String, String)> = sqlx::query_as(
+            r#"SELECT block_on_policy_violation, block_only_if_fix_available,
+                      severity_threshold, proxy_scan_action
                FROM scan_configs WHERE repository_id = $1"#,
         )
         .bind(repository_id)
@@ -425,8 +434,8 @@ impl ScanConfigService {
         .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
 
         Ok(match row {
-            Some((block_on_policy_violation, severity_threshold, action)) => {
-                proxy_severity_gate_for_row(block_on_policy_violation, &severity_threshold, &action)
+            Some((block, fix_only, threshold, action)) => {
+                proxy_severity_gate_for_row(block, &threshold, &action, fix_only)
             }
             None => crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny,
         })
@@ -480,13 +489,34 @@ pub(crate) fn proxy_policy_weakened(before: &MergedScanConfig, after: &MergedSca
     if proxy_action_rank(&after.proxy_scan_action) < proxy_action_rank(&before.proxy_scan_action) {
         return true;
     }
-    let gate_before = ProxySeverityGate::from_config(
+    // Resolve the full row, not just the threshold knobs: a record_only
+    // action overrides both the severity gate and the fix-available opt-in,
+    // so changing either while record-only is in force weakens nothing.
+    let gate_before = proxy_severity_gate_for_row(
         before.block_on_policy_violation,
         &before.severity_threshold,
+        &before.proxy_scan_action,
+        before.block_only_if_fix_available,
     );
-    let gate_after =
-        ProxySeverityGate::from_config(after.block_on_policy_violation, &after.severity_threshold);
-    gate_after != gate_before && ProxySeverityGate::stricter(gate_before, gate_after) == gate_before
+    let gate_after = proxy_severity_gate_for_row(
+        after.block_on_policy_violation,
+        &after.severity_threshold,
+        &after.proxy_scan_action,
+        after.block_only_if_fix_available,
+    );
+    if gate_after == gate_before {
+        return false;
+    }
+    let combined = ProxySeverityGate::stricter(gate_before, gate_after);
+    // Pure weakening: the before gate is already the stricter one.
+    if combined == gate_before {
+        return true;
+    }
+    // Mixed transition (combined differs from both): neither side is strictly
+    // stricter, e.g. dropping fix-opt-in while raising the threshold. Treat as
+    // weakening so the #4363 lock does not silently allow a sideways move that
+    // loses fixable-finding coverage.
+    combined != gate_after
 }
 
 /// The six mutable columns of a scan-config write, after merging a partial
@@ -497,6 +527,7 @@ pub(crate) struct MergedScanConfig {
     pub scan_on_upload: bool,
     pub scan_on_proxy: bool,
     pub block_on_policy_violation: bool,
+    pub block_only_if_fix_available: bool,
     pub severity_threshold: String,
     pub proxy_scan_action: String,
 }
@@ -511,6 +542,7 @@ impl MergedScanConfig {
             scan_on_upload: false,
             scan_on_proxy: false,
             block_on_policy_violation: false,
+            block_only_if_fix_available: false,
             severity_threshold: "high".to_string(),
             proxy_scan_action: "fail_open".to_string(),
         }
@@ -522,6 +554,7 @@ impl MergedScanConfig {
             scan_on_upload: c.scan_on_upload,
             scan_on_proxy: c.scan_on_proxy,
             block_on_policy_violation: c.block_on_policy_violation,
+            block_only_if_fix_available: c.block_only_if_fix_available,
             severity_threshold: c.severity_threshold.clone(),
             proxy_scan_action: c.proxy_scan_action.clone(),
         }
@@ -554,6 +587,9 @@ pub(crate) fn merge_scan_config(
         block_on_policy_violation: req
             .block_on_policy_violation
             .unwrap_or(base.block_on_policy_violation),
+        block_only_if_fix_available: req
+            .block_only_if_fix_available
+            .unwrap_or(base.block_only_if_fix_available),
         severity_threshold,
         proxy_scan_action,
     })
@@ -567,12 +603,14 @@ pub(crate) fn proxy_severity_gate_for_row(
     block_on_policy_violation: bool,
     severity_threshold: &str,
     proxy_scan_action: &str,
+    block_only_if_fix_available: bool,
 ) -> crate::services::proxy_scan_service::ProxySeverityGate {
     use crate::services::proxy_scan_service::ProxySeverityGate;
     if ProxyScanAction::from_db(proxy_scan_action).is_record_only() {
         return ProxySeverityGate::RecordOnly;
     }
     ProxySeverityGate::from_config(block_on_policy_violation, severity_threshold)
+        .with_fix_available(block_only_if_fix_available)
 }
 
 #[cfg(ak_test_shard = "services-2")]
@@ -645,6 +683,40 @@ mod tests {
         ));
     }
 
+    /// #5233: opting into "block only if a fix exists" narrows the gate, so
+    /// the instance lock treats turning it on as a policy weakening and
+    /// turning it off as tightening. It never overrides record-only.
+    #[test]
+    fn proxy_policy_weakened_treats_fix_opt_in_as_weakening() {
+        let plain = merged(true, "fail_open", true, "high");
+        let mut opt_in = plain.clone();
+        opt_in.block_only_if_fix_available = true;
+        assert!(proxy_policy_weakened(&plain, &opt_in));
+        assert!(!proxy_policy_weakened(&opt_in, &plain));
+
+        let mut strict_opt_in = merged(true, "fail_open", true, "low");
+        strict_opt_in.block_only_if_fix_available = true;
+        assert!(!proxy_policy_weakened(&opt_in, &strict_opt_in));
+        assert!(proxy_policy_weakened(&strict_opt_in, &opt_in));
+
+        let mut opt_in_low = merged(true, "fail_open", true, "low");
+        opt_in_low.block_only_if_fix_available = true;
+        let critical = merged(true, "fail_open", true, "critical");
+        // Mixed transition: dropping the opt-in while raising the threshold
+        // is neither purely stricter nor purely weaker. The lock rejects it
+        // because it would lose fixable-finding coverage (#5233 review).
+        assert!(proxy_policy_weakened(&opt_in_low, &critical));
+        assert!(proxy_policy_weakened(&critical, &opt_in_low));
+
+        let record_plain = merged(true, "record_only", true, "high");
+        let mut record = record_plain.clone();
+        record.block_only_if_fix_available = true;
+        // The action itself is a weakening; adding the opt-in to an existing
+        // record-only policy changes no gate and weakens nothing further.
+        assert!(proxy_policy_weakened(&plain, &record));
+        assert!(!proxy_policy_weakened(&record_plain, &record));
+    }
+
     #[test]
     fn test_upsert_scan_config_request_deserialization() {
         let json = r#"{
@@ -652,6 +724,7 @@ mod tests {
             "scan_on_upload": true,
             "scan_on_proxy": false,
             "block_on_policy_violation": true,
+            "block_only_if_fix_available": true,
             "severity_threshold": "high"
         }"#;
         let req: UpsertScanConfigRequest = serde_json::from_str(json).unwrap();
@@ -659,6 +732,7 @@ mod tests {
         assert_eq!(req.scan_on_upload, Some(true));
         assert_eq!(req.scan_on_proxy, Some(false));
         assert_eq!(req.block_on_policy_violation, Some(true));
+        assert_eq!(req.block_only_if_fix_available, Some(true));
         assert_eq!(req.severity_threshold.as_deref(), Some("high"));
     }
 
@@ -732,6 +806,33 @@ mod tests {
         ));
     }
 
+    /// #5233: the fix-available opt-in is a normal partial patch field: it
+    /// defaults to false and an omitted value never clobbers an existing row.
+    #[test]
+    fn test_merge_scan_config_fix_available_patch() {
+        let patch = UpsertScanConfigRequest {
+            block_only_if_fix_available: Some(true),
+            ..Default::default()
+        };
+        let merged = merge_scan_config(&patch, None).unwrap();
+        assert!(merged.block_only_if_fix_available);
+
+        let mut existing = sample_config();
+        existing.block_only_if_fix_available = true;
+        let kept = merge_scan_config(&UpsertScanConfigRequest::default(), Some(&existing)).unwrap();
+        assert!(kept.block_only_if_fix_available);
+
+        let cleared = merge_scan_config(
+            &UpsertScanConfigRequest {
+                block_only_if_fix_available: Some(false),
+                ..Default::default()
+            },
+            Some(&existing),
+        )
+        .unwrap();
+        assert!(!cleared.block_only_if_fix_available);
+    }
+
     /// #3645 / #3868: the record-only action overrides the threshold knobs;
     /// without it the knobs keep their #3243/#3246 meaning, including the
     /// #3868 reporter's `block_on_policy_violation = false` +
@@ -742,17 +843,36 @@ mod tests {
         use crate::services::proxy_scan_service::ProxySeverityGate;
         for (block, threshold) in [(false, "critical"), (true, "critical"), (true, "info")] {
             assert_eq!(
-                proxy_severity_gate_for_row(block, threshold, "record_only"),
+                proxy_severity_gate_for_row(block, threshold, "record_only", false),
                 ProxySeverityGate::RecordOnly
             );
         }
         assert_eq!(
-            proxy_severity_gate_for_row(false, "critical", "fail_open"),
+            proxy_severity_gate_for_row(false, "critical", "fail_open", false),
             ProxySeverityGate::BlockOnAny
         );
         assert_eq!(
-            proxy_severity_gate_for_row(true, "critical", "fail_closed"),
+            proxy_severity_gate_for_row(true, "critical", "fail_closed", false),
             ProxySeverityGate::Threshold(Severity::Critical)
+        );
+    }
+
+    /// #5233: the persisted opt-in reaches the gate; `record_only` still
+    /// overrides both knobs, including when the opt-in is set.
+    #[test]
+    fn test_proxy_severity_gate_for_row_fix_available() {
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+        assert_eq!(
+            proxy_severity_gate_for_row(true, "high", "fail_open", true),
+            ProxySeverityGate::Threshold(Severity::High).with_fix_available(true)
+        );
+        assert_eq!(
+            proxy_severity_gate_for_row(false, "critical", "fail_open", true),
+            ProxySeverityGate::BlockOnAny.with_fix_available(true)
+        );
+        assert_eq!(
+            proxy_severity_gate_for_row(true, "low", "record_only", true),
+            ProxySeverityGate::RecordOnly
         );
     }
 
@@ -784,6 +904,7 @@ mod tests {
         assert_eq!(req.scan_on_upload, None);
         assert_eq!(req.scan_on_proxy, None);
         assert_eq!(req.block_on_policy_violation, None);
+        assert_eq!(req.block_only_if_fix_available, None);
         assert_eq!(req.severity_threshold, None);
     }
 
@@ -847,6 +968,7 @@ mod tests {
             scan_on_upload: true,
             scan_on_proxy: false,
             block_on_policy_violation: true,
+            block_only_if_fix_available: false,
             severity_threshold: "medium".to_string(),
             proxy_scan_action: "fail_open".to_string(),
             created_at: chrono::Utc::now(),
@@ -914,6 +1036,7 @@ mod tests {
             scan_on_upload: Some(false),
             scan_on_proxy: Some(true),
             block_on_policy_violation: Some(true),
+            block_only_if_fix_available: None,
             severity_threshold: Some("medium".to_string()),
             proxy_scan_action: Some("fail_closed".to_string()),
         };
@@ -935,6 +1058,7 @@ mod tests {
             scan_on_upload: Some(true),
             scan_on_proxy: Some(false),
             block_on_policy_violation: Some(false),
+            block_only_if_fix_available: None,
             severity_threshold: Some("low".to_string()),
             proxy_scan_action: None,
         };
@@ -958,6 +1082,7 @@ mod tests {
             scan_on_upload: true,
             scan_on_proxy: false,
             block_on_policy_violation: true,
+            block_only_if_fix_available: false,
             severity_threshold: "medium".to_string(),
             proxy_scan_action: "fail_open".to_string(),
             created_at: chrono::Utc::now(),
@@ -1087,6 +1212,7 @@ mod tests {
             scan_on_upload: None,
             scan_on_proxy: Some(true),
             block_on_policy_violation: None,
+            block_only_if_fix_available: None,
             severity_threshold: None,
             proxy_scan_action: Some("fail_closed".to_string()),
         };
@@ -1109,6 +1235,7 @@ mod tests {
             scan_on_upload: Some(true),
             scan_on_proxy: None,
             block_on_policy_violation: None,
+            block_only_if_fix_available: None,
             severity_threshold: None,
             proxy_scan_action: None,
         };
@@ -1152,6 +1279,7 @@ mod tests {
             scan_on_upload: None,
             scan_on_proxy: Some(true),
             block_on_policy_violation: None,
+            block_only_if_fix_available: None,
             severity_threshold: None,
             proxy_scan_action: None,
         };
@@ -1171,6 +1299,7 @@ mod tests {
             scan_on_upload: None,
             scan_on_proxy: None,
             block_on_policy_violation: Some(true),
+            block_only_if_fix_available: None,
             severity_threshold: Some("medium".to_string()),
             proxy_scan_action: None,
         };
@@ -1188,6 +1317,7 @@ mod tests {
             scan_on_upload: None,
             scan_on_proxy: None,
             block_on_policy_violation: Some(false),
+            block_only_if_fix_available: None,
             severity_threshold: None,
             proxy_scan_action: None,
         };
