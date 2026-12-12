@@ -1,0 +1,10 @@
+---
+section: Added
+issues: [#5160]
+---
+- **Scan-on-proxy can now push a signed webhook or email when it records a vulnerable verdict, instead of requiring operators to poll the proxy-scans and download-holds views** (#5160). The new webhook event is `proxy_scan_vulnerable`; the same token is subscribable for email as `proxy_scan.vulnerable`.
+
+  - **It alerts on changes, not on every refused pull.** The event is published through `emit_for_repo_with_data` only when a `vulnerable` verdict is new for the (digest, repository) pair or when max severity escalates on a rescan. A later pull served from the cached verdict publishes nothing, and a same-severity rescan does not re-notify, so a busy package cannot flood receivers. Both the inline scan and the queued in-flight scan path publish; cached refusals do not.
+  - **The payload is actionable.** It carries the repository key and format, the scanned file name, the package name and version (or the image and tag for an OCI manifest), the digest, `max_severity`, the finding counts including `info_count`, the effective `action` (`blocked`, `served_record_only` or `served_below_threshold`), and the first 20 CVE ids. The action reflects the repository's policy, so a `record_only` repository is reported as `served_record_only` rather than as a refusal.
+  - **Per-webhook severity filters.** A webhook subscribed to the event can set `min_severity` to `critical`, `high`, `medium`, `low` or `info` to receive only verdicts at or above that level, independently of the repository's blocking threshold. The filter is applied before delivery rows are enqueued. `null` means no filter, and a verdict with no recorded severity is delivered under every filter. This is a new nullable `webhooks.min_severity` column (migration 460), so existing webhooks are unchanged.
+  - **Dead email tokens removed.** `scan.completed`, `scan.failed`, `license.violation` and `vulnerability.detected` were subscribable but had no producer. They have been replaced by `proxy_scan.vulnerable`, which does. See `docs/security/scan-on-proxy.md` and `docs/operations/webhook-delivery.md`.

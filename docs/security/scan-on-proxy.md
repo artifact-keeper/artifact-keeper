@@ -309,6 +309,33 @@ pull of a blocked image (the entry names `<image>@<blob digest>`). OCI
 manifest pulls go through the shared gate. A Docker schema1 manifest refused
 under scan-on-proxy has no verdict and writes no entry.
 
+## Notifying on verdicts
+
+A repository can push a webhook and an email when a scan records a `vulnerable`
+verdict (#5160). The event is `proxy_scan_vulnerable` for webhooks and
+`proxy_scan.vulnerable` for email subscriptions. It is published only when the
+verdict is **new for the (digest, repository) pair or when max severity
+escalates on a rescan**; a later pull refused from the cached verdict does not
+publish again, and a same-severity rescan does not re-notify. Verdicts are keyed
+on the digest and shared across repositories, but notification dedup is per
+repository so repo-scoped receivers for the same digest can still be notified.
+
+The webhook payload carries the repository key and format, the scanned file
+name, the package name and version (or the image and tag for an OCI manifest),
+the digest, `max_severity`, the finding counts (`findings_count` and
+`critical_count`, `high_count`, `medium_count`, `low_count`, `info_count`), the
+effective `action` (`blocked`, `served_record_only` or
+`served_below_threshold`), and the first 20 CVE ids. The action is the policy
+that applies to the repository, not just the verdict: a `record_only`
+repository reports `served_record_only`, and a verdict below a configured
+threshold reports `served_below_threshold`.
+
+A webhook subscribed to this event can set `min_severity` to `critical`, `high`,
+`medium`, `low` or `info` to receive only verdicts at or above that level,
+independently of the repository's own blocking threshold. A verdict with no
+recorded severity is delivered under every filter. `null` means no filter. See
+[webhook delivery](../operations/webhook-delivery.md#events-and-severity-filters).
+
 ## Previewing enforcement
 
 `record_only` refuses nothing, so the three views above are empty under it.
