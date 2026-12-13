@@ -375,6 +375,14 @@ route GET /api/v1/dependency-track/status admin
 route GET /api/v1/environments/advisory-transitions metadata-only
 route GET /api/v1/environments/lookup metadata-only
 route GET /api/v1/events/stream metadata-only
+route GET /api/v1/exceptions/requests metadata-only
+route POST /api/v1/exceptions/requests write
+route GET /api/v1/exceptions/requests/:id metadata-only
+route GET /api/v1/exceptions/reviews metadata-only
+route GET /api/v1/exceptions/reviews/:id metadata-only
+route POST /api/v1/exceptions/reviews/:id/approve write
+route POST /api/v1/exceptions/reviews/:id/reject write
+route POST /api/v1/exceptions/reviews/:id/reopen write
 route GET /api/v1/formats metadata-only
 route GET /api/v1/formats/:format_key metadata-only
 route POST /api/v1/formats/:format_key/disable admin
