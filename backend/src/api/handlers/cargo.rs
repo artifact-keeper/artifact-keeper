@@ -3037,7 +3037,7 @@ fn build_index_entry(
         entry["links"] = links;
     }
     if !rust_version.is_null() {
-        entry["rust-version"] = rust_version;
+        entry["rust_version"] = rust_version;
     }
 
     serde_json::to_string(&entry).unwrap()
@@ -5656,7 +5656,7 @@ mod tests {
         assert_eq!(entry["features"], serde_json::json!({}));
         assert_eq!(entry["yanked"], false);
         assert!(entry.get("links").is_none());
-        assert!(entry.get("rust-version").is_none());
+        assert!(entry.get("rust_version").is_none());
     }
 
     #[test]
@@ -5677,7 +5677,8 @@ mod tests {
         assert_eq!(entry["deps"][0]["name"], "serde");
         assert_eq!(entry["features"]["derive"][0], "serde/derive");
         assert_eq!(entry["links"], "openssl");
-        assert_eq!(entry["rust-version"], "1.75.0");
+        assert_eq!(entry["rust_version"], "1.75.0");
+        assert!(entry.get("rust-version").is_none());
     }
 
     #[test]
@@ -5690,7 +5691,7 @@ mod tests {
         let entry: serde_json::Value = serde_json::from_str(&entry_str).unwrap();
 
         assert!(entry.get("links").is_none());
-        assert!(entry.get("rust-version").is_none());
+        assert!(entry.get("rust_version").is_none());
     }
 
     #[test]
@@ -7313,6 +7314,54 @@ mod catalog_registration_tests {
         assert_eq!(row.version, "0.2.0");
         assert_eq!(row.versions, vec!["0.2.0".to_string()]);
         assert_eq!(row.description.as_deref(), Some("a catalogued crate"));
+    }
+
+    /// #6790: the sparse index of a published crate carries its MSRV under
+    /// `rust_version`, the key Cargo's resolver reads.
+    #[tokio::test]
+    async fn crate_index_serves_rust_version_under_the_index_key_6790() {
+        let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
+            return;
+        };
+        let metadata = serde_json::json!({
+            "name": "msrv-crate",
+            "vers": "1.29.3",
+            "rust_version": "1.89.0",
+        });
+        let json_bytes = serde_json::to_vec(&metadata).unwrap();
+        let crate_data = b"fake-crate-tarball-bytes";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&json_bytes);
+        payload.extend_from_slice(&(crate_data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(crate_data);
+
+        let (status, body) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::put(
+                format!("/{}/api/v1/crates/new", fx.repo_key),
+                bytes::Bytes::from(payload),
+            ),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "publish failed: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, index) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{}/ms/rv/msrv-crate", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let line: serde_json::Value =
+            serde_json::from_slice(index.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(line["vers"], "1.29.3");
+        assert_eq!(line["rust_version"], "1.89.0");
+        assert!(line.get("rust-version").is_none());
     }
 
     /// #4422: `cargo publish` into a repository whose quota the crate would

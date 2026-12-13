@@ -508,7 +508,8 @@ pub struct IndexEntry {
     pub yanked: bool,
     #[serde(default)]
     pub links: Option<String>,
-    #[serde(default, rename = "rust-version")]
+    /// Older Artifact Keeper releases wrote the manifest spelling (#6790).
+    #[serde(default, alias = "rust-version")]
     pub rust_version: Option<String>,
     #[serde(default)]
     pub v: Option<u32>,
@@ -953,6 +954,17 @@ members = ["crate-a"]
         assert!(entry.features.contains_key("default"));
         assert_eq!(entry.rust_version, Some("1.75.0".to_string()));
         assert_eq!(entry.v, Some(2));
+    }
+
+    /// #6790: the index spells it `rust_version`, as index.crates.io does.
+    #[test]
+    fn test_index_entry_rust_version_uses_the_index_key_6790() {
+        let line = r#"{"name":"uuid","vers":"1.29.3","deps":[],"cksum":"ab","features":{},"yanked":false,"rust_version":"1.89.0"}"#;
+        let entry = CargoHandler::parse_index_entry(line).unwrap();
+        assert_eq!(entry.rust_version.as_deref(), Some("1.89.0"));
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["rust_version"], "1.89.0");
+        assert!(value.get("rust-version").is_none());
     }
 
     #[test]
