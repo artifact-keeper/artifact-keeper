@@ -17,7 +17,7 @@ use crate::services::audit_service::{
 };
 use crate::services::auth_service::AuthService;
 
-use super::users::{ApiTokenCreatedResponse, ApiTokenListResponse, ApiTokenResponse};
+use super::users::{ApiTokenCreatedResponse, ApiTokenListResponse};
 
 /// Create profile routes
 pub fn router() -> Router<SharedState> {
@@ -45,32 +45,7 @@ async fn list_access_tokens(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
-        r#"
-        SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
-        FROM api_tokens
-        WHERE user_id = $1 AND revoked_at IS NULL
-        ORDER BY created_at DESC
-        "#,
-        auth.user_id
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-
-    let items = tokens
-        .into_iter()
-        .map(|t| ApiTokenResponse {
-            id: t.id,
-            name: t.name,
-            token_prefix: t.token_prefix,
-            scopes: t.scopes,
-            expires_at: t.expires_at,
-            last_used_at: t.last_used_at,
-            created_at: t.created_at,
-        })
-        .collect();
-
+    let items = super::users::list_api_token_responses(&state.db, auth.user_id).await?;
     Ok(Json(ApiTokenListResponse { items }))
 }
 
@@ -182,6 +157,7 @@ async fn revoke_access_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::handlers::users::ApiTokenResponse;
     use crate::api::middleware::auth::AuthExtension;
 
     // ── CreateAccessTokenRequest deserialization tests ───────────────
@@ -338,6 +314,8 @@ mod tests {
             expires_at: Some(now + chrono::Duration::days(30)),
             last_used_at: Some(now),
             created_at: now,
+            repo_selector: None,
+            repository_ids: vec![],
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["name"], "deploy-key");

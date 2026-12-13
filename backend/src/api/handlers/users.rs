@@ -1068,6 +1068,82 @@ pub struct ApiTokenResponse {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The repository selector the token is restricted to (#6943), as stored
+    /// at mint (`repo_selector` on the create request, or the restriction a
+    /// repository-restricted credential passed on). Always present: `null`
+    /// for a token with no selector, as on a service-account token listing.
+    #[schema(value_type = Option<Object>, required = true)]
+    pub repo_selector: Option<serde_json::Value>,
+    /// Explicit repository IDs the token is restricted to (from the
+    /// `api_token_repositories` join table), as on a service-account token
+    /// listing. Empty when it has none.
+    pub repository_ids: Vec<Uuid>,
+}
+
+/// The caller-visible tokens of `user_id`, newest first, with each token's
+/// repository restriction (#6943). Shared by `GET /api/v1/users/{id}/tokens`,
+/// `GET /api/v1/users/me/tokens` and `GET /api/v1/profile/access-tokens`;
+/// authorization is the caller's.
+pub(crate) async fn list_api_token_responses(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+) -> Result<Vec<ApiTokenResponse>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        Vec<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+        Option<serde_json::Value>,
+        Vec<Uuid>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT t.id, t.name, t.token_prefix, t.scopes, t.expires_at, t.last_used_at,
+               t.created_at, t.repo_selector,
+               ARRAY(
+                   SELECT r.repo_id FROM api_token_repositories r
+                   WHERE r.token_id = t.id
+                   ORDER BY r.repo_id
+               ) AS repository_ids
+        FROM api_tokens t
+        WHERE t.user_id = $1 AND t.revoked_at IS NULL
+        ORDER BY t.created_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            )| ApiTokenResponse {
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            },
+        )
+        .collect())
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1120,32 +1196,7 @@ async fn list_user_tokens_inner(
     state: &SharedState,
     id: Uuid,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
-        r#"
-        SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
-        FROM api_tokens
-        WHERE user_id = $1 AND revoked_at IS NULL
-        ORDER BY created_at DESC
-        "#,
-        id
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let items = tokens
-        .into_iter()
-        .map(|t| ApiTokenResponse {
-            id: t.id,
-            name: t.name,
-            token_prefix: t.token_prefix,
-            scopes: t.scopes,
-            expires_at: t.expires_at,
-            last_used_at: t.last_used_at,
-            created_at: t.created_at,
-        })
-        .collect();
-
+    let items = list_api_token_responses(&state.db, id).await?;
     Ok(Json(ApiTokenListResponse { items }))
 }
 
@@ -2683,11 +2734,18 @@ mod tests {
             expires_at: Some(now),
             last_used_at: None,
             created_at: now,
+            repo_selector: None,
+            repository_ids: vec![],
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["name"], "test_token");
         assert_eq!(json["token_prefix"], "ak_");
         assert!(json["last_used_at"].is_null());
+        // #6943: an unrestricted token reports `repo_selector: null`, present,
+        // not absent (the web reads an absent field as "not reported").
+        assert!(json.as_object().unwrap().contains_key("repo_selector"));
+        assert!(json["repo_selector"].is_null());
+        assert_eq!(json["repository_ids"], serde_json::json!([]));
     }
 
     #[test]
@@ -4765,5 +4823,134 @@ mod scoped_admin_token_escalation_tests {
             open_create.is_success(),
             "unrestricted admin token creates a user: {open_create}"
         );
+    }
+}
+
+/// #6943: every personal-token listing reports each token's repository
+/// restriction, through the real router and auth middleware.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod token_list_restriction_tests_6943 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(match body {
+                Some(b) => Body::from(Bytes::from(b.to_string())),
+                None => Body::empty(),
+            })
+            .expect("request");
+        let (status, bytes) =
+            tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn item<'a>(list: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        list["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap_or_else(|| panic!("token {id} missing from {list}"))
+    }
+
+    #[tokio::test]
+    async fn token_listings_report_the_repository_restriction() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(fx.user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("fetch user");
+        let session = auth_service
+            .generate_tokens(&user)
+            .expect("mint session")
+            .access_token;
+
+        // Minted through the API: one unrestricted, one with a selector.
+        let selector = serde_json::json!({ "match_repos": [fx.repo_id] });
+        let (status, open) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({"name": "open-6943", "scopes": ["read:artifacts"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{open}");
+        let (status, pinned) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({
+                "name": "pinned-6943",
+                "scopes": ["read:artifacts"],
+                "repo_selector": selector,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        // And one restricted by explicit join-table rows, the form a
+        // service-account `repository_ids` mint stores.
+        let (_, rows_id) = auth_service
+            .generate_api_token(fx.user_id, "rows-6943", vec!["read:artifacts".into()], None)
+            .await
+            .expect("mint rows token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(rows_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token by row");
+
+        let open_id = open["id"].as_str().expect("open id").to_string();
+        let pinned_id = pinned["id"].as_str().expect("pinned id").to_string();
+        let rows_id = rows_id.to_string();
+        let repo = serde_json::json!([fx.repo_id]);
+        for uri in [
+            format!("/api/v1/users/{}/tokens", fx.user_id),
+            "/api/v1/users/me/tokens".to_string(),
+            "/api/v1/profile/access-tokens".to_string(),
+        ] {
+            let (status, list) = call(&fx.state, "GET", &uri, &session, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {list}");
+
+            let t = item(&list, &open_id);
+            assert!(
+                t.as_object().unwrap().contains_key("repo_selector"),
+                "{uri}: an unrestricted token must report repo_selector: null, not omit it: {t}"
+            );
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &pinned_id);
+            assert_eq!(t["repo_selector"], selector, "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &rows_id);
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], repo, "{uri}: {t}");
+        }
     }
 }
