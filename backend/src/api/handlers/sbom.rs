@@ -488,8 +488,10 @@ pub(crate) fn render_environment_sbom(
     out.write_all(&head[..head.len() - 1])
         .and_then(|()| out.write_all(b",\"graphs\":["))
         .map_err(|_| too_large())?;
+    // Sorted out by graph once, not filtered again for every graph.
+    let index = environment_sbom::ScopeIndex::new(env);
     for (i, scope) in scopes.iter().enumerate() {
-        let document = environment_sbom::generate_scope_document(env, name, format, scope);
+        let document = index.document(name, format, scope);
         let graph = serde_json::json!({
             "environment": scope.environment,
             "platform": scope.platform,
