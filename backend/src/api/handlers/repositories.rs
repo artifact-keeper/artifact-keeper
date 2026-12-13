@@ -25720,7 +25720,7 @@ mod tests {
             ),
         )
         .await
-        .map(|Json(r)| r.version_policy);
+        .map(|(_, _, Json(r))| r.version_policy);
         let fetched = get_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
