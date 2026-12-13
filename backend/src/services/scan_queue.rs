@@ -1001,7 +1001,8 @@ impl ScanQueue {
                 -- the order an operator triaging a backlog wants.
                 CASE state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
                 priority DESC,
-                created_at
+                created_at,
+                id
             LIMIT $3 OFFSET $4
             "#,
         )
@@ -1375,6 +1376,35 @@ mod tests {
             .expect("filtered, past end");
         assert_eq!((items.len(), total), (0, 0));
         drop_repo(&pool, repo).await;
+    }
+
+    /// #6794: jobs queued by one statement tie on state, priority and
+    /// `created_at`, so the pages need a unique last sort key not to overlap.
+    #[tokio::test]
+    async fn list_jobs_pages_are_disjoint_6794() {
+        let Some(pool) = try_pool().await else { return };
+        let repo = fresh_queue(&pool).await;
+        let q = ScanQueue::new(pool.clone());
+        sqlx::query(
+            "INSERT INTO scan_queue (kind, repository_id, cache_path, digest) \
+             SELECT 'proxy_file', $1, 'c/page' || n || '.crate', 'page6794-' || n \
+             FROM generate_series(1, 30) AS n",
+        )
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("queue 30 jobs");
+
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..5 {
+            let (items, total) = q.list_jobs(None, None, 7, page * 7).await.expect("page");
+            assert_eq!(total, 30);
+            for job in items {
+                assert!(seen.insert(job.id), "job {} on two pages", job.id);
+            }
+        }
+        drop_repo(&pool, repo).await;
+        assert_eq!(seen.len(), 30, "every job comes back exactly once");
     }
 
     /// The burst that started all of this: repeat pulls of one crate must
