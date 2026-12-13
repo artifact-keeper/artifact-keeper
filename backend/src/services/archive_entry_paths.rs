@@ -15,11 +15,16 @@
 //!
 //! The gate refuses to establish an identity for such an archive at all
 //! (`proxy_helpers::gate_identity`), the way it treats an unreadable one.
-//! Real packages do not carry duplicate paths: a survey of 1,282 published
-//! archives (npm, PyPI wheels and sdists, gems, crates, NuGet, Maven jars
-//! including Ant-built and shaded ones, conda v1 and v2) found none in any
-//! outer container or conda payload tar. So the rule covers every
-//! non-directory entry, not only the manifests.
+//! The rule covers every non-directory entry, not only the manifests.
+//!
+//! One kind of repeat is let through: in a tar (not a zip, and not across a
+//! `.conda`'s payload tars), copies of one path that are all regular files
+//! with the same mode and the same bytes, none with a pax record or a GNU
+//! long name. Whichever copy a reader or extractor takes, it gets the
+//! same file. pnpm wrote such a copy of a package's `main` file under a `./`
+//! prefix (pnpm/pnpm#6193), and npm keeps those versions published (#6918).
+//! Any other repeat is still refused, as is one whose copies cannot be
+//! compared because the second walk fails.
 //!
 //! What is walked is what the extractor and the readers walk: a gzip or bzip2
 //! tar, a plain tar, a zip (its central directory record by record, since the
@@ -30,8 +35,11 @@
 //! tree exists to disagree with the reader), so a walk that fails reports
 //! nothing and the format's own reader decides as before.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
+
+use sha2::{Digest, Sha256};
 
 use crate::services::scanner_service::{
     is_conda_payload_member, max_scan_extracted_bytes, MAX_SCAN_EXTRACTED_ENTRIES,
@@ -45,23 +53,24 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 /// The first path that two non-directory entries of `bytes` share, after the
 /// normalisation the scan extractor applies (`./` and empty components
 /// dropped, `\` read as a separator), or `None` when there is none or `bytes`
-/// is not an archive the gate's readers or the scan extractor open.
+/// is not an archive the gate's readers or the scan extractor open. A tar
+/// path whose copies are all the same regular file is not reported.
 ///
 /// `filename` selects the conda v2 payload walk, as it selects the conda
 /// reader and the conda extractor.
 pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<String> {
     let budget = max_scan_extracted_bytes();
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Some(dup) = tar_duplicate(flate2::read::GzDecoder::new(bytes), budget) {
+        if let Some(dup) = tar_duplicate(|| flate2::read::GzDecoder::new(bytes), budget) {
             return Some(dup);
         }
     }
     if bytes.starts_with(b"BZh") {
-        if let Some(dup) = tar_duplicate(bzip2::read::MultiBzDecoder::new(bytes), budget) {
+        if let Some(dup) = tar_duplicate(|| bzip2::read::MultiBzDecoder::new(bytes), budget) {
             return Some(dup);
         }
     }
-    if let Some(dup) = tar_duplicate(bytes, budget) {
+    if let Some(dup) = tar_duplicate(|| bytes, budget) {
         return Some(dup);
     }
     zip_duplicate(filename, bytes, budget)
@@ -113,16 +122,28 @@ impl Tree {
     }
 }
 
-/// The first duplicated path of a decoded tar stream, or `None` when there is
-/// none or the stream is not a tar the extractor can walk to the end.
-fn tar_duplicate<R: Read>(decoded: R, budget: u64) -> Option<String> {
-    let mut tree = Tree::new();
-    tar_walk(decoded, budget, &mut tree).ok().flatten()
+/// The first duplicated path of the tar stream `decode` opens whose copies
+/// are not all the same file (see [`same_file_copy`]), or `None` when there
+/// is none or the stream is not a tar the extractor can walk to the end. The
+/// stream is decoded a second time only when it repeats a path.
+fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64) -> Option<String> {
+    let mut dups = Vec::new();
+    let walked = tar_walk(decode(), budget, &mut Tree::new(), &mut dups);
+    let first = dups.first()?.clone();
+    if walked.is_err() {
+        return Some(first);
+    }
+    differing_copies(decode(), budget, &dups).unwrap_or(Some(first))
 }
 
-/// Walk a decoded tar stream into `tree`. `Ok(Some)` at the first duplicate;
-/// `Err` when the stream is not a tar or breaches a ceiling.
-fn tar_walk<R: Read>(decoded: R, budget: u64, tree: &mut Tree) -> Result<Option<String>, ()> {
+/// Walk a decoded tar stream into `tree`, pushing every repeated path onto
+/// `dups`. `Err` when the stream is not a tar or breaches a ceiling.
+fn tar_walk<R: Read>(
+    decoded: R,
+    budget: u64,
+    tree: &mut Tree,
+    dups: &mut Vec<String>,
+) -> Result<(), ()> {
     let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
     for entry in archive.entries().map_err(|_| ())? {
         let entry = entry.map_err(|_| ())?;
@@ -133,10 +154,71 @@ fn tar_walk<R: Read>(decoded: R, budget: u64, tree: &mut Tree) -> Result<Option<
         let path = entry.path().map_err(|_| ())?;
         let path = path.to_string_lossy().into_owned();
         if let Some(dup) = tree.add(&path)? {
-            return Ok(Some(dup));
+            dups.push(dup);
+        }
+    }
+    Ok(())
+}
+
+/// Walk the tar stream again under the same ceilings and return the first of
+/// `dups` with two copies that are not the same file. `Err` when the walk
+/// fails.
+fn differing_copies<R: Read>(
+    decoded: R,
+    budget: u64,
+    dups: &[String],
+) -> Result<Option<String>, ()> {
+    let wanted: HashSet<&str> = dups.iter().map(String::as_str).collect();
+    let mut copies: HashMap<String, Option<(u32, [u8; 32])>> = HashMap::new();
+    let mut entries = 0u64;
+    let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
+    for entry in archive.entries().map_err(|_| ())? {
+        let mut entry = entry.map_err(|_| ())?;
+        entries += 1;
+        if entries > MAX_SCAN_EXTRACTED_ENTRIES {
+            return Err(());
+        }
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        let key = normalized(&entry.path().map_err(|_| ())?.to_string_lossy());
+        if !wanted.contains(key.as_str()) {
+            continue;
+        }
+        let copy = same_file_copy(&mut entry);
+        match copies.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(copy);
+            }
+            Entry::Occupied(slot) => {
+                if copy.is_none() || *slot.get() != copy {
+                    return Ok(Some(slot.key().clone()));
+                }
+            }
         }
     }
     Ok(None)
+}
+
+/// The mode and SHA-256 of a regular file entry described by its header
+/// alone, or `None` for any other entry (a link, a special file, one with a
+/// pax record or a GNU long name, one whose name ends in `/`, which node-tar
+/// extracts as a directory) or one that cannot be read.
+fn same_file_copy<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<(u32, [u8; 32])> {
+    if !matches!(entry.pax_extensions(), Ok(None)) {
+        return None;
+    }
+    let header = entry.header();
+    if header.entry_type() != tar::EntryType::Regular
+        || entry.path_bytes() != header.path_bytes()
+        || header.path_bytes().ends_with(b"/")
+    {
+        return None;
+    }
+    let mode = header.mode().ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(entry, &mut hasher).ok()?;
+    Some((mode, hasher.finalize().into()))
 }
 
 /// The raw names of a zip's central-directory records, in order, one per
@@ -237,12 +319,15 @@ fn conda_payload_duplicate(
     }
 
     let mut tree = Tree::new();
+    let mut dups = Vec::new();
     for i in members {
         let member = archive.by_index(i).ok()?;
         let decoder = zstd::Decoder::new(member).ok()?;
-        if let Some(dup) = tar_walk(decoder, budget, &mut tree).ok()? {
-            return Some(dup);
+        let walked = tar_walk(decoder, budget, &mut tree, &mut dups);
+        if let Some(dup) = dups.first() {
+            return Some(dup.clone());
         }
+        walked.ok()?;
     }
     None
 }
@@ -531,6 +616,211 @@ mod tests {
         assert_eq!(
             duplicated_entry_path("p-1.0-0.conda", &nested).as_deref(),
             Some("info-*.tar.zst")
+        );
+    }
+
+    const JS: &[u8] = b"module.exports = 1;\n";
+
+    /// A plain tar of `(name, data, mode, type)` entries, names verbatim, every
+    /// link pointing at `package/a.js`.
+    fn tar_of(entries: &[(&str, &[u8], u32, tar::EntryType)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data, mode, kind) in entries {
+            let mut header = tar::Header::new_ustar();
+            let raw = &mut header.as_old_mut().name;
+            raw[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_size(data.len() as u64);
+            header.set_mode(*mode);
+            header.set_entry_type(*kind);
+            if kind.is_symlink() || kind.is_hard_link() {
+                header.set_link_name("package/a.js").unwrap();
+            }
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn identical_copies_in_a_tar_are_one_file_6918() {
+        use tar::EntryType::Regular;
+
+        // pnpm/pnpm#6193: the `main` file again under a `./` prefix.
+        let pnpm: &[(&str, &[u8])] = &[
+            ("package/./dist/index.js", JS),
+            ("package/dist/index.js", JS),
+            ("package/package.json", GOOD),
+        ];
+        assert_eq!(duplicated_entry_path("p.tgz", &tar_gz_with(pnpm)), None);
+        assert_eq!(duplicated_entry_path("p.gem", &tar_with(pnpm)), None);
+        assert_eq!(
+            duplicated_entry_path("p.tar.bz2", &tar_bz2_with(pnpm)),
+            None
+        );
+
+        let three = tar_of(&[
+            ("package/package.json", GOOD, 0o644, Regular),
+            ("./package/package.json", GOOD, 0o644, Regular),
+            ("package//package.json", GOOD, 0o644, Regular),
+        ]);
+        assert_eq!(duplicated_entry_path("p.gem", &three), None);
+
+        // A zip and a `.conda` payload stay strict.
+        assert!(duplicated_entry_path("p.zip", &zip_with(pnpm)).is_some());
+        let info = tar_zst_with(&[("info/index.json", GOOD)]);
+        let conda = zip_with(&[
+            ("info-p-1.0-0.tar.zst", &info),
+            ("pkg-p-1.0-0.tar.zst", &info),
+        ]);
+        assert_eq!(
+            duplicated_entry_path("p-1.0-0.conda", &conda).as_deref(),
+            Some("info/index.json")
+        );
+    }
+
+    #[test]
+    fn copies_that_are_not_the_same_file_are_reported_6918() {
+        use tar::EntryType::{Link, Regular, Symlink};
+
+        let want = Some("package/dist/index.js".to_string());
+        for (label, entries) in [
+            (
+                "bytes",
+                vec![
+                    ("package/./dist/index.js", JS, 0o644, Regular),
+                    (
+                        "package/dist/index.js",
+                        &b"module.exports = 2;\n"[..],
+                        0o644,
+                        Regular,
+                    ),
+                ],
+            ),
+            (
+                "mode",
+                vec![
+                    ("package/./dist/index.js", JS, 0o644, Regular),
+                    ("package/dist/index.js", JS, 0o755, Regular),
+                ],
+            ),
+            (
+                "symlink",
+                vec![
+                    ("package/./dist/index.js", &b""[..], 0o644, Symlink),
+                    ("package/dist/index.js", JS, 0o644, Regular),
+                ],
+            ),
+            (
+                "two symlinks",
+                vec![
+                    ("package/./dist/index.js", &b""[..], 0o644, Symlink),
+                    ("package/dist/index.js", &b""[..], 0o644, Symlink),
+                ],
+            ),
+            (
+                "hardlink",
+                vec![
+                    ("package/dist/index.js", JS, 0o644, Regular),
+                    ("package/./dist/index.js", &b""[..], 0o644, Link),
+                ],
+            ),
+            (
+                "third copy",
+                vec![
+                    ("package/dist/index.js", JS, 0o644, Regular),
+                    ("package/./dist/index.js", JS, 0o644, Regular),
+                    ("package//dist/index.js", &b"x"[..], 0o644, Regular),
+                ],
+            ),
+        ] {
+            let tar = tar_of(&entries);
+            assert_eq!(duplicated_entry_path("p.gem", &tar), want, "{label}");
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, &tar).unwrap();
+            assert_eq!(
+                duplicated_entry_path("p.tgz", &gz.finish().unwrap()),
+                want,
+                "{label}"
+            );
+        }
+
+        // One identical repeat does not hide a later one that differs.
+        let both = tar_gz_with(&[
+            ("package/a.js", b"a"),
+            ("package/./a.js", b"a"),
+            ("package/dist/index.js", JS),
+            ("package/./dist/index.js", b"other"),
+        ]);
+        assert_eq!(duplicated_entry_path("p.tgz", &both), want);
+    }
+
+    #[test]
+    fn a_copy_named_by_a_pax_record_is_not_the_same_file_6918() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_path("package/dist/index.js").unwrap();
+        header.set_size(JS.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, JS).unwrap();
+        builder
+            .append_pax_extensions([("path", &b"package/./dist/index.js"[..])])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_path("package/elsewhere.js").unwrap();
+        header.set_size(JS.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, JS).unwrap();
+        let tar = builder.into_inner().unwrap();
+        assert_eq!(
+            duplicated_entry_path("p.gem", &tar).as_deref(),
+            Some("package/dist/index.js")
+        );
+    }
+
+    #[test]
+    fn a_copy_with_a_gnu_long_name_is_not_the_same_file_6918() {
+        let long = format!("package/{}/index.js", "d".repeat(120));
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut ustar = tar::Header::new_ustar();
+        ustar.set_path(&long).unwrap();
+        ustar.set_size(JS.len() as u64);
+        ustar.set_mode(0o644);
+        ustar.set_cksum();
+        builder.append(&ustar, JS).unwrap();
+        let mut gnu = tar::Header::new_gnu();
+        gnu.set_size(JS.len() as u64);
+        gnu.set_mode(0o644);
+        builder.append_data(&mut gnu, &long, JS).unwrap();
+        let tar = builder.into_inner().unwrap();
+        assert_eq!(duplicated_entry_path("p.gem", &tar), Some(long));
+    }
+
+    /// A repeat in a tar that cannot be walked to the end is reported without
+    /// comparing its copies.
+    #[test]
+    fn a_repeat_in_a_tar_that_does_not_finish_is_reported_6918() {
+        let mut tar = tar_with(&[("package/a.js", JS), ("package/./a.js", JS)]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[0x55; 512]);
+        assert_eq!(
+            duplicated_entry_path("p.gem", &tar).as_deref(),
+            Some("package/a.js")
+        );
+    }
+
+    /// node-tar reads a regular entry whose name ends in `/` as a directory
+    #[test]
+    fn a_copy_with_a_trailing_slash_is_not_the_same_file_6918() {
+        use tar::EntryType::Regular;
+        let tar = tar_of(&[
+            ("package/dist/index.js", JS, 0o644, Regular),
+            ("package/dist/index.js/", JS, 0o644, Regular),
+        ]);
+        assert_eq!(
+            duplicated_entry_path("p.gem", &tar).as_deref(),
+            Some("package/dist/index.js")
         );
     }
 
