@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use tar::Archive;
@@ -126,7 +126,7 @@ impl NpmHandler {
         use crate::util::bounded_archive::budgeted;
 
         // Budget the decoded stream before the tar reader sees it (#3672).
-        let gz = GzDecoder::new(tarball);
+        let gz = MultiGzDecoder::new(tarball);
         let mut archive = Archive::new(budgeted(gz));
 
         for entry in archive

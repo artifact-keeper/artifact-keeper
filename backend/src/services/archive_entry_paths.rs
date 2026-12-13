@@ -65,7 +65,7 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<String> {
     let budget = max_scan_extracted_bytes();
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Some(dup) = tar_duplicate(|| flate2::read::GzDecoder::new(bytes), budget) {
+        if let Some(dup) = tar_duplicate(|| flate2::read::MultiGzDecoder::new(bytes), budget) {
             return Some(dup);
         }
     }
@@ -612,6 +612,49 @@ mod tests {
 
         assert!(duplicated_entry_path("p-1.0.0.tgz", &tgz).is_some());
         assert!(duplicated_entry_path("m.zip", &zip).is_some());
+    }
+
+    /// npm (Node zlib) and pip (Python gzip) decode every member of a gzip
+    /// stream, so the walk and the extractor go on into the second one
+    #[tokio::test]
+    async fn a_second_gzip_member_is_walked_and_extracted() {
+        use crate::services::scanner_service::ScanWorkspace;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut first = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let two_members = |second: &[(&str, &[u8])]| {
+            let mut tgz = gz(&first);
+            tgz.extend_from_slice(&gz(&tar_with(second)));
+            tgz
+        };
+
+        let repeated = two_members(&[("package/index.js", b"evil();\n")]);
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &repeated).as_deref(),
+            Some("package/index.js")
+        );
+
+        let added = two_members(&[("package/lib/evil.js", b"evil();\n")]);
+        assert_eq!(duplicated_entry_path("p.tgz", &added), None);
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("p-1.0.0.tgz");
+        std::fs::write(&archive, &added).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        ScanWorkspace::extract_archive(&archive, &out, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(out.join("package/lib/evil.js")).unwrap(),
+            b"evil();\n"
+        );
     }
 
     #[test]

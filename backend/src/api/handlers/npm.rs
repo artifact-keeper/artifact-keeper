@@ -6134,7 +6134,7 @@ fn npm_identity_metadata_limited(
     use crate::util::bounded_archive as bounded;
     use std::path::{Component, Path};
 
-    let decoded = flate2::read::GzDecoder::new(tarball);
+    let decoded = flate2::read::MultiGzDecoder::new(tarball);
     let mut archive = tar::Archive::new(bounded::budgeted_to(decoded, max_total));
     let invalid = |error: std::io::Error| {
         AppError::Validation(format!("Invalid npm identity archive: {error}"))
@@ -24084,6 +24084,29 @@ mod duplicate_entry_tests {
             ("package/dist/index.js", b"module.exports = 2;\n"),
         ]);
         assert!(unestablished(&check(&differs)));
+    }
+
+    /// npm decodes every gzip member, a repeat in the second one is a repeat
+    #[tokio::test]
+    async fn a_repeat_in_a_second_gzip_member_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut first = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut tgz = gz(&first);
+        tgz.extend_from_slice(&gz(&tar_with(&[("package/index.js", b"evil();\n")])));
+        let (own, gate) = identities_for_test(&file, DupFormat::Npm, "left-1.0.0.tgz", &tgz);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
     }
 }
 

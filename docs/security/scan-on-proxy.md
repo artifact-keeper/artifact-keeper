@@ -112,6 +112,12 @@ check and the scan workspace stop there, while npm only stops at two zero
 blocks in a row and skips a bad header, so it installs entries nothing
 scanned. Published packages end in zero padding.
 
+**Gzip members.** A gzip stream can hold several members one after the other,
+and npm and pip decode all of them. The duplicate check, the metadata readers
+and the scan workspace read every member too, under the same decompression
+budget as a single one, so a file in a later member is scanned and a repeat
+across members is caught.
+
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM
 declares what the JAR was built against (`provided` and `test` scope
