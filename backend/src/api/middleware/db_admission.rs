@@ -100,7 +100,7 @@ use sqlx::PgPool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::rate_limit::CidrRange;
-use crate::services::metrics_service::DB_POOL_ACQUIRE_WAIT_METRIC;
+use crate::services::metrics_service::{DB_POOL_ACQUIRE_WAIT_METRIC, DB_POOL_WAITERS_METRIC};
 
 /// Counter of requests the gate answered `503` without running them.
 pub const SHED_METRIC: &str = "ak_db_requests_shed_total";
@@ -284,7 +284,7 @@ impl DbAdmission {
             let reserved = reserved_slots(concurrency, fairness.credentialed_reserve_percent);
             let general = concurrency - reserved;
             let client_share = client_share_slots(concurrency, fairness.client_share_percent);
-            let waiters_metric = metrics::gauge!("ak_db_pool_waiters", "stage" => "admission");
+            let waiters_metric = metrics::gauge!(DB_POOL_WAITERS_METRIC, "stage" => "admission");
             waiters_metric.increment(0.0);
             Arc::new(Self {
                 pool,
