@@ -7166,4 +7166,336 @@ mod tests {
             assert!(matches!(err, AppError::Authentication(_)));
         }
     }
+
+    /// #6810: `validate_id_token` and the OIDC callback against a stubbed
+    /// IdP, refusing tokens outside the provider's `allowed_signing_algs`.
+    mod signing_algs_6810 {
+        use super::super::{
+            oidc_callback_inner, validate_id_token, FederatedHandoff, IdTokenError, OidcBaseUrl,
+            SigningAlgRefusal,
+        };
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        use crate::services::auth_config_service::{AuthConfigService, CreateOidcConfigRequest};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use jsonwebtoken::Algorithm::{RS256, RS384};
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        use serde_json::{json, Value};
+        use std::sync::OnceLock;
+        use uuid::Uuid;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CLIENT_ID: &str = "client-6810";
+        const KID: &str = "kid-6810";
+
+        fn key() -> &'static rsa::RsaPrivateKey {
+            static KEY: OnceLock<rsa::RsaPrivateKey> = OnceLock::new();
+            KEY.get_or_init(|| {
+                rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("rsa keygen")
+            })
+        }
+
+        /// The JWKS publishing [`key`] under [`KID`], with this `alg`.
+        fn jwks(alg: &str) -> Value {
+            let public = key().to_public_key();
+            json!({ "keys": [{
+                "kty": "RSA",
+                "use": "sig",
+                "kid": KID,
+                "alg": alg,
+                "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
+                "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+            }]})
+        }
+
+        fn sign(alg: jsonwebtoken::Algorithm, issuer: &str, nonce: &str) -> String {
+            let pem = key()
+                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+                .expect("pkcs8 pem");
+            let encoding = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+            let mut header = jsonwebtoken::Header::new(alg);
+            header.kid = Some(KID.into());
+            let now = chrono::Utc::now().timestamp();
+            let claims = json!({
+                "iss": issuer,
+                "aud": CLIENT_ID,
+                "sub": "sub-6810",
+                "exp": now + 3600,
+                "iat": now,
+                "nonce": nonce,
+            });
+            jsonwebtoken::encode(&header, &claims, &encoding).expect("sign id token")
+        }
+
+        async fn mount_jwks(server: &MockServer, at: &str, alg: &str, calls: u64) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(jwks(alg)))
+                .expect(calls)
+                .mount(server)
+                .await;
+        }
+
+        /// The stub IdP and the base URL the code under test reaches it at.
+        async fn idp() -> (MockServer, tdh::SsrfTestAllowlistGuard, String) {
+            let (server, guard) = tdh::non_loopback_mock_server().await;
+            let uri = server.uri();
+            (server, guard, uri)
+        }
+
+        async fn validate(
+            uri: &str,
+            jwks_path: &str,
+            token: &str,
+            allowed: Option<&[jsonwebtoken::Algorithm]>,
+        ) -> Result<Value, IdTokenError> {
+            let discovery = json!({ "jwks_uri": format!("{uri}{jwks_path}") });
+            validate_id_token(
+                &crate::services::http_client::sso_client(),
+                token,
+                &discovery,
+                CLIENT_ID,
+                uri,
+                Some("nonce-6810"),
+                false,
+                allowed,
+            )
+            .await
+        }
+
+        fn refusal(result: Result<Value, IdTokenError>) -> SigningAlgRefusal {
+            match result {
+                Err(IdTokenError::SigningAlg(r)) => r,
+                Err(IdTokenError::Invalid(e)) => panic!("expected a signing alg refusal, got {e}"),
+                Ok(claims) => panic!("expected a signing alg refusal, got claims {claims}"),
+            }
+        }
+
+        /// A header alg outside the list is refused before the JWKS is
+        /// fetched, one inside it verifies.
+        #[tokio::test]
+        async fn validate_id_token_refuses_a_header_alg_outside_the_list() {
+            let (server, _guard, uri) = idp().await;
+            mount_jwks(&server, "/never", "RS256", 0).await;
+            mount_jwks(&server, "/jwks", "RS384", 1).await;
+            let only_rs384: &[_] = &[RS384];
+
+            let token = sign(RS256, &uri, "nonce-6810");
+            let r = refusal(validate(&uri, "/never", &token, Some(only_rs384)).await);
+            assert_eq!(r, SigningAlgRefusal::NotAllowed(RS256));
+            assert_eq!(r.alg(), RS256);
+            assert_eq!(r.reason(), "signing_alg_not_allowed");
+
+            let token = sign(RS384, &uri, "nonce-6810");
+            let claims = validate(&uri, "/jwks", &token, Some(only_rs384))
+                .await
+                .unwrap_or_else(|_| panic!("RS384 inside [RS384] must verify"));
+            assert_eq!(claims["sub"], "sub-6810");
+            server.verify().await;
+        }
+
+        /// The key the header selects is published for RS256: an RS384 token
+        /// on it is refused when a list is set, and verifies without one.
+        #[tokio::test]
+        async fn validate_id_token_refuses_a_key_published_for_another_alg() {
+            let (server, _guard, uri) = idp().await;
+            mount_jwks(&server, "/jwks", "RS256", 2).await;
+            let token = sign(RS384, &uri, "nonce-6810");
+
+            let r = refusal(validate(&uri, "/jwks", &token, Some(&[RS384])).await);
+            assert_eq!(r, SigningAlgRefusal::KeyAlgMismatch(RS384));
+            assert_eq!(r.alg(), RS384);
+            assert_eq!(r.reason(), "signing_key_alg_mismatch");
+
+            let claims = validate(&uri, "/jwks", &token, None)
+                .await
+                .unwrap_or_else(|_| panic!("no list keeps the previous behaviour"));
+            assert_eq!(claims["sub"], "sub-6810");
+            server.verify().await;
+        }
+
+        /// Any other failure stays an ordinary error, not a refusal.
+        #[tokio::test]
+        async fn validate_id_token_keeps_other_failures_invalid() {
+            let token = sign(RS256, "https://idp.example.com", "nonce-6810");
+            let result = validate_id_token(
+                &crate::services::http_client::sso_client(),
+                &token,
+                &json!({}),
+                CLIENT_ID,
+                "https://idp.example.com",
+                None,
+                false,
+                Some(&[RS256]),
+            )
+            .await;
+            match result {
+                Err(IdTokenError::Invalid(AppError::Internal(msg))) => {
+                    assert!(msg.contains("jwks_uri"), "{msg}")
+                }
+                Err(IdTokenError::Invalid(e)) => panic!("unexpected error {e}"),
+                Err(IdTokenError::SigningAlg(r)) => panic!("unexpected refusal {r:?}"),
+                Ok(_) => panic!("a discovery without jwks_uri must fail"),
+            }
+        }
+
+        fn has_sso_key() -> bool {
+            std::env::var("SSO_ENCRYPTION_KEY").is_ok() || std::env::var("JWT_SECRET").is_ok()
+        }
+
+        async fn create_provider(pool: &sqlx::PgPool, issuer: &str, attr: Value) -> Uuid {
+            AuthConfigService::create_oidc(
+                pool,
+                CreateOidcConfigRequest {
+                    name: format!("oidc-6810-{}", Uuid::new_v4().simple()),
+                    issuer_url: issuer.into(),
+                    client_id: CLIENT_ID.into(),
+                    client_secret: "secret-6810".into(),
+                    scopes: None,
+                    attribute_mapping: Some(attr),
+                    is_enabled: Some(true),
+                    auto_create_users: Some(true),
+                    pkce_enabled: Some(false),
+                    map_groups_to_groups: None,
+                    admin_group: None,
+                    allow_legacy_rsa_keys: None,
+                },
+            )
+            .await
+            .expect("create oidc provider")
+            .id
+        }
+
+        async fn callback(state: &crate::api::SharedState, provider_id: Uuid) -> AppError {
+            oidc_callback_inner(
+                state.clone(),
+                provider_id,
+                "code-6810".into(),
+                Some("nonce-6810".into()),
+                None,
+                OidcBaseUrl("https://ak.example.test".into()),
+                "binding-6810".into(),
+                FederatedHandoff::Callback {
+                    client_is_https: true,
+                },
+            )
+            .await
+            .expect_err("the callback must refuse")
+        }
+
+        async fn mount_token_once(server: &MockServer, id_token: String) {
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "at-6810",
+                    "token_type": "Bearer",
+                    "id_token": id_token,
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+
+        async fn refusal_audit_reason(pool: &sqlx::PgPool, provider_id: Uuid) -> Option<String> {
+            for _ in 0..50 {
+                let reason: Option<String> = sqlx::query_scalar(
+                    "SELECT details->>'reason' FROM audit_log \
+                     WHERE action = 'LOGIN_FAILED' AND details->>'provider_id' = $1 \
+                     AND details->>'provider' = 'oidc'",
+                )
+                .bind(provider_id.to_string())
+                .fetch_optional(pool)
+                .await
+                .expect("query audit_log");
+                if reason.is_some() {
+                    return reason;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            None
+        }
+
+        /// The callback refuses an RS256 token from a provider limited to
+        /// RS384 with a 401 and a LOGIN_FAILED row naming the provider. A
+        /// failure that is not about the algorithm (a nonce mismatch on an
+        /// RS384 token) is a 401 without that row.
+        #[tokio::test]
+        async fn oidc_callback_refuses_and_audits_an_alg_outside_the_list() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            if !has_sso_key() {
+                return;
+            }
+            let (server, _guard, issuer) = idp().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "jwks_uri": format!("{issuer}/jwks"),
+                })))
+                .mount(&server)
+                .await;
+            mount_jwks(&server, "/jwks", "RS384", 1).await;
+            let provider_id =
+                create_provider(&pool, &issuer, json!({ "allowed_signing_algs": ["RS384"] })).await;
+            let dir = std::env::temp_dir().join(format!("sso-6810-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+            mount_token_once(&server, sign(RS256, &issuer, "nonce-6810")).await;
+            let refused = callback(&state, provider_id).await;
+            let reason = refusal_audit_reason(&pool, provider_id).await;
+
+            mount_token_once(&server, sign(RS384, &issuer, "another-nonce")).await;
+            let invalid = callback(&state, provider_id).await;
+
+            let _ = AuthConfigService::delete_oidc(&pool, provider_id).await;
+            assert!(
+                matches!(&refused, AppError::Authentication(m) if m.contains("signing algorithm")),
+                "{refused}"
+            );
+            assert_eq!(reason.as_deref(), Some("signing_alg_not_allowed"));
+            assert!(
+                matches!(&invalid, AppError::Authentication(m) if m.contains("nonce")),
+                "{invalid}"
+            );
+            server.verify().await;
+        }
+
+        /// A stored `allowed_signing_algs` that no longer parses refuses the
+        /// sign-in before anything is fetched from the IdP, instead of
+        /// dropping the restriction.
+        #[tokio::test]
+        async fn oidc_callback_refuses_an_unparsable_stored_setting() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            if !has_sso_key() {
+                return;
+            }
+            let provider_id =
+                create_provider(&pool, "https://issuer.test.invalid", json!({})).await;
+            sqlx::query("UPDATE oidc_configs SET attribute_mapping = $2 WHERE id = $1")
+                .bind(provider_id)
+                .bind(json!({ "allowed_signing_algs": ["HS256"] }))
+                .execute(&pool)
+                .await
+                .expect("store an unparsable setting");
+            let dir = std::env::temp_dir().join(format!("sso-6810-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+            let err = callback(&state, provider_id).await;
+            let _ = AuthConfigService::delete_oidc(&pool, provider_id).await;
+            assert!(
+                matches!(&err, AppError::Internal(m) if m.contains("allowed_signing_algs")),
+                "{err}"
+            );
+        }
+    }
 }
