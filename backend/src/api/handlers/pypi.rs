@@ -27471,6 +27471,42 @@ mod duplicate_entry_tests {
             &identities_for_test(&file, DupFormat::Pypi, sdist_name, &ok_sdist).1
         ));
     }
+
+    /// pip's tarfile names the README `PKG-INFO` after a global pax `path`
+    #[tokio::test]
+    async fn an_sdist_with_a_global_pax_path_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let project = crate::formats::pypi_name::NormalizedProjectName::parse("demo").unwrap();
+        let file = PypiScannedFile {
+            proxy: &proxy,
+            upstream_url: "http://upstream.invalid",
+            project: &project,
+            index_path: "simple/demo/",
+        };
+        let record = b"28 path=demo-1.0.0/PKG-INFO\n";
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut g = tar::Header::new_ustar();
+        g.set_path("pax_global_header").unwrap();
+        g.set_size(record.len() as u64);
+        g.set_entry_type(tar::EntryType::XGlobalHeader);
+        g.set_cksum();
+        builder.append(&g, &record[..]).unwrap();
+        let mut tar = builder.into_inner().unwrap();
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&tar_with(&[
+            (
+                "demo-1.0.0/PKG-INFO",
+                b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n",
+            ),
+            ("demo-1.0.0/README", b"Requires-Dist: other\n"),
+        ]));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let sdist = gz.finish().unwrap();
+        let (own, gate) = identities_for_test(&file, DupFormat::Pypi, "demo-1.0.0.tar.gz", &sdist);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
+    }
 }
 
 /// #5150 / #5151: which member of a PyPI virtual answers for a gated version,
