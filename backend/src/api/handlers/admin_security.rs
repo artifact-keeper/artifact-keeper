@@ -642,7 +642,9 @@ async fn blast_radius_core(
     );
     push_download_window(&mut page_builder, from, to);
     page_builder
-        .push(" GROUP BY d.user_id, u.username ORDER BY MAX(d.downloaded_at) DESC LIMIT ")
+        .push(
+            " GROUP BY d.user_id, u.username ORDER BY MAX(d.downloaded_at) DESC, d.user_id LIMIT ",
+        )
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
@@ -2151,6 +2153,72 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user1).await;
         tdh::cleanup_user(&pool, user2).await;
+    }
+
+    /// #6794: downloads written by one INSERT share `downloaded_at`, so the
+    /// downloader pages need a unique last sort key not to overlap.
+    #[tokio::test]
+    async fn test_blast_radius_downloader_pages_are_disjoint_6794_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-2364-{}", &Uuid::new_v4().to_string()[..8]);
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let art = seed_artifact_version(&pool, repo_id, "1.0.0").await;
+        seed_cve_finding(&pool, repo_id, art, &cve).await;
+        let mut users = Vec::new();
+        for _ in 0..30 {
+            users.push(tdh::create_user(&pool).await.0);
+        }
+        sqlx::query(
+            "INSERT INTO download_statistics (artifact_id, user_id, ip_address, \
+             user_agent, downloaded_at) \
+             SELECT $1, u, '203.0.113.30', 'blast-test/1.0', NOW() FROM UNNEST($2::uuid[]) AS u",
+        )
+        .bind(art)
+        .bind(&users)
+        .execute(&pool)
+        .await
+        .expect("seed 30 downloads");
+
+        let mut pages = Vec::new();
+        for page in 1..=5 {
+            pages.push(
+                blast_radius_core(
+                    &pool,
+                    BlastRadiusTarget::Cve(cve.clone()),
+                    &BlastRadiusQuery {
+                        page: Some(page),
+                        per_page: Some(7),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+        }
+
+        let _ = sqlx::query("DELETE FROM download_statistics WHERE artifact_id = $1")
+            .bind(art)
+            .execute(&pool)
+            .await;
+        for user in &users[1..] {
+            tdh::cleanup_user(&pool, *user).await;
+        }
+        tdh::cleanup(&pool, repo_id, users[0]).await;
+
+        let mut seen = std::collections::HashSet::new();
+        for page in pages {
+            let page = page.expect("paged blast radius");
+            assert_eq!(page.total_downloaders, 30);
+            for d in page.downloaders {
+                assert!(
+                    seen.insert(d.user_id),
+                    "downloader {:?} on two pages",
+                    d.user_id
+                );
+            }
+        }
+        assert_eq!(seen.len(), 30, "every downloader comes back exactly once");
     }
 
     #[tokio::test]
