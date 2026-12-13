@@ -3045,7 +3045,81 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<(), sqlx::Error> {
-    // 1. Tag upsert (identical SQL/semantics to the previous standalone form).
+    persist_manifest_in_tx(
+        tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::Upsert,
+    )
+    .await?;
+    Ok(())
+}
+
+/// How [`persist_manifest_in_tx`] writes the `oci_tags` row for `tag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagWrite {
+    /// A push: the tag names this manifest from now on, whatever it named
+    /// before.
+    Upsert,
+    /// A repair (#6805): create the tag only if it does not exist yet. A tag
+    /// that already names another manifest is left alone, and this manifest
+    /// is registered under its digest instead, the way a push by digest
+    /// records it, so it stays pullable by digest under this image.
+    KeepExisting,
+}
+
+/// [`persist_tag_and_refs`] for a repair (#6805): writes the manifest's refs
+/// and records, and creates `tag` only when no `oci_tags` row exists for it.
+/// When the tag already names another manifest (a newer push, or one that
+/// lands while the repair runs), that mapping is kept and this manifest is
+/// registered under its digest instead. Returns the digest the tag kept, or
+/// `None` when this manifest now holds the tag.
+///
+/// The `INSERT ... ON CONFLICT DO NOTHING` serializes against a concurrent
+/// push's upsert on the `oci_tags` unique key, so whichever order they run
+/// in, the push's mapping survives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_tag_if_absent_and_refs(
+    pool: &PgPool,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let kept = persist_manifest_in_tx(
+        &mut tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::KeepExisting,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(kept)
+}
+
+/// The `oci_tags` upsert a push writes.
+async fn upsert_tag(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
            VALUES ($1, $2, $3, $4, $5)
@@ -3059,8 +3133,108 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     .bind(tag)
     .bind(manifest_digest)
     .bind(manifest_content_type)
-    .execute(&mut **tx)
+    .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Create the `oci_tags` row for `tag` unless one exists. Returns `Ok(None)`
+/// when this call created it, `Ok(Some(digest))` with the digest the
+/// existing row names otherwise (empty if it vanished in between).
+async fn insert_tag_if_absent(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let inserted: Option<i32> = sqlx::query_scalar(
+        r#"INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (repository_id, name, tag) DO NOTHING
+           RETURNING 1"#,
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .bind(manifest_digest)
+    .bind(manifest_content_type)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if inserted.is_some() {
+        return Ok(None);
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT manifest_digest FROM oci_tags \
+         WHERE repository_id = $1 AND name = $2 AND tag = $3",
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(Some(existing.unwrap_or_default()))
+}
+
+/// The body of [`persist_tag_and_refs_in_tx`], with the tag write chosen by
+/// `tag_write`. Returns, for [`TagWrite::KeepExisting`], the other digest the
+/// tag already named and kept.
+#[allow(clippy::too_many_arguments)]
+async fn persist_manifest_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+    tag_write: TagWrite,
+) -> Result<Option<String>, sqlx::Error> {
+    // 1. Tag upsert (identical SQL/semantics to the previous standalone form).
+    //    #6805: a repair (`KeepExisting`) never moves an existing tag.
+    let mut kept_digest = None;
+    match tag_write {
+        TagWrite::Upsert => {
+            upsert_tag(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?;
+        }
+        TagWrite::KeepExisting => {
+            match insert_tag_if_absent(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?
+            {
+                None => {}
+                Some(existing) if existing == manifest_digest => {}
+                Some(existing) => {
+                    upsert_tag(
+                        tx,
+                        repo_id,
+                        name,
+                        manifest_digest,
+                        manifest_digest,
+                        manifest_content_type,
+                    )
+                    .await?;
+                    kept_digest = Some(existing);
+                }
+            }
+        }
+    }
 
     // 2. Reference recording, in the SAME transaction. A failure here rolls
     //    the tag back when `tx` is dropped without a commit.
@@ -3197,7 +3371,7 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     )
     .await?;
 
-    Ok(())
+    Ok(kept_digest)
 }
 
 // ---------------------------------------------------------------------------
