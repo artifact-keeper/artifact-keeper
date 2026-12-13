@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, scan_result_id, artifact_id, severity, title, description,\n                   cve_id, affected_component, affected_version, fixed_version,\n                   source, source_url, is_acknowledged, acknowledged_by,\n                   acknowledged_reason, acknowledged_at, created_at, finding_class\n            FROM scan_findings\n            WHERE scan_result_id = $1\n              AND ($2::text IS NULL OR severity = $2)\n              AND ($3::text IS NULL OR source = $3)\n              AND ($4::text IS NULL OR cve_id = $4)\n              AND ($7::text IS NULL OR finding_class = $7)\n            ORDER BY\n                CASE severity\n                    WHEN 'critical' THEN 0\n                    WHEN 'high' THEN 1\n                    WHEN 'medium' THEN 2\n                    WHEN 'low' THEN 3\n                    WHEN 'info' THEN 4\n                END,\n                created_at DESC\n            LIMIT $5 OFFSET $6\n            ",
+  "query": "\n            SELECT id, scan_result_id, artifact_id, severity, title, description,\n                   cve_id, affected_component, affected_version, fixed_version,\n                   source, source_url, is_acknowledged, acknowledged_by,\n                   acknowledged_reason, acknowledged_at, created_at, finding_class\n            FROM scan_findings\n            WHERE scan_result_id = $1\n              AND ($2::text IS NULL OR severity = $2)\n              AND ($3::text IS NULL OR source = $3)\n              AND ($4::text IS NULL OR cve_id = $4)\n              AND ($7::text IS NULL OR finding_class = $7)\n            ORDER BY\n                CASE severity\n                    WHEN 'critical' THEN 0\n                    WHEN 'high' THEN 1\n                    WHEN 'medium' THEN 2\n                    WHEN 'low' THEN 3\n                    WHEN 'info' THEN 4\n                END,\n                created_at DESC,\n                id\n            LIMIT $5 OFFSET $6\n            ",
   "describe": {
     "columns": [
       {
@@ -234,5 +234,5 @@
       false
     ]
   },
-  "hash": "1b666a946c92e263f774beeed11003fbacdf12a8b41dc163cc13b51b59a949f3"
+  "hash": "da74a21877c6e67822658e9a40b217dbd42e93c5c7f4a3ac6dd154581cdb4d26"
 }

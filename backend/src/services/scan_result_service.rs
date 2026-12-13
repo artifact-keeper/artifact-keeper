@@ -1772,7 +1772,7 @@ impl ScanResultService {
               AND ($2::uuid IS NULL OR artifact_id = $2)
               AND ($3::text IS NULL OR status = $3)
               AND ($4::text IS NULL OR scan_type = $4)
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT $5 OFFSET $6
             "#,
             repository_id,
@@ -2125,7 +2125,8 @@ impl ScanResultService {
                     WHEN 'low' THEN 3
                     WHEN 'info' THEN 4
                 END,
-                created_at DESC
+                created_at DESC,
+                id
             LIMIT $5 OFFSET $6
             "#,
             scan_result_id,
