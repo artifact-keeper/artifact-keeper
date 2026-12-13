@@ -374,11 +374,13 @@ impl BuildService {
         let mut inserted = Vec::with_capacity(artifacts.len());
 
         for artifact in &artifacts {
+            // clock_timestamp(), not the transaction's now(): entries of one
+            // request keep their attach order
             let row: BuildArtifact = sqlx::query_as(
                 r#"
                 INSERT INTO build_artifacts (build_id, module_name, name, path, checksum_sha256,
-                                             size_bytes, artifact_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                             size_bytes, artifact_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
                 RETURNING id, build_id, module_name, name, path, checksum_sha256, size_bytes,
                           artifact_id, created_at
                 "#,
