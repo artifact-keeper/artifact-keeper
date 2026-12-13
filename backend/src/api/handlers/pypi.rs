@@ -1026,36 +1026,12 @@ async fn simple_project(
 
     // Find all artifacts that belong to this package.
     // We normalize the name for matching: replace [_.-]+ with - then lowercase.
-    let artifacts = sqlx::query!(
-        r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.created_at,
-               am.metadata as "metadata?"
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND LOWER(REPLACE(REPLACE(REPLACE(a.name, '_', '-'), '.', '-'), '--', '-')) = $2
-        ORDER BY a.created_at DESC
-        "#,
-        repo.id,
-        normalized.as_str()
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(map_db_err)?;
-
-    let simple_artifacts: Vec<SimpleProjectArtifact> = artifacts
-        .into_iter()
-        .map(|a| SimpleProjectArtifact {
-            path: a.path,
-            version: a.version,
-            size_bytes: a.size_bytes,
-            checksum_sha256: a.checksum_sha256,
-            metadata: a.metadata,
-            upload_time: Some(a.created_at),
-        })
-        .collect();
+    // A distribution the download gate refuses is not advertised
+    // (GHSA-jgxc-xr3r-4jch); a project whose every distribution is withheld
+    // answers as one that is not here.
+    let simple_artifacts = fetch_simple_project_listing(&state.db, repo.id, normalized.as_str())
+        .await?
+        .served;
 
     if simple_artifacts.is_empty() {
         // For remote repos, proxy the simple index from upstream
@@ -1218,6 +1194,11 @@ async fn simple_project(
             };
 
             let mut local_artifacts: Vec<SimpleProjectArtifact> = Vec::new();
+            // Distributions of local members the download gate refuses: not
+            // advertised (GHSA-jgxc-xr3r-4jch), but still files the owning
+            // local provides when the Case-A profile below is derived, so
+            // withholding one never widens what a remote member contributes.
+            let mut local_withheld: Vec<SimpleProjectArtifact> = Vec::new();
             let mut remote_response: Option<(Bytes, Option<String>)> = None;
             // #2967 R4: true when the surfaced remote_response came from a
             // SUPPRESSED member and has already been reduced to its
@@ -1237,33 +1218,10 @@ async fn simple_project(
                 {
                     continue;
                 }
-                let member_rows = sqlx::query!(
-                    r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.created_at,
-               am.metadata as "metadata?"
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND LOWER(REPLACE(REPLACE(REPLACE(a.name, '_', '-'), '.', '-'), '--', '-')) = $2
-        ORDER BY a.created_at DESC
-        "#,
-                    member.id,
-                    normalized.as_str()
-                )
-                .fetch_all(&state.db)
-                .await
-                .map_err(map_db_err)?;
-
-                local_artifacts.extend(member_rows.into_iter().map(|a| SimpleProjectArtifact {
-                    path: a.path,
-                    version: a.version,
-                    size_bytes: a.size_bytes,
-                    checksum_sha256: a.checksum_sha256,
-                    metadata: a.metadata,
-                    upload_time: Some(a.created_at),
-                }));
+                let member_listing =
+                    fetch_simple_project_listing(&state.db, member.id, normalized.as_str()).await?;
+                local_artifacts.extend(member_listing.served);
+                local_withheld.extend(member_listing.withheld);
             }
 
             // Ownership / dependency-confusion guard (#1600), superseding the
@@ -1296,6 +1254,7 @@ async fn simple_project(
                 OwnedWheelProfile::from_filenames(
                     local_artifacts
                         .iter()
+                        .chain(&local_withheld)
                         .map(|a| a.path.rsplit('/').next().unwrap_or(a.path.as_str())),
                 )
             } else {
@@ -5845,6 +5804,20 @@ async fn fetch_pypi_json_artifacts(
     repo_id: uuid::Uuid,
     normalized: &str,
 ) -> Result<Vec<PypiJsonArtifact>, Response> {
+    Ok(fetch_pypi_project_distributions(db, repo_id, normalized)
+        .await?
+        .0)
+}
+
+/// Every non-deleted distribution of `normalized` in one repository, newest
+/// first, split into the ones the download gate serves and the ones it
+/// refuses (held, rejected, or refused by the repository's scan policy), by
+/// the listing decision generated indexes use (`listing_refusals`).
+async fn fetch_pypi_project_distributions(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized: &str,
+) -> Result<(Vec<PypiJsonArtifact>, Vec<PypiJsonArtifact>), Response> {
     let artifacts = fetch_pypi_json_artifact_rows(db, repo_id, normalized).await?;
     let candidates: Vec<crate::services::quarantine_service::ListingCandidate<'_>> = artifacts
         .iter()
@@ -5859,8 +5832,39 @@ async fn fetch_pypi_json_artifacts(
         .map_err(IntoResponse::into_response)?;
     Ok(artifacts
         .into_iter()
-        .filter(|a| !refused.contains(&a.id))
-        .collect())
+        .partition(|a| !refused.contains(&a.id)))
+}
+
+/// A project's stored distributions in one repository as simple-index
+/// entries, split like [`fetch_pypi_project_distributions`].
+///
+/// Every entry the simple index advertises carries the file's digest and, for
+/// a wheel, the PEP 658 `core-metadata` flag, so a distribution the download
+/// gate refuses is `withheld`: left out of the index as its `.metadata` and
+/// its bytes are refused (GHSA-jgxc-xr3r-4jch).
+struct SimpleProjectListing {
+    served: Vec<SimpleProjectArtifact>,
+    withheld: Vec<SimpleProjectArtifact>,
+}
+
+async fn fetch_simple_project_listing(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized: &str,
+) -> Result<SimpleProjectListing, Response> {
+    let (served, withheld) = fetch_pypi_project_distributions(db, repo_id, normalized).await?;
+    let entry = |a: PypiJsonArtifact| SimpleProjectArtifact {
+        path: a.path,
+        version: a.version,
+        size_bytes: a.size_bytes,
+        checksum_sha256: a.checksum_sha256,
+        metadata: a.metadata,
+        upload_time: Some(a.created_at),
+    };
+    Ok(SimpleProjectListing {
+        served: served.into_iter().map(entry).collect(),
+        withheld: withheld.into_iter().map(entry).collect(),
+    })
 }
 
 async fn fetch_pypi_json_artifact_rows(
@@ -17555,6 +17559,102 @@ mod tests {
             ],
             "(wheel, metadata, JSON API project and release) for served, rejected, held"
         );
+    }
+
+    /// The simple index advertises a file's digest and its PEP 658
+    /// `core-metadata` flag, so a distribution the download gate refuses is
+    /// not listed (GHSA-jgxc-xr3r-4jch): not by its own repository, and not
+    /// through a virtual repository, in HTML or PEP 691 JSON. A served
+    /// version of the same project stays listed, and a project whose every
+    /// distribution is withheld answers as one that is not here.
+    #[tokio::test]
+    async fn simple_index_leaves_out_a_withheld_distribution() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", "pypi").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(fx.repo_id)
+        .bind(member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("attach member");
+        let info = tdh::make_repo_info(member_id, &member_key, &member_dir, "local", None);
+        let served = "listpkg-1.0.0-py3-none-any.whl";
+        let held = "listpkg-2.0.0-py3-none-any.whl";
+        for (version, wheel) in [("1.0.0", served), ("2.0.0", held)] {
+            let metadata = format!("Metadata-Version: 2.1\nName: listpkg\nVersion: {version}\n");
+            seed_distribution(
+                &fx.state,
+                &fx.pool,
+                fx.user_id,
+                &info,
+                "listpkg",
+                version,
+                wheel,
+                Some(&format!("listpkg/{version}")),
+                &wheel_with_many_entries(&format!("listpkg-{version}"), metadata.as_bytes(), 16),
+            )
+            .await;
+        }
+        let index = |repo_key: String, accept: &'static str| {
+            let req = axum::http::Request::builder()
+                .uri(format!("/{repo_key}/simple/listpkg/"))
+                .header("accept", accept)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tdh::send(fx.router_with_auth(super::router()), req)
+        };
+        let mut seen = Vec::new();
+        for state_sql in [
+            "quarantine_status = NULL, quarantine_until = NULL",
+            "quarantine_status = 'rejected'",
+            "quarantine_status = 'quarantined', quarantine_until = NULL",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE artifacts SET {state_sql} WHERE repository_id = $1 AND path LIKE '%2.0.0%'"
+            )))
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("set quarantine state");
+            for repo_key in [member_key.clone(), fx.repo_key.clone()] {
+                for accept in ["text/html", PEP691_JSON_CONTENT_TYPE] {
+                    let (status, body) = index(repo_key.clone(), accept).await;
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    seen.push((status, body.contains(served), body.contains(held)));
+                }
+            }
+        }
+        // Every distribution withheld: the project is not advertised at all.
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1")
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("reject every distribution");
+        let (direct_all_withheld, _) = index(member_key.clone(), "text/html").await;
+
+        cleanup_virtual_member(&fx.pool, member_id, &member_dir).await;
+        fx.teardown().await;
+
+        let mut expected = vec![(StatusCode::OK, true, true); 4];
+        expected.extend(vec![(StatusCode::OK, true, false); 8]);
+        assert_eq!(
+            seen, expected,
+            "(status, lists 1.0.0, lists 2.0.0) for direct and virtual, HTML and JSON, \
+             with 2.0.0 served, rejected, held"
+        );
+        assert_eq!(direct_all_withheld, StatusCode::NOT_FOUND);
     }
 
     /// Through a virtual repository the refusal is final: a lower-priority
