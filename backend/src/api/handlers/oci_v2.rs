@@ -3251,8 +3251,79 @@ pub(crate) async fn persist_tag_and_refs(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<(), sqlx::Error> {
+    persist_tag_and_refs_with_mode(
+        pool,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWriteMode::Move,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// How a tag write treats a tag that already exists (#6805).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TagWriteMode {
+    /// Every push-shaped write (push, proxy cache, migration import,
+    /// promotion, ...): the tag moves to the written digest. The upsert
+    /// [`upsert_tag_returning_moved_from`] performs.
+    Move,
+    /// The startup migration reindex: the tag is written only when it does
+    /// not exist. An existing mapping is never changed, whichever digest it
+    /// names; when it names another digest, nothing at all is written for the
+    /// manifest ([`TagWriteOutcome::Superseded`]). The database decides
+    /// (`ON CONFLICT DO NOTHING`), so a push that overlaps the repair wins
+    /// whichever commits first.
+    InsertMissing,
+}
+
+/// What a tag write did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TagWriteOutcome {
+    /// The tag names the written digest and the manifest's index rows are
+    /// recorded. `moved_from` as [`upsert_tag_returning_moved_from`] reports
+    /// it: `Some("")` for a new tag, `None` when it already named the digest.
+    Written { moved_from: Option<String> },
+    /// [`TagWriteMode::InsertMissing`] only: the tag already names another
+    /// digest, `current` (`None` when the row that blocked the insert was
+    /// gone again before it could be read, i.e. a concurrent delete). Nothing
+    /// was written; the caller's transaction holds no index write.
+    Superseded { current: Option<String> },
+}
+
+impl TagWriteOutcome {
+    /// The digest the tag named before, for the pin-drift audit; `None` for a
+    /// superseded write, which moved nothing.
+    pub(crate) fn moved_from(&self) -> Option<&str> {
+        match self {
+            TagWriteOutcome::Written { moved_from } => moved_from.as_deref(),
+            TagWriteOutcome::Superseded { .. } => None,
+        }
+    }
+}
+
+/// [`persist_tag_and_refs`] with an explicit [`TagWriteMode`]: begins and
+/// commits its own transaction (a superseded write is rolled back) and, after
+/// the commit, audits MCP pin drift when the tag was created or moved.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_tag_and_refs_with_mode(
+    pool: &PgPool,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+    mode: TagWriteMode,
+) -> Result<TagWriteOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let moved_from = persist_tag_and_refs_in_tx(
+    let outcome = persist_tag_and_refs_with_mode_in_tx(
         &mut tx,
         repo_id,
         name,
@@ -3261,21 +3332,26 @@ pub(crate) async fn persist_tag_and_refs(
         manifest_content_type,
         class,
         manifest_body,
+        mode,
     )
     .await?;
+    if matches!(outcome, TagWriteOutcome::Superseded { .. }) {
+        tx.rollback().await?;
+        return Ok(outcome);
+    }
     tx.commit().await?;
-    if let Some(previous) = moved_from {
+    if let Some(previous) = outcome.moved_from() {
         crate::services::mcp_packages::record_pin_drift(
             pool,
             repo_id,
             name,
             tag,
-            &previous,
+            previous,
             manifest_digest,
         )
         .await;
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Transaction-participating form of [`persist_tag_and_refs`]. Runs the tag
@@ -3297,6 +3373,38 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    let outcome = persist_tag_and_refs_with_mode_in_tx(
+        tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWriteMode::Move,
+    )
+    .await?;
+    Ok(outcome.moved_from().map(str::to_string))
+}
+
+/// The body every tag write shares, in the one lock order (#6581, #1610):
+/// the manifest digest locks, the tag write ([`TagWriteMode`]), then the
+/// references, subject edge, `oci_manifests` record and image-scope link. A
+/// [`TagWriteOutcome::Superseded`] write stops right after the tag step and
+/// writes nothing; the caller rolls its transaction back or leaves it unused.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_tag_and_refs_with_mode_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+    mode: TagWriteMode,
+) -> Result<TagWriteOutcome, sqlx::Error> {
     // 0. #6581: the per-(repository, digest) manifest lock on this manifest
     //    and, for an index, its children, before any index write, so a
     //    lifecycle unwind of the same digests either sees this push's rows
@@ -3307,19 +3415,39 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     }
     crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
 
-    // 1. Tag upsert (identical SQL/semantics to the previous standalone form),
-    //    returning the digest the tag named before when it moved (#5253: an
-    //    MCP server version may have pinned the old digest; the caller audits
-    //    the drift after its commit).
-    let moved_from = upsert_tag_returning_moved_from(
-        tx,
-        repo_id,
-        name,
-        tag,
-        manifest_digest,
-        manifest_content_type,
-    )
-    .await?;
+    // 1. Tag write. `Move`: the upsert (identical SQL/semantics to the
+    //    previous standalone form), returning the digest the tag named before
+    //    when it moved (#5253: an MCP server version may have pinned the old
+    //    digest; the caller audits the drift after its commit).
+    //    `InsertMissing` (#6805): insert-only; a tag that names another digest
+    //    stops the whole write here.
+    let outcome = match mode {
+        TagWriteMode::Move => TagWriteOutcome::Written {
+            moved_from: upsert_tag_returning_moved_from(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?,
+        },
+        TagWriteMode::InsertMissing => {
+            insert_tag_if_missing(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?
+        }
+    };
+    if matches!(outcome, TagWriteOutcome::Superseded { .. }) {
+        return Ok(outcome);
+    }
 
     // 2. Reference recording, in the SAME transaction. A failure here rolls
     //    the tag back when `tx` is dropped without a commit.
@@ -3464,7 +3592,70 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
         .await?;
     crate::services::oci_image_scope::mark_if_new_in_tx(tx, repo_id, manifest_digest).await?;
 
-    Ok(moved_from)
+    Ok(outcome)
+}
+
+/// The insert-only tag write of [`TagWriteMode::InsertMissing`] (#6805).
+///
+/// Two statements on purpose. Under READ COMMITTED an `INSERT ... ON CONFLICT
+/// DO NOTHING` that waited on a concurrent, still uncommitted insert of the
+/// same tag returns no row once that insert commits, and a sub-select in the
+/// same statement would read the snapshot taken before it, without the row.
+/// The follow-up `SELECT` is its own statement, so it sees the committed
+/// row; `FOR SHARE` waits out an uncommitted move of an existing row and
+/// holds the tag (as the upsert's row lock does) until the caller commits.
+async fn insert_tag_if_missing(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+) -> Result<TagWriteOutcome, sqlx::Error> {
+    let inserted: Option<String> = sqlx::query_scalar(
+        r#"INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (repository_id, name, tag) DO NOTHING
+           RETURNING manifest_digest"#,
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .bind(manifest_digest)
+    .bind(manifest_content_type)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if inserted.is_some() {
+        // A new tag: the empty string marks "no previous" for the pin audit,
+        // exactly as the upsert reports it.
+        return Ok(TagWriteOutcome::Written {
+            moved_from: Some(String::new()),
+        });
+    }
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT manifest_digest FROM oci_tags \
+         WHERE repository_id = $1 AND name = $2 AND tag = $3 \
+         FOR SHARE",
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .fetch_optional(conn)
+    .await?;
+    Ok(tag_write_outcome_for_existing(current, manifest_digest))
+}
+
+/// The outcome of an insert-only tag write that found the tag already present
+/// and naming `current`: the same digest is a write (refs are recorded
+/// idempotently, the tag is left as it is), anything else supersedes it.
+fn tag_write_outcome_for_existing(
+    current: Option<String>,
+    manifest_digest: &str,
+) -> TagWriteOutcome {
+    match current {
+        Some(c) if c == manifest_digest => TagWriteOutcome::Written { moved_from: None },
+        current => TagWriteOutcome::Superseded { current },
+    }
 }
 
 /// The `oci_tags` upsert every tag write shares, returning the digest the tag

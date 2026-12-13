@@ -714,9 +714,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // generic CAS keys with only `artifacts` rows, so migrated tags were
     // unpullable (MANIFEST_UNKNOWN). The repair registers them in the OCI
     // index (`oci_tags`/`oci_blobs`/refs) via the same code path a live
-    // push uses. Additive-only, idempotent (no-op once every candidate has
-    // its `oci_tags` row), and backgrounded so it never delays the HTTP
-    // listener bind (same rationale as the manifest_blob_refs backfill).
+    // push uses, insert-only: a tag that already names another digest is
+    // never moved (#6805, counted as `candidates_superseded`). Additive-only,
+    // idempotent (no-op once every candidate has its `oci_tags` row), and
+    // backgrounded so it never delays the HTTP listener bind (same rationale
+    // as the manifest_blob_refs backfill).
     {
         let db_pool = db_pool.clone();
         let storage_registry = storage_registry.clone();
@@ -735,6 +737,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                     children_registered = repair_stats.children_registered,
                     candidates_skipped = repair_stats.candidates_skipped,
                     candidates_failed = repair_stats.candidates_failed,
+                    candidates_superseded = repair_stats.candidates_superseded,
                     hollow_tags_flagged = repair_stats.hollow_tags_flagged,
                     orphan_tags_reconciled = repair_stats.orphan_tags_reconciled,
                     "OCI migration reindex left {} candidate(s) unregistered and \
@@ -751,6 +754,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                     blobs_registered = repair_stats.blobs_registered,
                     children_registered = repair_stats.children_registered,
                     candidates_skipped = repair_stats.candidates_skipped,
+                    candidates_superseded = repair_stats.candidates_superseded,
                     orphan_tags_reconciled = repair_stats.orphan_tags_reconciled,
                     "OCI migration reindex complete"
                 );
