@@ -23969,6 +23969,42 @@ mod duplicate_entry_tests {
         let single = tar_gz_with(&[("package/package.json", good), ("package/index.js", b"1")]);
         assert!(established(&check(&single).1));
     }
+
+    /// #6918: pnpm packs the `main` file a second time under `./`
+    /// (pnpm/pnpm#6193), byte for byte the same.
+    #[tokio::test]
+    async fn a_tarball_with_identical_copies_of_one_path_is_established_6918() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "agent-base",
+        };
+        let manifest: &[u8] =
+            br#"{"name":"agent-base","version":"7.1.4","main":"./dist/index.js"}"#;
+        let js: &[u8] = b"module.exports = 1;\n";
+        let check = |bytes: &[u8]| {
+            identities_for_test(&file, DupFormat::Npm, "agent-base-7.1.4.tgz", bytes).1
+        };
+        for (first, second) in [
+            ("package/./dist/index.js", "package/dist/index.js"),
+            ("package/package.json", "./package/package.json"),
+        ] {
+            let body = |path: &str| if path.ends_with(".js") { js } else { manifest };
+            let pnpm = tar_gz_with(&[
+                ("package/package.json", manifest),
+                (first, body(first)),
+                (second, body(second)),
+            ]);
+            assert!(established(&check(&pnpm)), "{second}");
+        }
+
+        let differs = tar_gz_with(&[
+            ("package/package.json", manifest),
+            ("package/./dist/index.js", js),
+            ("package/dist/index.js", b"module.exports = 2;\n"),
+        ]);
+        assert!(unestablished(&check(&differs)));
+    }
 }
 
 /// #5150: only a gated member that hosts the requested version may veto it
