@@ -978,6 +978,30 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ),
     };
     app_state.set_scanner_service(scanner_service);
+
+    // #6603: load the instance-wide key that signs hosted npm versions (and
+    // generate it on first boot). Without it the keys endpoint answers 404 and
+    // npm skips signature verification, so a load failure degrades that
+    // feature rather than failing startup.
+    match artifact_keeper_backend::services::npm_signing_service::NpmSigningService::load_or_create(
+        &db_pool,
+        &config.jwt_secret,
+    )
+    .await
+    {
+        Ok(service) => {
+            tracing::info!(
+                key_id = %service.key_id(),
+                "Hosted npm versions are signed with the instance key"
+            );
+            let _ = app_state.npm_signing.set(Arc::new(service));
+        }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "Hosted npm signatures disabled: could not load the npm signing key"
+        ),
+    }
+
     // Migrations started through the API run until the listeners close and
     // are paused at shutdown (#6253), so a migration started during the drain
     // is not handed an already-cancelled token (#5921).
