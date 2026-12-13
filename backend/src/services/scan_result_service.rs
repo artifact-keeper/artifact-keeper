@@ -2602,7 +2602,7 @@ impl ScanResultService {
               AND ($2::uuid IS NULL OR artifact_id = $2)
               AND ($3::text IS NULL OR status = $3)
               AND ($4::text IS NULL OR scan_type = $4)
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT $5 OFFSET $6
             "#,
             repository_id,
@@ -2665,7 +2665,7 @@ impl ScanResultService {
                     created_at, is_reused, source_scan_id, scan_completeness, \
                     scan_completeness_reason, vuln_db_version, vuln_db_published_at \
              FROM scan_results WHERE {FILTER} \
-             ORDER BY created_at DESC LIMIT $7 OFFSET $8"
+             ORDER BY created_at DESC, id DESC LIMIT $7 OFFSET $8"
         );
         let results = sqlx::query_as::<_, ScanResult>(sqlx::AssertSqlSafe(page_sql))
             .bind(repository_id)
@@ -3008,7 +3008,8 @@ impl ScanResultService {
                     WHEN 'low' THEN 3
                     WHEN 'info' THEN 4
                 END,
-                created_at DESC
+                created_at DESC,
+                id
             LIMIT $5 OFFSET $6
             "#
         );
