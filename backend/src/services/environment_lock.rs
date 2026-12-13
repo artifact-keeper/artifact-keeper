@@ -536,6 +536,16 @@ pub struct LockedEnvironment {
     pub unresolved: Vec<UnresolvedEntry>,
 }
 
+/// The reverse edges of one graph: for a package key, the keys of the packages
+/// that depend on it. See [`LockedEnvironment::dependants_index`].
+pub struct Dependants<'a>(HashMap<&'a str, Vec<&'a str>>);
+
+impl<'a> Dependants<'a> {
+    fn of(&self, key: &str) -> &[&'a str] {
+        self.0.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
 impl LockedEnvironment {
     /// Every distinct graph in this document, sorted.
     pub fn scopes(&self) -> Vec<Scope> {
@@ -598,6 +608,38 @@ impl LockedEnvironment {
     /// chains, each at most [`Self::MAX_EXPLAIN_DEPTH`] long, and each node is
     /// visited once, so a cyclic graph terminates.
     pub fn explain(&self, scope: &Scope, key: &str, max_chains: usize) -> Vec<Vec<String>> {
+        self.explain_with(&self.dependants_index(scope), scope, key, max_chains)
+    }
+
+    /// Who depends on whom in one graph, read off its edges in one pass.
+    /// Build it once per graph and hand it to [`Self::explain_with`] for every
+    /// package asked about: the walk then costs what it visits, where a scan
+    /// of every edge per visited node made one stored lockfile cost a lookup
+    /// its nodes times its edges (GHSA-pvhg-qq6c-fwj7).
+    pub fn dependants_index<'a>(&'a self, scope: &Scope) -> Dependants<'a> {
+        let mut by_target: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for edge in self.edges_in(scope) {
+            by_target
+                .entry(edge.to.as_str())
+                .or_default()
+                .push(edge.from.as_str());
+        }
+        for dependants in by_target.values_mut() {
+            dependants.sort_unstable();
+            dependants.dedup();
+        }
+        Dependants(by_target)
+    }
+
+    /// [`Self::explain`] over an index built by [`Self::dependants_index`]
+    /// for the same `scope`.
+    pub fn explain_with(
+        &self,
+        index: &Dependants<'_>,
+        scope: &Scope,
+        key: &str,
+        max_chains: usize,
+    ) -> Vec<Vec<String>> {
         if max_chains == 0 || self.package(scope, key).is_none() {
             return Vec::new();
         }
@@ -611,7 +653,7 @@ impl LockedEnvironment {
         seen.insert(key);
         queue.push_back(key);
         while let Some(node) = queue.pop_front() {
-            let dependants = self.dependants_of(scope, node);
+            let dependants = index.of(node);
             if dependants.is_empty() && node != key {
                 roots.push(node);
                 if roots.len() >= max_chains {
@@ -619,7 +661,7 @@ impl LockedEnvironment {
                 }
                 continue;
             }
-            for dependant in dependants {
+            for &dependant in dependants {
                 if seen.insert(dependant) {
                     predecessor.insert(dependant, node);
                     queue.push_back(dependant);
@@ -627,7 +669,7 @@ impl LockedEnvironment {
             }
         }
         // `key` itself is a root when nothing depends on it.
-        if roots.is_empty() && self.dependants_of(scope, key).is_empty() {
+        if roots.is_empty() && index.of(key).is_empty() {
             return vec![vec![key.to_string()]];
         }
         let mut chains = Vec::new();
@@ -863,6 +905,9 @@ pub fn parse_lockfile(format: LockFormat, bytes: &[u8]) -> Result<LockedEnvironm
     let text = std::str::from_utf8(bytes)
         .map_err(|e| AppError::Validation(format!("lockfile is not valid UTF-8: {}", e)))?;
     guard_structural_depth(text)?;
+    if matches!(format, LockFormat::PixiLock | LockFormat::CondaLock) {
+        refuse_yaml_aliases(text)?;
+    }
     match format {
         LockFormat::PixiLock => parse_pixi_lock(text),
         LockFormat::CondaLock => parse_conda_lock(text),
@@ -871,6 +916,83 @@ pub fn parse_lockfile(format: LockFormat, bytes: &[u8]) -> Result<LockedEnvironm
         LockFormat::PoetryLock => parse_poetry_lock(text),
         LockFormat::UvLock => parse_uv_lock(text),
     }
+}
+
+/// Refuse a YAML lockfile that uses anchors (`&name`) or aliases (`*name`).
+///
+/// The YAML parser builds the anchored node again for every alias, and its
+/// only limit is on the number of alias jumps, not on what each one copies: a
+/// large anchored node referenced many times turns a body of a few megabytes
+/// into gigabytes of parse tree before any other limit in this module is
+/// reached (GHSA-pvhg-qq6c-fwj7). `pixi.lock` and `conda-lock.yml` are
+/// generated files and use neither, so nothing real is lost.
+///
+/// The check is lexical and errs on the side of refusing. An anchor or alias
+/// begins a node, so it comes first on a line (after indentation; a carriage
+/// return, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR also break a line for
+/// the YAML parser), or after one of the flow indicators `[`, `{`, `,` or the
+/// value indicator `:` (spaced or not, since a JSON-like key may be followed
+/// directly by its value), or after a spaced `-` or `?`. It is followed by a
+/// name character: anything but blanks, line breaks and flow indicators. `&`
+/// and `*` inside a plain scalar (a URL's query string, a match spec such as
+/// `1.2.* *_cp39`) are left alone. A quoted string that happens to contain
+/// such a sequence is refused too; such a lockfile can be regenerated.
+fn refuse_yaml_aliases(text: &str) -> Result<()> {
+    let bytes = text.as_bytes();
+    // The last byte that was not blank since the line began, `None` at the
+    // start of a line, and whether a blank came after it.
+    let mut before: Option<u8> = None;
+    let mut spaced = true;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' | b'\r' => {
+                before = None;
+                spaced = true;
+                continue;
+            }
+            b' ' | b'\t' => {
+                spaced = true;
+                continue;
+            }
+            _ => {}
+        }
+        // NEL (C2 85), LINE SEPARATOR (E2 80 A8), PARAGRAPH SEPARATOR
+        // (E2 80 A9): line breaks to the YAML 1.1 parser, so whatever follows
+        // starts a line.
+        let head = &bytes[..=i];
+        if head.ends_with(&[0xC2, 0x85])
+            || head.ends_with(&[0xE2, 0x80, 0xA8])
+            || head.ends_with(&[0xE2, 0x80, 0xA9])
+        {
+            before = None;
+            spaced = true;
+            continue;
+        }
+        if matches!(b, b'&' | b'*') {
+            let starts_node = match before {
+                None => true,
+                Some(p) => {
+                    matches!(p, b'[' | b'{' | b',' | b':') || (spaced && matches!(p, b'-' | b'?'))
+                }
+            };
+            let named = bytes.get(i + 1).is_some_and(|n| {
+                !matches!(
+                    n,
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                )
+            });
+            if starts_node && named {
+                return Err(AppError::Validation(
+                    "lockfile uses YAML anchors or aliases, which are not accepted; \
+                     regenerate it with the tool that wrote it"
+                        .to_string(),
+                ));
+            }
+        }
+        spaced = false;
+        before = Some(b);
+    }
+    Ok(())
 }
 
 /// Reject pathologically nested input before a recursive-descent parser sees
@@ -1065,6 +1187,22 @@ impl Builder {
             budget: MAX_LOCK_GRAPH_BYTES,
             scopes: HashSet::new(),
         }
+    }
+
+    /// Account for one graph a format parser is about to hold before any of
+    /// its packages are filed: `held` graphs are already held, this one names
+    /// `members` packages. Bounds the count ([`MAX_LOCK_SCOPES`]) and charges
+    /// the scope's strings and the member list, so a document cannot name an
+    /// environment once and have it copied for every platform for free.
+    fn file_scope(&mut self, scope: &Scope, held: usize, members: usize) -> Result<()> {
+        if held >= MAX_LOCK_SCOPES {
+            return Err(AppError::Validation(format!(
+                "lockfile describes more than {} environment and platform graphs; \
+                 refusing to parse",
+                MAX_LOCK_SCOPES
+            )));
+        }
+        self.charge(scope_bytes(scope) + members * std::mem::size_of::<usize>())
     }
 
     /// Take `bytes` from the parse's budget ([`MAX_LOCK_GRAPH_BYTES`]).
@@ -1735,6 +1873,7 @@ fn parse_pixi_lock(text: &str) -> Result<LockedEnvironment> {
                     )?;
                     continue;
                 };
+                check_field("environment name", &env_name)?;
                 builder.environments.insert(env_name.clone());
                 let Some(platforms) = yaml_map(env_value, "packages") else {
                     builder.note(
@@ -1755,6 +1894,7 @@ fn parse_pixi_lock(text: &str) -> Result<LockedEnvironment> {
                         )?;
                         continue;
                     };
+                    check_field("platform name", &platform)?;
                     builder.platforms.insert(platform.clone());
                     let scope = Scope::env_platform(&env_name, &platform);
                     let Some(members) = members.as_sequence() else {
@@ -1793,6 +1933,7 @@ fn parse_pixi_lock(text: &str) -> Result<LockedEnvironment> {
                             },
                         }
                     }
+                    builder.file_scope(&scope, memberships.len(), indices.len())?;
                     memberships.push((scope, indices));
                 }
             }
@@ -1814,8 +1955,11 @@ fn parse_pixi_lock(text: &str) -> Result<LockedEnvironment> {
                 grouped.entry(subdir.to_string()).or_default().push(index);
             }
             for (platform, indices) in grouped {
+                check_field("platform name", &platform)?;
                 builder.platforms.insert(platform.clone());
-                memberships.push((Scope::platform(platform), indices));
+                let scope = Scope::platform(platform);
+                builder.file_scope(&scope, memberships.len(), indices.len())?;
+                memberships.push((scope, indices));
             }
         }
     }
@@ -2377,7 +2521,13 @@ fn parse_npm_lock(text: &str) -> Result<LockedEnvironment> {
                     + node.name.len()
                     + name.len(),
             )?;
-            if misses.len() >= MAX_LOCK_UNRESOLVED {
+            if edges.len() >= MAX_LOCK_EDGES {
+                return Err(AppError::Validation(format!(
+                    "lockfile declares more than {} dependency edges; refusing to parse",
+                    MAX_LOCK_EDGES
+                )));
+            }
+            if resolved.is_none() && misses.len() >= MAX_LOCK_UNRESOLVED {
                 return Err(AppError::Validation(format!(
                     "lockfile produced more than {} unresolved entries; refusing to parse",
                     MAX_LOCK_UNRESOLVED
@@ -4691,6 +4841,143 @@ dependencies = ["a 1.0.0"]
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
         // Either outcome is fine here (an edge cap may refuse it); it must not hang.
         let _ = env;
+    }
+
+    /// A YAML alias copies its anchored node every time it is used, so a
+    /// small document can expand far past every limit of the parse
+    /// (GHSA-pvhg-qq6c-fwj7). Anchors and aliases are refused wherever a node
+    /// can start, and `&` / `*` inside a plain scalar are not mistaken for them.
+    #[test]
+    fn yaml_anchors_and_aliases_are_refused_where_a_node_starts() {
+        for doc in [
+            "a: &x 1\nb: *x\n",
+            "- *x\n",
+            "-   *x\n",
+            "? *x\n: 1\n",
+            "*x : 1\n",
+            "a: [b, *x]\n",
+            "a: [*x]\n",
+            "a: {k: *x}\n",
+            "a: {\"k\":*x}\n",
+            "a: 1\rb: *x\n",
+            "a: 1\r*x: 2\n",
+            "a: 1\u{85}*x: 2\n",
+            "a: 1\u{2028}*x: 2\n",
+            "a: 1\u{2029}*x: 2\n",
+            "a: *\u{e9}\n",
+            "a: *.x\n",
+            "a:\t*x\n",
+        ] {
+            let err = refuse_yaml_aliases(doc).expect_err(doc);
+            assert!(
+                err.to_string().contains("anchors or aliases"),
+                "{doc:?}: {err}"
+            );
+        }
+        for doc in [
+            "url: https://example.invalid/x.conda?a=1&b=2\n",
+            "depends:\n- python_abi 3.9.* *_cp39\n",
+            "depends:\n- numpy *\n",
+            "constrains:\n- pypy <0a0,*\n",
+            "version: 1.*\n",
+            "a: b*c\n",
+            "a: x &y\n",
+            "- [a, b]\n",
+        ] {
+            assert!(refuse_yaml_aliases(doc).is_ok(), "{doc:?} must be accepted");
+        }
+
+        // Through the real entry point, for both YAML formats; the generated
+        // fixture still parses.
+        let aliased = pixi_v6().replacen(
+            "  test:\n    channels:\n    - url:",
+            "  test: &t\n    channels:\n    - url:",
+            1,
+        ) + "  again: *t\n";
+        for format in [LockFormat::PixiLock, LockFormat::CondaLock] {
+            let err = parse_lockfile(format, aliased.as_bytes()).expect_err("aliases refused");
+            assert!(err.to_string().contains("anchors or aliases"), "{err}");
+        }
+        assert!(parse_lockfile(LockFormat::PixiLock, pixi_v6().as_bytes()).is_ok());
+    }
+
+    fn chain_package(key: &str) -> LockedPackage {
+        let mut pkg = package_with_key(key);
+        pkg.name = key.to_string();
+        pkg
+    }
+
+    fn graph_of(nodes: usize, edges: &[(usize, usize)]) -> LockedEnvironment {
+        LockedEnvironment {
+            format: LockFormat::CargoLock,
+            format_version: None,
+            environments: Vec::new(),
+            platforms: Vec::new(),
+            packages: (0..nodes)
+                .map(|i| chain_package(&format!("p{i}")))
+                .collect(),
+            edges: edges
+                .iter()
+                .map(|(from, to)| LockEdge {
+                    scope: Scope::global(),
+                    from: format!("p{from}"),
+                    to: format!("p{to}"),
+                    kind: EdgeKind::Runtime,
+                    requirement: String::new(),
+                })
+                .collect(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    proptest::proptest! {
+        /// The reverse-edge index answers exactly what a scan of every edge
+        /// answers, so `explain` over it returns the same chains.
+        #[test]
+        fn dependants_index_agrees_with_the_edge_scan(
+            edges in proptest::collection::vec((0usize..12, 0usize..12), 0..40)
+        ) {
+            let env = graph_of(12, &edges);
+            let scope = Scope::global();
+            let index = env.dependants_index(&scope);
+            for node in 0..12 {
+                let key = format!("p{node}");
+                proptest::prop_assert_eq!(index.of(&key).to_vec(), env.dependants_of(&scope, &key));
+            }
+        }
+    }
+
+    /// GHSA-pvhg-qq6c-fwj7: `explain` scanned every edge for each node it
+    /// visited, so a stored graph shaped as one long chain cost its length
+    /// squared on every environment lookup. Over the index the walk is linear.
+    #[test]
+    fn explain_on_a_long_chain_is_linear() {
+        let n = 100_000;
+        let edges: Vec<(usize, usize)> = (0..n - 1).map(|i| (i + 1, i)).collect();
+        let env = graph_of(n, &edges);
+        let started = std::time::Instant::now();
+        let chains = env.explain(&Scope::global(), "p0", 4);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        // The one chain is longer than MAX_EXPLAIN_DEPTH, so it is not
+        // reported; reaching that answer is what must not take quadratic time.
+        assert!(chains.is_empty());
+    }
+
+    /// Every graph a pixi.lock names counts toward [`MAX_LOCK_SCOPES`], even
+    /// one with no members, which the package count alone never sees.
+    #[test]
+    fn a_pixi_lock_naming_too_many_graphs_is_refused() {
+        let mut doc = String::from("version: 6\nenvironments:\n  default:\n    packages:\n");
+        for i in 0..=MAX_LOCK_SCOPES {
+            doc.push_str(&format!("      platform-{i}: []\n"));
+        }
+        doc.push_str("packages: []\n");
+        let err = parse_lockfile(LockFormat::PixiLock, doc.as_bytes()).expect_err("refused");
+        assert!(err.to_string().contains("graphs"), "{err}");
     }
 
     #[test]
