@@ -1036,7 +1036,10 @@ fn grype_db_status_path(raw: &str) -> Option<PathBuf> {
 }
 
 impl GrypeDbStatusCache {
-    async fn get(&self, probe: impl Future<Output = Option<String>>) -> Option<VulnDbProvenance> {
+    async fn provenance(
+        &self,
+        probe: impl Future<Output = Option<String>>,
+    ) -> Option<VulnDbProvenance> {
         // Hold the lock through a refresh so concurrent scans never run the
         // expensive status command for the same database at the same time.
         let mut entry = self.entry.lock().await;
@@ -2173,7 +2176,7 @@ impl Scanner for GrypeScanner {
         use crate::services::scanner_service::capture_cli_output_with_timeout;
 
         self.cached_db_status
-            .get(async {
+            .provenance(async {
                 let env = grype_db_env();
                 match capture_cli_output_with_timeout(
                     &binary,
@@ -2364,14 +2367,14 @@ mod tests {
                 )
             }
         };
-        let initial = cache.get(probe("v6.0.1")).await.unwrap();
+        let initial = cache.provenance(probe("v6.0.1")).await.unwrap();
         assert_eq!(initial.version, "grype-db-v6.0.1");
 
         // Simulate an entry older than the previous five-minute refresh
         // interval so the assertion proves the database stamp is used.
         cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
         let warm = cache
-            .get(async { panic!("unchanged database must not be checked again") })
+            .provenance(async { panic!("unchanged database must not be checked again") })
             .await;
         assert_eq!(warm, Some(initial));
 
@@ -2380,21 +2383,21 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::rename(replacement, &path).await.unwrap();
-        let imported = cache.get(probe("v6.0.2")).await.unwrap();
+        let imported = cache.provenance(probe("v6.0.2")).await.unwrap();
         assert_eq!(imported.version, "grype-db-v6.0.2");
 
         tokio::fs::remove_file(path).await.unwrap();
-        assert!(cache.get(async { None }).await.is_none());
+        assert!(cache.provenance(async { None }).await.is_none());
     }
 
     #[tokio::test]
     async fn test_grype_db_status_without_path_expires_6937() {
         let cache = GrypeDbStatusCache::default();
         let probe = |schema| async move { Some(format!("Schema: {schema}\nStatus: valid")) };
-        let initial = cache.get(probe("5")).await.unwrap();
+        let initial = cache.provenance(probe("5")).await.unwrap();
         assert_eq!(initial.version, "grype-db-v5");
         cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
-        let refreshed = cache.get(probe("6")).await.unwrap();
+        let refreshed = cache.provenance(probe("6")).await.unwrap();
         assert_eq!(refreshed.version, "grype-db-v6");
     }
 
