@@ -1343,12 +1343,49 @@ impl ScanResultService {
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::copy_packages_in_tx(&mut tx, new_scan.id, artifact_id, source_scan_id).await?;
 
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(new_scan)
+    }
+
+    /// Copy the source scan's package inventory (`scan_packages`) onto a
+    /// reused scan row, in the caller's transaction (#6792).
+    ///
+    /// A reused row copies the source's findings and claims its
+    /// `inventory_status`, and the SBOM and Dependency-Track readers take
+    /// packages from an artifact's latest scans, which for a reused artifact
+    /// are the reused rows. Without the inventory those readers fell back to
+    /// the findings: only the vulnerable components, with purls synthesized
+    /// from the repository format (`pkg:docker/...` for every package of an
+    /// image pushed under a second tag), and the SBOM marked partial.
+    async fn copy_packages_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        target_scan_id: Uuid,
+        artifact_id: Uuid,
+        source_scan_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO scan_packages (
+                scan_result_id, artifact_id, name, version, purl, license, source_target
+            )
+            SELECT $1, $2, name, version, purl, license, source_target
+            FROM scan_packages
+            WHERE scan_result_id = $3
+            ON CONFLICT (scan_result_id, name, COALESCE(version, '')) DO NOTHING
+            "#,
+        )
+        .bind(target_scan_id)
+        .bind(artifact_id)
+        .bind(source_scan_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// Convert a pre-allocated `running` scan_result row into a reused row
@@ -1502,6 +1539,7 @@ impl ScanResultService {
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::copy_packages_in_tx(&mut tx, target_scan_id, artifact_id, source_scan_id).await?;
 
         tx.commit()
             .await
@@ -4418,6 +4456,115 @@ mod tests {
                     .await
                     .expect("count findings");
             assert_eq!(findings, 1);
+
+            cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// The package inventory an artifact's latest scans hold, as the SBOM
+        /// and Dependency-Track readers select it: `(name, purl)`, sorted.
+        async fn latest_inventory(pool: &PgPool, artifact_id: Uuid) -> Vec<(String, String)> {
+            let sql = format!(
+                "{}
+                SELECT DISTINCT sp.name, sp.purl
+                FROM scan_packages sp
+                WHERE sp.scan_result_id IN (SELECT id FROM latest_scans)
+                ORDER BY sp.name",
+                crate::services::scanner_service::LATEST_SCANS_FOR_ARTIFACT_CTE,
+            );
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .bind(artifact_id)
+                .fetch_all(pool)
+                .await
+                .expect("read latest inventory");
+            rows.into_iter()
+                .map(|(n, p)| (n, p.unwrap_or_default()))
+                .collect()
+        }
+
+        /// #6792: an image pushed under a second tag has the same bytes, so
+        /// its scan reuses the first tag's. Both reuse paths must carry the
+        /// package inventory, not just the findings: without it the SBOM and
+        /// Dependency-Track readers fell back to the findings, with
+        /// `pkg:<repo format>` purls and a partial completeness mark.
+        #[tokio::test]
+        async fn reused_scans_carry_the_package_inventory_6792() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+
+            let repo_id = insert_test_repo(&pool).await;
+            let (src_aid, _) = insert_test_artifact(&pool, repo_id, "src").await;
+            let (copy_aid, copy_checksum) = insert_test_artifact(&pool, repo_id, "copy").await;
+            let (conv_aid, _) = insert_test_artifact(&pool, repo_id, "conv").await;
+
+            let src_scan_id = seed_completed_source_scan(&svc, src_aid, repo_id).await;
+            let packages = [
+                (
+                    "libssl1.1",
+                    "1.1.1d-0+deb10u3",
+                    "pkg:deb/debian/libssl1.1@1.1.1d-0%2Bdeb10u3?arch=amd64&distro=debian-10.4",
+                ),
+                (
+                    "libtest",
+                    "1.0.0",
+                    "pkg:deb/debian/libtest@1.0.0?arch=amd64&distro=debian-10.4",
+                ),
+                (
+                    "zlib1g",
+                    "1:1.2.11.dfsg-1",
+                    "pkg:deb/debian/zlib1g@1%3A1.2.11.dfsg-1?arch=amd64&distro=debian-10.4",
+                ),
+            ];
+            let raw: Vec<RawPackage> = packages
+                .iter()
+                .map(|(name, version, purl)| RawPackage {
+                    name: name.to_string(),
+                    version: Some(version.to_string()),
+                    purl: Some(purl.to_string()),
+                    license: None,
+                    source_target: Some("debian 10.4".to_string()),
+                })
+                .collect();
+            svc.create_packages(src_scan_id, src_aid, &raw)
+                .await
+                .expect("seed source inventory");
+            let expected: Vec<(String, String)> = packages
+                .iter()
+                .map(|(name, _, purl)| (name.to_string(), purl.to_string()))
+                .collect();
+            assert_eq!(latest_inventory(&pool, src_aid).await, expected);
+
+            // Auto-scan on upload: a new reused row.
+            svc.copy_scan_results(
+                src_scan_id,
+                copy_aid,
+                repo_id,
+                "dependency",
+                &copy_checksum,
+                None,
+            )
+            .await
+            .expect("copy_scan_results");
+            assert_eq!(
+                latest_inventory(&pool, copy_aid).await,
+                expected,
+                "copy_scan_results dropped the package inventory"
+            );
+
+            // Triggered scan: the pre-allocated row converted in place.
+            let target = svc
+                .create_scan_result(conv_aid, repo_id, "dependency")
+                .await
+                .expect("create target running scan");
+            svc.convert_to_reused(target.id, src_scan_id, conv_aid, None)
+                .await
+                .expect("convert_to_reused");
+            assert_eq!(
+                latest_inventory(&pool, conv_aid).await,
+                expected,
+                "convert_to_reused dropped the package inventory"
+            );
 
             cleanup_repo(&pool, repo_id).await;
         }
