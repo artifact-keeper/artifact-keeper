@@ -97,8 +97,14 @@ way.
 (after `./` and empty path components are dropped), in the archive itself or,
 for a conda `.conda`, across its payload tars, is inconclusive before any of
 the checks above run. The metadata check reads one copy of a manifest and the
-scan workspace unpacks the other, so neither can be vouched for. Published
-packages do not carry repeated paths.
+scan workspace unpacks the other, so neither can be vouched for. The one
+exception is a tar (npm, crates, gems, sdists, conda `.tar.bz2`, ...) whose
+copies of a path are all regular files with the same mode and the same bytes:
+every reader gets the same file, whichever copy it takes. pnpm publishes the
+`main` file twice this way, once under a `./` prefix (#6918). Copies that
+differ in any way, links, and copies named by a pax or GNU long-name record
+are still inconclusive, and so is any repeat in a zip or across a `.conda`'s
+payload tars.
 
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM
