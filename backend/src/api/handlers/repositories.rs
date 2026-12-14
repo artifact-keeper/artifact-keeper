@@ -13284,7 +13284,6 @@ async fn persist_generic_staged_upload(
     let commit_document = if let Some(native) = &native {
         let context = super::upload::format_finalize::FinalizeContext {
             repository_id: repo.id,
-            repository_key: &key,
             artifact_path: &path,
             size_bytes,
             checksum_sha256: &checksum_sha256,
@@ -13350,7 +13349,6 @@ async fn persist_generic_staged_upload(
     audit_generic_mcp_publish(&state.db, repo, auth.user_id, artifact.id, &artifact.path);
     let context = super::upload::format_finalize::FinalizeContext {
         repository_id: repo.id,
-        repository_key: &key,
         artifact_path: &artifact.path,
         size_bytes: artifact.size_bytes,
         checksum_sha256: &artifact.checksum_sha256,
@@ -15481,10 +15479,7 @@ pub async fn delete_artifact(
     if is_npm_family_format(&repo.format) {
         if let Some(package) = crate::api::handlers::npm::npm_package_name_from_artifact_path(&path)
         {
-            crate::api::handlers::npm::invalidate_packument_caches(
-                &state, repo.id, &repo.key, package,
-            )
-            .await;
+            crate::api::handlers::npm::invalidate_packument_caches(&state, repo.id, package).await;
         }
     }
 
