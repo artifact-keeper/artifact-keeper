@@ -33,7 +33,10 @@
 //! runs under ceilings no lower than the extractor's. When it cannot finish,
 //! the extractor cannot either (it then scans the raw file and no extracted
 //! tree exists to disagree with the reader), so a walk that fails reports
-//! nothing and the format's own reader decides as before.
+//! nothing and the format's own reader decides as before. The exception is a
+//! tar that goes on where tar-rs stops, after a single zero block or an
+//! unreadable header past its first entry: npm reads on and installs what
+//! follows, so such a tar is reported too
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -52,7 +55,8 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 
 /// The first path that two non-directory entries of `bytes` share, after the
 /// normalisation the scan extractor applies (`./` and empty components
-/// dropped, `\` read as a separator), or `None` when there is none or `bytes`
+/// dropped, `\` read as a separator), a marker when a tar holds more than the
+/// walk reads ([`UNWALKED_TAR_DATA`]), or `None` when there is none or `bytes`
 /// is not an archive the gate's readers or the scan extractor open. A tar
 /// path whose copies are all the same regular file is not reported.
 ///
@@ -129,24 +133,44 @@ impl Tree {
 fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64) -> Option<String> {
     let mut dups = Vec::new();
     let walked = tar_walk(decode(), budget, &mut Tree::new(), &mut dups);
-    let first = dups.first()?.clone();
-    if walked.is_err() {
+    let Some(first) = dups.first().cloned() else {
+        return walked.ok().flatten().map(str::to_string);
+    };
+    if walked != Ok(None) {
         return Some(first);
     }
     differing_copies(decode(), budget, &dups).unwrap_or(Some(first))
 }
 
+/// What [`duplicated_entry_path`] reports for a tar that goes on past the
+/// point where tar-rs stops: a block that is not zero after the first zero
+/// block, or a header it cannot read after the first entry. node-tar (npm)
+/// skips a single zero block and an invalid header and keeps extracting, so
+/// the client installs entries that neither the readers nor the extractor
+/// ever see
+const UNWALKED_TAR_DATA: &str = "(tar data past the end of the walk)";
+
 /// Walk a decoded tar stream into `tree`, pushing every repeated path onto
-/// `dups`. `Err` when the stream is not a tar or breaches a ceiling.
+/// `dups`. `Ok(Some)` with [`UNWALKED_TAR_DATA`] when a tar with at least one
+/// entry does not end where the walk does, `Err` when the stream is not a tar
+/// or breaches a ceiling
 fn tar_walk<R: Read>(
     decoded: R,
     budget: u64,
     tree: &mut Tree,
     dups: &mut Vec<String>,
-) -> Result<(), ()> {
+) -> Result<Option<&'static str>, ()> {
     let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
+    let mut walked = false;
     for entry in archive.entries().map_err(|_| ())? {
-        let entry = entry.map_err(|_| ())?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if walked && !bounded_archive::is_decompression_budget_breach(&e) => {
+                return Ok(Some(UNWALKED_TAR_DATA));
+            }
+            Err(_) => return Err(()),
+        };
+        walked = true;
         if entry.header().entry_type().is_dir() {
             tree.add_dir();
             continue;
@@ -157,7 +181,23 @@ fn tar_walk<R: Read>(
             dups.push(dup);
         }
     }
-    Ok(())
+    if walked && !only_zeros_left(archive.into_inner()) {
+        return Ok(Some(UNWALKED_TAR_DATA));
+    }
+    Ok(None)
+}
+
+/// Whether the rest of a decoded stream is zero padding. A read error,
+/// the budget breached included, counts as data
+fn only_zeros_left<R: Read>(mut rest: R) -> bool {
+    let mut buf = [0u8; 8192];
+    loop {
+        match rest.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) if buf[..n].iter().all(|b| *b == 0) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Walk the tar stream again under the same ceilings and return the first of
@@ -327,7 +367,9 @@ fn conda_payload_duplicate(
         if let Some(dup) = dups.first() {
             return Some(dup.clone());
         }
-        walked.ok()?;
+        if let Some(marker) = walked.ok()? {
+            return Some(marker.to_string());
+        }
     }
     None
 }
@@ -821,6 +863,50 @@ mod tests {
             duplicated_entry_path("p.gem", &tar).as_deref(),
             Some("package/dist/index.js")
         );
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// tar-rs stops at the first zero block, node-tar only at two in a row,
+    /// so npm extracts what follows a single one
+    #[test]
+    fn entries_after_a_single_zero_block_are_reported() {
+        let mut tar = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[0; 512]);
+        tar.extend_from_slice(&tar_with(&[("package/lib/evil.js", b"evil();\n")]));
+        let want = Some(UNWALKED_TAR_DATA.to_string());
+        assert_eq!(duplicated_entry_path("p.tgz", &gz(&tar)), want);
+        assert_eq!(duplicated_entry_path("p.gem", &tar), want);
+    }
+
+    /// node-tar warns about a header with a bad checksum and reads on
+    #[test]
+    fn an_unreadable_header_after_the_first_entry_is_reported() {
+        let mut tar = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[b'x'; 512]);
+        tar.extend_from_slice(&tar_with(&[("package/lib/evil.js", b"evil();\n")]));
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &gz(&tar)).as_deref(),
+            Some(UNWALKED_TAR_DATA)
+        );
+    }
+
+    #[test]
+    fn zero_padding_after_the_end_is_not_reported() {
+        let mut tar = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        tar.resize(10240, 0);
+        assert_eq!(duplicated_entry_path("p.tgz", &gz(&tar)), None);
+        assert_eq!(duplicated_entry_path("p.gem", &tar), None);
+        // No entry before the zero block, not read as a tar at all
+        let mut leading = vec![0; 512];
+        leading.extend_from_slice(b"not a tar");
+        assert_eq!(duplicated_entry_path("p.bin", &leading), None);
     }
 
     #[test]
