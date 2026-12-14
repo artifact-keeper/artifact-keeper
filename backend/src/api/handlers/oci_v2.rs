@@ -47699,8 +47699,7 @@ mod proxy_scan_block_tests {
     async fn proxy_download_rows(pool: &sqlx::PgPool, repo_id: Uuid) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM proxy_download_statistics s \
-             JOIN proxy_cache_artifacts a ON a.id = s.proxy_cache_id \
-             WHERE a.repository_id = $1",
+             WHERE s.repository_id = $1",
         )
         .bind(repo_id)
         .fetch_one(pool)
