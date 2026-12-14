@@ -59,6 +59,8 @@ key exchange on that leg is entirely the proxy's configuration.
 
 - **Caddy** built with Go 1.24 or later offers X25519MLKEM768 by default. No
   configuration is needed. Check the Go version with `caddy build-info`.
+  `scripts/ci/tls-pq-edge-smoke.sh` exercises the Compose Caddy image and
+  Caddyfile with CA and hostname verification for hybrid and X25519 clients.
 - **Traefik and other Go-based proxies** built with Go 1.24 or later also
   offer it by default, unless the configuration sets an explicit curve list
   that leaves it out.
@@ -67,14 +69,17 @@ key exchange on that leg is entirely the proxy's configuration.
 
   ```nginx
   ssl_protocols   TLSv1.3 TLSv1.2;
-  ssl_ecdh_curve  X25519MLKEM768:X25519:prime256v1:secp384r1;
+  ssl_ecdh_curve  X25519MLKEM768:secp384r1:X25519:prime256v1;
   ```
 
   With an older OpenSSL, nginx refuses to start with that line. Upgrade
   OpenSSL rather than dropping the group.
-- **ingress-nginx and cloud load balancers** depend on the OpenSSL in the
-  controller image or on the provider's TLS policy. Check their release notes
-  for X25519MLKEM768 support.
+- **ingress-nginx** depends on the OpenSSL built into the controller image.
+  On a supported controller, `ssl-ecdh-curve` is a controller ConfigMap
+  setting. Verify both the hybrid and classical handshakes through the
+  deployed ingress before changing the controller-wide defaults.
+- **Cloud load balancers** depend on the provider's TLS policy. Check the
+  provider's release notes for X25519MLKEM768 support.
 
 Hybrid key exchange needs TLS 1.3. Clients that only speak TLS 1.2 get a
 classical group.
@@ -83,11 +88,14 @@ To confirm what a proxy negotiates, connect with OpenSSL 3.5 or later and
 look at the negotiated group:
 
 ```sh
-openssl s_client -connect registry.example.com:443 -groups X25519MLKEM768 </dev/null 2>/dev/null \
-  | grep -i 'negotiated\|group'
+openssl s_client -connect registry.example.com:443 -servername registry.example.com \
+  -verify_hostname registry.example.com -verify_return_error \
+  -tls1_3 -groups X25519MLKEM768 -brief </dev/null
 ```
 
-The handshake fails if the proxy does not offer the group.
+For a private CA, add `-CAfile /path/to/ca.pem`. Repeat with `-groups X25519`
+to check classical compatibility. When configuring a supported proxy's group
+order explicitly, prefer P-384 before the other classical groups.
 
 ## Which clients get hybrid post-quantum key exchange today
 
