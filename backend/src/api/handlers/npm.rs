@@ -23997,6 +23997,32 @@ mod duplicate_entry_tests {
         matches!(identity, ProxyScanIdentity::Unestablished)
     }
 
+    /// npm reads on past a single zero block, the reader and the scan
+    /// extractor stop there
+    #[tokio::test]
+    async fn a_tarball_that_goes_on_after_one_zero_block_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut tar = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[0; 512]);
+        tar.extend_from_slice(&tar_with(&[("package/index.js", b"evil();\n")]));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let (own, gate) = identities_for_test(
+            &file,
+            DupFormat::Npm,
+            "left-1.0.0.tgz",
+            &gz.finish().unwrap(),
+        );
+        assert!(established(&own));
+        assert!(unestablished(&gate));
+    }
+
     #[tokio::test]
     async fn a_tarball_with_two_package_json_entries_is_not_established() {
         let (_dir, proxy) = proxy_for_test();
