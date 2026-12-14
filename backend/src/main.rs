@@ -662,11 +662,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
             let blob_refs_backfill_stats =
-                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill(
+                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill_exclusive(
                     &db_pool,
                     storage_registry,
                 )
-                .await;
+                .await
+                .unwrap_or_default();
             // A failed candidate (body missing from storage, over-cap, DB write
             // error) leaves that manifest ref-less, which keeps the blob-GC
             // readiness gate closed — the feature stays OFF. This log is the
@@ -677,8 +678,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                     edges_inserted = blob_refs_backfill_stats.edges_inserted,
                     candidates_failed = blob_refs_backfill_stats.candidates_failed,
                     "manifest_blob_refs backfill left {} live manifest(s) un-backfilled; \
-                     blob GC will stay gated off until they are resolved (re-pushed, or \
-                     the offending tag deleted)",
+                     blob GC stays gated off until they are resolved (the blob-GC tick \
+                     retries the backfill, or re-push them, or delete the offending tag)",
                     blob_refs_backfill_stats.candidates_failed
                 );
             } else {
