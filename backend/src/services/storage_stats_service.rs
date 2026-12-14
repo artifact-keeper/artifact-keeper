@@ -17,11 +17,11 @@
 //! Every physical object is identified by a *dedup key* (its storage
 //! key / digest). The three sources are normalised into one
 //! `(repository_id, dedup_key, size_bytes)` relation ([`REPO_OBJECT_UNION_SQL`]),
-//! then a single aggregate pass yields, per `(repository_id, dedup_key)`, the
-//! object size, the in-repo reference count (the logical multiplier), and the
-//! global count of distinct repositories referencing the key. The pure
-//! [`compute_stats`] function turns those rows into per-repo figures, branching
-//! on the backend-aware [`DedupScope`]:
+//! then a single SQL aggregate pass computes per-repository totals and the
+//! instance-unique total in the same snapshot
+//! ([`StorageStatsService::load_repo_aggregates`]). The pure [`compute_stats`]
+//! function keeps the same dedup model unit-testable as a reference,
+//! branching on the backend-aware [`DedupScope`]:
 //!
 //! * `filesystem` (`DedupScope::PerRepo`): a digest present in two repos is two
 //!   physical files, so `shared_bytes` is always 0 and the instance total is
@@ -354,8 +354,9 @@ impl StorageStatsService {
     /// Run the heavy aggregate in Postgres and return one row per repository.
     ///
     /// This keeps backend memory bounded to O(repositories) instead of
-    /// O(distinct (repository, dedup key)) rows. The cross-repo key counts
-    /// are computed in SQL; only the per-repo totals are fetched.
+    /// O(distinct (repository, dedup key)) rows. The cross-repo key counts and
+    /// the instance-unique total are computed in the same statement so cloud
+    /// scope does not re-scan the union and cannot observe a different snapshot.
     async fn load_repo_aggregates(&self) -> Result<ComputedStats> {
         let sql = format!(
             r#"
@@ -370,18 +371,46 @@ impl StorageStatsService {
             ),
             key_repo_count AS (
                 SELECT dedup_key,
+                       MAX(size_bytes)               AS size_bytes,
                        COUNT(DISTINCT repository_id) AS repo_count
                 FROM repo_object
                 GROUP BY dedup_key
+            ),
+            repo_rows AS (
+                SELECT prk.repository_id,
+                       COALESCE(SUM(prk.size_bytes * prk.ref_count), 0)::BIGINT AS logical_bytes,
+                       COALESCE(SUM(prk.size_bytes), 0)::BIGINT                  AS physical_bytes,
+                       COALESCE(SUM(prk.size_bytes) FILTER (WHERE krc.repo_count <= 1), 0)::BIGINT AS unique_bytes,
+                       COUNT(*)::BIGINT                                           AS blob_count
+                FROM per_repo_key prk
+                JOIN key_repo_count krc ON krc.dedup_key = prk.dedup_key
+                GROUP BY prk.repository_id
+            ),
+            instance AS (
+                SELECT COALESCE(SUM(size_bytes), 0)::BIGINT AS cloud_instance_unique_bytes,
+                       (SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM per_repo_key)
+                           AS filesystem_instance_unique_bytes
+                FROM key_repo_count
             )
-            SELECT prk.repository_id,
-                   COALESCE(SUM(prk.size_bytes * prk.ref_count), 0)::BIGINT AS logical_bytes,
-                   COALESCE(SUM(prk.size_bytes), 0)::BIGINT                  AS physical_bytes,
-                   COALESCE(SUM(prk.size_bytes) FILTER (WHERE krc.repo_count <= 1), 0)::BIGINT AS unique_bytes,
-                   COUNT(*)::BIGINT                                           AS blob_count
-            FROM per_repo_key prk
-            JOIN key_repo_count krc ON krc.dedup_key = prk.dedup_key
-            GROUP BY prk.repository_id
+            SELECT NULL::uuid                                                 AS repository_id,
+                   0::BIGINT                                                  AS logical_bytes,
+                   0::BIGINT                                                  AS physical_bytes,
+                   0::BIGINT                                                  AS unique_bytes,
+                   0::BIGINT                                                  AS blob_count,
+                   cloud_instance_unique_bytes,
+                   filesystem_instance_unique_bytes,
+                   TRUE                                                       AS is_instance
+            FROM instance
+            UNION ALL
+            SELECT repository_id,
+                   logical_bytes,
+                   physical_bytes,
+                   unique_bytes,
+                   blob_count,
+                   0::BIGINT,
+                   0::BIGINT,
+                   FALSE
+            FROM repo_rows
             "#,
             union = REPO_OBJECT_UNION_SQL,
         );
@@ -392,22 +421,43 @@ impl StorageStatsService {
             .map_err(AppError::Sqlx)?;
 
         let mut per_repo: HashMap<Uuid, RepoStats> = HashMap::new();
+        let mut cloud_instance_unique_bytes: i64 = 0;
         let mut filesystem_instance_unique_bytes: i64 = 0;
 
         for row in rows {
+            let is_instance: bool = row
+                .try_get("is_instance")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            if is_instance {
+                cloud_instance_unique_bytes = row
+                    .try_get("cloud_instance_unique_bytes")
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                filesystem_instance_unique_bytes = row
+                    .try_get("filesystem_instance_unique_bytes")
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                continue;
+            }
+
             let repository_id: Uuid = row
                 .try_get("repository_id")
                 .map_err(|e| AppError::Database(e.to_string()))?;
-            let logical_bytes: i64 = row.try_get("logical_bytes").unwrap_or(0);
-            let physical_bytes: i64 = row.try_get("physical_bytes").unwrap_or(0);
-            let unique_bytes_instance: i64 = row.try_get("unique_bytes").unwrap_or(0);
-            let blob_count: i64 = row.try_get("blob_count").unwrap_or(0);
+            let logical_bytes: i64 = row
+                .try_get("logical_bytes")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let physical_bytes: i64 = row
+                .try_get("physical_bytes")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let unique_bytes_instance: i64 = row
+                .try_get("unique_bytes")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let blob_count: i64 = row
+                .try_get("blob_count")
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
             let unique_bytes = match self.scope {
                 DedupScope::PerRepo => physical_bytes,
                 DedupScope::Instance => unique_bytes_instance,
             };
-            filesystem_instance_unique_bytes += physical_bytes;
             per_repo.insert(
                 repository_id,
                 RepoStats {
@@ -422,36 +472,13 @@ impl StorageStatsService {
 
         let instance_unique_bytes = match self.scope {
             DedupScope::PerRepo => filesystem_instance_unique_bytes,
-            DedupScope::Instance => self.load_instance_unique_bytes().await?,
+            DedupScope::Instance => cloud_instance_unique_bytes,
         };
 
         Ok(ComputedStats {
             per_repo,
             instance_unique_bytes,
         })
-    }
-
-    /// Global distinct-key physical footprint, computed in SQL (one row).
-    async fn load_instance_unique_bytes(&self) -> Result<i64> {
-        let sql = format!(
-            r#"
-            WITH repo_object AS ({union}),
-            key_size AS (
-                SELECT dedup_key, MAX(size_bytes) AS size_bytes
-                FROM repo_object
-                GROUP BY dedup_key
-            )
-            SELECT COALESCE(SUM(size_bytes), 0)::BIGINT AS instance_unique_bytes
-            FROM key_size
-            "#,
-            union = REPO_OBJECT_UNION_SQL,
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
-            .fetch_one(&self.db)
-            .await
-            .map_err(AppError::Sqlx)?;
-        row.try_get("instance_unique_bytes")
-            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Full refresh: recompute every repository's footprint + the instance
