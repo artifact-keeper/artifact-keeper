@@ -3087,6 +3087,68 @@ async fn attribute_fill_downloads(
     }
 }
 
+/// Longest a [`FillEnd`] waits on its placeholder delete before it lets the
+/// publish go. The sweep removes a placeholder a timeout left.
+const FILL_END_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// End of a streaming fill's writer task (#6648). Unless the writer cleared
+/// `placeholder` after committing the catalog row, dropping it removes the
+/// placeholder the serve recorded, whichever arm the writer left through
+/// (client gone, upstream error, short body, over the object ceiling, digest
+/// mismatch, failed storage or sidecar write, or a panic). The publish is
+/// deregistered only after that, so a reader woken by its end sees the
+/// catalog without the placeholder. A placeholder touched after the fill
+/// ended belongs to another fill of the path and is kept. Best-effort: a
+/// placeholder left behind is removed by the periodic sweep once it is older
+/// than the fill timeout.
+struct FillEnd {
+    publish_guard: Option<TeePublishGuard>,
+    placeholder: Option<(PgPool, Uuid, String)>,
+}
+
+impl Drop for FillEnd {
+    fn drop(&mut self) {
+        let publish_guard = self.publish_guard.take();
+        let Some((db, repository_id, path)) = self.placeholder.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ended = Utc::now();
+        runtime.spawn(async move {
+            // Bounded so a saturated pool cannot hold the publish, and the
+            // #5702 catalog readers waiting on it, for long.
+            match tokio::time::timeout(
+                FILL_END_CLEANUP_TIMEOUT,
+                proxy_catalog::drop_unfilled_placeholder(&db, repository_id, &path, ended),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::debug!(
+                    repository_id = %repository_id,
+                    error = %e,
+                    "could not remove the catalog placeholder of a proxy-cache fill that did not \
+                     commit"
+                ),
+                Err(_) => tracing::debug!(
+                    repository_id = %repository_id,
+                    "removing the catalog placeholder of a proxy-cache fill timed out"
+                ),
+            }
+            drop(publish_guard);
+        });
+    }
+}
+
+/// The longest a proxy-cache fill runs once its client has gone (#6648): the
+/// upstream fetch deadline plus the commit allowance. The placeholder sweep
+/// leaves younger placeholders to the fills that made them.
+pub(crate) fn fill_timeout(settings: &crate::config::ProxyUpstreamSettings) -> Duration {
+    Duration::from_secs(settings.fetch_deadline_secs) + DETACHED_FILL_COMMIT_ALLOWANCE
+}
+
 /// The client-facing error for an upstream body that ended short (#4759):
 /// names the repository and both byte counts, never the upstream URL.
 fn upstream_short_body_error(repo_key: &str, expected: u64, received: u64) -> AppError {
@@ -4443,10 +4505,16 @@ impl CachePersister {
         let publish_guard =
             TeePublishGuard::register_fill(&metadata_key, template.repository_id, &template.path);
         let publish_entry = publish_guard.entry_handle();
+        let fill_repository_id = template.repository_id;
+        let fill_path = template.path.clone();
         tokio::spawn(async move {
             // Deregisters the publish + wakes waiters when this task ends,
-            // whichever arm it exits through.
-            let _publish_guard = publish_guard;
+            // whichever arm it exits through, after removing the catalog
+            // placeholder of a fill that did not commit (#6648).
+            let mut fill_end = FillEnd {
+                publish_guard: Some(publish_guard),
+                placeholder: Some((catalog_db.clone(), fill_repository_id, fill_path)),
+            };
             // Adapter: receiver -> futures::Stream<Result<Bytes>>.
             let rx_stream = futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
@@ -4798,6 +4866,7 @@ impl CachePersister {
                                              until re-cache or lazy backfill"
                                         );
                                     } else {
+                                        fill_end.placeholder = None;
                                         // #5223: released while this fill ran;
                                         // the sidecar just written still holds.
                                         if upserted.unwrap_or(false)
@@ -24684,6 +24753,109 @@ mod tests {
             "the re-enter must re-read the sidecar, not the memoised miss"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #6648: the placeholder sweep waits out the fetch deadline plus the
+    /// commit allowance, 11 minutes by default.
+    #[test]
+    fn fill_timeout_is_the_fetch_deadline_plus_the_commit_allowance_6648() {
+        let mut settings = crate::config::ProxyUpstreamSettings::default();
+        assert_eq!(fill_timeout(&settings), Duration::from_secs(660));
+        settings.fetch_deadline_secs = 30;
+        assert_eq!(fill_timeout(&settings), Duration::from_secs(90));
+    }
+
+    /// #6580/#6648 through the real serve path: a cold fill whose upstream body
+    /// ends before its `Content-Length` never commits, so the placeholder its
+    /// serve recorded is removed when the fill ends. The serve stays in the
+    /// download history, and the Remote's `proxy_artifact_count` is back to
+    /// zero. On main the placeholder stayed for good.
+    #[tokio::test]
+    async fn test_fill_that_never_commits_leaves_no_catalog_placeholder_6648() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let jar_path = "org/example/cut/1.0/cut-1.0.jar";
+        let (upstream, _hits) = spawn_short_body_upstream(4096, 1024).await;
+        let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        let tmp = std::env::temp_dir().join(format!("ak-6648-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let mut repo = remote_repo_for(&repo_key, &upstream, tmp.to_str().unwrap());
+        repo.id = repo_id;
+        let ctx = crate::api::middleware::download_telemetry::DownloadContext {
+            client_ip: None,
+            user_id: None,
+            user_agent: None,
+            is_head: false,
+        };
+
+        let handle = proxy
+            .fetch_artifact_streaming(&repo, jar_path)
+            .await
+            .expect("the first bytes arrived, so the response starts");
+        let metadata_key =
+            ProxyService::cache_metadata_key(proxy.cache_scope(), &repo_key, jar_path)
+                .expect("metadata key");
+        let mut fill_done = tee_publish_done(&metadata_key).expect("a cold fill tees");
+        // The handler records the serve before the body streams.
+        crate::api::handlers::proxy_helpers::record_proxy_download_via(
+            &pool, &proxy, repo_id, &repo_key, jar_path, &ctx,
+        )
+        .await;
+        let placeholder_while_filling: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count catalog rows");
+        let mut body = handle.body;
+        while let Some(chunk) = body.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(10), fill_done.wait_for(|done| *done))
+            .await
+            .expect("the fill ends")
+            .expect("publish signal");
+
+        let catalog_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count catalog rows");
+        let breakdown = crate::services::analytics_service::AnalyticsService::new(pool.clone())
+            .get_storage_breakdown()
+            .await
+            .expect("storage breakdown")
+            .into_iter()
+            .find(|r| r.repository_id == repo_id)
+            .map(|r| (r.proxy_artifact_count, r.proxy_download_count));
+
+        tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+
+        assert_eq!(
+            placeholder_while_filling, 1,
+            "the serve recorded its placeholder"
+        );
+        assert_eq!(
+            catalog_rows, 0,
+            "the placeholder of a fill that did not commit is removed"
+        );
+        assert_eq!(
+            breakdown,
+            Some((0, 1)),
+            "no cached object is counted, the serve still is"
+        );
     }
 
     /// An upstream that answers `200` with `Content-Length: declared`, writes

@@ -2545,7 +2545,8 @@ mod tests {
 
         /// A Remote package reports its pull-through serves from
         /// `proxy_download_statistics`: rows that carry the version's digest,
-        /// and older rows with no digest that link to a cached object with it.
+        /// and older rows with no digest served at the path of a cached object
+        /// with it.
         /// A version cataloged without a digest cannot be attributed and is
         /// `null`, as is a package with only such versions.
         #[tokio::test]
@@ -2577,6 +2578,9 @@ mod tests {
             record_proxy_download(&f.pool, f.repo_id, path, Some(&digest), None).await;
             // Recorded before the digest column existed (#4542).
             record_proxy_download(&f.pool, f.repo_id, path, None, Some(cache_id)).await;
+            // #6648: the same, linked to a placeholder of this path since
+            // removed. Counted by the path it was served at.
+            record_proxy_download(&f.pool, f.repo_id, path, None, Some(Uuid::new_v4())).await;
             // Another object's serve.
             record_proxy_download(&f.pool, f.repo_id, "other.jar", Some(&"b".repeat(64)), None)
                 .await;
@@ -2588,10 +2592,10 @@ mod tests {
             let untracked_listed = listed_count(&f, "com.example:streamed").await;
             f.teardown().await;
 
-            assert_eq!(versions["1.0.0"], 3, "three serves of the version's digest");
+            assert_eq!(versions["1.0.0"], 4, "four serves of the version's digest");
             assert!(versions["0.9.0"].is_null(), "no digest: not tracked");
-            assert_eq!(detail, 3);
-            assert_eq!(listed, 3);
+            assert_eq!(detail, 4);
+            assert_eq!(listed, 4);
             assert!(
                 untracked_detail.is_null(),
                 "untracked package is null, not 0"

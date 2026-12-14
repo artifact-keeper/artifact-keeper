@@ -160,8 +160,8 @@ pub fn live_package_version_predicate() -> String {
 ///
 /// Remote serves: the `proxy_download_statistics` rows of the repository that
 /// carry the version's digest (#4542), plus older rows with no digest of their
-/// own that still link to a cached object with it (the same two arms the
-/// blast-radius report reads).
+/// own served at the path of a cached object with it (the same two arms the
+/// blast-radius report reads, keyed on `(repository_id, path)`, #6648).
 ///
 /// `NULL` means "not tracked": a Remote version cataloged without a digest
 /// (a streamed Maven pull-through, whose checksum is unknown when the row is
@@ -169,7 +169,7 @@ pub fn live_package_version_predicate() -> String {
 /// real 0. Every lookup is indexed: `idx_artifacts_checksum` /
 /// `idx_artifacts_repo_name_version`, `idx_download_stats_artifact`,
 /// `idx_proxy_dl_stats_checksum`, `idx_proxy_cache_repo_checksum` and
-/// `idx_proxy_dl_stats_cache`.
+/// `idx_proxy_dl_stats_repo_path`.
 pub fn version_download_count_sql() -> &'static str {
     r#"(CASE
     WHEN r.repo_type = 'remote' AND COALESCE(pv.checksum_sha256, '') = '' THEN NULL
@@ -194,7 +194,8 @@ pub fn version_download_count_sql() -> &'static str {
         ) + (
             SELECT COUNT(*)
             FROM proxy_download_statistics pd_pkg
-            JOIN proxy_cache_artifacts pc_pkg ON pc_pkg.id = pd_pkg.proxy_cache_id
+            JOIN proxy_cache_artifacts pc_pkg
+              ON pc_pkg.repository_id = pd_pkg.repository_id AND pc_pkg.path = pd_pkg.path
             WHERE pc_pkg.repository_id = p.repository_id
               AND pc_pkg.checksum_sha256 = pv.checksum_sha256
               AND pd_pkg.checksum_sha256 IS NULL
