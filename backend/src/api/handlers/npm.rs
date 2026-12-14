@@ -20324,4 +20324,27 @@ mod duplicate_entry_tests {
         ]);
         assert!(unestablished(&check(&differs)));
     }
+
+    /// npm decodes every gzip member, a repeat in the second one is a repeat
+    #[tokio::test]
+    async fn a_repeat_in_a_second_gzip_member_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut first = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut tgz = gz(&first);
+        tgz.extend_from_slice(&gz(&tar_with(&[("package/index.js", b"evil();\n")])));
+        let (own, gate) = identities_for_test(&file, DupFormat::Npm, "left-1.0.0.tgz", &tgz);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
+    }
 }

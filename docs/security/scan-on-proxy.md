@@ -85,6 +85,14 @@ check and the scan workspace stop there, while npm only stops at two zero
 blocks in a row and skips a bad header, so it installs entries nothing
 scanned. Published packages end in zero padding.
 
+**Gzip members.** A gzip stream can hold several members one after the other,
+and npm and pip decode all of them. The duplicate check, the metadata readers
+and the scan workspace read every member too, under the same decompression
+budget as a single one, so a file in a later member is scanned and a repeat
+across members is caught. Zero bytes after the last member (up to 1 MiB) are
+padding, which Python's gzip and Node's zlib skip; any other byte there, or a
+longer run of zeros, is inconclusive like tar data past the end.
+
 **Packages the scanner does not catalog as themselves (conda).** For npm,
 PyPI, RubyGems, Cargo, NuGet and Maven the scanner catalogs the package itself
 (through the pin the gate writes, or the archive's own metadata), so a scan

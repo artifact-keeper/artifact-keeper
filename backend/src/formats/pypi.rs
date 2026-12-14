@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -363,7 +363,7 @@ impl PypiHandler {
         // LongName/LongLink and PAX extension records inside `entries().next()`,
         // so the per-entry cap below runs only after such a record has already
         // been read in full. Same placement as #3526 / #3662.
-        let gz = GzDecoder::new(reader);
+        let gz = MultiGzDecoder::new(reader);
         let mut archive = Archive::new(budgeted(gz));
 
         // A budget breach surfaces as an `io::Error` during the walk; keep it
