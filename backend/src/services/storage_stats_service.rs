@@ -1319,6 +1319,81 @@ mod db_tests {
             .await;
     }
 
+    /// Covers the SQL aggregate path production now uses (not the old pure
+    /// in-memory helper): two repositories sharing a key, a repeated key within
+    /// one repository, an OCI blob, and a proxy-cache row. The same data is
+    /// recomputed under both dedup scopes to exercise the Instance-scope SQL.
+    #[tokio::test]
+    async fn test_recompute_all_aggregates_shared_and_repeated_keys_db() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let _guard = tdh::path_stats_serial_lock().await;
+
+        let repo_a = insert_repo(&pool, "filesystem").await;
+        let repo_b = insert_repo(&pool, "filesystem").await;
+
+        // Shared key across repos, with a second reference inside repo A.
+        insert_artifact(&pool, repo_a, "a/shared-1.bin", "cas/shared", 100).await;
+        insert_artifact(&pool, repo_a, "a/shared-2.bin", "cas/shared", 100).await;
+        insert_artifact(&pool, repo_a, "a/only.bin", "cas/aonly", 30).await;
+        insert_artifact(&pool, repo_b, "b/shared.bin", "cas/shared", 100).await;
+        // OCI blob and proxy-cache row contribute to repo A's physical footprint.
+        insert_oci_blob(&pool, repo_a, "sha256:layer1", 200).await;
+        insert_proxy_cache(&pool, repo_a, "upstream/pkg.tgz", 50).await;
+
+        let read_repo = |repo: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+                    "SELECT logical_bytes, physical_bytes, unique_bytes, shared_bytes, blob_count                      FROM repository_storage_stats WHERE repository_id = $1",
+                )
+                .bind(repo)
+                .fetch_one(&pool)
+                .await
+                .expect("repo stats row")
+            }
+        };
+        let read_instance = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, String)>(
+                    "SELECT unique_bytes, dedup_scope FROM instance_storage_stats WHERE id = true",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("instance stats row")
+            }
+        };
+
+        StorageStatsService::new(pool.clone(), "filesystem")
+            .recompute_all()
+            .await
+            .expect("filesystem recompute");
+        let a = read_repo(repo_a).await;
+        let b = read_repo(repo_b).await;
+        let (instance, scope) = read_instance().await;
+        assert_eq!(a, (480, 380, 380, 0, 4), "filesystem repo A");
+        assert_eq!(b, (100, 100, 100, 0, 1), "filesystem repo B");
+        assert_eq!(scope, "per_repo");
+        assert_eq!(instance, 480, "filesystem instance sums per-repo physical");
+
+        StorageStatsService::new(pool.clone(), "s3")
+            .recompute_all()
+            .await
+            .expect("s3 recompute");
+        let a = read_repo(repo_a).await;
+        let b = read_repo(repo_b).await;
+        let (instance, scope) = read_instance().await;
+        assert_eq!(a, (480, 380, 280, 100, 4), "cloud repo A");
+        assert_eq!(b, (100, 100, 0, 100, 1), "cloud repo B");
+        assert_eq!(scope, "instance");
+        assert_eq!(instance, 380, "cloud instance counts shared key once");
+
+        cleanup(&pool, repo_a).await;
+        cleanup(&pool, repo_b).await;
+    }
+
     /// #3957 (follow-up): the `SELECT ... FROM repositories` guard cannot
     /// close the window on its own, so `persist` must also survive the 23503
     /// the RI trigger raises when the DELETE commits after the guard read.
