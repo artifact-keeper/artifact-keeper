@@ -79,6 +79,12 @@ differ in any way, links, and copies named by a pax or GNU long-name record
 are still inconclusive, and so is any repeat in a zip or across a `.conda`'s
 payload tars.
 
+**Tar data past the end.** A tar that goes on after its first zero block, or
+after a header that does not read, is inconclusive the same way. The metadata
+check and the scan workspace stop there, while npm only stops at two zero
+blocks in a row and skips a bad header, so it installs entries nothing
+scanned. Published packages end in zero padding.
+
 **Packages the scanner does not catalog as themselves (conda).** For npm,
 PyPI, RubyGems, Cargo, NuGet and Maven the scanner catalogs the package itself
 (through the pin the gate writes, or the archive's own metadata), so a scan
