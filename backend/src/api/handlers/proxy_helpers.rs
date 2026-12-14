@@ -22040,8 +22040,7 @@ mod tests {
         );
         let stats: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics d \
-             JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-             WHERE a.repository_id = $1 AND a.path = $2",
+             WHERE d.repository_id = $1 AND d.path = $2",
         )
         .bind(repo_id)
         .bind(path)
@@ -34780,8 +34779,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_at(&self, index: usize, path: &str) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(self.members[index].0)
             .bind(path)
@@ -34795,8 +34793,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_any(&self, index: usize) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1",
+                 WHERE d.repository_id = $1",
             )
             .bind(self.members[index].0)
             .fetch_one(&self.pool)
