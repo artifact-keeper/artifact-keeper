@@ -1454,6 +1454,49 @@ impl ScheduledJob for RecatalogJob {
     }
 }
 
+/// Proxy-cache placeholder sweep (#6648): deletes the catalog placeholders
+/// older than the fill timeout, left by fills that never committed. One
+/// replica at a time; the lease is renewed for the whole pass and a lost lease
+/// stops it between batches.
+struct PlaceholderSweepJob {
+    db: PgPool,
+    older_than: Duration,
+}
+
+/// Scheduler lease of [`PlaceholderSweepJob`].
+const PLACEHOLDER_SWEEP_LEASE_NAME: &str = "proxy_cache_placeholder_sweep";
+
+impl ScheduledJob for PlaceholderSweepJob {
+    async fn tick(&mut self) {
+        use crate::services::proxy_catalog;
+        let (db, older_than) = (&self.db, self.older_than);
+        with_renewed_lease(
+            db,
+            PLACEHOLDER_SWEEP_LEASE_NAME,
+            300.0,
+            "Another replica owns the proxy-cache placeholder sweep lease",
+            |lost| async move {
+                match proxy_catalog::sweep_unfilled_placeholders(
+                    db,
+                    older_than,
+                    proxy_catalog::PLACEHOLDER_SWEEP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        removed = n,
+                        "Removed proxy-cache placeholders of fills that never committed"
+                    ),
+                    Err(e) => tracing::warn!("Proxy-cache placeholder sweep failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Chunked upload session cleanup + orphaned staging sweeps.
 ///
 /// #1654: the DB-tracked session reaper only covers uploads that inserted a
@@ -2046,6 +2089,15 @@ pub fn spawn_all(
             ));
         }
     }
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(300),
+        secs(3600),
+        Delay,
+        PlaceholderSweepJob {
+            db: db.clone(),
+            older_than: crate::services::proxy_service::fill_timeout(&config.proxy_upstream),
+        },
+    ));
     // Off with PROXY_CACHE_RECATALOG_INTERVAL_SECS=0.
     if let Some(proxy) = proxy_service.as_ref() {
         use crate::services::proxy_cache_recatalog as recatalog;

@@ -282,9 +282,10 @@ pub fn is_placeholder_catalog_row(size_bytes: i64, checksum_sha256: Option<&str>
 }
 
 /// SQL twin of [`is_placeholder_catalog_row`], negated: true for a catalog row
-/// that names a cached object (#6580). A fill that never commits leaves its
-/// placeholder behind, and the row has to stay because download history links
-/// to it, so the storage figures and the listings of cached objects skip it
+/// that names a cached object (#6580). A placeholder lives while its fill is in
+/// flight, and one left by a fill that never committed stays until
+/// [`drop_unfilled_placeholder`] or [`sweep_unfilled_placeholders`] removes it
+/// (#6648), so the storage figures and the listings of cached objects skip it
 /// with this one predicate. `not_placeholder_sql!()` reads the bare columns,
 /// `not_placeholder_sql!("p.")` those of alias `p`
 macro_rules! not_placeholder_sql {
@@ -892,10 +893,11 @@ pub async fn find_cached_entry(
 /// the hot `download_statistics` table.
 ///
 /// The row also carries the serve's `(repository_id, path)` (#4539). That, not
-/// `proxy_cache_id`, is the history key: evicting or purging the catalog row
-/// sets `proxy_cache_id` to NULL (migration 279) and leaves the download in
-/// place, and a later re-cache of the same path gets a new catalog id. Hot-path
-/// cost: two more columns on the one INSERT the serve already does.
+/// `proxy_cache_id`, is the history key every reader joins on (#6648):
+/// evicting or purging the catalog row leaves the download in place, a later
+/// re-cache of the same path gets a new catalog id, and the placeholder of a
+/// fill that never committed is removed. Hot-path cost: two more columns on
+/// the one INSERT the serve already does.
 ///
 /// The caller applies the HEAD guard, mirroring
 /// `artifact_service::record_download`'s `is_head` short circuit so a metadata
@@ -953,7 +955,9 @@ pub async fn record_proxy_download(
 /// A cold miss records its download against the catalog placeholder, which
 /// has no digest until the fill's tee commits, and requests that joined the
 /// fill in flight do the same. Once the fill knows the digest, every row
-/// still without one that is linked to the entry and was recorded since
+/// still without one that was served at the entry's `(repository_id, path)`
+/// (#6648: the placeholder the serve linked to may have been removed and
+/// re-inserted by now) and was recorded since
 /// `since` (the fill's start, less a margin for clock skew between this
 /// process and the database) received exactly these bytes. Older rows without
 /// a digest are left alone: they predate this fill and may describe other
@@ -969,10 +973,8 @@ pub async fn attribute_fill_downloads(
         r#"
         UPDATE proxy_download_statistics d
            SET checksum_sha256 = $3
-          FROM proxy_cache_artifacts c
-         WHERE c.repository_id = $1
-           AND c.path = $2
-           AND d.proxy_cache_id = c.id
+         WHERE d.repository_id = $1
+           AND d.path = $2
            AND d.checksum_sha256 IS NULL
            AND d.downloaded_at >= $4
         "#,
@@ -985,6 +987,107 @@ pub async fn attribute_fill_downloads(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(res.rows_affected())
+}
+
+/// The rows [`drop_unfilled_placeholder`] and [`sweep_unfilled_placeholders`]
+/// remove (#6648): a placeholder ([`is_placeholder_catalog_row`]) with no
+/// release stamped on it. A release made against an in-flight held fill
+/// stands for the next fill of the path (#6043), so that row is kept.
+macro_rules! unfilled_placeholder_sql {
+    () => {
+        "size_bytes = 0 AND checksum_sha256 IS NULL AND quarantine_released_at IS NULL"
+    };
+}
+
+/// Remove the placeholder of a fill of `(repository_id, path)` that ended
+/// at `ended` without committing (#6648): the streaming tee's writer calls it
+/// on every exit that writes no catalog row (client gone, upstream error,
+/// short body, over the object ceiling, digest mismatch, failed storage or
+/// sidecar write). The download history keeps the serves, keyed on
+/// `(repository_id, path)`. A row a fill has committed is never touched, and
+/// neither is a placeholder a serve or a held fill touched after `ended`
+/// (both bump `last_accessed_at`): another fill of the path is using it.
+/// `ended` is this process's clock and `last_accessed_at` the database's, so
+/// the comparison allows them 2 s of skew. Returns the rows removed (0 or 1).
+pub async fn drop_unfilled_placeholder(
+    db: &PgPool,
+    repository_id: Uuid,
+    path: &str,
+    ended: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    let res = sqlx::query(concat!(
+        "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2 \
+           AND COALESCE(last_accessed_at, cached_at) <= $3 + INTERVAL '2 seconds' AND ",
+        unfilled_placeholder_sql!()
+    ))
+    .bind(repository_id)
+    .bind(path)
+    .bind(ended)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(res.rows_affected())
+}
+
+/// Rows [`sweep_unfilled_placeholders`] deletes per statement.
+pub const PLACEHOLDER_SWEEP_BATCH_SIZE: i64 = 1000;
+
+/// One batch of [`sweep_unfilled_placeholders`], oldest first, through the
+/// partial index of migration 478. A placeholder reused by a later serve or
+/// held fill keeps its `cached_at` but has its `last_accessed_at` bumped, so
+/// both must be past the cutoff. The outer predicate is re-checked on each
+/// row, so a fill that commits or reuses the row between the select and the
+/// delete keeps it.
+const SWEEP_PLACEHOLDERS_SQL: &str = concat!(
+    "DELETE FROM proxy_cache_artifacts WHERE id = ANY (ARRAY( \
+         SELECT id FROM proxy_cache_artifacts \
+          WHERE size_bytes = 0 AND checksum_sha256 IS NULL \
+            AND quarantine_released_at IS NULL \
+            AND cached_at < NOW() - make_interval(secs => $1) \
+            AND COALESCE(last_accessed_at, cached_at) < NOW() - make_interval(secs => $1) \
+          ORDER BY cached_at LIMIT $2)) \
+       AND COALESCE(last_accessed_at, cached_at) < NOW() - make_interval(secs => $1) AND ",
+    unfilled_placeholder_sql!()
+);
+
+/// Delete the placeholders created and last touched more than `older_than`
+/// ago (#6648): what
+/// [`drop_unfilled_placeholder`] cannot reach. A buffered fill records its
+/// serve after its write failed, a deferred recorder can run after its fill
+/// already ended, a pod can die mid-fill, and releases before this one never
+/// removed any. `older_than` is the fill timeout, so a placeholder that old
+/// belongs to no running fill except a streamed one still feeding a slow
+/// client (streams have no deadline by default); removing that one is
+/// harmless, its commit inserts the row again. Batches of `batch_size` until
+/// none is left or `lost` is cancelled. Returns the rows deleted.
+///
+/// A placeholder a serve or a held fill reused within `older_than` is kept:
+/// both writers bump its `last_accessed_at`, so a fill that picked up an old
+/// leftover (and the release an admin makes against it, #5223) is not swept
+/// from under it.
+pub async fn sweep_unfilled_placeholders(
+    db: &PgPool,
+    older_than: std::time::Duration,
+    batch_size: i64,
+    lost: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<u64> {
+    let mut deleted = 0;
+    loop {
+        if lost.is_some_and(|t| t.is_cancelled()) {
+            return Ok(deleted);
+        }
+        let n = sqlx::query(SWEEP_PLACEHOLDERS_SQL)
+            .bind(older_than.as_secs_f64())
+            .bind(batch_size)
+            .execute(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .rows_affected();
+        deleted += n;
+        if n < batch_size as u64 {
+            return Ok(deleted);
+        }
+    }
 }
 
 /// Record one proxy-served download of an object that was NOT written to the
@@ -2750,5 +2853,335 @@ mod tests {
             "the placeholder's serve keeps counting"
         );
         cleanup_repo(&pool, repo).await;
+    }
+
+    /// Paths of `repo`'s catalog rows.
+    async fn catalog_paths(pool: &PgPool, repo: Uuid) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT path FROM proxy_cache_artifacts WHERE repository_id = $1 ORDER BY path",
+        )
+        .bind(repo)
+        .fetch_all(pool)
+        .await
+        .expect("catalog paths")
+    }
+
+    /// #6648: a fill that ended without committing removes the placeholder
+    /// its serve recorded. A committed row and a placeholder carrying a
+    /// release are kept, and the download history stays.
+    #[tokio::test]
+    async fn drop_unfilled_placeholder_removes_only_the_placeholder_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let (unfilled, committed, released) = ("p/a-1.whl", "p/b-1.whl", "p/c-1.whl");
+        for path in [unfilled, committed, released] {
+            record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
+                .await
+                .expect("serve records its placeholder");
+        }
+        upsert(
+            &pool,
+            repo,
+            committed,
+            "k",
+            "m",
+            0,
+            Some("e3b0"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("an empty object commits with its checksum");
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET quarantine_until = NOW() + INTERVAL '1 day', \
+             quarantine_released_at = NOW() WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(released)
+        .execute(&pool)
+        .await
+        .expect("release the held placeholder");
+
+        let mut removed = 0;
+        for path in [unfilled, committed, released] {
+            removed += drop_unfilled_placeholder(&pool, repo, path, chrono::Utc::now())
+                .await
+                .expect("drop");
+        }
+
+        assert_eq!(removed, 1);
+        assert_eq!(
+            catalog_paths(&pool, repo).await,
+            vec![committed.to_string(), released.to_string()]
+        );
+        assert_eq!(download_count_by_repo(&pool, repo).await.unwrap(), 3);
+        assert_eq!(
+            download_counts_by_paths(&pool, repo, &[committed.to_string()])
+                .await
+                .unwrap()
+                .get(committed)
+                .copied(),
+            Some(1)
+        );
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #6648: the sweep removes the placeholders older than the fill timeout
+    /// and nothing else: not a younger one (its fill may still run), not a
+    /// committed row of the same age, not a released placeholder. The serves
+    /// recorded against the removed rows still count.
+    #[tokio::test]
+    async fn sweep_removes_only_placeholders_older_than_the_fill_timeout_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let (old, young, committed, released) = (
+            "s/old-1.whl",
+            "s/young-1.whl",
+            "s/committed-1.whl",
+            "s/released-1.whl",
+        );
+        for path in [old, young, committed, released] {
+            record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
+                .await
+                .expect("serve records its placeholder");
+        }
+        upsert(
+            &pool,
+            repo,
+            committed,
+            "k",
+            "m",
+            5,
+            Some("c5"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("commit");
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET quarantine_released_at = NOW() \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(released)
+        .execute(&pool)
+        .await
+        .expect("release");
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET cached_at = NOW() - INTERVAL '2 hours', \
+             last_accessed_at = NOW() - INTERVAL '2 hours' \
+             WHERE repository_id = $1 AND path <> $2",
+        )
+        .bind(repo)
+        .bind(young)
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+
+        let swept = sweep_unfilled_placeholders(
+            &pool,
+            std::time::Duration::from_secs(3600),
+            PLACEHOLDER_SWEEP_BATCH_SIZE,
+            None,
+        )
+        .await
+        .expect("sweep");
+
+        assert!(swept >= 1, "the old placeholder is removed");
+        assert_eq!(
+            catalog_paths(&pool, repo).await,
+            vec![
+                committed.to_string(),
+                released.to_string(),
+                young.to_string()
+            ]
+        );
+        assert_eq!(download_count_by_repo(&pool, repo).await.unwrap(), 4);
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #6648: a batch smaller than what is left is repeated until nothing is
+    /// left, and a lost lease stops the sweep before its next batch.
+    #[tokio::test]
+    async fn sweep_runs_in_batches_and_stops_on_a_lost_lease_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        for i in 0..3 {
+            record_proxy_download(
+                &pool,
+                repo,
+                &format!("b/{i}.whl"),
+                "k",
+                "m",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("placeholder");
+        }
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET cached_at = NOW() - INTERVAL '30 days', \
+             last_accessed_at = NOW() - INTERVAL '30 days' \
+             WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("age");
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(
+            sweep_unfilled_placeholders(&pool, hour, 1, Some(&lost))
+                .await
+                .expect("interrupted sweep"),
+            0
+        );
+        assert_eq!(catalog_paths(&pool, repo).await.len(), 3);
+        sweep_unfilled_placeholders(&pool, hour, 1, None)
+            .await
+            .expect("sweep");
+        assert!(catalog_paths(&pool, repo).await.is_empty());
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #6648: the serve a fill fed is attributed to its digest by the path it
+    /// was served at, not by the catalog row it was linked to: that row was
+    /// a placeholder, removed when an earlier fill did not commit, and the
+    /// committing fill inserted a new one. On main the serve kept no digest.
+    #[tokio::test]
+    async fn fill_attributes_a_serve_whose_placeholder_was_removed_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "simple/r/r-1.whl";
+        let fill_started = chrono::Utc::now() - chrono::Duration::seconds(60);
+        record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
+            .await
+            .expect("serve");
+        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .expect("placeholder removed");
+        let digest = "d".repeat(64);
+        upsert(
+            &pool,
+            repo,
+            path,
+            "k",
+            "m",
+            9,
+            Some(&digest),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("commit inserts a new row");
+
+        let attributed = attribute_fill_downloads(&pool, repo, path, &digest, fill_started)
+            .await
+            .expect("attribute");
+        let digests: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT checksum_sha256 FROM proxy_download_statistics WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .fetch_all(&pool)
+        .await
+        .expect("history");
+        cleanup_repo(&pool, repo).await;
+
+        assert_eq!(attributed, 1);
+        assert_eq!(digests, vec![Some(digest)]);
+    }
+
+    /// #6648: a leftover placeholder that a new serve or a new held fill
+    /// (#5223) picks up keeps its `cached_at`, so the sweep must also see it
+    /// as untouched. A swept held row would answer the admin release 404
+    /// while its fill still runs.
+    #[tokio::test]
+    async fn sweep_keeps_an_old_placeholder_a_new_fill_reused_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let (served, held, idle) = ("u/served-1.whl", "u/held-1.whl", "u/idle-1.whl");
+        for path in [served, held, idle] {
+            record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
+                .await
+                .expect("placeholder");
+        }
+        sqlx::query(
+            "UPDATE proxy_cache_artifacts SET cached_at = NOW() - INTERVAL '40 minutes', \
+             last_accessed_at = NOW() - INTERVAL '40 minutes' WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("age");
+        record_proxy_download(&pool, repo, served, "k", "m", None, None, None)
+            .await
+            .expect("a new cold serve reuses the leftover");
+        mark_hold_fetching(
+            &pool,
+            repo,
+            held,
+            "k",
+            "m",
+            chrono::Utc::now() + chrono::Duration::days(1),
+        )
+        .await
+        .expect("a new held fill reuses the leftover");
+
+        sweep_unfilled_placeholders(
+            &pool,
+            std::time::Duration::from_secs(660),
+            PLACEHOLDER_SWEEP_BATCH_SIZE,
+            None,
+        )
+        .await
+        .expect("sweep");
+
+        assert_eq!(
+            catalog_paths(&pool, repo).await,
+            vec![held.to_string(), served.to_string()]
+        );
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #6648: a fill that ends without committing leaves alone a placeholder
+    /// another fill of the same path touched after it ended.
+    #[tokio::test]
+    async fn drop_unfilled_placeholder_keeps_a_row_touched_after_the_fill_ended_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "t/shared-1.whl";
+        record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
+            .await
+            .expect("first fill's serve");
+        let ended = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let kept = drop_unfilled_placeholder(&pool, repo, path, ended)
+            .await
+            .expect("drop");
+        let removed = drop_unfilled_placeholder(&pool, repo, path, chrono::Utc::now())
+            .await
+            .expect("drop");
+        cleanup_repo(&pool, repo).await;
+
+        assert_eq!(kept, 0, "touched after the end: another fill's row");
+        assert_eq!(removed, 1);
     }
 }

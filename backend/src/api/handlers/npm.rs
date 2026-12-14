@@ -13521,8 +13521,7 @@ mod tests {
         let count = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(fx.repo_id)
             .bind(TARBALL)
