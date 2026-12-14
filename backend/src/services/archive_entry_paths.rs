@@ -56,7 +56,8 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 /// The first path that two non-directory entries of `bytes` share, after the
 /// normalisation the scan extractor applies (`./` and empty components
 /// dropped, `\` read as a separator), a marker when a tar holds more than the
-/// walk reads ([`UNWALKED_TAR_DATA`]), or `None` when there is none or `bytes`
+/// walk reads ([`UNWALKED_TAR_DATA`]) or its global pax header moves later
+/// members ([`GLOBAL_PAX_RECORD`]), or `None` when there is none or `bytes`
 /// is not an archive the gate's readers or the scan extractor open. A tar
 /// path whose copies are all the same regular file is not reported.
 ///
@@ -203,8 +204,9 @@ const UNWALKED_TAR_DATA: &str = "(tar data past the end of the walk)";
 
 /// Walk a decoded tar stream into `tree`, pushing every repeated path onto
 /// `dups`. `Ok(Some)` with [`UNWALKED_TAR_DATA`] when a tar with at least one
-/// entry does not end where the walk does, `Err` when the stream is not a tar
-/// or breaches a ceiling
+/// entry does not end where the walk does, with [`GLOBAL_PAX_RECORD`] at a
+/// global pax header that moves later members, `Err` when the stream is not a
+/// tar or breaches a ceiling
 fn tar_walk<R: Read>(
     decoded: R,
     budget: u64,
@@ -214,7 +216,7 @@ fn tar_walk<R: Read>(
     let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
     let mut walked = false;
     for entry in archive.entries().map_err(|_| ())? {
-        let entry = match entry {
+        let mut entry = match entry {
             Ok(entry) => entry,
             Err(e) if walked && !bounded_archive::is_decompression_budget_breach(&e) => {
                 return Ok(Some(UNWALKED_TAR_DATA));
@@ -222,6 +224,11 @@ fn tar_walk<R: Read>(
             Err(_) => return Err(()),
         };
         walked = true;
+        if entry.header().entry_type().is_pax_global_extensions()
+            && moves_later_members(entry.pax_extensions())
+        {
+            return Ok(Some(GLOBAL_PAX_RECORD));
+        }
         if entry.header().entry_type().is_dir() {
             tree.add_dir();
             continue;
@@ -310,6 +317,28 @@ fn same_file_copy<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<(u32, [u8; 3
     let mut hasher = Sha256::new();
     std::io::copy(entry, &mut hasher).ok()?;
     Some((mode, hasher.finalize().into()))
+}
+
+/// What [`tar_walk`] reports for a global pax header that renames, relinks or
+/// resizes the members after it
+const GLOBAL_PAX_RECORD: &str = "(global pax path, linkpath or size)";
+
+/// Whether a global pax header carries a record that Python's tarfile (pip)
+/// or node-tar (npm) applies to later members while tar-rs ignores it. A
+/// global `path` gives every later member without its own the same name, so
+/// pip extracts the last of them there. A header that does not parse counts
+/// as one
+fn moves_later_members(records: std::io::Result<Option<tar::PaxExtensions<'_>>>) -> bool {
+    let Ok(Some(mut records)) = records else {
+        return true;
+    };
+    records.any(|record| match record {
+        Ok(record) => {
+            let key = record.key_bytes();
+            matches!(key, b"path" | b"linkpath" | b"size") || key.starts_with(b"GNU.sparse.")
+        }
+        Err(_) => true,
+    })
 }
 
 /// The raw names of a zip's central-directory records, in order, one per
@@ -1119,6 +1148,58 @@ mod tests {
             std::fs::read(out.join("package/lib/evil.js")).unwrap(),
             b"evil();\n"
         );
+    }
+
+    /// A tar led by a global pax header holding `records`, then `entries`
+    fn tar_with_global_pax(records: &[u8], entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut g = tar::Header::new_ustar();
+        g.set_path("pax_global_header").unwrap();
+        g.set_size(records.len() as u64);
+        g.set_entry_type(tar::EntryType::XGlobalHeader);
+        g.set_cksum();
+        tar.append(&g, records).unwrap();
+        let mut tar = tar.into_inner().unwrap();
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&tar_with(entries));
+        tar
+    }
+
+    /// Python's tarfile names every later member without its own pax path
+    /// after a global `path`, so pip extracts the README over `PKG-INFO`. It
+    /// applies a global `linkpath` and `size` too, node-tar a global `linkpath`
+    #[test]
+    fn a_global_pax_header_that_moves_later_members_is_reported() {
+        let entries: &[(&str, &[u8])] = &[
+            ("pkg-1.0/PKG-INFO", b"Name: pkg\nVersion: 1.0\n"),
+            ("pkg-1.0/README", b"Name: pkg\nVersion: 9.9\n"),
+        ];
+        for record in [
+            &b"25 path=pkg-1.0/PKG-INFO\n"[..],
+            b"20 linkpath=../../x\n",
+            b"11 size=24\n",
+            b"32 GNU.sparse.name=pkg/PKG-INFO\n",
+        ] {
+            let tar = tar_with_global_pax(record, entries);
+            let want = Some(GLOBAL_PAX_RECORD.to_string());
+            let shown = String::from_utf8_lossy(record);
+            assert_eq!(duplicated_entry_path("pkg-1.0.tar", &tar), want, "{shown}");
+            assert_eq!(
+                duplicated_entry_path("pkg-1.0.tar.gz", &gz(&tar)),
+                want,
+                "{shown}"
+            );
+        }
+    }
+
+    /// `git archive` writes a global header with the commit as `comment`
+    #[test]
+    fn a_global_pax_comment_is_not_reported() {
+        let tar = tar_with_global_pax(
+            b"52 comment=0123456789abcdef0123456789abcdef01234567\n",
+            &[("pkg-1.0/PKG-INFO", b"Name: pkg\nVersion: 1.0\n")],
+        );
+        assert_eq!(duplicated_entry_path("pkg-1.0.tar.gz", &gz(&tar)), None);
     }
 
     #[test]
