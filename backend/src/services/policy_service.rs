@@ -506,15 +506,23 @@ fn evaluate_conda_predicates(
         ));
     }
     if let Some(threshold) = &preds.max_install_script_severity {
-        let threshold_rank = script_severity_rank(threshold).unwrap_or(0);
-        if let Some(rank) = facts.max_script_finding_rank {
-            if rank >= threshold_rank {
-                violations.push(format!(
-                    "Policy '{policy_name}' [conda.install_scripts]: install-script finding \
-                     severity '{}' meets or exceeds the policy threshold '{threshold}'",
-                    SCRIPT_SEVERITY_NAMES[rank.clamp(0, 3) as usize]
-                ));
+        match script_severity_rank(threshold) {
+            Some(threshold_rank) => {
+                if let Some(rank) = facts.max_script_finding_rank {
+                    if rank >= threshold_rank {
+                        violations.push(format!(
+                            "Policy '{policy_name}' [conda.install_scripts]: install-script \
+                             finding severity '{}' meets or exceeds the policy threshold \
+                             '{threshold}'",
+                            SCRIPT_SEVERITY_NAMES[rank.clamp(0, 3) as usize]
+                        ));
+                    }
+                }
             }
+            None => violations.push(format!(
+                "Policy '{policy_name}' [conda.install_scripts]: the policy's \
+                 max_install_script_severity value is not recognised"
+            )),
         }
     }
 
@@ -536,7 +544,11 @@ fn evaluate_conda_predicates(
                  the policy requires a verified attestation"
             ));
         }
-        _ => {}
+        Some("present" | "verified") | None => {}
+        Some(_) => violations.push(format!(
+            "Policy '{policy_name}' [conda.attestation]: the policy's min_attestation_state \
+             value is not recognised"
+        )),
     }
 
     violations
@@ -603,11 +615,12 @@ fn conda_predicate_passes(
         ));
     }
     if let Some(threshold) = &preds.max_install_script_severity {
-        let threshold_rank = script_severity_rank(threshold).unwrap_or(0);
-        if facts
-            .max_script_finding_rank
-            .is_none_or(|r| r < threshold_rank)
-        {
+        // An unrecognised threshold is a violation, never a pass.
+        if script_severity_rank(threshold).is_some_and(|threshold_rank| {
+            facts
+                .max_script_finding_rank
+                .is_none_or(|r| r < threshold_rank)
+        }) {
             passes.push(pass(
                 "conda.install_scripts",
                 format!("no install-script finding at or above '{threshold}'"),
@@ -3226,6 +3239,32 @@ mod tests {
         assert!(evaluate_conda_predicates("p", &preds, &facts).is_empty());
     }
 
+    /// #6860: a stored predicate value outside the known set fails closed.
+    #[test]
+    fn test_conda_unrecognised_predicate_values_are_violations_6860() {
+        let facts = CondaFacts {
+            attestation: CondaAttestationFact::Verified,
+            ..conda_facts_4058()
+        };
+        let attestation = preds_4058(CondaPolicyPredicates {
+            min_attestation_state: Some("signed".to_string()),
+            ..Default::default()
+        });
+        let violations = evaluate_conda_predicates("p", &attestation, &facts);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("[conda.attestation]"));
+        assert!(conda_predicate_passes("p", &attestation, &facts).is_empty());
+
+        let threshold = preds_4058(CondaPolicyPredicates {
+            max_install_script_severity: Some("bogus".to_string()),
+            ..Default::default()
+        });
+        let violations = evaluate_conda_predicates("p", &threshold, &facts);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("[conda.install_scripts]"));
+        assert!(conda_predicate_passes("p", &threshold, &facts).is_empty());
+    }
+
     // -- scope and parsing -------------------------------------------------------
 
     #[test]
@@ -4037,6 +4076,68 @@ mod tests {
             !failed_result.allowed,
             "a failed upload attestation must not satisfy the policy: {failed_result:?}"
         );
+    }
+
+    /// #6860: a policy row whose conda predicates were edited by hand to
+    /// values outside the known set refuses the artifact.
+    #[tokio::test]
+    async fn test_conda_unrecognised_predicate_values_refuse_6860_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let svc = PolicyService::new(fx.pool.clone());
+        let policy = svc
+            .create_policy(
+                &format!("6860-unknown-{}", fx.repo_id),
+                Some(fx.repo_id),
+                "critical",
+                false,
+                false,
+                None,
+                None,
+                false,
+                Some(PolicyPredicates {
+                    conda: CondaPolicyPredicates {
+                        min_attestation_state: Some("present".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("create policy");
+        sqlx::query(
+            "UPDATE scan_policies SET predicates = jsonb_build_object('conda', \
+             jsonb_build_object('min_attestation_state', 'signed', \
+                                'max_install_script_severity', 'bogus')) \
+             WHERE id = $1",
+        )
+        .bind(policy.id)
+        .execute(&fx.pool)
+        .await
+        .expect("hand-edit predicates");
+        let artifact = seed_conda_artifact_4058(
+            &fx,
+            "edited-pkg",
+            "1.0.0",
+            conda_metadata_4058("my-channel", "MIT", "MIT"),
+        )
+        .await;
+
+        let result = svc.evaluate_artifact(artifact, fx.repo_id).await;
+        delete_repo_policies_4058(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        let result = result.expect("evaluate");
+        assert!(!result.allowed, "{result:?}");
+        for token in ["[conda.attestation]", "[conda.install_scripts]"] {
+            assert!(
+                result.violations.iter().any(|v| v.contains(token)),
+                "no {token} violation in {:?}",
+                result.violations
+            );
+        }
     }
 
     #[tokio::test]
