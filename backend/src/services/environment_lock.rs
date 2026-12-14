@@ -905,9 +905,6 @@ pub fn parse_lockfile(format: LockFormat, bytes: &[u8]) -> Result<LockedEnvironm
     let text = std::str::from_utf8(bytes)
         .map_err(|e| AppError::Validation(format!("lockfile is not valid UTF-8: {}", e)))?;
     guard_structural_depth(text)?;
-    if matches!(format, LockFormat::PixiLock | LockFormat::CondaLock) {
-        refuse_yaml_aliases(text)?;
-    }
     match format {
         LockFormat::PixiLock => parse_pixi_lock(text),
         LockFormat::CondaLock => parse_conda_lock(text),
@@ -918,81 +915,167 @@ pub fn parse_lockfile(format: LockFormat, bytes: &[u8]) -> Result<LockedEnvironm
     }
 }
 
-/// Refuse a YAML lockfile that uses anchors (`&name`) or aliases (`*name`).
+/// Bytes of parse tree a YAML lockfile may produce per byte of document,
+/// before [`MAX_LOCK_GRAPH_BYTES`] caps it. A document without aliases
+/// produces at most about one tree node per two bytes; with aliases, the
+/// anchored node is built again every time it is used.
+const YAML_TREE_BYTES_PER_DOCUMENT_BYTE: usize = 64;
+
+/// Floor of the YAML tree budget, so a small document is never refused for
+/// the fixed cost of its nodes.
+const MIN_YAML_TREE_BYTES: usize = 1024 * 1024;
+
+/// What one node of a YAML parse tree is charged, besides its text.
+const YAML_NODE_BYTES: usize = std::mem::size_of::<serde_yaml::Value>();
+
+/// The tree budget of a YAML document of `len` bytes.
+fn yaml_tree_budget(len: usize) -> usize {
+    len.saturating_mul(YAML_TREE_BYTES_PER_DOCUMENT_BYTE)
+        .clamp(MIN_YAML_TREE_BYTES, MAX_LOCK_GRAPH_BYTES)
+}
+
+/// Parse a YAML lockfile into a [`serde_yaml::Value`], charging every node it
+/// builds against [`yaml_tree_budget`].
 ///
-/// The YAML parser builds the anchored node again for every alias, and its
-/// only limit is on the number of alias jumps, not on what each one copies: a
-/// large anchored node referenced many times turns a body of a few megabytes
-/// into gigabytes of parse tree before any other limit in this module is
-/// reached (GHSA-pvhg-qq6c-fwj7). `pixi.lock` and `conda-lock.yml` are
-/// generated files and use neither, so nothing real is lost.
-///
-/// The check is lexical and errs on the side of refusing. An anchor or alias
-/// begins a node, so it comes first on a line (after indentation; a carriage
-/// return, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR also break a line for
-/// the YAML parser), or after one of the flow indicators `[`, `{`, `,` or the
-/// value indicator `:` (spaced or not, since a JSON-like key may be followed
-/// directly by its value), or after a spaced `-` or `?`. It is followed by a
-/// name character: anything but blanks, line breaks and flow indicators. `&`
-/// and `*` inside a plain scalar (a URL's query string, a match spec such as
-/// `1.2.* *_cp39`) are left alone. A quoted string that happens to contain
-/// such a sequence is refused too; such a lockfile can be regenerated.
-fn refuse_yaml_aliases(text: &str) -> Result<()> {
-    let bytes = text.as_bytes();
-    // The last byte that was not blank since the line began, `None` at the
-    // start of a line, and whether a blank came after it.
-    let mut before: Option<u8> = None;
-    let mut spaced = true;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\n' | b'\r' => {
-                before = None;
-                spaced = true;
-                continue;
+/// The YAML parser builds an anchored node again for every alias, and its
+/// only limit is on the number of alias uses, not on what each one copies: a
+/// large anchored node used many times turns a few megabytes of document into
+/// gigabytes of tree before any other limit of this module is reached
+/// (GHSA-pvhg-qq6c-fwj7). Aliases themselves are legitimate YAML (a hand-edited
+/// lockfile, or one written by a tool that shares objects, may use them), so
+/// they are accepted, and the parse stops with an error as soon as the tree
+/// it is building passes the budget, without holding the rest.
+fn parse_yaml_bounded(text: &str) -> std::result::Result<serde_yaml::Value, serde_yaml::Error> {
+    use serde::de::DeserializeSeed;
+    let left = std::cell::Cell::new(yaml_tree_budget(text.len()));
+    BudgetedYaml { left: &left }.deserialize(serde_yaml::Deserializer::from_str(text))
+}
+
+/// A [`serde_yaml::Value`] built node by node, each charged to `left`.
+#[derive(Clone, Copy)]
+struct BudgetedYaml<'b> {
+    left: &'b std::cell::Cell<usize>,
+}
+
+impl BudgetedYaml<'_> {
+    fn charge<E: serde::de::Error>(&self, text: usize) -> std::result::Result<(), E> {
+        match self.left.get().checked_sub(YAML_NODE_BYTES + text) {
+            Some(left) => {
+                self.left.set(left);
+                Ok(())
             }
-            b' ' | b'\t' => {
-                spaced = true;
-                continue;
-            }
-            _ => {}
+            None => Err(E::custom(
+                "the document expands to more YAML than a lockfile of its size can hold \
+                 (anchors and aliases are expanded); refusing to parse",
+            )),
         }
-        // NEL (C2 85), LINE SEPARATOR (E2 80 A8), PARAGRAPH SEPARATOR
-        // (E2 80 A9): line breaks to the YAML 1.1 parser, so whatever follows
-        // starts a line.
-        let head = &bytes[..=i];
-        if head.ends_with(&[0xC2, 0x85])
-            || head.ends_with(&[0xE2, 0x80, 0xA8])
-            || head.ends_with(&[0xE2, 0x80, 0xA9])
-        {
-            before = None;
-            spaced = true;
-            continue;
-        }
-        if matches!(b, b'&' | b'*') {
-            let starts_node = match before {
-                None => true,
-                Some(p) => {
-                    matches!(p, b'[' | b'{' | b',' | b':') || (spaced && matches!(p, b'-' | b'?'))
-                }
-            };
-            let named = bytes.get(i + 1).is_some_and(|n| {
-                !matches!(
-                    n,
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
-                )
-            });
-            if starts_node && named {
-                return Err(AppError::Validation(
-                    "lockfile uses YAML anchors or aliases, which are not accepted; \
-                     regenerate it with the tool that wrote it"
-                        .to_string(),
-                ));
-            }
-        }
-        spaced = false;
-        before = Some(b);
     }
-    Ok(())
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BudgetedYaml<'_> {
+    type Value = serde_yaml::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BudgetedYaml<'_> {
+    type Value = serde_yaml::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(v.into()))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        self.charge(v.len())?;
+        Ok(serde_yaml::Value::String(v.to_string()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        self.charge(v.len())?;
+        Ok(serde_yaml::Value::String(v))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.visit_unit()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        serde::de::DeserializeSeed::deserialize(self, deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        self.charge(0)?;
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(self)? {
+            items.push(item);
+        }
+        Ok(serde_yaml::Value::Sequence(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        self.charge(0)?;
+        let mut out = serde_yaml::Mapping::new();
+        while let Some(key) = map.next_key_seed(self)? {
+            let value = map.next_value_seed(self)?;
+            out.insert(key, value);
+        }
+        Ok(serde_yaml::Value::Mapping(out))
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(
+        self,
+        data: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        use serde::de::VariantAccess;
+        let (tag, variant): (String, A::Variant) = data.variant()?;
+        self.charge(tag.len())?;
+        let value = variant.newtype_variant_seed(self)?;
+        Ok(serde_yaml::Value::Tagged(Box::new(
+            serde_yaml::value::TaggedValue {
+                tag: serde_yaml::value::Tag::new(tag),
+                value,
+            },
+        )))
+    }
 }
 
 /// Reject pathologically nested input before a recursive-descent parser sees
@@ -1815,7 +1898,7 @@ fn pixi_record(entry: &serde_yaml::Value) -> Option<PixiRecord> {
 }
 
 fn parse_pixi_lock(text: &str) -> Result<LockedEnvironment> {
-    let doc: serde_yaml::Value = serde_yaml::from_str(text)
+    let doc = parse_yaml_bounded(text)
         .map_err(|e| AppError::Validation(format!("pixi.lock is not valid YAML: {}", e)))?;
     if !doc.is_mapping() {
         return Err(AppError::Validation(
@@ -2109,7 +2192,7 @@ fn link_pep508(
 // ---------------------------------------------------------------------------
 
 fn parse_conda_lock(text: &str) -> Result<LockedEnvironment> {
-    let doc: serde_yaml::Value = serde_yaml::from_str(text)
+    let doc = parse_yaml_bounded(text)
         .map_err(|e| AppError::Validation(format!("conda-lock is not valid YAML: {}", e)))?;
     if !doc.is_mapping() {
         return Err(AppError::Validation(
@@ -4843,62 +4926,84 @@ dependencies = ["a 1.0.0"]
         let _ = env;
     }
 
-    /// A YAML alias copies its anchored node every time it is used, so a
-    /// small document can expand far past every limit of the parse
-    /// (GHSA-pvhg-qq6c-fwj7). Anchors and aliases are refused wherever a node
-    /// can start, and `&` / `*` inside a plain scalar are not mistaken for them.
+    /// The bounded YAML parse builds exactly the tree serde_yaml builds, for
+    /// documents with and without anchors, tags, numbers and nulls.
     #[test]
-    fn yaml_anchors_and_aliases_are_refused_where_a_node_starts() {
+    fn bounded_yaml_parse_matches_serde_yaml() {
         for doc in [
-            "a: &x 1\nb: *x\n",
-            "- *x\n",
-            "-   *x\n",
-            "? *x\n: 1\n",
-            "*x : 1\n",
-            "a: [b, *x]\n",
-            "a: [*x]\n",
-            "a: {k: *x}\n",
-            "a: {\"k\":*x}\n",
-            "a: 1\rb: *x\n",
-            "a: 1\r*x: 2\n",
-            "a: 1\u{85}*x: 2\n",
-            "a: 1\u{2028}*x: 2\n",
-            "a: 1\u{2029}*x: 2\n",
-            "a: *\u{e9}\n",
-            "a: *.x\n",
-            "a:\t*x\n",
+            pixi_v6(),
+            conda_lock_v1(),
+            "a: &x [1, -2, 3.5, true, ~, 'q']\nb: *x\nc: !custom {k: v}\nd: null\n".to_string(),
         ] {
-            let err = refuse_yaml_aliases(doc).expect_err(doc);
-            assert!(
-                err.to_string().contains("anchors or aliases"),
-                "{doc:?}: {err}"
-            );
+            let expected: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
+            assert_eq!(parse_yaml_bounded(&doc).unwrap(), expected, "{doc}");
         }
-        for doc in [
-            "url: https://example.invalid/x.conda?a=1&b=2\n",
-            "depends:\n- python_abi 3.9.* *_cp39\n",
-            "depends:\n- numpy *\n",
-            "constrains:\n- pypy <0a0,*\n",
-            "version: 1.*\n",
-            "a: b*c\n",
-            "a: x &y\n",
-            "- [a, b]\n",
-        ] {
-            assert!(refuse_yaml_aliases(doc).is_ok(), "{doc:?} must be accepted");
-        }
+    }
 
-        // Through the real entry point, for both YAML formats; the generated
-        // fixture still parses.
-        let aliased = pixi_v6().replacen(
-            "  test:\n    channels:\n    - url:",
-            "  test: &t\n    channels:\n    - url:",
-            1,
-        ) + "  again: *t\n";
-        for format in [LockFormat::PixiLock, LockFormat::CondaLock] {
-            let err = parse_lockfile(format, aliased.as_bytes()).expect_err("aliases refused");
-            assert!(err.to_string().contains("anchors or aliases"), "{err}");
+    /// A lockfile that shares a node through an anchor and an alias, as a
+    /// hand edit or a tool that dumps shared objects would write it, parses
+    /// to the same graph as the plain one.
+    #[test]
+    fn lockfiles_using_yaml_aliases_are_accepted() {
+        let plain = pixi_v6();
+        let aliased = plain
+            .replacen(
+                "  default:\n    channels:\n",
+                "  default:\n    channels: &ch\n",
+                1,
+            )
+            .replacen(
+                &format!("  test:\n    channels:\n    - url: {CF}/\n"),
+                "  test:\n    channels: *ch\n",
+                1,
+            );
+        assert_ne!(plain, aliased, "the fixture must actually use an alias");
+        let a = parse_lockfile(LockFormat::PixiLock, plain.as_bytes()).unwrap();
+        let b = parse_lockfile(LockFormat::PixiLock, aliased.as_bytes()).unwrap();
+        assert_eq!(a.packages.len(), b.packages.len());
+        assert_eq!(a.edges.len(), b.edges.len());
+
+        let plain = conda_lock_v1();
+        let aliased = plain
+            .replacen("  dependencies: {}\n", "  dependencies: &none {}\n", 1)
+            .replacen("  dependencies: {}\n", "  dependencies: *none\n", 1);
+        assert!(
+            aliased.contains("*none"),
+            "the fixture must actually use an alias"
+        );
+        let a = parse_lockfile(LockFormat::CondaLock, plain.as_bytes()).unwrap();
+        let b = parse_lockfile(LockFormat::CondaLock, aliased.as_bytes()).unwrap();
+        assert_eq!(a.packages.len(), b.packages.len());
+        assert_eq!(a.edges.len(), b.edges.len());
+    }
+
+    /// GHSA-pvhg-qq6c-fwj7: a large anchored node used many times expands
+    /// past anything the document's size accounts for. The parse stops at the
+    /// budget instead of building the whole tree.
+    #[test]
+    fn a_yaml_alias_expansion_past_the_budget_is_refused() {
+        let mut doc = String::from("version: 6\nbig: &big [");
+        for i in 0..2_000 {
+            doc.push_str(&format!("v{i},"));
         }
-        assert!(parse_lockfile(LockFormat::PixiLock, pixi_v6().as_bytes()).is_ok());
+        doc.push_str("]\nenvironments:\n  default:\n    packages:\n      linux-64:\n");
+        for _ in 0..50_000 {
+            doc.push_str("      - *big\n");
+        }
+        doc.push_str("packages: []\n");
+        // 100 million nodes if expanded; the budget stops it early.
+        let started = std::time::Instant::now();
+        for format in [LockFormat::PixiLock, LockFormat::CondaLock] {
+            let err = parse_lockfile(format, doc.as_bytes()).expect_err("must be refused");
+            assert!(err.to_string().contains("expands to more YAML"), "{err}");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(yaml_tree_budget(10), MIN_YAML_TREE_BYTES);
+        assert_eq!(yaml_tree_budget(usize::MAX), MAX_LOCK_GRAPH_BYTES);
     }
 
     fn chain_package(key: &str) -> LockedPackage {
