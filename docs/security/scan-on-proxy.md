@@ -93,6 +93,14 @@ across members is caught. Zero bytes after the last member (up to 1 MiB) are
 padding, which Python's gzip and Node's zlib skip; any other byte there, or a
 longer run of zeros, is inconclusive like tar data past the end.
 
+**Global pax headers.** A tar whose global pax header carries `path`,
+`linkpath`, `size` or a `GNU.sparse.` record is inconclusive the same way.
+pip's tarfile applies a global `path`, `linkpath` and `size` to every later
+member (a global `path` puts them all on one name, and the last one wins), and
+npm applies a global `linkpath`, while the metadata check and the scan
+workspace ignore the header, so the client installs files nothing scanned. A
+global `comment`, as `git archive` writes, is accepted.
+
 **Packages the scanner does not catalog as themselves (conda).** For npm,
 PyPI, RubyGems, Cargo, NuGet and Maven the scanner catalogs the package itself
 (through the pin the gate writes, or the archive's own metadata), so a scan
