@@ -4451,9 +4451,13 @@ fn unpack_tar_coded<R: std::io::Read>(
 ) -> Result<()> {
     match coding {
         TarCoding::Plain => unpack_tar_budgeted(reader, dst, budget, cancel),
-        TarCoding::Gzip => {
-            unpack_tar_budgeted(flate2::read::GzDecoder::new(reader), dst, budget, cancel)
-        }
+        // npm and pip decode every member of a gzip stream, not only the first
+        TarCoding::Gzip => unpack_tar_budgeted(
+            flate2::read::MultiGzDecoder::new(reader),
+            dst,
+            budget,
+            cancel,
+        ),
         // `MultiBzDecoder`, not `BzDecoder`: a parallel bzip2 (pbzip2, lbzip2)
         // writes the archive as a sequence of streams, and the single-stream
         // decoder stops at the first boundary -- silently truncating the tar

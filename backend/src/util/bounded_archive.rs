@@ -1190,7 +1190,7 @@ pub fn read_metadata_from_tar_gz_limited<R: Read>(
     max_entry: u64,
 ) -> Result<Option<Vec<u8>>> {
     read_metadata_from_decoded_tar_limited(
-        flate2::read::GzDecoder::new(reader),
+        flate2::read::MultiGzDecoder::new(reader),
         matches,
         max_total,
         max_entries,
