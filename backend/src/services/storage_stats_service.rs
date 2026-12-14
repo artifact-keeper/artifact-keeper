@@ -43,6 +43,11 @@ use crate::error::{is_fk_violation, AppError, Result};
 /// next tick recomputes either way.
 const OCI_ROOT_ROW_FK_ATTEMPTS: u32 = 2;
 
+/// Advisory-lock class for per-repository path-stats rebuilds. Paired with a
+/// repository-scoped key so concurrent refreshers serialize per repository
+/// without blocking unrelated repositories.
+const STORAGE_STATS_PATH_REBUILD_LOCK_CLASS: i32 = 0x5354;
+
 /// Prefix that namespaces an OCI layer blob's dedup key so it can never
 /// collide with an `artifacts.storage_key` (manifests use `oci-manifests/`).
 ///
@@ -561,6 +566,9 @@ impl StorageStatsService {
     async fn recompute_all_once(&self) -> Result<()> {
         let computed = self.load_repo_aggregates().await?;
         self.persist(&computed).await?;
+        // `recompute_path_stats_once`, not `recompute_path_stats`: the retry
+        // is already wrapped around this whole method, and nesting the two
+        // would multiply the attempt budget instead of bounding it.
         self.recompute_path_stats_once().await
     }
 
@@ -570,7 +578,8 @@ impl StorageStatsService {
     /// Runs entirely set-based in Postgres. Each repository is rebuilt in its
     /// own short transaction so peak transaction duration is bounded by one
     /// repository instead of the whole instance. A per-repository advisory lock
-    /// serializes concurrent rebuilds for the same repository.
+    /// serializes concurrent rebuilds for the same repository. Path rows for
+    /// deleted repositories are removed by `ON DELETE CASCADE`.
     pub async fn recompute_path_stats(&self) -> Result<()> {
         let repo_ids = self.list_repository_ids().await?;
         for repo_id in &repo_ids {
@@ -579,12 +588,15 @@ impl StorageStatsService {
             })
             .await?;
         }
-        self.prune_stale_path_stats(&repo_ids).await?;
         Ok(())
     }
 
     async fn recompute_path_stats_once(&self) -> Result<()> {
-        self.recompute_path_stats().await
+        let repo_ids = self.list_repository_ids().await?;
+        for repo_id in &repo_ids {
+            self.recompute_path_stats_for_repo(*repo_id).await?;
+        }
+        Ok(())
     }
 
     async fn list_repository_ids(&self) -> Result<Vec<Uuid>> {
@@ -603,16 +615,36 @@ impl StorageStatsService {
     async fn recompute_path_stats_for_repo(&self, repo_id: Uuid) -> Result<()> {
         let mut tx = self.db.begin().await.map_err(AppError::Sqlx)?;
 
-        // Serialize rebuilds for this repository so two refreshers do not
-        // collide on the (repository_id, prefix) primary key.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('repository_path_storage_stats_rebuild'), hashtext($1::text))")
+        // Serialize rebuilds for this repository: without this, two overlapping
+        // refreshers both DELETE against the same snapshot and then collide on
+        // the (repository_id, prefix) primary key during reinsert. Released
+        // automatically at commit/rollback.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+            .bind(STORAGE_STATS_PATH_REBUILD_LOCK_CLASS)
             .bind(repo_id)
             .execute(&mut *tx)
             .await
             .map_err(AppError::Sqlx)?;
 
-        // Lock the parent row before touching the child table to keep the lock
-        // order consistent with repository deletion (#4004).
+        // Lock the parent row FIRST, before touching the child table (#4004).
+        //
+        // The rebuild's natural order is child-then-parent: it DELETEs
+        // `repository_path_storage_stats` rows, then re-INSERTs them, and the
+        // INSERT's referential-integrity trigger takes a KEY SHARE lock on the
+        // referenced `repositories` row. `DELETE FROM repositories` runs the
+        // opposite way — it locks the repository row, then CASCADEs into
+        // `repository_path_storage_stats`. Overlap the two and Postgres has a
+        // cycle: the delete waits for a path-stats row this transaction
+        // deleted, this transaction waits for the repository row the delete
+        // holds, and 40P01 aborts one of them.
+        //
+        // Taking the same lock the INSERT would take anyway, up front, makes
+        // both sides acquire `repositories` before `repository_path_storage_stats`,
+        // so the cycle cannot form. KEY SHARE is the weakest lock that conflicts
+        // with a DELETE of the row: concurrent writers of any other child table
+        // are unaffected. A repository DELETE that arrives mid-rebuild now
+        // WAITS for it instead of deadlocking, and the FK-check window (#3957)
+        // described for the root-row upsert below cannot fire.
         let repo_exists = sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE")
             .bind(repo_id)
             .fetch_optional(&mut *tx)
@@ -630,6 +662,10 @@ impl StorageStatsService {
             .await
             .map_err(AppError::Sqlx)?;
 
+        // Explode each path-bearing reference into its ancestor prefixes:
+        // depth 0 is the root (''), depth g is the first g segments joined by
+        // '/'. The file's own full path is never a prefix node (g stops at
+        // cardinality - 1), so leaves aggregate into their parent directory.
         let insert_sql = format!(
             r#"
             WITH path_ref AS ({union}),
@@ -679,6 +715,14 @@ impl StorageStatsService {
 
         // OCI layer bytes have no logical path; record them on the root row so
         // the tree total still reconciles with the repo-level logical total.
+        // The upsert also creates the root row for blob-only repositories.
+        //
+        // The repository row is locked with FOR KEY SHARE above, so a
+        // concurrent DELETE cannot commit between the existence check and the
+        // INSERT's FK check for this transaction. Keep the savepoint retry as
+        // a defensive guard for the pre-lock window (#3957): a failed statement
+        // aborts the whole transaction, and rolling back to the savepoint lets
+        // the prefix rebuild above still commit if a race is ever observed.
         let root_row_sql = r#"
             INSERT INTO repository_path_storage_stats
                 (repository_id, prefix, depth, unattributed_bytes, computed_at)
@@ -720,17 +764,6 @@ impl StorageStatsService {
         }
 
         tx.commit().await.map_err(AppError::Sqlx)
-    }
-
-    async fn prune_stale_path_stats(&self, live_repo_ids: &[Uuid]) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM repository_path_storage_stats WHERE NOT (repository_id = ANY($1))",
-        )
-        .bind(live_repo_ids)
-        .execute(&self.db)
-        .await
-        .map_err(AppError::Sqlx)?;
-        Ok(())
     }
 
     /// Persist a computed snapshot: upsert every repo row, prune repos that no
