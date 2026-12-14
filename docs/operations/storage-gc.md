@@ -43,6 +43,11 @@ A key that gained a reference between the two steps (for example a re-upload
 of the same content into another repository) is kept, and its record is
 dropped. That is counted in `ak_storage_gc_deletes_skipped_live_total`.
 
+A blob marked for the sweep is not reported present: `HEAD` on it answers `404
+BLOB_UNKNOWN` and a mount from it falls back to an upload session (#6970). The
+client uploads the blob again, which clears the mark, so a push never relies on
+a blob the sweep is about to delete.
+
 Uploads honour the same record (#4980). An upload whose content is already
 stored skips the write, and one that writes does so before its row commits, so
 a GC delete could otherwise land between the upload's write (or its check that
@@ -163,3 +168,8 @@ same database keeps its old in-transaction deletes and ignores nothing it needs:
 it treats the new `oci_gc_candidates` rows like the ones repository deletes
 write, after the same grace window, and its push path already refuses a digest
 under a live blob tombstone.
+
+Blob GC (`BLOB_GC_ENABLED`) must stay off while any replica that doesn't write
+`manifest_blob_refs` on push is running (releases before 1.2.1). Such a replica
+tags a manifest without its refs, and the readiness gate is checked once per
+tick, so the blobs of a manifest it pushes during a tick can be swept. Finish the upgrade, then turn blob GC on (#6970).
