@@ -47,6 +47,7 @@ pub struct SecurityReviewerGroup {
     pub name: String,
     /// Identity provider that owns the membership (`oidc`, `saml`, `ldap`), null for a local group
     pub external_source: Option<String>,
+    /// Active members the grant reaches, service accounts and deactivated users left out
     pub member_count: i64,
 }
 
@@ -235,7 +236,8 @@ pub async fn list_security_reviewers(
     .await?;
     let groups = sqlx::query_as::<_, SecurityReviewerGroup>(
         "SELECT g.id, g.name, g.external_source, \
-         (SELECT COUNT(*) FROM user_group_members m WHERE m.group_id = g.id) AS member_count \
+         (SELECT COUNT(*) FROM user_group_members m JOIN users u ON u.id = m.user_id \
+          WHERE m.group_id = g.id AND u.is_active AND NOT u.is_service_account) AS member_count \
          FROM groups g JOIN group_global_roles ggr ON ggr.group_id = g.id \
          JOIN roles r ON r.id = ggr.role_id WHERE r.name = $1 ORDER BY g.name",
     )
@@ -546,6 +548,13 @@ mod tests {
         let (robot, _) = tdh::create_service_account(&pool).await;
         join(&pool, member, group_id).await;
         join(&pool, robot, group_id).await;
+        let (dormant, _) = tdh::create_user(&pool).await;
+        join(&pool, dormant, group_id).await;
+        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+            .bind(dormant)
+            .execute(&pool)
+            .await
+            .expect("deactivate");
         let uri = format!("/groups/{group_id}");
 
         assert!(!can_review(&pool, member).await);
@@ -562,7 +571,10 @@ mod tests {
         let row = listed(&state, &admin, "groups", group_id)
             .await
             .expect("group listed");
-        assert_eq!(row["member_count"], 2);
+        assert_eq!(
+            row["member_count"], 1,
+            "only active users who can review are counted"
+        );
         assert_eq!(
             tdh::audit_count_eventually(&pool, group_id, "ROLE_ASSIGNED", 1).await,
             1
