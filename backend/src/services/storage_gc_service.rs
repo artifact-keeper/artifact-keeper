@@ -927,6 +927,12 @@ impl CleanupSweepKind {
 }
 
 impl StorageGcService {
+    /// The registry the service reads and deletes through, for the blob-GC
+    /// tick's refs backfill retry (#6970).
+    pub(crate) fn storage_registry(&self) -> Arc<StorageRegistry> {
+        self.storage_registry.clone()
+    }
+
     pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
