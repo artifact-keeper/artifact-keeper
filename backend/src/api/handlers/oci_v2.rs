@@ -7768,6 +7768,18 @@ async fn enforce_hosted_blob_scope(
     }
 }
 
+/// An `oci_blobs` row the blob GC has not marked for its sweep (#6970).
+#[derive(sqlx::FromRow)]
+struct LiveBlob {
+    size_bytes: i64,
+    storage_key: String,
+}
+
+/// [`LiveBlob`] of repository `$1` and digest `$2`, or no row when the blob is
+/// absent or marked `pending_delete_at`.
+const LIVE_BLOB_SQL: &str = "SELECT size_bytes, storage_key FROM oci_blobs \
+     WHERE repository_id = $1 AND digest = $2 AND pending_delete_at IS NULL";
+
 async fn handle_head_blob(
     state: &SharedState,
     headers: &HeaderMap,
@@ -7846,13 +7858,15 @@ async fn handle_head_blob(
             return resp;
         }
     }
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        repo.id,
-        lookup_digest
-    )
-    .fetch_optional(&state.db)
-    .await;
+    // #6970: a blob marked for the GC sweep is not reported present. A client
+    // told it exists skips the upload, and the sweep could delete it before
+    // the manifest that needs it lands. The 404 makes the client upload it,
+    // and the upload clears the mark.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(repo.id)
+        .bind(&lookup_digest)
+        .fetch_optional(&state.db)
+        .await;
 
     match blob {
         Ok(Some(b)) => {
@@ -8899,6 +8913,38 @@ async fn handle_get_blob(
 /// SAME repository is honoured too: it registers nothing but that link (the
 /// repository already holds the bytes and is charged for them), so a client
 /// can reuse a layer under a new image name without uploading it again.
+/// Lock a mount's source and target `oci_blobs` rows and report whether the
+/// mount may go ahead (#6970): the source row is still there and not marked
+/// for the GC sweep. The sweep deletes only a marked row, under this same
+/// lock, so a mount holding it cannot register bytes the sweep is reclaiming.
+///
+/// When the target does not share the source's object (filesystem
+/// repositories at different paths), the mount relies on the target's own
+/// copy, so the target's row must be there too: a missing one may have just
+/// been claimed by the sweep. The upsert that follows clears its mark under
+/// the lock taken here. Rows are locked in one order, so two mounts in
+/// opposite directions cannot deadlock.
+async fn lock_mount_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+    target_id: Uuid,
+    digest: &str,
+    shares_object: bool,
+) -> sqlx::Result<bool> {
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT repository_id, pending_delete_at IS NULL FROM oci_blobs \
+         WHERE repository_id = ANY($1) AND digest = $2 \
+         ORDER BY repository_id FOR UPDATE",
+    )
+    .bind(vec![source_id, target_id])
+    .bind(digest)
+    .fetch_all(&mut **tx)
+    .await?;
+    let source_live = rows.iter().any(|(id, live)| *id == source_id && *live);
+    let target_held = rows.iter().any(|(id, _)| *id == target_id);
+    Ok(source_live && (shares_object || target_held))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_mount_blob(
     state: &SharedState,
@@ -8941,14 +8987,14 @@ async fn try_mount_blob(
         }
     }
 
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        source.id,
-        canonical
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()??;
+    // #6970: a source blob marked for the GC sweep is not mounted, as HEAD
+    // does not report it. The locked re-check below makes it final.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(source.id)
+        .bind(&canonical)
+        .fetch_optional(&state.db)
+        .await
+        .ok()??;
 
     // The object must already be readable through the TARGET's backend.
     let storage = state.storage_for_repo(target_location).ok()?;
@@ -8972,11 +9018,40 @@ async fn try_mount_blob(
             .body(Body::empty())
             .unwrap()
     };
+    // #6970: the storage probe above ran without a lock, and the sweep may
+    // have claimed the source row since. Lock the rows and re-check before
+    // anything is registered, so the mount either sees the sweep's claim and
+    // falls back to an upload, or holds the row the sweep must lock first.
+    let mut tx = state.db.begin().await.ok()?;
+    let shares_object = source.location.backend == target_location.backend
+        && (target_location.backend != "filesystem" || source.location == *target_location);
+    match lock_mount_rows(
+        &mut tx,
+        source.id,
+        target_repo_id,
+        &canonical,
+        shares_object,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                digest = %canonical,
+                "OCI blob mount declined: the blob is marked for or claimed by the GC sweep"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(digest = %canonical, "OCI blob mount row lock failed: {}", e);
+            return None;
+        }
+    }
     if source.id == target_repo_id {
         // Same repository: the bytes and their quota charge are already
         // here; only the target image's claim is new.
         if let Err(e) = crate::services::oci_image_scope::link_blob(
-            &state.db,
+            &mut *tx,
             target_repo_id,
             target_image,
             &canonical,
@@ -8984,6 +9059,10 @@ async fn try_mount_blob(
         .await
         {
             tracing::warn!(digest = %canonical, "OCI same-repository blob mount link failed: {}", e);
+            return None;
+        }
+        if let Err(e) = tx.commit().await {
+            tracing::warn!(digest = %canonical, "OCI same-repository blob mount commit failed: {}", e);
             return None;
         }
         tracing::debug!(
@@ -8997,7 +9076,6 @@ async fn try_mount_blob(
     // admitted against the target's storage quotas like an upload (#4422).
     // A denial answers 403; a failed check falls back to a normal upload, as
     // every other unsatisfiable mount does.
-    let mut tx = state.db.begin().await.ok()?;
     if let Err(outcome) = mount_quota_refusal(
         super::publish_quota::locked_oci_blob_denial(
             &mut tx,
@@ -41062,6 +41140,240 @@ mod cross_repo_session_regression_tests {
             .bind(other_id)
             .execute(&pool)
             .await;
+    }
+
+    async fn head_blob(
+        state: &SharedState,
+        repo_key: &str,
+        image: &str,
+        auth: &str,
+        digest: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("HEAD")
+            .uri(format!("/{}/{}/blobs/{}", repo_key, image, digest))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn mount_blob(
+        state: &SharedState,
+        target: &str,
+        auth: &str,
+        digest: &str,
+        from: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/{}/blobs/uploads/?mount={}&from={}",
+                target, digest, from
+            ))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Stamp the blob GC's sweep mark on a blob, as its mark phase does.
+    async fn mark_for_sweep(pool: &PgPool, repo_id: Uuid, digest: &str) {
+        sqlx::query(
+            "UPDATE oci_blobs SET pending_delete_at = NOW() - INTERVAL '2 hours' \
+             WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .expect("mark blob for sweep");
+    }
+
+    async fn blob_rows(pool: &PgPool, repo_id: Uuid, digest: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// #6970 (O1): `HEAD` answered 200 for a blob the GC had marked, so the
+    /// client skipped its upload, the sweep deleted it and the manifest that
+    /// needed it was still accepted. A marked blob answers 404, and the upload
+    /// the client then makes clears the mark.
+    #[tokio::test]
+    async fn head_on_a_blob_marked_for_sweep_answers_404_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_docker_repo(&pool, "head6970").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-blob-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+
+        let live = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        mark_for_sweep(&pool, repo_id, &digest).await;
+        let marked = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+        let reuploaded = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+
+        cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+        assert_eq!(live, StatusCode::OK, "an unmarked blob is present");
+        assert_eq!(
+            marked,
+            StatusCode::NOT_FOUND,
+            "a blob marked for the sweep must not be reported present"
+        );
+        assert_eq!(
+            reuploaded,
+            StatusCode::OK,
+            "the upload the 404 triggers clears the mark"
+        );
+    }
+
+    /// #6970 (O2): a mount from a blob marked for the sweep registered it for
+    /// the target, then the sweep deleted the bytes. Both a cross-repository
+    /// and a same-repository mount now fall back to an upload session (202).
+    #[tokio::test]
+    async fn mount_from_a_blob_marked_for_sweep_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "mnt6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "mnt6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+        mark_for_sweep(&pool, src_id, &digest).await;
+
+        let cross = mount_blob(
+            &state,
+            &format!("{dst_key}/myimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+        let same = mount_blob(
+            &state,
+            &format!("{src_key}/otherimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            cross,
+            StatusCode::ACCEPTED,
+            "a cross-repository mount of a marked blob must fall back to an upload session"
+        );
+        assert_eq!(target_rows, 0, "the declined mount registers nothing");
+        assert_eq!(
+            same,
+            StatusCode::ACCEPTED,
+            "a same-repository mount of a marked blob must fall back to an upload session"
+        );
+    }
+
+    /// #6970 (O2): the mount read the source row without a lock, so a sweep
+    /// that claimed the row after that read still let the mount register the
+    /// blob for the target while the sweep deleted its bytes. The open
+    /// transaction below holds the source row as the sweep's claim does and
+    /// deletes it. The mount must wait for it and fall back to an upload.
+    #[tokio::test]
+    async fn mount_racing_the_sweep_claim_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "race6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "race6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("racing-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+
+        let mut claim = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2 FOR UPDATE")
+            .bind(src_id)
+            .bind(&digest)
+            .fetch_all(&mut *claim)
+            .await
+            .unwrap();
+
+        let mount = tokio::spawn({
+            let state = state.clone();
+            let auth = auth.clone();
+            let digest = digest.clone();
+            let target = format!("{dst_key}/myimage");
+            let from = format!("{src_key}/myimage");
+            async move { mount_blob(&state, &target, &auth, &digest, &from).await }
+        });
+        // Let the mount reach the source row lock. A mount that never takes
+        // it finishes instead, and the asserts below catch that.
+        for _ in 0..100 {
+            if mount.is_finished() {
+                break;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE '%ORDER BY repository_id FOR UPDATE%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+            .bind(src_id)
+            .bind(&digest)
+            .execute(&mut *claim)
+            .await
+            .unwrap();
+        claim.commit().await.unwrap();
+
+        let status = mount.await.unwrap();
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a mount whose source row the sweep claimed must fall back to an upload session"
+        );
+        assert_eq!(
+            target_rows, 0,
+            "the mount must not register a blob the sweep is deleting"
+        );
     }
 }
 
