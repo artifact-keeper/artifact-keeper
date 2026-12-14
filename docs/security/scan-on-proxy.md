@@ -106,6 +106,12 @@ differ in any way, links, and copies named by a pax or GNU long-name record
 are still inconclusive, and so is any repeat in a zip or across a `.conda`'s
 payload tars.
 
+**Tar data past the end.** A tar that goes on after its first zero block, or
+after a header that does not read, is inconclusive the same way. The metadata
+check and the scan workspace stop there, while npm only stops at two zero
+blocks in a row and skips a bad header, so it installs entries nothing
+scanned. Published packages end in zero padding.
+
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM
 declares what the JAR was built against (`provided` and `test` scope
