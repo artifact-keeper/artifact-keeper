@@ -116,7 +116,9 @@ scanned. Published packages end in zero padding.
 and npm and pip decode all of them. The duplicate check, the metadata readers
 and the scan workspace read every member too, under the same decompression
 budget as a single one, so a file in a later member is scanned and a repeat
-across members is caught.
+across members is caught. Zero bytes after the last member (up to 1 MiB) are
+padding, which Python's gzip and Node's zlib skip; any other byte there, or a
+longer run of zeros, is inconclusive like tar data past the end.
 
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM

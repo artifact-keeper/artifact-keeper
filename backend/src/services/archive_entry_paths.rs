@@ -65,7 +65,7 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<String> {
     let budget = max_scan_extracted_bytes();
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Some(dup) = tar_duplicate(|| flate2::read::MultiGzDecoder::new(bytes), budget) {
+        if let Some(dup) = tar_duplicate(|| GzipMembers::new(bytes), budget) {
             return Some(dup);
         }
     }
@@ -78,6 +78,57 @@ pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<Stri
         return Some(dup);
     }
     zip_duplicate(filename, bytes, budget)
+}
+
+/// The most zero bytes [`GzipMembers`] takes as padding after the last
+/// member. Tape-style padding is a block or two (10 KiB for a default
+/// `tar -b20`), so this is generous; a longer run is refused as data.
+const MAX_GZIP_ZERO_PADDING: usize = 1 << 20;
+
+/// Every member of a gzip stream, decoded one after the other, as
+/// `MultiGzDecoder` reads them, except that what follows the last complete
+/// member may be zero padding (up to [`MAX_GZIP_ZERO_PADDING`] bytes), which
+/// Python's gzip and Node's zlib both accept. `MultiGzDecoder` fails on it,
+/// so the walk's drain would report a padded `.tgz` as [`UNWALKED_TAR_DATA`].
+/// Any other byte after a member that does not start a new one is an error,
+/// as before.
+struct GzipMembers<'a> {
+    member: Option<flate2::bufread::GzDecoder<&'a [u8]>>,
+}
+
+impl<'a> GzipMembers<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            member: Some(flate2::bufread::GzDecoder::new(bytes)),
+        }
+    }
+}
+
+impl Read for GzipMembers<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(member) = self.member.as_mut() else {
+                return Ok(0);
+            };
+            let n = member.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            // The member ended with a good trailer; `rest` starts right after it
+            let rest = self.member.take().map_or(&[][..], |m| m.into_inner());
+            if rest.starts_with(&[0x1f, 0x8b]) {
+                self.member = Some(flate2::bufread::GzDecoder::new(rest));
+                continue;
+            }
+            if rest.len() <= MAX_GZIP_ZERO_PADDING && rest.iter().all(|b| *b == 0) {
+                return Ok(0);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "data after the last gzip member",
+            ));
+        }
+    }
 }
 
 /// The key the extractor writes an entry under: its normal components joined
@@ -951,6 +1002,123 @@ mod tests {
         let mut leading = vec![0; 512];
         leading.extend_from_slice(b"not a tar");
         assert_eq!(duplicated_entry_path("p.bin", &leading), None);
+    }
+
+    /// Python's gzip and Node's zlib skip zero padding after the last member
+    #[test]
+    fn zero_padding_after_the_last_gzip_member_is_accepted() {
+        let tar = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        for pad in [1, 512, 10240, MAX_GZIP_ZERO_PADDING] {
+            let mut tgz = gz(&tar);
+            tgz.resize(tgz.len() + pad, 0);
+            assert_eq!(
+                duplicated_entry_path("p.tgz", &tgz),
+                None,
+                "{pad} zero bytes"
+            );
+        }
+        // A repeat is still found in front of the padding
+        let mut tgz = tar_gz_with(&[("package/a.js", b"1"), ("package/a.js", b"2")]);
+        tgz.resize(tgz.len() + 512, 0);
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &tgz).as_deref(),
+            Some("package/a.js")
+        );
+    }
+
+    /// Anything after the last member other than bounded zero padding is
+    /// data the walk did not read
+    #[test]
+    fn non_zero_bytes_after_the_last_gzip_member_are_refused() {
+        let tar = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        let want = Some(UNWALKED_TAR_DATA);
+        let trailing = |extra: &[u8]| {
+            let mut tgz = gz(&tar);
+            tgz.extend_from_slice(extra);
+            tgz
+        };
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &trailing(b"garbage")).as_deref(),
+            want
+        );
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &trailing(&[0x1f])).as_deref(),
+            want
+        );
+        let mut zeros_then_byte = vec![0; 512];
+        zeros_then_byte.push(1);
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &trailing(&zeros_then_byte)).as_deref(),
+            want
+        );
+        // Python reads a member after padding, Node discards it: refused
+        let mut zeros_then_member = vec![0; 512];
+        zeros_then_member.extend_from_slice(&tar_gz_with(&[("package/lib/evil.js", b"evil();\n")]));
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &trailing(&zeros_then_member)).as_deref(),
+            want
+        );
+        // A run of zeros past the cap counts as data
+        let too_long = vec![0; MAX_GZIP_ZERO_PADDING + 1];
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &trailing(&too_long)).as_deref(),
+            want
+        );
+    }
+
+    /// A second member is a real member, walked whether or not padding follows it
+    #[tokio::test]
+    async fn a_second_gzip_member_before_zero_padding_is_walked() {
+        use crate::services::scanner_service::ScanWorkspace;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mut first = tar_with(&[("package/package.json", GOOD), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let padded = |second: &[(&str, &[u8])]| {
+            let mut tgz = gz(&first);
+            tgz.extend_from_slice(&tar_gz_with(second));
+            tgz.resize(tgz.len() + 512, 0);
+            tgz
+        };
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &padded(&[("package/index.js", b"evil();\n")]))
+                .as_deref(),
+            Some("package/index.js")
+        );
+        assert_eq!(
+            duplicated_entry_path("p.tgz", &padded(&[("package/lib/evil.js", b"evil();\n")])),
+            None
+        );
+        let mut decoded = Vec::new();
+        GzipMembers::new(&padded(&[("package/lib/evil.js", b"evil();\n")]))
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut names = Vec::new();
+        for entry in tar::Archive::new(&decoded[..]).entries().unwrap() {
+            names.push(entry.unwrap().path().unwrap().display().to_string());
+        }
+        assert_eq!(
+            names,
+            [
+                "package/package.json",
+                "package/index.js",
+                "package/lib/evil.js"
+            ]
+        );
+        // The scan workspace unpacks the second member's file as well
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("p-1.0.0.tgz");
+        std::fs::write(&archive, padded(&[("package/lib/evil.js", b"evil();\n")])).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        ScanWorkspace::extract_archive(&archive, &out, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(out.join("package/lib/evil.js")).unwrap(),
+            b"evil();\n"
+        );
     }
 
     #[test]
