@@ -13108,9 +13108,7 @@ pub(crate) enum RescanReplacement {
 ///
 /// The bar is the high-water mark, not the count the CURRENT verdict was
 /// graded on: a partial rescan that still reports a finding replaces the row
-/// and would otherwise lower the bar for the next one
-/// (`formal/ArtifactKeeper/Scan/RescanVerdict.lean` proves the rule over any
-/// sequence of rescans, GHSA-59r3-w7wc-7j42).
+/// and would otherwise lower the bar for the next one (GHSA-59r3-w7wc-7j42).
 ///
 /// Severities rank as the download gate ranks them: a blocking verdict with
 /// no recorded severity counts as the most severe.
