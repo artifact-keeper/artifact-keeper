@@ -31722,6 +31722,57 @@ mod tests {
         curation_cleanup(&pool, repo_id, user_id).await;
     }
 
+    /// GHSA-mgvw-7cm5-2jcr: through the seam every format handler calls, a
+    /// version-bounded rule on an npm repository is decided by SemVer
+    /// precedence, both for a caller that carries the repository row and for
+    /// the by-id lookup (Cargo, OCI) that does not know the format.
+    #[tokio::test]
+    async fn test_enforce_curation_orders_npm_versions_by_semver() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let (user_id, repo_id, key) = seed_curated_repo(&pool, "remote", true, None).await;
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, 'bounded-pkg', '< 2.0.0', '*', 'block', 100, 'version bound', $2)",
+        )
+        .bind(repo_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert version-bounded block rule");
+        let repo = repo_info_for(repo_id, &key, "remote", true);
+
+        let mut wrong = Vec::new();
+        for (version, blocked) in [
+            ("2.0.0-rc.1", true),
+            ("1.9.9", true),
+            ("2.0.0", false),
+            ("2.0.0+build.1", false),
+        ] {
+            let via_repo = enforce_curation(&pool, &repo, "bounded-pkg", Some(version)).await;
+            let via_lookup = enforce_curation_lookup(
+                &pool,
+                repo_id,
+                &key,
+                "remote",
+                "bounded-pkg",
+                Some(version),
+            )
+            .await;
+            if via_repo.is_err() != blocked || via_lookup.is_err() != blocked {
+                wrong.push(format!(
+                    "{version}: repo blocked={}, lookup blocked={}, want {blocked}",
+                    via_repo.is_err(),
+                    via_lookup.is_err()
+                ));
+            }
+        }
+        curation_cleanup(&pool, repo_id, user_id).await;
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     #[tokio::test]
     async fn test_enforce_curation_noop_when_disabled() {
         let Some(pool) = db_helpers::try_pool().await else {
