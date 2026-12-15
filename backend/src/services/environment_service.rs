@@ -486,41 +486,35 @@ impl EnvironmentService {
                 .push(index);
         }
 
-        let mut graphs: HashMap<Uuid, LockedEnvironment> = HashMap::new();
+        // One environment at a time: its graph is loaded, its hits are
+        // explained, and it is dropped before the next is loaded, so a lookup
+        // holds one stored graph, not every graph its purl appears in. The
+        // explaining is CPU-bound on a graph a repository writer supplied, so
+        // it runs as a lockfile job: off the async workers and in a slot
+        // (GHSA-pvhg-qq6c-fwj7).
+        let mut paths_by_row: Vec<Vec<Vec<String>>> = vec![Vec::new(); rows.len()];
         for (environment_id, (lockfile_format, indices)) in &by_environment {
             let scopes: Vec<Scope> = indices.iter().map(|i| rows[*i].scope()).collect();
             let graph = self
                 .load_scope_graph(*environment_id, lockfile_format, &scopes)
                 .await?;
-            graphs.insert(*environment_id, graph);
+            let wanted: Vec<(usize, Scope, String)> = indices
+                .iter()
+                .map(|i| (*i, rows[*i].scope(), rows[*i].package_key.clone()))
+                .collect();
+            let explained = crate::services::environment_lock::run_lockfile_job(move || {
+                Ok(explain_hits(&graph, &wanted, max_paths))
+            })
+            .await?;
+            for (index, paths) in explained {
+                paths_by_row[index] = paths;
+            }
         }
 
         let mut hits = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (index, row) in rows.into_iter().enumerate() {
             let scope = row.scope();
-            let paths = match graphs.get(&row.environment_id) {
-                Some(graph) => {
-                    let display = display_names(graph, &scope);
-                    graph
-                        .explain(&scope, &row.package_key, max_paths)
-                        .into_iter()
-                        .map(|chain| {
-                            chain
-                                .iter()
-                                .map(|key| {
-                                    display
-                                        .get(key.as_str())
-                                        .cloned()
-                                        .unwrap_or_else(|| key.clone())
-                                })
-                                .collect()
-                        })
-                        .collect()
-                }
-                // The membership row that produced this hit always reloads;
-                // a miss would be a bug, not a state to render.
-                None => Vec::new(),
-            };
+            let paths = std::mem::take(&mut paths_by_row[index]);
             hits.push(EnvironmentHit {
                 environment_id: row.environment_id,
                 environment_name: row.environment_name,
@@ -634,6 +628,47 @@ impl EnvironmentService {
             unresolved: Vec::new(),
         })
     }
+}
+
+/// The inclusion paths of each wanted `(row, scope, package key)` in one
+/// loaded graph, as display names. The reverse edges and the display names of
+/// a scope are built once and shared by every hit in that scope.
+fn explain_hits(
+    graph: &LockedEnvironment,
+    wanted: &[(usize, Scope, String)],
+    max_paths: usize,
+) -> Vec<(usize, Vec<Vec<String>>)> {
+    let mut per_scope: HashMap<
+        &Scope,
+        (
+            crate::services::environment_lock::Dependants<'_>,
+            HashMap<String, String>,
+        ),
+    > = HashMap::new();
+    wanted
+        .iter()
+        .map(|(row, scope, key)| {
+            let (index, display) = per_scope
+                .entry(scope)
+                .or_insert_with(|| (graph.dependants_index(scope), display_names(graph, scope)));
+            let paths = graph
+                .explain_with(index, scope, key, max_paths)
+                .into_iter()
+                .map(|chain| {
+                    chain
+                        .iter()
+                        .map(|key| {
+                            display
+                                .get(key.as_str())
+                                .cloned()
+                                .unwrap_or_else(|| key.clone())
+                        })
+                        .collect()
+                })
+                .collect();
+            (*row, paths)
+        })
+        .collect()
 }
 
 /// The `key -> name@version` rendering map for one scope's packages, used to
