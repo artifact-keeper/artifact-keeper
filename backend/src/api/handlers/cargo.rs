@@ -56,6 +56,15 @@ type ConfigCache = std::sync::Arc<tokio::sync::RwLock<HashMap<String, (String, I
 static UPSTREAM_CONFIG_CACHE: once_cell::sync::Lazy<ConfigCache> =
     once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())));
 
+/// The index cache key for one crate of one repository.
+///
+/// Keyed by repository ID, not by repository key: a key is reusable (rename,
+/// or delete and create), and an entry cached for a private repository must
+/// not be served for a different repository that later takes the same key.
+fn index_cache_key(repo_id: uuid::Uuid, name_lower: &str) -> String {
+    format!("{repo_id}:{name_lower}")
+}
+
 async fn index_cache_get(cache: &IndexCache, key: &str) -> Option<Bytes> {
     let c = cache.read().await;
     let (bytes, at) = c.get(key)?;
@@ -74,6 +83,27 @@ async fn index_cache_set(cache: &IndexCache, key: String, bytes: Bytes) {
 
 async fn index_cache_invalidate(cache: &IndexCache, key: &str) {
     cache.write().await.remove(key);
+}
+
+/// Drop the cached sparse-index entry of one crate (lowercased name) in the
+/// repository `repo_id` and in every virtual repository that includes it,
+/// recursively, so a virtual nesting the crate's direct parent converges
+/// too instead of serving a stale index entry (#3840). Run on publish and
+/// on a promotion copy into the repository.
+pub(crate) async fn invalidate_crate_index_caches(
+    db: &sqlx::PgPool,
+    cache: &IndexCache,
+    repo_id: uuid::Uuid,
+    name_lower: &str,
+) {
+    index_cache_invalidate(cache, &index_cache_key(repo_id, name_lower)).await;
+    let virtual_ids: Vec<uuid::Uuid> =
+        crate::services::repository_service::RepositoryService::new(db.clone())
+            .virtual_ancestor_ids(repo_id)
+            .await;
+    for virtual_id in virtual_ids {
+        index_cache_invalidate(cache, &index_cache_key(virtual_id, name_lower)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +274,7 @@ async fn index_cksum_at(
     version: &str,
 ) -> Option<String> {
     // a published cksum never changes, so a stale cached index can only miss, never mislead
-    let cache_key = format!("{repo_key}:{name_lower}");
+    let cache_key = index_cache_key(repo_id, name_lower);
     if let Some(cached) = index_cache_get(&state.index_cache, &cache_key).await {
         if let Some(cksum) = cksum_for_version(&cached, version) {
             return Some(cksum);
@@ -1970,20 +2000,9 @@ async fn publish(
     )
     .await?;
 
-    // Invalidate the index cache for this crate so the next fetch sees the new version.
-    index_cache_invalidate(&state.index_cache, &format!("{}:{}", repo_key, name_lower)).await;
-
-    // Also invalidate every virtual repo that includes this hosted repo —
-    // recursively, so a virtual nesting the crate's direct parent converges
-    // too instead of serving a stale index entry (#3840).
-    let virtual_keys: Vec<String> =
-        crate::services::repository_service::RepositoryService::new(state.db.clone())
-            .virtual_ancestor_keys(repo.id)
-            .await;
-
-    for vkey in &virtual_keys {
-        index_cache_invalidate(&state.index_cache, &format!("{}:{}", vkey, name_lower)).await;
-    }
+    // Invalidate the index cache for this crate so the next fetch sees the new
+    // version, here and in every virtual repo that includes this one (#3840).
+    invalidate_crate_index_caches(&state.db, &state.index_cache, repo.id, &name_lower).await;
 
     info!(
         "Cargo publish: {} {} ({} bytes) to repo {}",
@@ -3405,7 +3424,7 @@ async fn try_virtual_index(
         Some(Ok(body)) => {
             // Only memoize a document that is the SAME for every caller
             // (#3323) AND is not a policy-dependent view (#3480). The index
-            // cache is keyed by `repo_key:crate`, so storing a caller-narrowed
+            // cache is keyed by `repo_id:crate`, so storing a caller-narrowed
             // aggregation would serve one caller's view to the next —
             // including an anonymous one — and storing an aggregation any
             // member's gate filtered would outlive the policy that produced
@@ -3534,10 +3553,10 @@ async fn serve_index(
     let repo = resolve_cargo_repo(&state.db, repo_key, &state.repo_cache).await?;
     let name_lower = crate_name.to_lowercase();
 
-    let cache_key = format!("{}:{}", repo_key, name_lower);
+    let cache_key = index_cache_key(repo.id, &name_lower);
 
-    // Whether the in-process index cache — keyed by `repo_key:crate`, not by
-    // caller — may be read or written for this repository (#3323). A virtual
+    // Whether the in-process index cache (keyed by `repo_id:crate`, not by
+    // caller) may be read or written for this repository (#3323). A virtual
     // repo aggregates its members' entries, and that aggregation is now
     // narrowed to the members THIS caller may read, so it is only shareable
     // when every member is public.
@@ -3550,7 +3569,7 @@ async fn serve_index(
 
     // Policy-aware bypass of the same cache (#3480), resolved here because the
     // repository is already resolved and the cache has not been touched yet.
-    // The `repo_key:crate` key carries no mode, threshold, review-state, or
+    // The `repo_id:crate` key carries no mode, threshold, review-state, or
     // clock component, so a filtered body stored under it would outlive the
     // policy that produced it: an approval or a configuration change would not
     // be visible for up to `INDEX_CACHE_TTL_SECS`, and a body memoized before
@@ -3760,7 +3779,7 @@ mod tests {
         let sha = "a".repeat(64);
         index_cache_set(
             &state.index_cache,
-            "crates:serde".to_string(),
+            index_cache_key(uuid::Uuid::nil(), "serde"),
             Bytes::from(format!("{{\"vers\":\"1.0.0\",\"cksum\":\"{sha}\"}}\n")),
         )
         .await;
@@ -6329,11 +6348,14 @@ mod tests {
 
     #[test]
     fn test_index_cache_key_format() {
-        // The key is "{repo_key}:{crate_name_lowercase}".
-        let repo_key = "cargo-proxy";
-        let crate_name = "serde_json";
-        let key = format!("{}:{}", repo_key, crate_name.to_lowercase());
-        assert_eq!(key, "cargo-proxy:serde_json");
+        // The key is "{repository id}:{crate_name_lowercase}": two
+        // repositories never share an entry, whatever their keys.
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert_eq!(index_cache_key(a, "serde_json"), format!("{a}:serde_json"));
+        assert_ne!(
+            index_cache_key(a, "serde_json"),
+            index_cache_key(b, "serde_json")
+        );
     }
 
     #[tokio::test]
@@ -7267,6 +7289,71 @@ mod catalog_registration_tests {
         assert!(line.get("rust-version").is_none());
     }
 
+    /// The index cache belongs to a repository, not to its key. A private
+    /// repository's cached entry must not be served once a different, public
+    /// repository takes the same key (rename, or delete and create).
+    #[tokio::test]
+    async fn index_cache_entry_does_not_follow_a_reused_repository_key() {
+        let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
+            return;
+        };
+        let (status, _) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::put(
+                format!("/{}/api/v1/crates/new", fx.repo_key),
+                publish_body("secretcrate", "1.0.0", "private"),
+            ),
+        )
+        .await;
+        assert!(status.is_success(), "premise: publish");
+        let index_uri = format!("/{}/index/se/cr/secretcrate", fx.repo_key);
+        let (warm, _) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(index_uri.clone()),
+        )
+        .await;
+        assert_eq!(
+            warm,
+            axum::http::StatusCode::OK,
+            "premise: index served and cached"
+        );
+
+        sqlx::query("UPDATE repositories SET key = key || '-old' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("rename the private repository");
+        let (new_id, _new_key, new_dir) = tdh::create_repo(&fx.pool, "local", "cargo").await;
+        sqlx::query("UPDATE repositories SET key = $1, is_public = true WHERE id = $2")
+            .bind(&fx.repo_key)
+            .bind(new_id)
+            .execute(&fx.pool)
+            .await
+            .expect("a public repository takes the key");
+        crate::api::invalidate_repo_key(
+            &fx.state.repo_cache,
+            &fx.state.repo_miss_cache,
+            &fx.repo_key,
+        )
+        .await;
+
+        let (anon, body) = tdh::send(fx.router_anon(super::router()), tdh::get(index_uri)).await;
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(new_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(new_dir);
+        fx.teardown().await;
+
+        assert_eq!(
+            anon,
+            axum::http::StatusCode::NOT_FOUND,
+            "the new repository has no such crate; got {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
     /// #4422: `cargo publish` into a repository whose quota the crate would
     /// exceed is refused with the generic upload route's 507 and leaves no
     /// artifact row.
@@ -8075,7 +8162,7 @@ mod age_gate_tests {
     /// An explicit approval must take effect on the very next request.
     ///
     /// This is the in-process index-cache bypass's reason for existing: that
-    /// cache is keyed `repo_key:crate` with no review-state component, so a
+    /// cache is keyed `repo_id:crate` with no review-state component, so a
     /// filtered body memoized by the first request would hide the approval for
     /// up to five minutes. The cache-directory assertion is the other half of
     /// the bargain — the RAW ProxyService body cache is deliberately retained
@@ -8342,7 +8429,7 @@ mod age_gate_tests {
     /// pre-gate index body is already memoized in the in-process cache.
     ///
     /// Without the policy-aware bypass this is exactly the leak: the first
-    /// (ungated) request pins the unfiltered document under `repo_key:crate`,
+    /// (ungated) request pins the unfiltered document under `repo_id:crate`,
     /// and the fast path serves it for the next five minutes with no policy
     /// consulted at all.
     #[tokio::test]
@@ -8977,7 +9064,7 @@ mod age_gate_tests {
     ///
     /// `cargo_age_gate_params` returns `None` for a Virtual repository, so
     /// without the widened check this aggregation is memoized under
-    /// `repo_key:crate` — with no policy component — and the pre-gate document
+    /// `repo_id:crate`, with no policy component, and the pre-gate document
     /// keeps serving the young version for the rest of the cache TTL. Every
     /// member here is public, so `cache_shareable` is `true` and the entry is
     /// genuinely written on the first request.

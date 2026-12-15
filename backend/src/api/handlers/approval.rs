@@ -1335,6 +1335,8 @@ pub async fn approve_promotion(
     state
         .event_bus
         .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+    super::promotion::invalidate_promoted_crate_index(&state, new_artifact_id, target_repo.id)
+        .await;
 
     tracing::info!(
         approval_id = %approval_id,

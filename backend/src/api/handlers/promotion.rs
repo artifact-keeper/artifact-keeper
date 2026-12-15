@@ -1287,6 +1287,38 @@ impl PromotedInsertError {
     }
 }
 
+/// Drop the target's cached sparse-index entry for a crate a promotion just
+/// copied in (GHSA-r6vp-hhh9-xm97), so the index lists the new version on
+/// the next fetch instead of up to 300 s later, here and in the Virtuals
+/// serving the target. Not a Cargo target, or a failed lookup: nothing to
+/// do (the entry still ages out by its TTL).
+pub(crate) async fn invalidate_promoted_crate_index(
+    state: &SharedState,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+) {
+    let crate_name: Option<String> = sqlx::query_scalar(
+        "SELECT a.name FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+         WHERE a.id = $1 AND r.format::text = 'cargo'",
+    )
+    .bind(new_artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "promoted crate lookup failed; its index converges on TTL");
+        None
+    });
+    if let Some(name) = crate_name {
+        super::cargo::invalidate_crate_index_caches(
+            &state.db,
+            &state.index_cache,
+            target_repo_id,
+            &name.to_lowercase(),
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_promoted_artifact_row(
     db: &sqlx::PgPool,
@@ -1904,6 +1936,7 @@ pub async fn promote_artifact(
     state
         .event_bus
         .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+    invalidate_promoted_crate_index(&state, new_artifact_id, target_repo.id).await;
 
     tracing::info!(
         source_repo = %repo_key,
@@ -2452,6 +2485,7 @@ pub async fn promote_artifacts_bulk(
         state
             .event_bus
             .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+        invalidate_promoted_crate_index(&state, new_artifact_id, target_repo.id).await;
 
         promoted += 1;
         let resp = PromotionResponse {
@@ -3156,6 +3190,51 @@ fn build_rejection_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GHSA-r6vp-hhh9-xm97: a promotion copy into a Cargo repository drops
+    /// the crate's cached sparse-index entry there, as publish does, and
+    /// leaves other crates' entries alone.
+    #[tokio::test]
+    async fn promoted_crate_drops_the_target_index_cache_entry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (target_id, _target_key, dir) = tdh::create_repo(&pool, "local", "cargo").await;
+        let artifact_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+             VALUES ($1, $2, 'promoted-crate', $3, '1.0.0', 1, $4, \
+             'application/x-tar', $3, false)",
+        )
+        .bind(artifact_id)
+        .bind(target_id)
+        .bind(format!(
+            "crates/promoted-crate/promoted-crate-1.0.0-{artifact_id}.crate"
+        ))
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .expect("seed the promoted copy");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        for name in ["promoted-crate", "other-crate"] {
+            state.index_cache.write().await.insert(
+                format!("{target_id}:{name}"),
+                (bytes::Bytes::from_static(b"{}"), std::time::Instant::now()),
+            );
+        }
+
+        invalidate_promoted_crate_index(&state, artifact_id, target_id).await;
+
+        let left: Vec<String> = state.index_cache.read().await.keys().cloned().collect();
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(left, [format!("{target_id}:other-crate")]);
+    }
 
     /// #5435: a promotion into an MCP registry refuses a case-only twin of
     /// a recorded server name (`409 mcp_name_case_conflict`, nothing
