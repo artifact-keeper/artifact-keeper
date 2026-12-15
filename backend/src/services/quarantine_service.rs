@@ -1307,7 +1307,7 @@ pub async fn enforce_download_gate_rows(
 /// Whether any enabled scan policy (repository-specific or global) applies to
 /// `repository_id`: the predicate `PolicyService::evaluate_artifact` loads its
 /// policies with.
-async fn scan_policy_applies(db: &PgPool, repository_id: Uuid) -> Result<bool> {
+pub(crate) async fn scan_policy_applies(db: &PgPool, repository_id: Uuid) -> Result<bool> {
     sqlx::query_scalar(SCAN_POLICY_APPLIES_SQL)
         .bind(repository_id)
         .fetch_one(db)
