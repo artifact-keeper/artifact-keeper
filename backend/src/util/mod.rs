@@ -3,3 +3,4 @@
 pub mod bounded_archive;
 pub mod content_coding;
 pub mod glob;
+pub mod template;
