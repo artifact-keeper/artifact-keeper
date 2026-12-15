@@ -766,6 +766,20 @@ pub async fn enforce_download_gate(db: &PgPool, artifact_id: Uuid) -> Result<()>
     enforce_scan_policy_gate(db, artifact_id, repository_id).await
 }
 
+/// Whether any enabled scan policy (repository-specific or global) applies to
+/// `repository_id`: the predicate `PolicyService::evaluate_artifact` loads its
+/// policies with.
+pub(crate) async fn scan_policy_applies(db: &PgPool, repository_id: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM scan_policies \
+          WHERE is_enabled AND (repository_id = $1 OR repository_id IS NULL))",
+    )
+    .bind(repository_id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 /// The scan-policy half of [`enforce_download_gate`], for callers that have
 /// ALREADY applied the quarantine half from a row they hold (#3220).
 ///
