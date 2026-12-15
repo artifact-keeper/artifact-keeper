@@ -1082,17 +1082,17 @@ async fn claim_pending_sync_tasks(
               -- withholds. Only NULL and the statuses with no hold pass, and a
               -- quarantine whose period has ended; a status this build does
               -- not recognise is a hold (#6819). The task stays pending and is
-              -- claimed once a hold lapses or is released.
+              -- claimed once a hold lapses or is released. The status column
+              -- is unqualified because only `artifacts` (a) has one here.
               AND (
                   st.task_type = 'delete'
-                  OR NOT COALESCE(
-                      a.quarantine_status NOT IN ('released', 'clean', 'unscanned', 'flagged')
-                      AND NOT (
-                          a.quarantine_status = 'quarantined'
-                          AND a.quarantine_until IS NOT NULL
-                          AND a.quarantine_until <= NOW()
-                      ),
-                      false
+                  OR "#,
+        crate::services::quarantine_service::carries_no_hold_sql!(),
+        r#"
+                  OR (
+                      a.quarantine_status = 'quarantined'
+                      AND a.quarantine_until IS NOT NULL
+                      AND a.quarantine_until <= NOW()
                   )
               )
               AND (
