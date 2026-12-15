@@ -81,6 +81,22 @@ pub trait StorageBackend: Send + Sync {
     /// Copy content from one key to another
     async fn copy(&self, source: &str, dest: &str) -> Result<()>;
 
+    /// Make `dest` hold the bytes of `source`, leaving `source` in place, as
+    /// cheaply as the backend allows. Used to move a proxy-cache tree to a
+    /// repository's new key: the source must stay readable until the rename
+    /// commits, so this is a copy, not a move.
+    ///
+    /// The default is [`Self::copy`], which the S3, GCS and Azure backends
+    /// run server-side (no bytes pass through this process). The filesystem
+    /// backend hard-links, which costs one directory entry whatever the size,
+    /// and falls back to a copy where the filesystem refuses links. That is
+    /// safe because every filesystem write replaces a file by renaming a new
+    /// one over it, never by writing into it, so a later write to either name
+    /// leaves the other one's bytes alone.
+    async fn duplicate(&self, source: &str, dest: &str) -> Result<()> {
+        self.copy(source, dest).await
+    }
+
     /// Get content size without fetching full content
     async fn size(&self, key: &str) -> Result<u64>;
 
@@ -286,6 +302,27 @@ impl StorageBackend for FilesystemBackend {
         }
 
         Ok(())
+    }
+
+    async fn duplicate(&self, source: &str, dest: &str) -> Result<()> {
+        let source_path = self.key_to_path(source);
+        let dest_path = self.key_to_path(dest);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        // A link cannot replace an existing name; whatever is there is
+        // replaced, as `copy` would.
+        let _ = fs::remove_file(&dest_path).await;
+        match fs::hard_link(&source_path, &dest_path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !source_path.exists() => Err(
+                AppError::NotFound(format!("Storage key not found: {}", source)),
+            ),
+            Err(e) => {
+                tracing::debug!(source, dest, error = %e, "hard link refused; duplicating by copy");
+                self.copy(source, dest).await
+            }
+        }
     }
 
     async fn size(&self, key: &str) -> Result<u64> {
@@ -901,6 +938,12 @@ impl StorageService {
     /// Copy content
     pub async fn copy(&self, source: &str, dest: &str) -> Result<()> {
         self.backend.copy(source, dest).await
+    }
+
+    /// Duplicate content, leaving the source in place (see
+    /// [`StorageBackend::duplicate`]).
+    pub async fn duplicate(&self, source: &str, dest: &str) -> Result<()> {
+        self.backend.duplicate(source, dest).await
     }
 
     /// Stream content out instead of buffering the full body. Used by
