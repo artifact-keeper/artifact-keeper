@@ -134,8 +134,10 @@ fn parse_path_router(
         };
         if is_fallback {
             push("FALLBACK");
-            // A bare `Route` in the fallback router is axum's own not-found;
-            // a custom `.fallback(handler)` renders as a method router.
+            // A bare `Route` in the fallback router may be axum's own
+            // not-found; a custom `.fallback(handler)` renders as a method
+            // router. `.fallback_service(svc)` is a bare `Route` too, so
+            // [`enumerate`] keeps only the candidates axum's default can be.
             if c.get(12).is_some() {
                 not_found.insert(RouteKey {
                     method: "FALLBACK".to_string(),
@@ -186,6 +188,18 @@ pub(crate) fn enumerate(router: &axum::Router) -> (BTreeSet<RouteKey>, BTreeSet<
     let mut not_found = BTreeSet::new();
     parse_path_router(main, false, &mut out, &mut not_found);
     parse_path_router(fallback, true, &mut out, &mut not_found);
+    // `Route`'s `Debug` names no service, so axum's `NotFound` and a
+    // `.fallback_service(svc)` render alike. axum's own not-found sits only at
+    // the root fallback router's `/` and `/*__fallback`, and only while the
+    // router's `default_fallback` is true: a nested router's fallback is
+    // merged in only when it is custom, and setting any fallback clears the
+    // flag.
+    let default_fallback = match dbg.rsplit_once(", default_fallback: ") {
+        Some((_, t)) if t.starts_with("true") => true,
+        Some((_, t)) if t.starts_with("false") => false,
+        _ => panic!("axum Router Debug rendering changed: no `default_fallback`"),
+    };
+    not_found.retain(|r| default_fallback && (r.path == "/" || r.path == "/*__fallback"));
     (out, not_found)
 }
 
@@ -387,7 +401,9 @@ fn fn_body(m: &[u8], name: &str) -> Option<(usize, usize)> {
 
 /// Collapse whitespace and drop what a rustfmt reflow adds or removes:
 /// spaces next to `(`, `)`, `[`, `]` and `.`, and a trailing comma before a
-/// closing bracket.
+/// closing bracket or brace. The spaces inside `{ }` are kept (rustfmt writes
+/// `K::A { x }` on one line), so only the comma goes: `K::A { x, }` and
+/// `K::A { x }` give the same key.
 fn norm(t: &str) -> String {
     let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = collapsed.chars().collect();
@@ -402,6 +418,10 @@ fn norm(t: &str) -> String {
         }
         if matches!(c, ')' | ']') && out.ends_with(',') {
             out.pop();
+        }
+        if c == '}' && out.ends_with(", ") {
+            out.truncate(out.len() - 2);
+            out.push(' ');
         }
         out.push(c);
     }
@@ -1007,7 +1027,11 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
             live_arms.insert(id);
         }
         // An edited condition shows up as one stale and one new key in the
-        // same function: pair them, in order, so the fix is one line.
+        // same function: pair them, in order, so the fix is one line. The
+        // pairing is a guess by source order: when two arms share condition
+        // text (`<key>` and `<key> #2`) and the first is edited, the second
+        // takes over the unnumbered key and its class, so the message asks
+        // for the class to be checked rather than stating it.
         let mut stale: Vec<(&String, &String, usize)> = inv
             .arms
             .iter()
@@ -1018,7 +1042,7 @@ pub(crate) fn check(inv: &Inventory, s: &Surfaces) -> Vec<String> {
         let paired = unclassified.len().min(stale.len());
         for (key, (old_key, class, n)) in unclassified.iter().zip(&stale) {
             problems.push(format!(
-                "edited arm in {func} (serving {serving}): `{old_key}` is now `{key}`\n    re-add with class {class} from route_inventory.txt:{n}: arm {func} {class} `{key}`"
+                "probably edited arm in {func} (serving {serving}): `{old_key}` may now be `{key}` (paired by source order; numbered repeats can shift)\n    if so, re-add with class {class} from route_inventory.txt:{n}, after checking the class still fits: arm {func} {class} `{key}`"
             ));
         }
         for key in &unclassified[paired..] {
@@ -1220,9 +1244,15 @@ fn dispatch(k: K, f: bool, v: &[u8]) -> u8 {
             "if n > 1".to_string(),
         ]
     );
-    // A guard in a macro with no block after it must not run past the body.
+    // A guard inside a macro's parentheses is skipped as not a branch.
     let tail = "fn t(k: K, f: bool) -> bool { let s = matches!(k, K::A if f); s }";
     assert_eq!(arms_of(tail, "t").unwrap(), Vec::<String>::new());
+    // A top-level `if` with no block or `;` before the function closes must
+    // stop at the closing brace, not take the next function's block as its
+    // own. Not valid Rust: the scanner reads text, and only the function-close
+    // bound stops this case.
+    let unbounded = "fn t(f: bool) { if f }\nfn u() -> u8 { 1 }";
+    assert_eq!(arms_of(unbounded, "t").unwrap(), Vec::<String>::new());
 }
 
 #[test]
@@ -1232,6 +1262,30 @@ fn arm_keys_survive_a_rustfmt_reflow() {
         "matches!(x , [a, b]).is_some()"
     );
     assert_eq!(norm("f(a,\n b,\n)"), norm("f(a, b)"));
+    // A struct pattern reflowed onto several lines gains a trailing comma
+    // inside the braces.
+    assert_eq!(
+        norm("K::A {\n    name,\n    version,\n}"),
+        norm("K::A { name, version }")
+    );
+    assert_eq!(norm("K::A { name, .. }"), "K::A { name,..}");
+}
+
+#[test]
+fn not_found_is_only_axums_default_fallback() {
+    let fb = |p: &str| RouteKey {
+        method: "FALLBACK".to_string(),
+        path: p.to_string(),
+    };
+    let (routes, not_found) = enumerate(&axum::Router::<()>::new());
+    assert!(routes.contains(&fb("/")) && routes.contains(&fb("/*__fallback")));
+    assert_eq!(not_found, BTreeSet::from([fb("/"), fb("/*__fallback")]));
+    // `.fallback_service(..)` renders as a bare `Route` like axum's
+    // not-found, but it is a handler.
+    let svc = axum::Router::<()>::new().fallback_service(axum::routing::get(|| async { "x" }));
+    let (routes, not_found) = enumerate(&svc);
+    assert!(routes.contains(&fb("/")));
+    assert!(not_found.is_empty());
 }
 
 #[test]
