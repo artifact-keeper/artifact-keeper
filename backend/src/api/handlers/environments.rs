@@ -134,7 +134,10 @@ async fn ingest_environment(
     let repo = repo_service.get_by_key(&key).await?;
     require_repo_action(&auth, repo.id, "write", &state.permission_service).await?;
 
-    let env = environment_lock::parse_named_lockfile(&query.filename, body.as_ref())?;
+    // Parsing is CPU-bound on a body the caller controls; keep it off the
+    // async workers.
+    let env = environment_lock::parse_named_lockfile_blocking(query.filename.clone(), body.clone())
+        .await?;
     let name = query.name.as_deref().unwrap_or_else(|| {
         query
             .filename
@@ -581,7 +584,13 @@ pub fn repo_router() -> Router<SharedState> {
     Router::new()
         .route(
             "/:key/environments",
-            post(ingest_environment).get(list_environments),
+            // The body limit is the parser's own ceiling, as on the SBOM
+            // route: a larger body is refused before it is buffered.
+            post(ingest_environment)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    environment_lock::DEFAULT_MAX_LOCKFILE_BYTES as usize,
+                ))
+                .get(list_environments),
         )
         .route(
             "/:key/environments/:id",

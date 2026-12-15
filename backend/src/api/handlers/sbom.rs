@@ -365,19 +365,25 @@ async fn generate_environment_sbom(
     body: Bytes,
 ) -> Result<EnvironmentSbomBody> {
     let format = parse_proxy_sbom_format(query.format.as_deref())?;
-    let env = environment_lock::parse_named_lockfile(&query.filename, body.as_ref())?;
-    let selection = ScopeSelection {
-        environment: query.environment.as_deref(),
-        platform: query.platform.as_deref(),
-    };
-    render_environment_sbom(
-        &query.filename,
-        &env,
-        format,
-        &selection,
-        MAX_ENVIRONMENT_SBOM_RESPONSE_BYTES,
-    )
-    .map(EnvironmentSbomBody)
+    // The parse and the render are one job: both are CPU-bound on a body the
+    // caller controls, and the render walks the whole graph the parse built,
+    // so it holds the same slot until it is done.
+    environment_lock::run_lockfile_job(move || {
+        let env = environment_lock::parse_named_lockfile(&query.filename, body.as_ref())?;
+        let selection = ScopeSelection {
+            environment: query.environment.as_deref(),
+            platform: query.platform.as_deref(),
+        };
+        render_environment_sbom(
+            &query.filename,
+            &env,
+            format,
+            &selection,
+            MAX_ENVIRONMENT_SBOM_RESPONSE_BYTES,
+        )
+        .map(EnvironmentSbomBody)
+    })
+    .await
 }
 
 /// Which graphs of an environment to render: `None` on an axis selects all.
@@ -482,8 +488,10 @@ pub(crate) fn render_environment_sbom(
     out.write_all(&head[..head.len() - 1])
         .and_then(|()| out.write_all(b",\"graphs\":["))
         .map_err(|_| too_large())?;
+    // Sorted out by graph once, not filtered again for every graph.
+    let index = environment_sbom::ScopeIndex::new(env);
     for (i, scope) in scopes.iter().enumerate() {
-        let document = environment_sbom::generate_scope_document(env, name, format, scope);
+        let document = index.document(name, format, scope);
         let graph = serde_json::json!({
             "environment": scope.environment,
             "platform": scope.platform,
