@@ -1771,8 +1771,8 @@ impl LifecycleService {
         let Some(cache) = self.npm_packument_cache.as_ref() else {
             return;
         };
-        let swept: std::result::Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
-            "SELECT DISTINCT r.key, a.path FROM artifacts a \
+        let swept: std::result::Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT DISTINCT a.path FROM artifacts a \
              JOIN repositories r ON r.id = a.repository_id \
              WHERE a.repository_id = $1 AND r.format::text = ANY($3) \
                AND a.is_deleted = true AND a.deleted_at >= $2",
@@ -1793,19 +1793,15 @@ impl LifecycleService {
                 return;
             }
         };
-        let packages: std::collections::BTreeSet<(&str, &str)> = swept
+        let packages: std::collections::BTreeSet<&str> = swept
             .iter()
-            .filter_map(|(key, path)| {
-                crate::api::handlers::npm::npm_package_name_from_artifact_path(path)
-                    .map(|package| (key.as_str(), package))
-            })
+            .filter_map(|path| crate::api::handlers::npm::npm_package_name_from_artifact_path(path))
             .collect();
-        for (key, package) in packages {
+        for package in packages {
             crate::services::npm_packument_cache::invalidate_package_and_virtuals(
                 &self.db,
                 cache,
                 repository_id,
-                key,
                 package,
             )
             .await;

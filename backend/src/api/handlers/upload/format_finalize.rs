@@ -57,7 +57,6 @@ use crate::services::upload_service::UploadSession;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FinalizeContext<'a> {
     pub repository_id: Uuid,
-    pub repository_key: &'a str,
     pub artifact_path: &'a str,
     pub size_bytes: i64,
     pub checksum_sha256: &'a str,
@@ -67,7 +66,6 @@ impl<'a> From<&'a UploadSession> for FinalizeContext<'a> {
     fn from(session: &'a UploadSession) -> Self {
         Self {
             repository_id: session.repository_id,
-            repository_key: &session.repository_key,
             artifact_path: &session.artifact_path,
             size_bytes: session.total_size,
             checksum_sha256: &session.checksum_sha256,
@@ -1143,7 +1141,6 @@ pub(crate) async fn record(
             crate::api::handlers::npm::invalidate_packument_caches(
                 state,
                 context.repository_id,
-                context.repository_key,
                 &package_name,
             )
             .await;

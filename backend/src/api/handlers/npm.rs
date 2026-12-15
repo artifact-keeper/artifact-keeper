@@ -544,6 +544,11 @@ fn packument_cache_eligible(repo_type: &str, age_gate_bypasses: bool) -> bool {
 /// recompute exactly the document its key names.
 #[derive(Clone)]
 struct PackumentScope {
+    /// The repository the request resolved to. It, not `repo_key`, scopes the
+    /// cache entry: a key can be reused by a different repository (rename, or
+    /// delete and create), and one repository's packument must never answer
+    /// for another's.
+    repo_id: uuid::Uuid,
     repo_key: String,
     package: String,
     base_url: String,
@@ -560,6 +565,7 @@ struct PackumentScope {
 
 impl PackumentScope {
     fn new(
+        repo_id: uuid::Uuid,
         repo_key: &str,
         package: &str,
         base_url: &str,
@@ -572,6 +578,7 @@ impl PackumentScope {
             (Arc::new(members), digest)
         });
         Self {
+            repo_id,
             repo_key: repo_key.to_string(),
             package: package.to_string(),
             base_url: base_url.to_string(),
@@ -600,7 +607,7 @@ impl PackumentScope {
 
     fn cache_key(&self, gzip: bool) -> String {
         packument_cache::member_scoped_cache_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -611,7 +618,7 @@ impl PackumentScope {
 
     fn flight_key(&self) -> String {
         packument_cache::member_scoped_flight_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -665,7 +672,7 @@ async fn get_package_metadata_cached(
     );
     // Server-side caching is safe for Remote AND Virtual, because #2490's
     // LISTEN/NOTIFY fanout (`invalidate_package_and_virtuals`, which explicitly
-    // walks `virtual_repo_keys`) drops the entry on every replica the moment a
+    // walks `virtual_repo_ids`) drops the entry on every replica the moment a
     // member publishes.
     //
     // A CLIENT-side freshness window is only safe for Remote. A Virtual repo may
@@ -716,8 +723,14 @@ async fn get_package_metadata_cached(
     } else {
         None
     };
-    let mut scope =
-        PackumentScope::new(repo_key, package_name, base_url, want_abbreviated, members);
+    let mut scope = PackumentScope::new(
+        repo.id,
+        repo_key,
+        package_name,
+        base_url,
+        want_abbreviated,
+        members,
+    );
     if repo.repo_type == RepositoryType::Virtual {
         // One indexed config read on hits too: the toggle is part of the key.
         let isolate = fetch_npm_virtual_isolate(&state.db, repo.id)
@@ -818,12 +831,12 @@ async fn evict_missing_packument(cache: &NpmPackumentCache, scope: &PackumentSco
     match scope.member_list() {
         Some(list) => {
             cache
-                .invalidate_member_list(&scope.repo_key, &scope.package, list)
+                .invalidate_member_list(scope.repo_id, &scope.package, list)
                 .await
         }
         None => {
             cache
-                .invalidate_package(&scope.repo_key, &scope.package)
+                .invalidate_package(scope.repo_id, &scope.package)
                 .await
         }
     }
@@ -857,7 +870,7 @@ async fn compute_and_store_packument(
 ) -> Result<CachedPackument, Response> {
     // Capture the invalidation generation BEFORE computing, so a publish
     // that lands mid-compute wins over the data computed from before it.
-    let store_guard = cache.begin_store(&scope.repo_key, &scope.package);
+    let store_guard = cache.begin_store(scope.repo_id, &scope.package);
     // No caller is threaded here, deliberately (#3323). This computes a SHARED
     // cache entry — including from the background stale-refresh task, which
     // has no caller at all — so it must not depend on who asked. A Remote
@@ -913,6 +926,16 @@ async fn compute_and_store_packument(
     if !is_cacheable_packument_content_type(&content_type) {
         return Err(response);
     }
+    // A Remote document is computed by resolving `repo_key` again. If that key
+    // stopped naming `scope.repo_id` meanwhile (a rename, or a delete and a
+    // new repository under the key), the body is another repository's, and
+    // storing it under this id would serve it to this repository's readers.
+    // It still answers this request, which addressed the key.
+    let storable = scope.virtual_repo.is_some()
+        || matches!(
+            resolve_npm_repo(&state.db, &scope.repo_key).await,
+            Ok(current) if current.id == scope.repo_id
+        );
 
     // STREAMING-EXEMPT: capped metadata read (a computed npm packument JSON, not an artifact blob); bounded to <=128 MiB via NPM_PACKUMENT_BUFFER_CAP so a hostile/broken upstream cannot OOM us; over-cap is surfaced as an error and left uncached; tracked under #1608
     let body_bytes = axum::body::to_bytes(response.into_body(), NPM_PACKUMENT_BUFFER_CAP)
@@ -932,13 +955,15 @@ async fn compute_and_store_packument(
         content_encoding: None,
         etag: etag.clone(),
     };
-    cache
-        .store_guarded(
-            &store_guard,
-            &scope.cache_key(false),
-            identity_entry.clone(),
-        )
-        .await;
+    if storable {
+        cache
+            .store_guarded(
+                &store_guard,
+                &scope.cache_key(false),
+                identity_entry.clone(),
+            )
+            .await;
+    }
 
     // Encoder failure is not fatal: the identity variant serves this client
     // and later gzip clients recompute.
@@ -950,9 +975,11 @@ async fn compute_and_store_packument(
                 content_encoding: Some("gzip".to_string()),
                 etag,
             };
-            cache
-                .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
-                .await;
+            if storable {
+                cache
+                    .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
+                    .await;
+            }
             Some(entry)
         }
         Err(_) => None,
@@ -998,14 +1025,12 @@ pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
 pub(crate) async fn invalidate_packument_caches(
     state: &SharedState,
     repo_id: uuid::Uuid,
-    repo_key: &str,
     package: &str,
 ) {
     let Some(cache) = state.npm_packument_cache.as_ref() else {
         return;
     };
-    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, repo_key, package)
-        .await;
+    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, package).await;
 }
 
 use crate::api::middleware::auth::require_auth_with_bearer_fallback;
@@ -7038,7 +7063,7 @@ async fn publish_package(
     .execute(&state.db)
     .await;
 
-    invalidate_packument_caches(state, repo.id, &repo.key, package_name).await;
+    invalidate_packument_caches(state, repo.id, package_name).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7167,7 +7192,7 @@ async fn dist_tags_put(
     .await
     .map_err(map_db_err)?;
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7226,7 +7251,7 @@ async fn dist_tags_delete(
         .into_response());
     }
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7470,7 +7495,7 @@ async fn unpublish_npm_rows(
         .bind(repo.id)
         .execute(&state.db)
         .await;
-    invalidate_packument_caches(state, repo.id, &repo.key, package).await;
+    invalidate_packument_caches(state, repo.id, package).await;
     info!(
         "npm unpublish: {} versions {:?} from repo {}",
         package, removed_versions, repo.key
@@ -16761,6 +16786,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|r| panic!("resolve members: HTTP {}", r.status()));
         let warm_key = PackumentScope::new(
+            virtual_id,
             &virtual_key,
             "widget",
             base_url,
@@ -19317,6 +19343,135 @@ mod db_cov_tests {
         // upstream fetch across both requests.
     }
 
+    /// The computed-packument cache belongs to a repository, not to its key. A
+    /// private Remote's cached packument must not be served once a different,
+    /// public repository takes the same key (rename, or delete and create).
+    #[tokio::test]
+    async fn packument_cache_entry_does_not_follow_a_reused_repository_key() {
+        use axum::http::StatusCode;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let packument = |version: &str| {
+            serde_json::json!({
+                "name": "reused-widget",
+                "dist-tags": { "latest": version },
+                "versions": {
+                    version: {
+                        "name": "reused-widget",
+                        "version": version,
+                        "dist": {
+                            "tarball": format!(
+                                "https://registry.example.test/reused-widget/-/reused-widget-{version}.tgz"
+                            )
+                        }
+                    }
+                }
+            })
+        };
+        let private_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("6.6.6-private")))
+            .mount(&private_upstream)
+            .await;
+        let public_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("1.0.0")))
+            .mount(&public_upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2")
+            .bind(private_upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure the private remote");
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        let (warm, _, warmed) = fetch_packument_json(&state, &fx.repo_key, "reused-widget").await;
+
+        // Let the warm request's upstream fetch settle first: the proxy layer
+        // coalesces in-flight fetches by repository key and path, which is a
+        // separate concern from this cache. This read joins that fetch if it
+        // is still running and returns once it is done.
+        let _ = super::get_package_metadata(
+            &state,
+            None,
+            &fx.repo_key,
+            "reused-widget",
+            "http://localhost",
+            false,
+        )
+        .await;
+
+        // The private repository gives up its key, and a public repository
+        // with its own upstream takes it.
+        sqlx::query("UPDATE repositories SET key = key || '-old' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("rename the private repository");
+        let (new_id, _new_key, new_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query(
+            "UPDATE repositories SET key = $1, is_public = true, upstream_url = $2 WHERE id = $3",
+        )
+        .bind(&fx.repo_key)
+        .bind(public_upstream.uri())
+        .bind(new_id)
+        .execute(&fx.pool)
+        .await
+        .expect("a public repository takes the key");
+
+        // Read through a replica sharing only the packument cache (as replicas
+        // share its Redis tier), whose own proxy storage holds nothing for the
+        // key, so only the packument cache can carry the old document over.
+        let replica_dir = std::env::temp_dir().join(format!("npm-key-reuse-{new_id}"));
+        std::fs::create_dir_all(&replica_dir).expect("replica storage dir");
+        let replica_path = replica_dir.to_str().unwrap();
+        let replica_proxy = std::sync::Arc::new(crate::services::proxy_service::ProxyService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(crate::services::storage_service::StorageService::new(
+                std::sync::Arc::new(crate::services::storage_service::FilesystemBackend::new(
+                    replica_dir.clone(),
+                )),
+            )),
+            crate::services::proxy_cache_scope::ProxyCacheScope::from_deployment_id(new_id),
+        ));
+        let mut replica = tdh::build_state_with_proxy(fx.pool.clone(), replica_path, replica_proxy);
+        std::sync::Arc::get_mut(&mut replica)
+            .expect("fresh replica state")
+            .npm_packument_cache = state.npm_packument_cache.clone();
+        let (status, _, served) =
+            fetch_packument_json(&replica, &fx.repo_key, "reused-widget").await;
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(new_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(new_dir);
+        let _ = std::fs::remove_dir_all(&replica_dir);
+        fx.teardown().await;
+
+        assert_eq!(warm, StatusCode::OK, "premise: packument served and cached");
+        assert!(
+            warmed["versions"]["6.6.6-private"].is_object(),
+            "premise: {warmed}"
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            served["versions"]["6.6.6-private"].is_null()
+                && served["versions"]["1.0.0"].is_object(),
+            "the new repository's own upstream must answer, got {served}"
+        );
+    }
+
     /// Regression test for the missing HTTP caching this change adds: on an
     /// unpatched build a packument response carries no `ETag` and no
     /// `Cache-Control`, and a conditional re-request is answered with another
@@ -19988,7 +20143,7 @@ mod db_cov_tests {
             return;
         };
         let package = "trash-restore-5779";
-        let (member_id, member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
+        let (member_id, _member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
 
         // Into the trash behind the handlers' back, then a fresh Virtual entry without it
         let trashed: uuid::Uuid = sqlx::query_scalar(
@@ -20000,7 +20155,7 @@ mod db_cov_tests {
         .fetch_one(&fx.pool)
         .await
         .expect("trash 1.0.0");
-        super::invalidate_packument_caches(&fx.state, member_id, &member_key, package).await;
+        super::invalidate_packument_caches(&fx.state, member_id, package).await;
         let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
         assert!(warm["versions"]["1.0.0"].is_null(), "got {warm:?}");
         assert!(warm["versions"]["2.0.0"].is_object(), "got {warm:?}");
