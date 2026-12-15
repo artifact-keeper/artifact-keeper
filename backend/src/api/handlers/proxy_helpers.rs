@@ -12146,11 +12146,17 @@ pub(crate) enum RescanReplacement {
 ///   lower severity that an opted-in severity threshold would serve) is
 ///   [`ProxyScanInconclusive::RequestPinned`].
 /// * **Any other blocking verdict** is replaced by a `clean` one only when
-///   the rescan cataloged at least as many components as the stored verdict
-///   was graded on; otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
+///   the rescan cataloged at least as many components as the largest catalog
+///   any recorded scan of the digest has reported
+///   ([`ProxyScanService::lookup_verdict_catalog`](crate::services::proxy_scan_service::ProxyScanService::lookup_verdict_catalog));
+///   otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
 ///   that reported no catalog counts as having cataloged nothing.
 /// * Every other replacement (no stored row, a stored `clean`, a rescan that
 ///   finds vulnerabilities) is allowed, as before.
+///
+/// The bar is the high-water mark, not the count the CURRENT verdict was
+/// graded on: a partial rescan that still reports a finding replaces the row
+/// and would otherwise lower the bar for the next one (GHSA-59r3-w7wc-7j42).
 ///
 /// Severities rank as the download gate ranks them: a blocking verdict with
 /// no recorded severity counts as the most severe.
@@ -12209,6 +12215,8 @@ async fn scan_and_record(
 
     let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
+    // A rescan writes only over the row its replacement rule compared with.
+    let mut observed = None;
     if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
@@ -12222,7 +12230,8 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
-        let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
+        observed = Some(stored.as_ref().and_then(|row| row.4));
+        let stored_row = stored.as_ref().map(|(v, c, p, sev, _)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
             pin_identity: p.as_deref(),
@@ -12249,16 +12258,27 @@ async fn scan_and_record(
             }
         }
     }
-    record_verdict_row(
+    let written = record_verdict_row(
         &pss,
         repo_id,
         digest,
         &filename,
         &verdict,
         pin.as_deref(),
-        None,
+        observed,
     )
     .await;
+    if !written {
+        // Only a rescan passes `observed`: another scan recorded a verdict for
+        // this digest between the read above and this write. The comparison
+        // was with a row that is gone, so nothing is overwritten.
+        tracing::warn!(
+            repo_id = %repo_id, file = %filename, digest = %digest,
+            "proxy rescan: the stored verdict changed while the rescan ran; inconclusive, \
+             stored verdict unchanged"
+        );
+        return Err(ProxyScanInconclusive::ScanFailed);
+    }
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
     Ok(verdict)
 }
@@ -15694,6 +15714,83 @@ mod tests {
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
         format!("{:?}", rescan_replacement(stored, new))
+    }
+
+    /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
+    /// (`cleared_only_by_a_rescan_as_thorough_as_any_before`): over any
+    /// sequence of rescans, a blocking verdict stops blocking only on a rescan
+    /// that cataloged at least as many components as every scan before it.
+    ///
+    /// The stored row is modelled as the upsert leaves it: the verdict is
+    /// replaced, the bar is the running maximum.
+    mod rescan_sequence_props {
+        use super::super::{rescan_replacement, RescanReplacement, StoredRescanRow};
+        use crate::services::scanner_service::{aggregate_proxy_verdict, ProxyScanVerdict};
+        use proptest::prelude::*;
+
+        fn rescan(vulnerable: bool, cataloged: Option<i32>) -> ProxyScanVerdict {
+            let findings = if vulnerable {
+                vec![crate::models::security::RawFinding {
+                    severity: crate::models::security::Severity::High,
+                    title: "CVE test".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2026-0001".to_string()),
+                    affected_component: Some("x".to_string()),
+                    affected_version: Some("1.0".to_string()),
+                    fixed_version: None,
+                    source: Some("grype".to_string()),
+                    source_url: None,
+                    finding_class: crate::models::security::FindingClass::Vulnerability,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut v = aggregate_proxy_verdict(&findings, Some("grype-test".to_string()));
+            v.components_cataloged = cataloged;
+            v
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+
+            #[test]
+            fn a_blocking_verdict_is_cleared_only_by_a_rescan_as_thorough_as_any_before(
+                first in 0i32..40,
+                rescans in proptest::collection::vec(
+                    (any::<bool>(), proptest::option::of(0i32..40)),
+                    0..8,
+                ),
+            ) {
+                let mut verdict = "vulnerable";
+                let mut bar: Option<i32> = Some(first);
+                let mut most_seen = first;
+                for (vulnerable, cataloged) in rescans {
+                    let new = rescan(vulnerable, cataloged);
+                    let stored = StoredRescanRow {
+                        verdict,
+                        components_cataloged: bar,
+                        pin_identity: None,
+                        max_severity: Some("high"),
+                    };
+                    if matches!(
+                        rescan_replacement(Some(stored), &new),
+                        RescanReplacement::Refuse(_)
+                    ) {
+                        continue; // inconclusive: the stored row is untouched
+                    }
+                    let seen = cataloged.unwrap_or(0);
+                    if verdict == "vulnerable" && !vulnerable {
+                        prop_assert!(
+                            seen >= most_seen,
+                            "cleared by a rescan that cataloged {seen}, after one that cataloged {most_seen}"
+                        );
+                    }
+                    verdict = new.verdict_token();
+                    bar = Some(bar.unwrap_or(0).max(seen));
+                    most_seen = most_seen.max(seen);
+                }
+            }
+        }
     }
 
     /// A rescan replaces a stored `vulnerable` verdict with `clean` only when
