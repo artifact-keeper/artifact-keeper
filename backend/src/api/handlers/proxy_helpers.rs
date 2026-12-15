@@ -6755,8 +6755,8 @@ pub(crate) async fn effective_virtual_scan_policy(
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
-    let rows = read_scan_config_rows(db, virtual_id, &[virtual_id, member_id]).await?;
-    Ok(combined_member_policy(&rows, virtual_id, member_id))
+    let rows = read_chain_scan_configs(db, virtual_id, &[member_id]).await?;
+    Ok(chain_policy(rows.iter().map(|row| row.2.as_ref())))
 }
 
 /// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
@@ -15108,19 +15108,147 @@ pub(crate) async fn virtual_member_scan_policies(
     if !members.iter().any(scannable) {
         return Ok(vec![None; members.len()]);
     }
-    let mut ids: Vec<Uuid> = members
+    let ids: Vec<Uuid> = members
         .iter()
         .filter(|m| scannable(m))
         .map(|m| m.id)
         .collect();
-    ids.push(virtual_id);
-    let rows = read_scan_config_rows(db, virtual_id, &ids).await?;
+    let rows = read_chain_scan_configs(db, virtual_id, &ids).await?;
     Ok(members
         .iter()
         .map(|member| {
             scannable(member)
-                .then(|| combined_member_policy(&rows, virtual_id, member.id))
+                .then(|| {
+                    chain_policy(
+                        rows.iter()
+                            .filter(|row| row.0 == member.id)
+                            .map(|row| row.2.as_ref()),
+                    )
+                })
                 .flatten()
+        })
+        .collect())
+}
+
+/// The virtuals on the way from the requested virtual `$1` down to each of the
+/// members `$2`, as two recursive CTEs: `down(id)` is `$1` and every virtual
+/// nested under it; `up(member_id, repo_id)` is, for each member, every
+/// virtual that contains it directly or through nesting AND lies under `$1`.
+/// The walk up never leaves `down`: every repository on a path from `$1` to a
+/// member is one of `$1`'s descendants, so a member shared with unrelated
+/// virtuals costs nothing for them. Both use `UNION`, so a membership cycle
+/// ends the walk.
+macro_rules! virtual_chain_cte_sql {
+    () => {
+        r#"
+        WITH RECURSIVE down(id) AS (
+            SELECT $1::uuid
+            UNION
+            SELECT vrm.member_repo_id
+              FROM down
+              JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = down.id
+              JOIN repositories r
+                ON r.id = vrm.member_repo_id AND r.repo_type = 'virtual'
+        ),
+        up(member_id, repo_id) AS (
+            SELECT m.id, vrm.virtual_repo_id
+              FROM unnest($2::uuid[]) AS m(id)
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = m.id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+            UNION
+            SELECT up.member_id, vrm.virtual_repo_id
+              FROM up
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = up.repo_id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+        )"#
+    };
+}
+
+/// `(member, nested virtual)` for every virtual strictly between `virtual_id`
+/// and each of `member_ids`: the requested virtual and the member themselves
+/// are left out. For a gate that reads each owner's policy itself (the OCI
+/// blob re-block) and has to count a nested virtual as an owner too.
+pub(crate) async fn nested_virtuals_between(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        " SELECT member_id, repo_id FROM up WHERE repo_id <> $1 AND repo_id <> member_id"
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+}
+
+/// One side of a member's chain: `(member, repository on its chain, that
+/// repository's `scan_configs` row if it has one)`.
+type ChainScanConfig = (Uuid, Uuid, Option<ScanConfigRow>);
+
+/// The `scan_configs` of every repository on the way from `virtual_id` to
+/// each of `member_ids`, in ONE read: the requested virtual, the member, and
+/// every nested virtual between them. A nested virtual is a pane an operator
+/// can point clients at and configure like any other, so its policy must hold
+/// when the same member is reached through a virtual that contains it;
+/// reading only the two ends dropped it.
+///
+/// A member reachable along several paths gets the virtuals of all of them,
+/// which errs toward the stricter policy. A repository without a row comes
+/// back with `None` and reads as the column defaults, exactly as the two ends
+/// always have. An unreadable config is the retryable 503 of
+/// [`scan_config_unreadable`].
+async fn read_chain_scan_configs(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<ChainScanConfig>, Response> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<bool>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        r#",
+        chain(member_id, repo_id) AS (
+            SELECT member_id, repo_id FROM up
+            UNION
+            SELECT m.id, m.id FROM unnest($2::uuid[]) AS m(id)
+            UNION
+            SELECT m.id, $1::uuid FROM unnest($2::uuid[]) AS m(id)
+        )
+        SELECT chain.member_id, chain.repo_id, sc.scan_on_proxy, sc.proxy_scan_action,
+               sc.block_on_policy_violation, sc.severity_threshold
+          FROM chain
+          LEFT JOIN scan_configs sc ON sc.repository_id = chain.repo_id
+        "#
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            repo_id = %virtual_id, error = %e,
+            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
+        );
+        scan_config_unreadable()
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(member, repo, enabled, action, block, threshold)| {
+            let config = match (enabled, action, block, threshold) {
+                (Some(enabled), Some(action), Some(block), Some(threshold)) => {
+                    Some((enabled, action, block, threshold))
+                }
+                _ => None,
+            };
+            (member, repo, config)
         })
         .collect())
 }
@@ -15157,30 +15285,29 @@ async fn read_scan_config_rows(
         .collect())
 }
 
-/// The stricter-of-two policy for `member_id` behind `virtual_id`, from rows
-/// already read by [`read_scan_config_rows`]: [`stricter_scan_policy`] plus
-/// [`combined_severity_gate`] (so record-only, #3645, resolves the same way
-/// everywhere). `None` when neither side scans.
-fn combined_member_policy(
-    rows: &[(Uuid, ScanConfigRow)],
-    virtual_id: Uuid,
-    member_id: Uuid,
+/// The policy a member is served under, from the `scan_configs` of every
+/// side of its chain (`None` for a side without a row): the requested
+/// virtual, any nested virtual on the way, and the member itself. Folds
+/// [`stricter_scan_policy`] and the stricter severity gate over all of them,
+/// then applies [`combined_severity_gate`] (so record-only, #3645, resolves
+/// the same way everywhere). For two sides this is exactly the stricter-of-two
+/// of #3023. `None` when no side scans.
+fn chain_policy<'a>(
+    sides: impl Iterator<Item = Option<&'a ScanConfigRow>>,
 ) -> Option<MemberScanPolicy> {
-    let config = |id: Uuid| scan_policy_from_row(rows.iter().find(|r| r.0 == id).map(|r| &r.1));
-    let (virtual_enabled, virtual_action, virtual_gate) = config(virtual_id);
-    let (member_enabled, member_action, member_gate) = config(member_id);
-    let (enabled, action) = stricter_scan_policy(
-        virtual_enabled,
-        virtual_action,
-        member_enabled,
-        member_action,
-    );
-    enabled.then(|| {
-        (
-            action,
-            combined_severity_gate(action, virtual_gate, member_gate),
-        )
-    })
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    let (enabled, action, gate) = sides.map(scan_policy_from_row).reduce(
+        |(enabled, action, gate), (side_enabled, side_action, side_gate)| {
+            let (enabled, action) =
+                stricter_scan_policy(enabled, action, side_enabled, side_action);
+            (
+                enabled,
+                action,
+                ProxySeverityGate::stricter(gate, side_gate),
+            )
+        },
+    )?;
+    enabled.then(|| (action, combined_severity_gate(action, gate, gate)))
 }
 
 /// A Virtual download walk with scan-on-proxy (#4100), over an
@@ -29911,6 +30038,75 @@ mod tests {
         );
     }
 
+    /// A nested virtual's scan-on-proxy policy holds when its Remote member
+    /// is reached through the virtual that contains it, on the batched and
+    /// the per-member read alike; a virtual elsewhere in the graph does not
+    /// leak its policy in.
+    #[tokio::test]
+    async fn nested_virtual_scan_policy_applies_through_the_root() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::proxy_scan_service::ProxyScanAction;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (root_id, _rk, rd) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (mid_id, _mk, md) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (unrelated_id, _uk, ud) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        db_helpers::link_member(&pool, root_id, mid_id, 1).await;
+        let up = "http://upstream.example.test";
+        let (nested_leaf, _, ld) = tdh::attach_remote_member(&pool, mid_id, "maven", up, 1).await;
+        let (direct_leaf, _, dd) = tdh::attach_remote_member(&pool, root_id, "maven", up, 2).await;
+        // The unrelated virtual also contains the direct leaf and is
+        // fail-closed, but it is not on any path from the root.
+        db_helpers::link_member(&pool, unrelated_id, direct_leaf, 1).await;
+        tdh::enable_proxy_scan(&pool, unrelated_id, "fail_closed").await;
+
+        let members = fetch_virtual_members(&pool, root_id).await.expect("root");
+        let read = |label: &'static str| {
+            let (pool, members) = (pool.clone(), members.clone());
+            async move {
+                let batched = virtual_member_scan_policies(&pool, root_id, &members)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: batched"));
+                let mut out = Vec::new();
+                for (member, got) in members.iter().zip(batched) {
+                    let single = effective_virtual_scan_policy(&pool, root_id, member.id)
+                        .await
+                        .unwrap_or_else(|_| panic!("{label}: single"));
+                    assert_eq!(got, single, "{label}: batched and per-member agree");
+                    out.push((member.id, got.map(|p| p.0)));
+                }
+                out
+            }
+        };
+        let before = read("no policy").await;
+        tdh::enable_proxy_scan(&pool, mid_id, "fail_closed").await;
+        let after = read("nested fail-closed").await;
+
+        cleanup_member_graph(
+            &pool,
+            &[root_id, mid_id, unrelated_id, nested_leaf, direct_leaf],
+            user_id,
+            &[rd, md, ud, ld, dd],
+        )
+        .await;
+
+        assert_eq!(
+            before,
+            vec![(nested_leaf, None), (direct_leaf, None)],
+            "nothing on either member's chain scans"
+        );
+        assert_eq!(
+            after,
+            vec![
+                (nested_leaf, Some(ProxyScanAction::FailClosed)),
+                (direct_leaf, None)
+            ],
+            "the nested virtual's policy reaches its own member only"
+        );
+    }
+
     /// Priority flattening rule (#3840): depth-first pre-order. A nested
     /// virtual's leaves are inlined at the slot the nested virtual occupies
     /// in its parent's priority order, and within the nested virtual by its
@@ -34339,25 +34535,72 @@ mod scan_policy_read_tests {
     }
 
     #[test]
-    fn combined_member_policy_is_the_stricter_of_two() {
-        let (virt, member, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let rows = vec![
-            (virt, row(false, "fail_closed")),
-            (member, row(true, "fail_open")),
-        ];
-        // The virtual's fail-closed action wins even though only the member scans.
+    fn chain_policy_is_the_strictest_side() {
+        let off = row(false, "fail_closed");
+        let open = row(true, "fail_open");
+        let closed = row(true, "fail_closed");
+        let record = row(true, "record_only");
+        let policy = |sides: &[Option<&ScanConfigRow>]| chain_policy(sides.iter().copied());
+        // Two sides, as before: a fail-closed action wins even from a side
+        // that does not itself scan.
         assert_eq!(
-            combined_member_policy(&rows, virt, member).map(|p| p.0),
+            policy(&[Some(&off), Some(&open)]).map(|p| p.0),
             Some(ProxyScanAction::FailClosed)
         );
-        // Neither side scans: no policy.
-        assert_eq!(combined_member_policy(&rows, virt, other), None);
+        // No side scans: no policy.
+        assert_eq!(policy(&[None, None]), None);
+        assert_eq!(policy(&[]), None);
         // Record-only on every enabled side stays record-only.
-        let rec = vec![(member, row(true, "record_only"))];
         assert_eq!(
-            combined_member_policy(&rec, virt, member),
+            policy(&[None, Some(&record)]),
             Some((ProxyScanAction::RecordOnly, ProxySeverityGate::RecordOnly))
         );
+        // A nested virtual in the middle counts like either end.
+        assert_eq!(
+            policy(&[None, Some(&closed), None]).map(|p| p.0),
+            Some(ProxyScanAction::FailClosed)
+        );
+        assert_eq!(
+            policy(&[Some(&record), Some(&open), Some(&record)]).map(|p| p.0),
+            Some(ProxyScanAction::FailOpen)
+        );
+    }
+
+    proptest::proptest! {
+        /// The policy does not depend on the order the sides are read in,
+        /// and adding a side never weakens it: a fail-closed side anywhere
+        /// gives fail-closed, and a scanning side anywhere gives a policy.
+        #[test]
+        fn chain_policy_is_order_independent_and_never_weakened(
+            sides in proptest::collection::vec(
+                proptest::option::of((
+                    proptest::bool::ANY,
+                    proptest::sample::select(vec!["fail_open", "fail_closed", "record_only"]),
+                )),
+                0..6,
+            ),
+            rotate in 0usize..6,
+        ) {
+            let rows: Vec<Option<ScanConfigRow>> = sides
+                .iter()
+                .map(|s| s.map(|(enabled, action)| row(enabled, action)))
+                .collect();
+            let forward = chain_policy(rows.iter().map(|r| r.as_ref()));
+            let mut rotated = rows.clone();
+            if !rotated.is_empty() {
+                let by = rotate % rotated.len();
+                rotated.rotate_left(by);
+            }
+            rotated.reverse();
+            proptest::prop_assert_eq!(forward, chain_policy(rotated.iter().map(|r| r.as_ref())));
+
+            let any_enabled = sides.iter().flatten().any(|(enabled, _)| *enabled);
+            let any_closed = sides.iter().flatten().any(|(_, action)| *action == "fail_closed");
+            proptest::prop_assert_eq!(forward.is_some(), any_enabled);
+            if any_enabled && any_closed {
+                proptest::prop_assert_eq!(forward.map(|p| p.0), Some(ProxyScanAction::FailClosed));
+            }
+        }
     }
 }
 
