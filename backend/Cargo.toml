@@ -263,6 +263,9 @@ prost-build.workspace = true
 
 [dev-dependencies]
 tokio-test = "0.4"
+# Property tests for the pure decision cores touched by the backported
+# security fixes; already a dev-dependency on main.
+proptest = "1"
 # setrlimit(RLIMIT_FSIZE) in the filesystem storage tests, to make a write
 # fail on demand (#4646). Already in the tree transitively.
 libc = "0.2"
