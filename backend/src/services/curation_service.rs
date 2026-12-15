@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::curation::{CurationDecision, CurationPackage, CurationRule};
 use crate::services::version_order::{compare_digit_runs, compare_natural_segment};
+use crate::services::version_semantics::VersionSemantics;
 
 /// Result of evaluating a package against curation rules.
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +153,11 @@ impl CurationService {
     /// `format` (the repository's format key, `None` when the caller does not
     /// know it) also lets `popularity` rules contribute their name-only
     /// checks (#5159); see [`Self::evaluate_proxy_rules`].
+    ///
+    /// A version constraint is evaluated with the ordering of the
+    /// repository's own format ([`VersionSemantics::for_format`]), read from
+    /// the repository row as the staging path does, so it does not depend on
+    /// the caller knowing the format.
     pub async fn evaluate_pep503_package(
         &self,
         staging_repo_id: Uuid,
@@ -161,11 +167,21 @@ impl CurationService {
         version: Option<&str>,
     ) -> Result<RuleEvaluation, sqlx::Error> {
         let rules = self.fetch_applicable_rules(staging_repo_id).await?;
+        // The ordering only matters when a rule compares versions and the
+        // request names one; otherwise the repository row is not read.
+        let compares_versions =
+            version.is_some() && rules.iter().any(|r| r.version_constraint.trim() != "*");
+        let semantics = if compares_versions {
+            self.repository_version_semantics(staging_repo_id).await?
+        } else {
+            VersionSemantics::Generic
+        };
 
-        Ok(Self::evaluate_proxy_rules(
+        Ok(Self::evaluate_proxy_rules_with(
             &rules,
             default_action,
             format,
+            semantics,
             package_name,
             version,
         ))
@@ -199,10 +215,36 @@ impl CurationService {
     /// * `publisher_trust` rules are skipped: they need the registry
     ///   metadata (and for attestations a Rekor round-trip) that a download
     ///   request does not carry.
+    ///
+    /// On this line every production caller goes through
+    /// [`Self::evaluate_pep503_package`], which picks the version ordering
+    /// itself, so this format-derived entry point is only used by tests.
+    #[cfg(test)]
     pub(crate) fn evaluate_proxy_rules(
         rules: &[CurationRule],
         default_action: &str,
         format: Option<&str>,
+        package_name: &str,
+        version: Option<&str>,
+    ) -> RuleEvaluation {
+        let semantics = format.map_or(VersionSemantics::Generic, VersionSemantics::for_format);
+        Self::evaluate_proxy_rules_with(
+            rules,
+            default_action,
+            format,
+            semantics,
+            package_name,
+            version,
+        )
+    }
+
+    /// [`Self::evaluate_proxy_rules`] with the version ordering chosen by the
+    /// caller.
+    fn evaluate_proxy_rules_with(
+        rules: &[CurationRule],
+        default_action: &str,
+        format: Option<&str>,
+        semantics: VersionSemantics,
         package_name: &str,
         version: Option<&str>,
     ) -> RuleEvaluation {
@@ -217,7 +259,7 @@ impl CurationService {
                         version,
                         None,
                         true,
-                        false,
+                        semantics,
                     );
                     if eval.rule_id.is_some() {
                         // A matching allow serves; a pending flag is still
@@ -268,7 +310,7 @@ impl CurationService {
             version,
             None,
             true,
-            false,
+            semantics,
         );
         // The column CHECK limits the stance to `allow` / `review`, both of
         // which serve, so a pending flag carries the outcome.
@@ -276,6 +318,22 @@ impl CurationService {
             Some(flag) if default.action != "block" => flag,
             _ => default,
         }
+    }
+
+    /// The version ordering of a repository's format. A repository that no
+    /// longer exists has no requests to decide; it gets the generic ordering.
+    async fn repository_version_semantics(
+        &self,
+        repository_id: Uuid,
+    ) -> Result<VersionSemantics, sqlx::Error> {
+        let format: Option<String> =
+            sqlx::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_optional(&self.db)
+                .await?;
+        Ok(format.map_or(VersionSemantics::Generic, |f| {
+            VersionSemantics::for_format(&f)
+        }))
     }
 
     // ---------------------------------------------------------------------------
@@ -320,7 +378,7 @@ impl CurationService {
                 // #4040: conda-format repos evaluate version constraints with
                 // conda's own ordering, so a rule and the client's solver draw
                 // the line in the same place.
-                let conda_semantics = crate::services::conda_semantics::is_conda_format(format);
+                let semantics = VersionSemantics::for_format(format);
                 let eval = Self::evaluate_rules(
                     std::slice::from_ref(rule),
                     "allow",
@@ -328,7 +386,7 @@ impl CurationService {
                     Some(version),
                     architecture,
                     false,
-                    conda_semantics,
+                    semantics,
                 );
                 match eval.rule_id {
                     None => CurationDecision::NotApplicable, // rule did not match
@@ -951,7 +1009,7 @@ impl CurationService {
             Some(version),
             architecture,
             false,
-            false,
+            VersionSemantics::Generic,
         )
     }
 
@@ -961,14 +1019,13 @@ impl CurationService {
     /// `fold_names` folds both the rule pattern and the package name per PEP 503
     /// before matching (see [`Self::evaluate_pep503_package`]).
     ///
-    /// `conda_semantics` switches version-constraint evaluation from the
-    /// generic segment comparator to conda's own ordering (epochs,
-    /// pre-releases, local segments) via
-    /// [`crate::services::conda_semantics::version_constraint_matches`]
-    /// (#4040). It is set by the format-aware typed dispatch for conda-format
-    /// repositories; every format-less caller keeps the generic comparator.
-    /// An unparseable conda version fails closed (the rule does not match) —
-    /// the same disposition the generic path gives an unknown version.
+    /// `semantics` chooses the ordering a version constraint is evaluated
+    /// with ([`VersionSemantics`]): conda's for conda-format repositories
+    /// (#4040), PEP 440 for PyPI and SemVer for npm, so a rule and the
+    /// client's resolver draw the line in the same place; every format-less
+    /// caller keeps the generic comparator. An unparseable conda version
+    /// fails closed (the rule does not match), the same disposition the
+    /// generic path gives an unknown version.
     ///
     /// Only `rule_type = "pattern"` rules participate: typed rules
     /// (`publisher_trust`, `popularity`, #2947) default their
@@ -985,7 +1042,7 @@ impl CurationService {
         version: Option<&str>,
         architecture: Option<&str>,
         fold_names: bool,
-        conda_semantics: bool,
+        semantics: VersionSemantics,
     ) -> RuleEvaluation {
         let folded_name = fold_names.then(|| Self::fold_pep503(package_name));
 
@@ -1006,13 +1063,7 @@ impl CurationService {
             let constraint = rule.version_constraint.trim();
             match version {
                 Some(v) => {
-                    let matches = if conda_semantics {
-                        crate::services::conda_semantics::version_constraint_matches(constraint, v)
-                            .unwrap_or(false)
-                    } else {
-                        Self::version_matches(constraint, v)
-                    };
-                    if !matches {
+                    if !semantics.constraint_matches(constraint, v) {
                         continue;
                     }
                 }
@@ -1483,6 +1534,31 @@ mod tests {
         }
     }
 
+    /// GHSA-mgvw-7cm5-2jcr: the in-memory proxy evaluation orders versions
+    /// the way the repository format's resolver does.
+    #[test]
+    fn proxy_rules_use_the_formats_version_ordering() {
+        let block_below_2 = [make_rule("pkg", "< 2.0", "*", "block")];
+        let action = |format: Option<&str>, version: &str| {
+            CurationService::evaluate_proxy_rules(
+                &block_below_2,
+                "allow",
+                format,
+                "pkg",
+                Some(version),
+            )
+            .action
+        };
+        assert_eq!(action(Some("npm"), "2.0.0-rc.1"), "block");
+        assert_eq!(action(Some("pypi"), "2.0rc1"), "block");
+        assert_eq!(action(Some("npm"), "2.0.0"), "allow");
+        assert_eq!(action(Some("pypi"), "2.0"), "allow");
+        // No format, or a format without its own ordering: the generic
+        // comparator, which ranks a pre-release above its release.
+        assert_eq!(action(None, "2.0.0-rc.1"), "allow");
+        assert_eq!(action(Some("maven"), "2.0.0-rc.1"), "allow");
+    }
+
     // -- the laws proved in formal/ArtifactKeeper/Curation/RuleEvaluation.lean --
 
     mod rule_evaluation_props {
@@ -1520,8 +1596,13 @@ mod tests {
             (version, arch): (Option<&str>, Option<&str>),
         ) -> crate::services::curation_service::RuleEvaluation {
             CurationService::evaluate_rules(
-                rules, "default", "pkg", version, arch, false,
-                false, // the generic comparator, not conda's
+                rules,
+                "default",
+                "pkg",
+                version,
+                arch,
+                false,
+                crate::services::version_semantics::VersionSemantics::Generic,
             )
         }
 
@@ -2079,7 +2160,13 @@ mod tests {
                         None,
                     );
                     let before = CurationService::evaluate_rules(
-                        &without, default, name, None, None, true, false,
+                        &without,
+                        default,
+                        name,
+                        None,
+                        None,
+                        true,
+                        crate::services::version_semantics::VersionSemantics::Generic,
                     );
                     assert_eq!(
                         (got.action.as_str(), got.rule_id, got.reason.as_str()),
@@ -2097,6 +2184,7 @@ mod tests {
 
     #[test]
     fn test_proxy_rules_pattern_only_matches_pep503_evaluation() {
+        use crate::services::version_semantics::VersionSemantics::Pep440;
         // A pattern-only rule set must decide exactly as before the typed
         // rules joined the proxy path: PEP 503 folding, optional version.
         let rules = vec![
@@ -2114,7 +2202,7 @@ mod tests {
             let proxy =
                 CurationService::evaluate_proxy_rules(&rules, "allow", Some("pypi"), name, version);
             let legacy =
-                CurationService::evaluate_rules(&rules, "allow", name, version, None, true, false);
+                CurationService::evaluate_rules(&rules, "allow", name, version, None, true, Pep440);
             assert_eq!(proxy.action, legacy.action, "{name} {version:?}");
             assert_eq!(proxy.rule_id, legacy.rule_id, "{name} {version:?}");
             assert_eq!(proxy.reason, legacy.reason, "{name} {version:?}");
@@ -2406,6 +2494,102 @@ mod tests {
     }
 
     // -- typed rule persistence (#2947, DB-backed) ----------------------------
+
+    /// GHSA-mgvw-7cm5-2jcr: the proxy path of every format is decided with
+    /// that format's version ordering, not PyPI's and not the generic one.
+    #[tokio::test]
+    async fn proxy_path_uses_the_repository_formats_version_ordering() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user, _uname) = tdh::create_user(&pool).await;
+        let svc = CurationService::new(pool.clone());
+        // (format, constraint, version, blocked)
+        let cases = [
+            // PEP 440: a pre-release sorts before its release.
+            ("pypi", "< 2.0", "2.0rc1", true),
+            ("pypi", "< 2.0", "2.0.dev1", true),
+            ("pypi", "< 2.0", "2.0", false),
+            ("pypi", "< 2.0", "2.0.post1", false),
+            // SemVer, with the target written short.
+            ("npm", "< 2.0", "2.0.0-rc.1", true),
+            ("npm", "< 2.0.0", "2.0.0-nightly.1", true),
+            ("npm", "< 2.0", "2.0.0", false),
+            // Every other format keeps the generic ordering it had: Maven's
+            // `1.0-preview` is still at or above `1.0`.
+            ("maven", ">= 1.0", "1.0-preview", true),
+            ("cargo", ">= 1.0", "1.0.0", true),
+            ("cargo", "< 1.0", "1.0.0", false),
+        ];
+        let mut repos: std::collections::HashMap<(&str, &str), Uuid> = Default::default();
+        let mut got = Vec::new();
+        for (format, constraint, version, _) in cases {
+            let repo_id = match repos.get(&(format, constraint)) {
+                Some(id) => *id,
+                None => {
+                    let (id, _key, _path) = tdh::create_repo(&pool, "remote", format).await;
+                    svc.create_rule(
+                        Some(id),
+                        "pkg",
+                        constraint,
+                        "*",
+                        "block",
+                        10,
+                        "version bound",
+                        "pattern",
+                        &serde_json::json!({}),
+                        user,
+                    )
+                    .await
+                    .expect("create rule");
+                    repos.insert((format, constraint), id);
+                    id
+                }
+            };
+            // The ordering comes from the repository row, whether or not the
+            // caller knows the format.
+            let eval = svc
+                .evaluate_pep503_package(repo_id, "allow", None, "pkg", Some(version))
+                .await
+                .expect("evaluate");
+            let with_format = svc
+                .evaluate_pep503_package(repo_id, "allow", Some(format), "pkg", Some(version))
+                .await
+                .expect("evaluate with the format");
+            assert_eq!(
+                eval.action, with_format.action,
+                "{format} {constraint} {version}"
+            );
+            got.push(eval.action == "block");
+            // A request with no version skips the constrained rule.
+            let unversioned = svc
+                .evaluate_pep503_package(repo_id, "allow", None, "pkg", None)
+                .await
+                .expect("evaluate without a version");
+            assert_eq!(unversioned.action, "allow", "{format} {constraint}");
+        }
+        for id in repos.values() {
+            sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("cleanup rules");
+            sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("cleanup repo");
+        }
+        for ((format, constraint, version, blocked), got) in cases.into_iter().zip(got) {
+            assert_eq!(
+                got,
+                blocked,
+                "{format}: `{constraint}` on {version} should{} block",
+                if blocked { "" } else { " not" }
+            );
+        }
+    }
 
     // A global publisher_trust rule round-trips rule_type + config through
     // create/list/get, derives scope='global' from the absent staging repo,
