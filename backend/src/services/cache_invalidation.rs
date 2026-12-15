@@ -121,9 +121,15 @@ pub enum InvalidationEvent {
     /// the computed packument for `package` (#2490). `repo_keys` lists the
     /// hosting repository and every virtual repository containing it; each
     /// replica drops all of its cached packument variants (full/corgi ×
-    /// gzip/identity × base URL) for those keys, so a publish handled by one
-    /// replica is immediately visible through every replica instead of only
-    /// converging per-variant via stale-while-revalidate reads.
+    /// gzip/identity × base URL) for those repositories, so a publish handled
+    /// by one replica is immediately visible through every replica instead of
+    /// only converging per-variant via stale-while-revalidate reads.
+    ///
+    /// The scopes are repository ids, the packument cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted application-side by [`notify_npm_packument_invalidated`], not
     /// by a migration-142 trigger.
@@ -259,8 +265,11 @@ pub async fn apply_invalidation_event(
         }
         InvalidationEvent::NpmPackumentInvalidated { repo_keys, package } => {
             if let Some(cache) = handles.npm_packument_cache.as_ref() {
-                for repo_key in repo_keys {
-                    cache.invalidate_package(repo_key, package).await;
+                // Repository ids since GHSA-r6vp-hhh9-xm97. A scope that is not
+                // an id was sent by a replica on the previous release and names
+                // a key-scoped entry this replica never writes: nothing to drop.
+                for repo_id in repo_keys.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
+                    cache.invalidate_package(repo_id, package).await;
                 }
             }
         }
@@ -1102,21 +1111,24 @@ mod tests {
     }
 
     /// #2490: applying the npm event must drop every cached variant of the
-    /// package in every listed repo key, and nothing else.
+    /// package in every listed repository, and nothing else. The scopes are
+    /// repository ids (GHSA-r6vp-hhh9-xm97); a key-scoped scope from a replica
+    /// on the previous release is ignored.
     #[tokio::test]
     async fn applying_npm_packument_invalidated_evicts_listed_repo_keys_only() {
         let cache = in_process_packument_cache();
         let mut handles = test_handles();
         handles.npm_packument_cache = Some(cache.clone());
+        let (local, virtual_repo, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 
         // Both Accept variants of the target package in the hosting repo and
         // a containing virtual, plus two bystanders (other package, other
         // repo).
         let mut targeted = Vec::new();
-        for repo_key in ["npm-local", "npm-virtual"] {
+        for repo_id in [local, virtual_repo] {
             for abbreviated in [false, true] {
                 let key = npm_packument_cache::cache_key(
-                    repo_key,
+                    repo_id,
                     "@acme/webapp",
                     abbreviated,
                     false,
@@ -1127,8 +1139,8 @@ mod tests {
             }
         }
         let bystanders = [
-            npm_packument_cache::cache_key("npm-virtual", "other-pkg", false, false, "http://a"),
-            npm_packument_cache::cache_key("npm-other", "@acme/webapp", false, false, "http://a"),
+            npm_packument_cache::cache_key(virtual_repo, "other-pkg", false, false, "http://a"),
+            npm_packument_cache::cache_key(other, "@acme/webapp", false, false, "http://a"),
         ];
         for key in &bystanders {
             cache.store(key, cached_packument_entry()).await;
@@ -1137,7 +1149,11 @@ mod tests {
         apply_invalidation_event(
             &handles,
             &InvalidationEvent::NpmPackumentInvalidated {
-                repo_keys: vec!["npm-local".to_string(), "npm-virtual".to_string()],
+                repo_keys: vec![
+                    local.to_string(),
+                    "npm-local-from-an-older-replica".to_string(),
+                    virtual_repo.to_string(),
+                ],
                 package: "@acme/webapp".to_string(),
             },
         )
