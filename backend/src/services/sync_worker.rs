@@ -677,6 +677,22 @@ async fn claim_pending_sync_tasks(
               AND st.status = 'pending'
               AND (st.claim_expires_at IS NULL OR st.claim_expires_at <= NOW())
               AND (st.task_type = 'delete' OR a.is_deleted = false)
+              -- A push is not sent while this instance itself refuses the
+              -- artifact (the status half of `check_download_allowed`): the
+              -- verdict does not travel with the bytes, so a peer would serve
+              -- what the source withholds. The task stays pending and is
+              -- claimed once a hold lapses or is released.
+              AND (
+                  st.task_type = 'delete'
+                  OR NOT COALESCE(
+                      a.quarantine_status = 'rejected'
+                      OR (
+                          a.quarantine_status = 'quarantined'
+                          AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())
+                      ),
+                      false
+                  )
+              )
               AND (
                   st.task_type = 'delete'
                   OR NOT EXISTS (
@@ -691,7 +707,13 @@ async fn claim_pending_sync_tasks(
                         )
                   )
               )
-            ORDER BY st.priority DESC, st.created_at ASC
+            -- A push that was handed back because this instance does not serve
+            -- its artifact (`defer_withheld_push`) is the only pending task with
+            -- a claim expiry. It is taken after everything else, whatever its
+            -- priority or age: it is likely to be withheld again, and a backlog
+            -- of such pushes coming due must not use up the slots that fresh
+            -- pushes and deletes are waiting for.
+            ORDER BY (st.claim_expires_at IS NOT NULL) ASC, st.priority DESC, st.created_at ASC
             LIMIT LEAST(
                 $2,
                 GREATEST(
@@ -1050,6 +1072,14 @@ async fn process_pending_tasks(
                 continue;
             }
 
+            // The claim skips artifacts whose status refuses a download. The
+            // rest of the download gate (the repository's scan policy) is decided here,
+            // on the state at the moment of sending.
+            if push_is_withheld(db, &task).await {
+                defer_withheld_push(db, &task).await;
+                continue;
+            }
+
             // Attempt scored peer selection: if a better-scoring peer is available
             // for this artifact, use its endpoint instead of the task's default.
             let (peer_endpoint, peer_api_key) =
@@ -1085,6 +1115,57 @@ async fn process_pending_tasks(
     }
 
     Ok(())
+}
+
+/// How long a push that the download gate refuses waits before the worker
+/// looks at it again.
+const WITHHELD_PUSH_RETRY_SECS: f64 = 300.0;
+
+/// Whether this instance would itself refuse to serve the artifact a push
+/// carries (GHSA-rphp-f8hv-jhq3). A verdict does not travel with the bytes, so
+/// a peer that received them would serve what the source withholds.
+///
+/// This is the download gate a client's request goes through: the quarantine
+/// status and the repository's scan policy (an unscanned or failed scan, a
+/// severity over the threshold). A gate that cannot be evaluated withholds
+/// the push too. A delete is never withheld.
+async fn push_is_withheld(db: &PgPool, task: &TaskRow) -> bool {
+    if task.task_type == "delete" {
+        return false;
+    }
+    let artifact_id = task.artifact_id;
+    match crate::services::quarantine_service::enforce_download_gate(db, artifact_id).await {
+        Ok(()) => false,
+        Err(e) => {
+            tracing::debug!(
+                task_id = %task.id,
+                %artifact_id,
+                reason = %e,
+                "Not pushing an artifact this instance does not serve; it will be looked at again"
+            );
+            true
+        }
+    }
+}
+
+/// Hand a withheld push back: `pending` again, not claimable for
+/// [`WITHHELD_PUSH_RETRY_SECS`], with no failure counted against the task or
+/// the peer.
+async fn defer_withheld_push(db: &PgPool, task: &Claimed<TaskRow>) {
+    let result = sqlx::query(
+        "UPDATE sync_tasks \
+         SET status = 'pending', started_at = NULL, claimed_by = NULL, claim_token = NULL, \
+             claim_expires_at = NOW() + make_interval(secs => $3) \
+         WHERE id = $1 AND status = 'in_progress' AND claim_token = $2",
+    )
+    .bind(task.id)
+    .bind(task.claim_token())
+    .bind(WITHHELD_PUSH_RETRY_SECS)
+    .execute(db)
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(task_id = %task.id, "Failed to defer a withheld push: {e}");
+    }
 }
 
 /// Execute a single claimed sync task (push or delete) to a remote peer.
@@ -4462,6 +4543,194 @@ mod tests {
         assert!(token.is_none(), "completion must clear the claim");
 
         teardown_claim_fixture(&f).await;
+    }
+
+    /// An artifact this instance refuses to serve is not pushed to a peer:
+    /// a rejection never is, a hold is not until it lapses or is released,
+    /// and a delete of a refused artifact still goes out.
+    #[tokio::test]
+    async fn refused_artifacts_are_not_claimed_for_push() {
+        let Some(f) = setup_claim_fixture(5).await else {
+            return;
+        };
+        let set = |task: Uuid, sql: &'static str| {
+            let pool = f.pool.clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE artifacts SET {sql} \
+                     WHERE id = (SELECT artifact_id FROM sync_tasks WHERE id = $1)"
+                )))
+                .bind(task)
+                .execute(&pool)
+                .await
+                .expect("set quarantine state");
+            }
+        };
+        let (rejected, held, timed, lapsed, rejected_delete) = (
+            f.task_ids[0],
+            f.task_ids[1],
+            f.task_ids[2],
+            f.task_ids[3],
+            f.task_ids[4],
+        );
+        set(rejected, "quarantine_status = 'rejected'").await;
+        set(
+            held,
+            "quarantine_status = 'quarantined', quarantine_until = NULL",
+        )
+        .await;
+        set(
+            timed,
+            "quarantine_status = 'quarantined', quarantine_until = NOW() + INTERVAL '1 day'",
+        )
+        .await;
+        set(
+            lapsed,
+            "quarantine_status = 'quarantined', quarantine_until = NOW() - INTERVAL '1 minute'",
+        )
+        .await;
+        set(rejected_delete, "quarantine_status = 'rejected'").await;
+        sqlx::query("UPDATE sync_tasks SET task_type = 'delete' WHERE id = $1")
+            .bind(rejected_delete)
+            .execute(&f.pool)
+            .await
+            .expect("make it a delete");
+
+        let ids = |claimed: Vec<Claimed<TaskRow>>| {
+            let mut ids: Vec<Uuid> = claimed.iter().map(|c| c.id).collect();
+            ids.sort();
+            ids
+        };
+        let mut expected = vec![lapsed, rejected_delete];
+        expected.sort();
+        let first = ids(claim_all(&f, 10, 10, "worker-a", 60.0).await);
+
+        // Releasing the hold makes the waiting push claimable.
+        set(held, "quarantine_status = 'released'").await;
+        let second = ids(claim_all(&f, 10, 10, "worker-a", 60.0).await);
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(
+            first, expected,
+            "only the lapsed hold and the delete may be claimed"
+        );
+        assert_eq!(second, vec![held], "a released artifact is then pushed");
+    }
+
+    /// The claim only knows the quarantine status. A repository whose scan
+    /// policy blocks unscanned artifacts refuses the download while the status
+    /// is still empty, so the push is withheld at the point of sending and the
+    /// task waits; once the policy no longer applies it is claimable again.
+    #[tokio::test]
+    async fn a_push_the_scan_policy_refuses_is_deferred() {
+        let Some(f) = setup_claim_fixture(2).await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', true, true, true)",
+        )
+        .bind(format!("block-unscanned-{}", f.repo_id))
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .expect("insert scan policy");
+        sqlx::query("UPDATE sync_tasks SET task_type = 'delete' WHERE id = $1")
+            .bind(f.task_ids[1])
+            .execute(&f.pool)
+            .await
+            .expect("make it a delete");
+
+        let claimed = claim_all(&f, 10, 10, "worker-a", 60.0).await;
+        assert_eq!(claimed.len(), 2, "an empty status does not stop the claim");
+        let mut withheld = Vec::new();
+        for task in &claimed {
+            if push_is_withheld(&f.pool, task).await {
+                withheld.push(task.id);
+                defer_withheld_push(&f.pool, task).await;
+            }
+        }
+        let state: (String, Option<String>, bool, i32) = sqlx::query_as(
+            "SELECT status::text, claimed_by, claim_expires_at > NOW(), retry_count \
+             FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("deferred task");
+        let again = claim_all(&f, 10, 10, "worker-a", 60.0).await;
+
+        // The policy goes away: the same artifact is served, and pushed.
+        sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .expect("drop policy");
+        sqlx::query("UPDATE sync_tasks SET claim_expires_at = NOW() WHERE id = $1")
+            .bind(f.task_ids[0])
+            .execute(&f.pool)
+            .await
+            .expect("let the wait pass");
+        let later = claim_all(&f, 10, 10, "worker-a", 60.0).await;
+        let later_withheld = match later.first() {
+            Some(task) => push_is_withheld(&f.pool, task).await,
+            None => true,
+        };
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(
+            withheld,
+            vec![f.task_ids[0]],
+            "the push is withheld, the delete is not"
+        );
+        assert_eq!(
+            state,
+            ("pending".to_string(), None, true, 0),
+            "deferred: pending, unclaimed, waiting, no failure counted"
+        );
+        assert!(again.is_empty(), "not claimable while it waits");
+        assert_eq!(later.len(), 1);
+        assert!(!later_withheld, "served again, so pushed");
+    }
+
+    /// Pushes handed back as withheld come due again every few minutes. They
+    /// are claimed after everything else, so a backlog of them cannot take
+    /// the slots that fresh work is waiting for, whatever its priority or age.
+    #[tokio::test]
+    async fn deferred_pushes_do_not_take_slots_from_fresh_work() {
+        let Some(f) = setup_claim_fixture(4).await else {
+            return;
+        };
+        let (deferred_a, deferred_b, fresh_a, fresh_b) =
+            (f.task_ids[0], f.task_ids[1], f.task_ids[2], f.task_ids[3]);
+        // The two oldest, highest-priority tasks were deferred and are due.
+        sqlx::query(
+            "UPDATE sync_tasks SET priority = 100, created_at = NOW() - INTERVAL '1 day', \
+                    claim_expires_at = NOW() - INTERVAL '1 second' \
+             WHERE id = ANY($1)",
+        )
+        .bind(vec![deferred_a, deferred_b])
+        .execute(&f.pool)
+        .await
+        .expect("mark deferred");
+        let ids = |claimed: Vec<Claimed<TaskRow>>| {
+            let mut ids: Vec<Uuid> = claimed.iter().map(|c| c.id).collect();
+            ids.sort();
+            ids
+        };
+        // Two slots: the fresh tasks get them.
+        let first = ids(claim_all(&f, 2, 2, "worker-a", 60.0).await);
+        // With slots to spare the deferred ones are looked at again.
+        let second = ids(claim_all(&f, 10, 10, "worker-a", 60.0).await);
+        teardown_claim_fixture(&f).await;
+
+        let mut fresh = vec![fresh_a, fresh_b];
+        fresh.sort();
+        let mut deferred = vec![deferred_a, deferred_b];
+        deferred.sort();
+        assert_eq!(first, fresh, "fresh work is claimed before deferred pushes");
+        assert_eq!(second, deferred, "deferred pushes use the slots left over");
     }
 
     /// #4424: a claimed pacman task carries its file list inside the
