@@ -20,7 +20,8 @@
 #       any other route whose handler branches on a path parameter: the
 #       handler function(s) that branch on the rest of the path, as paths
 #       under backend/src. `-` means axum's own not-found (no handler code)
-#       and is refused on any route with a handler; `external:<crate>` a
+#       and is refused on any route with a handler, including a
+#       `.fallback_service(..)`; `external:<crate>` a
 #       handler in a library.
 #
 #   arm <file>::<fn> <class> [probe=<uri>] [tag=cross-repo-copy] `<key>`
@@ -53,7 +54,11 @@
 #   metadata-only              information about content, not the content
 #                              and not a way to locate it.
 #   write                      creates, changes or deletes state.
-#   admin                      behind the admin check.
+#   admin                      behind the admin check for every caller (a
+#                              route that answers non-admins, even with an
+#                              empty list, is not admin). Assigned by
+#                              inspection of the handler; the test does not
+#                              check it.
 #   public-by-design           answers anonymous callers on purpose (health,
 #                              discovery, login, not-found).
 #   guard (arms only)          a top-level condition that selects no
@@ -422,7 +427,7 @@ route GET /api/v1/openapi.json public-by-design
 route GET /api/v1/packages metadata-leading-to-bytes
 route GET /api/v1/packages/:id metadata-leading-to-bytes
 route GET /api/v1/packages/:id/versions metadata-leading-to-bytes
-route GET /api/v1/peers admin
+route GET /api/v1/peers metadata-only
 route POST /api/v1/peers admin
 route DELETE /api/v1/peers/:id admin
 route GET /api/v1/peers/:id admin
@@ -642,8 +647,8 @@ route POST /api/v1/sbom/check-compliance write
 route GET /api/v1/sbom/cve/history/:id metadata-only
 route GET /api/v1/sbom/cve/history/by-artifact/:artifact_id metadata-only
 route GET /api/v1/sbom/cve/history/by-cve/:cve_id metadata-only
-route POST /api/v1/sbom/cve/status/:id write
-route POST /api/v1/sbom/cve/status/by-artifact/:artifact_id/by-cve/:cve_id write
+route POST /api/v1/sbom/cve/status/:id admin
+route POST /api/v1/sbom/cve/status/by-artifact/:artifact_id/by-cve/:cve_id admin
 route GET /api/v1/sbom/cve/trends metadata-only
 route POST /api/v1/sbom/environment write
 route GET /api/v1/sbom/license-policies metadata-only
@@ -670,7 +675,7 @@ route DELETE /api/v1/security/policies/:id admin
 route GET /api/v1/security/policies/:id metadata-only
 route PUT /api/v1/security/policies/:id admin
 route GET /api/v1/security/proxy-blocked metadata-only
-route POST /api/v1/security/scan write
+route POST /api/v1/security/scan admin
 route GET /api/v1/security/scans metadata-only
 route GET /api/v1/security/scans/:id metadata-only
 route GET /api/v1/security/scans/:id/findings metadata-only
@@ -737,7 +742,7 @@ route GET /api/v1/users/me/tokens metadata-only
 route POST /api/v1/users/me/tokens write
 route DELETE /api/v1/users/me/tokens/:token_id write
 route GET /api/v1/webhooks metadata-only
-route POST /api/v1/webhooks write
+route POST /api/v1/webhooks admin
 route DELETE /api/v1/webhooks/:id admin
 route GET /api/v1/webhooks/:id metadata-only
 route GET /api/v1/webhooks/:id/deliveries metadata-only
