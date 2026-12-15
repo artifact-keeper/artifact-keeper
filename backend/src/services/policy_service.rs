@@ -415,6 +415,16 @@ fn channel_from_purl(purl: &str) -> Option<String> {
     None
 }
 
+/// Whether a conda package's declared license names a license on the
+/// policy's `denied_licenses` (GHSA-2jfp-mc9m-x79q). The declaration is often
+/// an SPDX expression (`GPL-3.0-only AND MIT`), so it is decided operand by
+/// operand, as the SBOM and promotion license policies are, not compared
+/// whole: a denied license is denied wherever it is named.
+fn conda_license_denied(preds: &CondaPolicyPredicates, declared: &str) -> bool {
+    use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+    license_standing(declared, &preds.denied_licenses, &[]) == LicenseStanding::Denied
+}
+
 /// Evaluate one policy's conda predicates against one artifact's facts (#4058).
 ///
 /// Returns one violation per fired predicate, each tagged with the predicate's
@@ -457,8 +467,9 @@ fn evaluate_conda_predicates(
         }
     }
 
-    if let Some(license) = facts.license.as_deref().map(str::to_ascii_lowercase) {
-        if preds.denied_licenses.iter().any(|d| d == &license) {
+    if let Some(declared) = facts.license.as_deref() {
+        if conda_license_denied(preds, declared) {
+            let license = declared.to_ascii_lowercase();
             violations.push(format!(
                 "Policy '{policy_name}' [conda.license]: declared license '{license}' is denied"
             ));
@@ -559,10 +570,11 @@ fn conda_predicate_passes(
         }
     }
     if !preds.denied_licenses.is_empty() {
-        match facts.license.as_deref().map(str::to_ascii_lowercase) {
-            Some(l) if !preds.denied_licenses.iter().any(|d| d == &l) => {
-                passes.push(pass("conda.license", format!("license '{l}' is allowed")))
-            }
+        match facts.license.as_deref() {
+            Some(l) if !conda_license_denied(preds, l) => passes.push(pass(
+                "conda.license",
+                format!("license '{}' is allowed", l.to_ascii_lowercase()),
+            )),
             Some(_) => {}
             None => passes.push(pass(
                 "conda.license",
@@ -2993,6 +3005,47 @@ mod tests {
 
         // Positive control: an allowed license under the same policy.
         assert!(evaluate_conda_predicates("p", &preds, &conda_facts_4058()).is_empty());
+    }
+
+    /// GHSA-2jfp-mc9m-x79q: a conda `denied_licenses` entry is applied to
+    /// every license a compound declaration names, not to the whole string.
+    #[test]
+    fn test_conda_denied_license_inside_a_compound_declaration_is_denied() {
+        let preds = preds_4058(CondaPolicyPredicates {
+            denied_licenses: vec!["gpl-3.0-only".to_string()],
+            ..Default::default()
+        });
+        for declared in [
+            "GPL-3.0-only AND MIT",
+            "MIT AND GPL-3.0-only",
+            "MIT OR GPL-3.0-only",
+            "GPL-3.0-only WITH GCC-exception-3.1",
+            "GPL-3.0-only+",
+            "MIT/GPL-3.0-only",
+            "gpl-3.0-only and mit",
+        ] {
+            let facts = CondaFacts {
+                license: Some(declared.to_string()),
+                ..conda_facts_4058()
+            };
+            let violations = evaluate_conda_predicates("p", &preds, &facts);
+            assert_eq!(violations.len(), 1, "{declared}: {violations:?}");
+            assert!(violations[0].contains("[conda.license]"), "{declared}");
+            let passes = conda_predicate_passes("p", &preds, &facts);
+            assert!(
+                !passes.iter().any(|p| p.contains("[conda.license]")),
+                "{declared} must not also be recorded as allowed: {passes:?}"
+            );
+        }
+        // A compound declaration that names no denied license passes.
+        let facts = CondaFacts {
+            license: Some("MIT AND BSD-3-Clause".to_string()),
+            ..conda_facts_4058()
+        };
+        assert!(evaluate_conda_predicates("p", &preds, &facts).is_empty());
+        assert!(conda_predicate_passes("p", &preds, &facts)
+            .iter()
+            .any(|p| p.contains("[conda.license]")));
     }
 
     #[test]
