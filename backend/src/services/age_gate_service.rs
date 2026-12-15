@@ -2485,15 +2485,23 @@ pub(crate) fn rebuild_pypi_simple_index_html(
     spans: &[PypiAnchorSpan],
     blocked: &std::collections::HashSet<String>,
 ) -> String {
+    rebuild_pypi_simple_index_html_where(html, spans, |span| match &span.version {
+        None => true,
+        Some(ver) => !blocked.contains(ver),
+    })
+}
+
+/// Rebuild HTML keeping only the anchors `keep` accepts.
+pub(crate) fn rebuild_pypi_simple_index_html_where(
+    html: &str,
+    spans: &[PypiAnchorSpan],
+    keep: impl Fn(&PypiAnchorSpan) -> bool,
+) -> String {
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
     for span in spans {
         out.push_str(&html[cursor..span.start]);
-        let keep = match &span.version {
-            None => true,
-            Some(ver) => !blocked.contains(ver),
-        };
-        if keep {
+        if keep(span) {
             out.push_str(&html[span.start..span.end]);
         }
         cursor = span.end;
@@ -2540,7 +2548,7 @@ fn extract_href_filename(anchor: &str) -> Option<String> {
 }
 
 /// An anchor's `data-upload-time`, the HTML form of PEP 700 `upload-time`.
-fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
     let start_tag = &anchor[..anchor.find('>').unwrap_or(anchor.len())];
     let rest = &start_tag[start_tag.find("data-upload-time=\"")? + 18..];
     let value = &rest[..rest.find('"')?];
@@ -2557,7 +2565,7 @@ fn pypi_anchor_version(anchor: &str) -> Option<String> {
 /// Extract the package version encoded in a PyPI distribution filename, if
 /// any. Shared by the HTML anchor parser and the PEP 691 JSON `files` walker
 /// so both representations classify a filename identically.
-fn pypi_filename_version(filename: &str) -> Option<String> {
+pub(crate) fn pypi_filename_version(filename: &str) -> Option<String> {
     crate::formats::pypi::PypiHandler::parse_filename(filename)
         .ok()
         .and_then(|info| info.version)
