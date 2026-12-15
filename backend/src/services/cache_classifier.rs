@@ -1146,9 +1146,10 @@ fn is_npm_packument_path(lower: &str) -> bool {
 
 /// A PEP 503 simple page or its PEP 691 JSON sibling: `simple`, `simple/`,
 /// `simple/<project>`, `simple/<project>/`, and `simple/index.v1+json` or
-/// `simple/<project>/index.v1+json`. Positive on purpose (#5933): any other
-/// file under `simple/<project>/`, whatever its extension, stays under the
-/// hold.
+/// `simple/<project>/index.v1+json`, plus the legacy JSON API's
+/// `pypi/<project>/json` and `pypi/<project>/<version>/json` (#7177).
+/// Positive on purpose (#5933): any other file under `simple/<project>/`,
+/// whatever its extension, stays under the hold.
 fn is_pypi_simple_page_path(lower: &str) -> bool {
     const JSON: &str = "index.v1+json";
     let project = |p: &str| !p.is_empty() && p != JSON && !is_pypi_package_file(p, true);
@@ -1156,6 +1157,8 @@ fn is_pypi_simple_page_path(lower: &str) -> bool {
         ["simple"] | ["simple", ""] | ["simple", "index.v1+json"] => true,
         ["simple", p] | ["simple", p, ""] => project(p),
         ["simple", p, leaf] => project(p) && *leaf == JSON,
+        ["pypi", p, "json"] => project(p),
+        ["pypi", p, v, "json"] => project(p) && !v.is_empty(),
         _ => false,
     }
 }
@@ -1287,6 +1290,8 @@ mod tests {
             (RepositoryFormat::Pypi, "simple/requests"),
             (RepositoryFormat::Pypi, "simple/index.v1+json"),
             (RepositoryFormat::Pypi, "simple/requests/index.v1+json"),
+            (RepositoryFormat::Pypi, "pypi/requests/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/2.32.0/json"),
             (RepositoryFormat::Npm, "@types/node"),
             (
                 RepositoryFormat::Maven,
@@ -1323,6 +1328,10 @@ mod tests {
             (RepositoryFormat::Pypi, "simple/foo/foo-1.0-1.noarch.rpm"),
             (RepositoryFormat::Pypi, "simple/foo/sub/foo-1.0.tar.gz"),
             (RepositoryFormat::Pypi, "simple//"),
+            (RepositoryFormat::Pypi, "pypi/requests/json/extra"),
+            (RepositoryFormat::Pypi, "pypi//json"),
+            (RepositoryFormat::Pypi, "pypi/requests//json"),
+            (RepositoryFormat::Pypi, "pypi/requests-2.32.0.tar.gz/json"),
             (RepositoryFormat::Poetry, "simple/foo/foo-1.0.tar.xz"),
             (
                 RepositoryFormat::Pypi,

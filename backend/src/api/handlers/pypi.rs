@@ -29392,7 +29392,8 @@ mod age_policy_listing_7177_tests {
     }
 
     /// #7177 sibling: the legacy JSON API leaves the held release out too and
-    /// describes the newest one left.
+    /// describes the newest one left, and the held release's own document is
+    /// not found. The document itself is not held (main: 409 for the window).
     #[tokio::test]
     async fn legacy_json_leaves_out_a_release_the_age_policy_holds_7177() {
         let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
@@ -29404,6 +29405,14 @@ mod age_policy_listing_7177_tests {
         let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
         let young_file = serde_json::json!({"filename": YOUNG_WHEEL,
             "url": format!("{uri}/packages/{YOUNG_WHEEL}"), "upload_time_iso_8601": young});
+        Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/1.1.0/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "info": {"name": "heldpkg", "version": "1.1.0"},
+                "urls": [young_file.clone()]
+            })))
+            .mount(&upstream)
+            .await;
         Mock::given(method("GET"))
             .and(path("/pypi/heldpkg/json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -29422,6 +29431,12 @@ mod age_policy_listing_7177_tests {
         let state = state_for(&fx);
 
         let (status, body) = get(&state, format!("/{}/pypi/heldpkg/json", fx.repo_key), None).await;
+        let (release_status, release) = get(
+            &state,
+            format!("/{}/pypi/heldpkg/1.1.0/json", fx.repo_key),
+            None,
+        )
+        .await;
 
         clear_hold(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
@@ -29431,5 +29446,6 @@ mod age_policy_listing_7177_tests {
         assert!(doc["releases"].get("1.1.0").is_none(), "{body}");
         assert!(doc["releases"].get("1.0.0").is_some(), "{body}");
         assert_eq!(doc["info"]["version"], "1.0.0", "{body}");
+        assert_eq!(release_status, StatusCode::NOT_FOUND, "{release}");
     }
 }
