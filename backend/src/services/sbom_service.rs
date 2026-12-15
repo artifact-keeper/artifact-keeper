@@ -1827,30 +1827,18 @@ impl SbomService {
         let mut warnings = Vec::new();
 
         for license in licenses {
-            let normalized = license.to_uppercase();
-
-            // Check denylist first (takes precedence)
-            if policy
-                .denied_licenses
-                .iter()
-                .any(|d| d.to_uppercase() == normalized)
-            {
-                violations.push(format!("License '{}' is denied by policy", license));
-                continue;
-            }
-
-            // Check allowlist if not empty
-            if !policy.allowed_licenses.is_empty()
-                && !policy
-                    .allowed_licenses
-                    .iter()
-                    .any(|a| a.to_uppercase() == normalized)
-            {
-                if policy.allow_unknown {
+            use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+            match license_standing(license, &policy.denied_licenses, &policy.allowed_licenses) {
+                LicenseStanding::Denied => {
+                    violations.push(format!("License '{}' is denied by policy", license));
+                }
+                LicenseStanding::Unlisted if policy.allow_unknown => {
                     warnings.push(format!("License '{}' is not in approved list", license));
-                } else {
+                }
+                LicenseStanding::Unlisted => {
                     violations.push(format!("License '{}' is not in approved list", license));
                 }
+                LicenseStanding::Accepted => {}
             }
         }
 
@@ -2353,28 +2341,18 @@ mod tests {
         let mut warnings = Vec::new();
 
         for license in licenses {
-            let normalized = license.to_uppercase();
-
-            if policy
-                .denied_licenses
-                .iter()
-                .any(|d| d.to_uppercase() == normalized)
-            {
-                violations.push(format!("License '{}' is denied by policy", license));
-                continue;
-            }
-
-            if !policy.allowed_licenses.is_empty()
-                && !policy
-                    .allowed_licenses
-                    .iter()
-                    .any(|a| a.to_uppercase() == normalized)
-            {
-                if policy.allow_unknown {
+            use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+            match license_standing(license, &policy.denied_licenses, &policy.allowed_licenses) {
+                LicenseStanding::Denied => {
+                    violations.push(format!("License '{}' is denied by policy", license));
+                }
+                LicenseStanding::Unlisted if policy.allow_unknown => {
                     warnings.push(format!("License '{}' is not in approved list", license));
-                } else {
+                }
+                LicenseStanding::Unlisted => {
                     violations.push(format!("License '{}' is not in approved list", license));
                 }
+                LicenseStanding::Accepted => {}
             }
         }
 
@@ -3273,30 +3251,18 @@ mod tests {
         let mut warnings = Vec::new();
 
         for license in licenses {
-            let normalized = license.to_uppercase();
-
-            // Check denylist first (takes precedence)
-            if policy
-                .denied_licenses
-                .iter()
-                .any(|d| d.to_uppercase() == normalized)
-            {
-                violations.push(format!("License '{}' is denied by policy", license));
-                continue;
-            }
-
-            // Check allowlist if not empty
-            if !policy.allowed_licenses.is_empty()
-                && !policy
-                    .allowed_licenses
-                    .iter()
-                    .any(|a| a.to_uppercase() == normalized)
-            {
-                if policy.allow_unknown {
+            use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+            match license_standing(license, &policy.denied_licenses, &policy.allowed_licenses) {
+                LicenseStanding::Denied => {
+                    violations.push(format!("License '{}' is denied by policy", license));
+                }
+                LicenseStanding::Unlisted if policy.allow_unknown => {
                     warnings.push(format!("License '{}' is not in approved list", license));
-                } else {
+                }
+                LicenseStanding::Unlisted => {
                     violations.push(format!("License '{}' is not in approved list", license));
                 }
+                LicenseStanding::Accepted => {}
             }
         }
 
