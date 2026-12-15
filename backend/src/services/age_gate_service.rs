@@ -2523,7 +2523,7 @@ pub(crate) fn select_newest_approved_artifact(
         })
 }
 
-fn extract_href_filename(anchor: &str) -> Option<String> {
+pub(crate) fn extract_href_filename(anchor: &str) -> Option<String> {
     let href_start = anchor.find("href=\"")? + 6;
     let rest = &anchor[href_start..];
     let href_end = rest.find('"')?;
@@ -2545,6 +2545,14 @@ fn extract_href_filename(anchor: &str) -> Option<String> {
                 .unwrap_or_else(|_| filename.to_string()),
         )
     }
+}
+
+/// A PEP 691 file entry's PEP 700 `upload-time`
+pub(crate) fn pypi_json_file_upload_time(file: &serde_json::Value) -> Option<DateTime<Utc>> {
+    file.get("upload-time")
+        .and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// An anchor's `data-upload-time`, the HTML form of PEP 700 `upload-time`.
@@ -2597,12 +2605,7 @@ pub(crate) fn collect_pypi_simple_json_versions(
         else {
             continue;
         };
-        if let Some(ts) = file
-            .get("upload-time")
-            .and_then(|t| t.as_str())
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            let ts = ts.with_timezone(&Utc);
+        if let Some(ts) = pypi_json_file_upload_time(file) {
             times
                 .entry(version.clone())
                 .and_modify(|earliest| {

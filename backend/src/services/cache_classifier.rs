@@ -1158,9 +1158,19 @@ fn is_pypi_simple_page_path(lower: &str) -> bool {
         ["simple", p] | ["simple", p, ""] => project(p),
         ["simple", p, leaf] => project(p) && *leaf == JSON,
         ["pypi", p, "json"] => project(p),
-        ["pypi", p, v, "json"] => project(p) && !v.is_empty(),
+        ["pypi", p, v, "json"] => project(p) && is_pep440_segment(v),
         _ => false,
     }
+}
+
+/// The legacy JSON API's version segment, held to the charset the route
+/// accepts (`parse_version_segment`).
+fn is_pep440_segment(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.bytes().any(|b| b.is_ascii_digit())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'!' | b'-'))
 }
 
 /// `config.json` or `1/<n>`, `2/<n>`, `3/<n0>/<n>`, `<n0n1>/<n2n3>/<n>`.
@@ -1332,6 +1342,8 @@ mod tests {
             (RepositoryFormat::Pypi, "pypi//json"),
             (RepositoryFormat::Pypi, "pypi/requests//json"),
             (RepositoryFormat::Pypi, "pypi/requests-2.32.0.tar.gz/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/latest/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/2.0%2f1/json"),
             (RepositoryFormat::Poetry, "simple/foo/foo-1.0.tar.xz"),
             (
                 RepositoryFormat::Pypi,

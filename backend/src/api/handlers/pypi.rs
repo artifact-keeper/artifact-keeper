@@ -1344,16 +1344,17 @@ async fn simple_project(
                         // member's own Package Age Policy hides its held files
                         // the same way (#7177).
                         let ct = content_type.clone().unwrap_or_default();
-                        // Filter the body for what it is: a JSON page served to an
-                        // HTML client or a mislabeled page would otherwise reach the
-                        // union unfiltered (#7177).
-                        let sniffed = || sniff_simple_index(&content);
-                        let is_json = ct.contains("json")
-                            || (!ct.contains("text/html")
-                                && matches!(sniffed(), SniffedSimpleIndex::Json));
-                        let is_html = !is_json
-                            && (ct.contains("text/html")
-                                || matches!(sniffed(), SniffedSimpleIndex::Html));
+                        // Filter the body for what it is, whatever it is labelled
+                        // and whatever the client asked for, or it reaches the
+                        // union unfiltered (#7177). The label only decides a body
+                        // the sniff can't place.
+                        let (is_json, is_html) = match sniff_simple_index(&content) {
+                            SniffedSimpleIndex::Json => (true, false),
+                            SniffedSimpleIndex::Html => (false, true),
+                            SniffedSimpleIndex::Binary => {
+                                (ct.contains("json"), ct.contains("text/html"))
+                            }
+                        };
                         let content = if is_json {
                             let filtered = filter_pypi_simple_json_response(
                                 &state,
@@ -3283,20 +3284,20 @@ async fn pypi_listing_hold(
     crate::services::quarantine_service::should_quarantine(&hold).then_some(hold)
 }
 
-/// Upload times per version from the upstream JSON API, for the files a
-/// listing does not date itself. Empty when the upstream has no such API or
-/// it fails: those files stay listed and keep their own hold.
-async fn pypi_listing_version_times(
+/// Upload times per file and per version from the upstream JSON API, for the
+/// files a listing does not date itself. Empty when the upstream has no such
+/// API or it fails: those files stay listed and keep their own hold.
+async fn pypi_listing_upload_times(
     state: &SharedState,
     repo: &RepoInfo,
     effective_upstream: &str,
     project: &str,
-) -> std::collections::HashMap<String, chrono::DateTime<Utc>> {
+) -> crate::services::upstream_metadata::PypiUploadTimes {
     let (Some(svc), Ok(client)) = (state.age_gate_service.as_ref(), metadata_http_client()) else {
         return Default::default();
     };
     svc.metadata_cache()
-        .fetch_pypi_publish_times(&client, repo.id, effective_upstream, project)
+        .fetch_pypi_upload_times(&client, repo.id, effective_upstream, project)
         .await
         .unwrap_or_default()
 }
@@ -3320,12 +3321,12 @@ async fn hide_held_pypi_simple_json(
     let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&json) else {
         return json;
     };
-    let version_times = if pypi_json_has_undated_files(&index) {
-        pypi_listing_version_times(state, repo, effective_upstream, project).await
+    let upstream = if pypi_json_has_undated_files(&index) {
+        pypi_listing_upload_times(state, repo, effective_upstream, project).await
     } else {
         Default::default()
     };
-    if !hide_held_pypi_json_files(&hold, &mut index, &version_times, Utc::now()) {
+    if !hide_held_pypi_json_files(&hold, &mut index, &upstream, Utc::now()) {
         return json;
     }
     serde_json::to_string(&index).unwrap_or(json)
@@ -3346,12 +3347,12 @@ async fn hide_held_pypi_simple_html(
     let Some(hold) = pypi_listing_hold(state, repo).await else {
         return html;
     };
-    let version_times = if pypi_html_has_undated_files(&html) {
-        pypi_listing_version_times(state, repo, effective_upstream, project).await
+    let upstream = if pypi_html_has_undated_files(&html) {
+        pypi_listing_upload_times(state, repo, effective_upstream, project).await
     } else {
         Default::default()
     };
-    hide_held_pypi_html_files(&hold, &html, &version_times, Utc::now()).unwrap_or(html)
+    hide_held_pypi_html_files(&hold, &html, &upstream, Utc::now()).unwrap_or(html)
 }
 
 /// `Accept` for the age gate's simple-index read: the PEP 691 representation
@@ -29336,7 +29337,7 @@ mod age_policy_listing_7177_tests {
     /// from the union, here dated by the page's `data-upload-time` (#5151).
     #[tokio::test]
     async fn virtual_simple_index_leaves_out_a_members_held_version_7177() {
-        virtual_member_page_is_filtered("text/html").await;
+        virtual_member_page_is_filtered(false, "text/html").await;
     }
 
     /// #7177 sibling: a member page the upstream labels as something else is
@@ -29344,10 +29345,21 @@ mod age_policy_listing_7177_tests {
     /// unfiltered, past the Age Gate too.
     #[tokio::test]
     async fn virtual_simple_index_filters_a_mislabeled_member_page_7177() {
-        virtual_member_page_is_filtered("application/octet-stream").await;
+        virtual_member_page_is_filtered(false, "application/octet-stream").await;
+        virtual_member_page_is_filtered(false, "application/json").await;
     }
 
-    async fn virtual_member_page_is_filtered(content_type: &str) {
+    /// #7177 sibling: an HTML client (no PEP 691 Accept) through a Virtual
+    /// whose member answers PEP 691 JSON anyway gets that page filtered too.
+    #[tokio::test]
+    async fn virtual_simple_index_filters_a_json_member_page_for_an_html_client_7177() {
+        virtual_member_page_is_filtered(true, "application/vnd.pypi.simple.v1+json").await;
+    }
+
+    /// The member page: PEP 691 JSON with `upload-time` when `json`, else HTML
+    /// with `data-upload-time` (#5151), served under `content_type`. The
+    /// client sends no Accept header.
+    async fn virtual_member_page_is_filtered(json: bool, content_type: &str) {
         let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
             return;
         };
@@ -29355,12 +29367,28 @@ mod age_policy_listing_7177_tests {
         let uri = upstream.uri();
         let old = (Utc::now() - Duration::days(400)).to_rfc3339();
         let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
-        let page = [(OLD_WHEEL, &old), (YOUNG_WHEEL, &young)]
-            .iter()
-            .map(|(f, t)| {
-                format!("<a href=\"{uri}/packages/{f}\" data-upload-time=\"{t}\">{f}</a><br/>\n")
+        let files = [(OLD_WHEEL, &old), (YOUNG_WHEEL, &young)];
+        let page = if json {
+            serde_json::json!({
+                "meta": {"api-version": "1.1"},
+                "name": "heldpkg",
+                "versions": ["1.0.0", "1.1.0"],
+                "files": files.iter().map(|(f, t)| serde_json::json!({
+                    "filename": f, "url": format!("{uri}/packages/{f}"),
+                    "hashes": {}, "upload-time": t,
+                })).collect::<Vec<_>>(),
             })
-            .collect::<String>();
+            .to_string()
+        } else {
+            files
+                .iter()
+                .map(|(f, t)| {
+                    format!(
+                        "<a href=\"{uri}/packages/{f}\" data-upload-time=\"{t}\">{f}</a><br/>\n"
+                    )
+                })
+                .collect::<String>()
+        };
         mount_index(&upstream, page, content_type).await;
         mount_json_api(&upstream, Some(0)).await;
         let (member, _, member_dir) =
@@ -29384,9 +29412,51 @@ mod age_policy_listing_7177_tests {
         fx.teardown().await;
         upstream.verify().await;
 
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(!body.contains(YOUNG_WHEEL), "{body}");
-        assert!(body.contains(OLD_WHEEL), "{body}");
+        assert_eq!(status, StatusCode::OK, "{content_type}: {body}");
+        assert!(!body.contains(YOUNG_WHEEL), "{content_type}: {body}");
+        assert!(body.contains(OLD_WHEEL), "{content_type}: {body}");
+    }
+
+    /// #7177: on a page with no times of its own (pypi.org HTML), a wheel
+    /// uploaded yesterday for a two year old release is dated by its own
+    /// upload in the JSON API, not by its release's first file, so it drops
+    /// out while the release's sdist stays.
+    #[tokio::test]
+    async fn simple_index_leaves_out_a_late_wheel_of_an_old_release_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let uri = upstream.uri();
+        let page = [OLD_SDIST, OLD_WHEEL]
+            .iter()
+            .map(|f| format!("<a href=\"{uri}/packages/{f}\">{f}</a><br/>\n"))
+            .collect::<String>();
+        mount_index(&upstream, page, "text/html").await;
+        let release = (Utc::now() - Duration::days(700)).to_rfc3339();
+        let late = (Utc::now() - Duration::days(1)).to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "releases": {"1.0.0": [
+                    {"filename": OLD_SDIST, "upload_time_iso_8601": release},
+                    {"filename": OLD_WHEEL, "upload_time_iso_8601": late}
+                ]}
+            })))
+            .mount(&upstream)
+            .await;
+        point_at(&fx.pool, fx.repo_id, &uri).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440 * 7).await;
+        let state = state_for(&fx);
+
+        let (status, page) = get(&state, format!("/{}/simple/heldpkg/", fx.repo_key), None).await;
+
+        clear_hold(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(OLD_SDIST), "{page}");
+        assert!(!page.contains(OLD_WHEEL), "{page}");
     }
 
     /// #7177 control: with the hold off the page lists every version and the

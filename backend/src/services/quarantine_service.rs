@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryType;
 use crate::models::security::QuarantineStatus;
+use crate::services::upstream_metadata::PypiUploadTimes;
 
 // NOTE: `std::time::Duration` is referenced fully-qualified below to avoid
 // clashing with `chrono::Duration` imported above.
@@ -294,13 +295,6 @@ fn still_held(
     released.is_some_and(|r| now < quarantine_until_from_release(config, Some(r), now))
 }
 
-fn pypi_json_file_upload_time(file: &serde_json::Value) -> Option<DateTime<Utc>> {
-    file.get("upload-time")
-        .and_then(|t| t.as_str())
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&Utc))
-}
-
 fn pypi_json_file_version(file: &serde_json::Value) -> Option<String> {
     file.get("filename")
         .and_then(|f| f.as_str())
@@ -308,8 +302,8 @@ fn pypi_json_file_version(file: &serde_json::Value) -> Option<String> {
 }
 
 /// Whether a PEP 691 simple index lists a file of some version without its
-/// own `upload-time`, so [`hide_held_pypi_json_files`] needs the versions'
-/// times from the upstream to decide on it.
+/// own `upload-time`, so [`hide_held_pypi_json_files`] needs the upstream's
+/// upload times to decide on it.
 pub fn pypi_json_has_undated_files(index: &serde_json::Value) -> bool {
     index
         .get("files")
@@ -317,7 +311,22 @@ pub fn pypi_json_has_undated_files(index: &serde_json::Value) -> bool {
         .into_iter()
         .flatten()
         .any(|file| {
-            pypi_json_file_upload_time(file).is_none() && pypi_json_file_version(file).is_some()
+            crate::services::age_gate_service::pypi_json_file_upload_time(file).is_none()
+                && pypi_json_file_version(file).is_some()
+        })
+}
+
+/// When the upstream says `filename` of `version` was uploaded: that file's
+/// own time, else its version's (the earliest file).
+fn pypi_upstream_upload_time(
+    upstream: &PypiUploadTimes,
+    filename: Option<&str>,
+    version: &str,
+) -> Option<DateTime<Utc>> {
+    filename
+        .and_then(|f| upstream.files.get(f).copied())
+        .or_else(|| {
+            crate::services::age_gate_service::pypi_publish_time(&upstream.versions, version)
         })
 }
 
@@ -326,18 +335,19 @@ pub fn pypi_json_has_undated_files(index: &serde_json::Value) -> bool {
 /// it can download instead of stopping at the young one's 409.
 ///
 /// The hold is per file, measured from that file's upstream release, so the
-/// decision is per file too: its PEP 700 `upload-time`, else its version's
-/// time in `version_times` (the upstream JSON API). A file with neither stays
-/// listed and keeps its own hold. A version left without files also leaves
-/// the PEP 700 `versions` list. Returns whether any file was left out.
+/// decision is per file too: its PEP 700 `upload-time`, else its time in the
+/// upstream's JSON API (`upstream`), by filename and then by version. A file
+/// with none of these stays listed and keeps its own hold. A version left
+/// without files also leaves the PEP 700 `versions` list. Returns whether any
+/// file was left out.
 pub fn hide_held_pypi_json_files(
     config: &QuarantineConfig,
     index: &mut serde_json::Value,
-    version_times: &HashMap<String, DateTime<Utc>>,
+    upstream: &PypiUploadTimes,
     now: DateTime<Utc>,
 ) -> bool {
     use crate::services::age_gate_service::{
-        apply_pypi_simple_json_blocks, collect_pypi_simple_json_versions, pypi_publish_time,
+        apply_pypi_simple_json_blocks, collect_pypi_simple_json_versions,
     };
 
     if !should_quarantine(config) {
@@ -349,9 +359,16 @@ pub fn hide_held_pypi_json_files(
     };
     let before = files.len();
     files.retain(|file| {
-        let released = pypi_json_file_upload_time(file).or_else(|| {
-            pypi_json_file_version(file).and_then(|v| pypi_publish_time(version_times, &v))
-        });
+        let released =
+            crate::services::age_gate_service::pypi_json_file_upload_time(file).or_else(|| {
+                pypi_json_file_version(file).and_then(|v| {
+                    pypi_upstream_upload_time(
+                        upstream,
+                        file.get("filename").and_then(|f| f.as_str()),
+                        &v,
+                    )
+                })
+            });
         !still_held(config, released, now)
     });
     if files.len() == before {
@@ -384,35 +401,45 @@ pub fn pypi_html_has_undated_files(html: &str) -> bool {
 
 /// The PEP 503 HTML twin of [`hide_held_pypi_json_files`] (#7177): drops the
 /// links of the files the policy still holds, dated by the anchor's own
-/// `data-upload-time`, else by its version's time in `version_times`. `None`
-/// when nothing is held, so the page is served as it was.
+/// `data-upload-time`, else by the upstream's time for that filename, else for
+/// its version. `None` when nothing is held, so the page is served as it was.
 pub fn hide_held_pypi_html_files(
     config: &QuarantineConfig,
     html: &str,
-    version_times: &HashMap<String, DateTime<Utc>>,
+    upstream: &PypiUploadTimes,
     now: DateTime<Utc>,
 ) -> Option<String> {
     use crate::services::age_gate_service::{
-        parse_pypi_simple_index_anchors, pypi_anchor_upload_time, pypi_publish_time,
-        rebuild_pypi_simple_index_html_where, PypiAnchorSpan,
+        extract_href_filename, parse_pypi_simple_index_anchors, pypi_anchor_upload_time,
+        rebuild_pypi_simple_index_html_where,
     };
 
     if !should_quarantine(config) {
         return None;
     }
     let (spans, _) = parse_pypi_simple_index_anchors(html);
-    let held = |span: &PypiAnchorSpan| {
-        span.version.as_deref().is_some_and(|version| {
-            let released = pypi_anchor_upload_time(&html[span.start..span.end])
-                .or_else(|| pypi_publish_time(version_times, version));
-            still_held(config, released, now)
+    let held: std::collections::HashSet<usize> = spans
+        .iter()
+        .filter(|span| {
+            span.version.as_deref().is_some_and(|version| {
+                let anchor = &html[span.start..span.end];
+                let released = pypi_anchor_upload_time(anchor).or_else(|| {
+                    pypi_upstream_upload_time(
+                        upstream,
+                        extract_href_filename(anchor).as_deref(),
+                        version,
+                    )
+                });
+                still_held(config, released, now)
+            })
         })
-    };
-    if !spans.iter().any(held) {
+        .map(|span| span.start)
+        .collect();
+    if held.is_empty() {
         return None;
     }
     Some(rebuild_pypi_simple_index_html_where(html, &spans, |span| {
-        !held(span)
+        !held.contains(&span.start)
     }))
 }
 
@@ -2558,7 +2585,10 @@ mod tests {
         let now = Utc::now();
         let mut index = pypi_index(now);
         assert!(pypi_json_has_undated_files(&index));
-        let api = HashMap::from([("1.1".to_string(), now - Duration::hours(3))]);
+        let api = PypiUploadTimes {
+            versions: HashMap::from([("1.1".to_string(), now - Duration::hours(3))]),
+            files: HashMap::new(),
+        };
         assert!(hide_held_pypi_json_files(
             &eight_days(true),
             &mut index,
@@ -2576,7 +2606,7 @@ mod tests {
         assert!(hide_held_pypi_json_files(
             &eight_days(true),
             &mut index,
-            &HashMap::new(),
+            &PypiUploadTimes::default(),
             now
         ));
         assert_eq!(
@@ -2588,7 +2618,7 @@ mod tests {
         assert!(!hide_held_pypi_json_files(
             &eight_days(true),
             &mut index,
-            &HashMap::new(),
+            &PypiUploadTimes::default(),
             later
         ));
         assert_eq!(index, pypi_index(now));
@@ -2601,7 +2631,7 @@ mod tests {
         assert!(!hide_held_pypi_json_files(
             &eight_days(false),
             &mut index,
-            &HashMap::new(),
+            &PypiUploadTimes::default(),
             now
         ));
         assert_eq!(index, pypi_index(now));
@@ -2620,11 +2650,14 @@ mod tests {
              </body></html>"
         );
         assert!(pypi_html_has_undated_files(&html));
-        let api = HashMap::from([
-            ("1.0".to_string(), now - Duration::days(60)),
-            ("1.1".to_string(), now - Duration::days(60)),
-            ("1.2".to_string(), now - Duration::hours(1)),
-        ]);
+        let api = PypiUploadTimes {
+            versions: HashMap::from([
+                ("1.0".to_string(), now - Duration::days(60)),
+                ("1.1".to_string(), now - Duration::days(60)),
+                ("1.2".to_string(), now - Duration::hours(1)),
+            ]),
+            files: HashMap::new(),
+        };
         let out = hide_held_pypi_html_files(&eight_days(true), &html, &api, now).expect("held");
         assert!(out.contains("pkg-1.0.tar.gz"), "{out}");
         assert!(
@@ -2635,13 +2668,48 @@ mod tests {
         assert!(out.contains("notes.txt"), "{out}");
         assert!(out.ends_with("</body></html>"), "{out}");
         assert!(hide_held_pypi_html_files(&eight_days(false), &html, &api, now).is_none());
-        assert!(
-            hide_held_pypi_html_files(&eight_days(true), &html, &HashMap::new(), now)
-                .is_some_and(|out| out.contains("pkg-1.2.tar.gz"))
-        );
+        assert!(hide_held_pypi_html_files(
+            &eight_days(true),
+            &html,
+            &PypiUploadTimes::default(),
+            now
+        )
+        .is_some_and(|out| out.contains("pkg-1.2.tar.gz")));
     }
 
     // -----------------------------------------------------------------------
+    #[test]
+    fn test_hide_held_pypi_html_files_dates_a_late_wheel_by_its_own_upload() {
+        let now = Utc::now();
+        let html = "<a href=\"/r/simple/pkg/pkg-1.0.tar.gz\">pkg-1.0.tar.gz</a>\n\
+                    <a href=\"/r/simple/pkg/pkg-1.0-py3-none-any.whl#sha256=aa\">pkg-1.0-py3-none-any.whl</a>\n";
+        let api = PypiUploadTimes {
+            versions: HashMap::from([("1.0".to_string(), now - Duration::days(700))]),
+            files: HashMap::from([
+                ("pkg-1.0.tar.gz".to_string(), now - Duration::days(700)),
+                (
+                    "pkg-1.0-py3-none-any.whl".to_string(),
+                    now - Duration::days(1),
+                ),
+            ]),
+        };
+        let out = hide_held_pypi_html_files(&eight_days(true), html, &api, now).expect("held");
+        assert!(out.contains("pkg-1.0.tar.gz"), "{out}");
+        assert!(!out.contains("pkg-1.0-py3-none-any.whl"), "{out}");
+        let mut index = serde_json::json!({
+            "versions": ["1.0"],
+            "files": [{"filename": "pkg-1.0.tar.gz"}, {"filename": "pkg-1.0-py3-none-any.whl"}]
+        });
+        assert!(hide_held_pypi_json_files(
+            &eight_days(true),
+            &mut index,
+            &api,
+            now
+        ));
+        assert_eq!(file_names(&index), ["pkg-1.0.tar.gz"]);
+        assert_eq!(index["versions"], serde_json::json!(["1.0"]));
+    }
+
     // quarantine_until_from_release
     // -----------------------------------------------------------------------
 
