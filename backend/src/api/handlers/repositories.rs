@@ -4166,7 +4166,15 @@ pub async fn create_repository(
         payload.allow_public_with_upstream_credentials == Some(true),
     )?;
 
-    let repo = service
+    // The key may still have cached content under it, from a repository that
+    // held it before (renamed or deleted). Purge it before the repository
+    // exists, with the key locked, so the new repository can never serve it.
+    let claim = crate::services::proxy_cache_rekey::claim_for_create(
+        state.proxy_service.as_ref(),
+        &payload.key,
+    )
+    .await?;
+    let created = service
         .create_with_options(
             ServiceCreateRepoReq {
                 key: payload.key,
@@ -4199,7 +4207,9 @@ pub async fn create_repository(
             payload.repodata_depth.unwrap_or(0),
             provisioner,
         )
-        .await?;
+        .await;
+    claim.release().await;
+    let repo = created?;
 
     // Provision the hex registry signing key (#2641). A hosted hex repository is
     // unusable by a real `mix` client until its registry resources are signed,
@@ -5454,7 +5464,25 @@ pub async fn update_repository(
         .await?;
     }
 
-    let repo = service
+    // A rename moves the repository's proxy cache to the new key (and purges
+    // what is left under the new key first). A cache that cannot be moved
+    // refuses the rename before anything is written.
+    let pending_rename = match (
+        state.proxy_service.as_ref(),
+        payload.key.as_deref().filter(|_| key_changed),
+    ) {
+        (Some(proxy), Some(new_key)) => Some(
+            crate::services::proxy_cache_rekey::prepare_rename(
+                proxy,
+                existing.id,
+                &existing.key,
+                new_key,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    let updated = service
         .update_with_repodata_depth(
             existing.id,
             ServiceUpdateRepoReq {
@@ -5482,7 +5510,20 @@ pub async fn update_repository(
             },
             payload.repodata_depth,
         )
-        .await?;
+        .await;
+    let repo = match (updated, pending_rename) {
+        (Ok(repo), Some(pending)) => {
+            pending.commit().await;
+            repo
+        }
+        (Ok(repo), None) => repo,
+        (Err(e), pending) => {
+            if let Some(pending) = pending {
+                pending.abort().await;
+            }
+            return Err(e);
+        }
+    };
 
     // #2473: project-inherited grants on this repository just changed, so
     // drop cached resolutions now instead of serving the source project's

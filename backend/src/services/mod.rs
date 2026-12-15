@@ -87,6 +87,7 @@ pub mod plugin_registry;
 pub mod policy_service;
 pub mod promotion_policy_service;
 pub mod promotion_rule_service;
+pub mod proxy_cache_rekey;
 pub mod proxy_cache_scope;
 pub mod proxy_catalog;
 pub mod proxy_hydration;
