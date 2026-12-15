@@ -1344,7 +1344,17 @@ async fn simple_project(
                         // member's own Package Age Policy hides its held files
                         // the same way (#7177).
                         let ct = content_type.clone().unwrap_or_default();
-                        let content = if wants_json && ct.contains("json") {
+                        // Filter the body for what it is: a JSON page served to an
+                        // HTML client or a mislabeled page would otherwise reach the
+                        // union unfiltered (#7177).
+                        let sniffed = || sniff_simple_index(&content);
+                        let is_json = ct.contains("json")
+                            || (!ct.contains("text/html")
+                                && matches!(sniffed(), SniffedSimpleIndex::Json));
+                        let is_html = !is_json
+                            && (ct.contains("text/html")
+                                || matches!(sniffed(), SniffedSimpleIndex::Html));
+                        let content = if is_json {
                             let filtered = filter_pypi_simple_json_response(
                                 &state,
                                 &member_info,
@@ -1354,7 +1364,7 @@ async fn simple_project(
                             )
                             .await;
                             Bytes::from(filtered)
-                        } else if ct.contains("text/html") {
+                        } else if is_html {
                             let filtered = filter_pypi_simple_html_response(
                                 &state,
                                 &member_info,
@@ -29168,8 +29178,8 @@ mod age_policy_listing_7177_tests {
             .and(path("/simple/heldpkg/"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .insert_header("content-type", content_type)
-                    .set_body_string(body),
+                    .set_body_string(body)
+                    .insert_header("content-type", content_type),
             )
             .mount(upstream)
             .await;
@@ -29326,6 +29336,18 @@ mod age_policy_listing_7177_tests {
     /// from the union, here dated by the page's `data-upload-time` (#5151).
     #[tokio::test]
     async fn virtual_simple_index_leaves_out_a_members_held_version_7177() {
+        virtual_member_page_is_filtered("text/html").await;
+    }
+
+    /// #7177 sibling: a member page the upstream labels as something else is
+    /// filtered by what it is, as on the direct Remote. Main served it
+    /// unfiltered, past the Age Gate too.
+    #[tokio::test]
+    async fn virtual_simple_index_filters_a_mislabeled_member_page_7177() {
+        virtual_member_page_is_filtered("application/octet-stream").await;
+    }
+
+    async fn virtual_member_page_is_filtered(content_type: &str) {
         let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
             return;
         };
@@ -29339,7 +29361,7 @@ mod age_policy_listing_7177_tests {
                 format!("<a href=\"{uri}/packages/{f}\" data-upload-time=\"{t}\">{f}</a><br/>\n")
             })
             .collect::<String>();
-        mount_index(&upstream, page, "text/html").await;
+        mount_index(&upstream, page, content_type).await;
         mount_json_api(&upstream, Some(0)).await;
         let (member, _, member_dir) =
             tdh::attach_remote_member(&fx.pool, fx.repo_id, "pypi", &uri, 1).await;
