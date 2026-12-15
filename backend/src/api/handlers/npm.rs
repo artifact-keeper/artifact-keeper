@@ -1616,8 +1616,9 @@ fn normalize_npm_shasum(raw: &str) -> Option<String> {
 
 /// Match a packument's `versions.*.dist` entries to a tarball request by the
 /// tarball URL's FILENAME — never by parsing a version out of the requested
-/// filename (hyphenated names and prerelease tags make that ambiguous; the
-/// curation gate refuses to for the same reason, #2930). `dist.integrity`
+/// filename alone (hyphenated names and prerelease tags make that ambiguous
+/// without knowing the package; the curation gate knows it from the route and
+/// strips it, see `npm_tarball_version`). `dist.integrity`
 /// (SRI) is preferred over the legacy `dist.shasum` (SHA-1 hex).
 #[cfg(test)]
 fn npm_integrity_for_filename(
@@ -5496,6 +5497,18 @@ fn remote_member_outranked_by_owner(owner_min_priority: i32, remote_priority: Op
     owner_min_priority < remote_priority.unwrap_or(i32::MAX)
 }
 
+/// The version in a registry tarball file name, `<unscoped name>-<version>.tgz`,
+/// for the package the route names. `None` when the file name is not of that
+/// shape or what is left is not a SemVer version.
+fn npm_tarball_version<'a>(package_name: &str, filename: &'a str) -> Option<&'a str> {
+    let unscoped = package_name.rsplit('/').next().unwrap_or(package_name);
+    let version = filename
+        .strip_prefix(unscoped)?
+        .strip_prefix('-')?
+        .strip_suffix(".tgz")?;
+    semver::Version::parse(version).ok().map(|_| version)
+}
+
 async fn serve_tarball(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
@@ -5508,11 +5521,18 @@ async fn serve_tarball(
 
     // Curation enforcement (#2930): a `block` rule on this remote/virtual repo
     // must block the tarball pull, the same way the pypi seam gates simple-index
-    // + download. No-op for hosted repos and when curation is disabled. Version
-    // is not passed: an npm tarball filename (`pkg-1.2.3.tgz`, prerelease
-    // suffixes and hyphenated names included) cannot be split into name/version
-    // unambiguously, so name-pattern rules (the block-a-package case) apply.
-    proxy_helpers::enforce_curation(&state.db, &repo, package_name, None).await?;
+    // + download. No-op for hosted repos and when curation is disabled. The
+    // route names the package, so the version is what is left of the registry
+    // tarball name (`<unscoped name>-<version>.tgz`) and version-constrained
+    // rules apply; a file name of any other shape carries no version and gets
+    // the name-pattern rules only.
+    proxy_helpers::enforce_curation(
+        &state.db,
+        &repo,
+        package_name,
+        npm_tarball_version(package_name, filename),
+    )
+    .await?;
 
     // Tarball URLs keep the scope separator as a literal `/`
     // (`@scope/pkg/-/file.tgz`); only metadata uses `%2F`. Encoding it here
@@ -8075,6 +8095,30 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 mod tests {
     use super::*;
     use axum::http::header::IF_NONE_MATCH;
+
+    /// The version a tarball request carries, for version-constrained
+    /// curation rules (GHSA-mgvw-7cm5-2jcr).
+    #[test]
+    fn tarball_file_name_yields_the_version_for_the_named_package() {
+        for (package, file, version) in [
+            ("left-pad", "left-pad-1.9.0.tgz", Some("1.9.0")),
+            ("@scope/pkg", "pkg-2.0.0-rc.1.tgz", Some("2.0.0-rc.1")),
+            ("my-pkg-2", "my-pkg-2-1.0.0.tgz", Some("1.0.0")),
+            ("a", "a-1.0.0+build.1.tgz", Some("1.0.0+build.1")),
+            // Not this package's tarball name, or no version in it.
+            ("left-pad", "other-1.9.0.tgz", None),
+            ("left-pad", "left-pad-1.9.0.tar.gz", None),
+            ("left-pad", "left-pad.tgz", None),
+            ("left-pad", "left-pad-latest.tgz", None),
+            ("left-pad", "left-pad-1.9.tgz", None),
+        ] {
+            assert_eq!(
+                npm_tarball_version(package, file),
+                version,
+                "{package} {file}"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // npm scope policy (#2327)
