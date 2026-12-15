@@ -81,7 +81,7 @@ pub const NPM_PACKUMENT_CACHE_MAX_ENTRIES: usize = 8_192;
 /// Versioned namespace for encoded entries and their invalidation indexes.
 /// Keep this in sync with [`REDIS_ENTRY_VERSION`] so mixed-version replicas
 /// never reject and overwrite each other's values during rolling deploys.
-const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v2:";
+const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v3:";
 
 /// Stable namespace for cross-replica coordination keys.
 const REDIS_COORDINATION_NAMESPACE: &str = "ak:npm-packument:";
@@ -239,38 +239,42 @@ pub fn member_list_digest(member_ids: &[uuid::Uuid]) -> String {
     format!("m{}", &hex::encode(hasher.finalize())[..16])
 }
 
-/// The `{repo_key}:{package}:` head of every key, followed by the member-list
+/// The `{repo_id}:{package}:` head of every key, followed by the member-list
 /// segment when there is one. Shared by every key constructor so the cache key,
 /// the flight key and the eviction prefixes cannot disagree on layout.
-fn key_head(repo_key: &str, package: &str, member_list: Option<&str>) -> String {
+///
+/// Scoped by repository ID, not by repository key: a key is reusable (rename,
+/// or delete and create), and a packument cached for one repository must not
+/// be served for a different repository that later takes the same key.
+fn key_head(repo_id: uuid::Uuid, package: &str, member_list: Option<&str>) -> String {
     match member_list {
-        Some(digest) => format!("{}:{}:{}:", repo_key, package, digest),
-        None => format!("{}:{}:", repo_key, package),
+        Some(digest) => format!("{}:{}:{}:", repo_id, package, digest),
+        None => format!("{}:{}:", repo_id, package),
     }
 }
 
-/// Cache key: `"{repo_key}:{package}:{accept_variant}:{encoding}:{base_hash}"`.
+/// Cache key: `"{repo_id}:{package}:{accept_variant}:{encoding}:{base_hash}"`.
 ///
-/// `repo_key` and `package` lead so [`invalidation_prefix`] can drop every
+/// `repo_id` and `package` lead so [`invalidation_prefix`] can drop every
 /// variant of one package with a single prefix match.
 pub fn cache_key(
-    repo_key: &str,
+    repo_id: uuid::Uuid,
     package: &str,
     want_abbreviated: bool,
     gzip: bool,
     base_url: &str,
 ) -> String {
-    member_scoped_cache_key(repo_key, package, None, want_abbreviated, gzip, base_url)
+    member_scoped_cache_key(repo_id, package, None, want_abbreviated, gzip, base_url)
 }
 
 /// [`cache_key`] for a document computed from one authorized member list
-/// (#4240): `"{repo_key}:{package}:{member_list}:{accept_variant}:..."`.
+/// (#4240): `"{repo_id}:{package}:{member_list}:{accept_variant}:..."`.
 ///
 /// The member-list segment sits third, so [`invalidation_prefix`] still matches
 /// every list's entries (a publish drops them all) while
 /// [`member_list_prefix`] selects exactly one list's.
 pub fn member_scoped_cache_key(
-    repo_key: &str,
+    repo_id: uuid::Uuid,
     package: &str,
     member_list: Option<&str>,
     want_abbreviated: bool,
@@ -279,7 +283,7 @@ pub fn member_scoped_cache_key(
 ) -> String {
     format!(
         "{}{}:{}:{}",
-        key_head(repo_key, package, member_list),
+        key_head(repo_id, package, member_list),
         accept_variant(want_abbreviated),
         encoding_label(gzip),
         base_url_hash(base_url)
@@ -290,14 +294,19 @@ pub fn member_scoped_cache_key(
 /// *both* encodings of one `(repo, package, variant, base URL)`, so the
 /// encoding dimension is deliberately absent: gzip and identity requests for
 /// the same packument share one upstream fetch.
-pub fn flight_key(repo_key: &str, package: &str, want_abbreviated: bool, base_url: &str) -> String {
-    member_scoped_flight_key(repo_key, package, None, want_abbreviated, base_url)
+pub fn flight_key(
+    repo_id: uuid::Uuid,
+    package: &str,
+    want_abbreviated: bool,
+    base_url: &str,
+) -> String {
+    member_scoped_flight_key(repo_id, package, None, want_abbreviated, base_url)
 }
 
 /// [`flight_key`] for one authorized member list. Different lists compute
 /// different documents, so they must never coalesce onto one refresh.
 pub fn member_scoped_flight_key(
-    repo_key: &str,
+    repo_id: uuid::Uuid,
     package: &str,
     member_list: Option<&str>,
     want_abbreviated: bool,
@@ -305,7 +314,7 @@ pub fn member_scoped_flight_key(
 ) -> String {
     format!(
         "{}{}:{}",
-        key_head(repo_key, package, member_list),
+        key_head(repo_id, package, member_list),
         accept_variant(want_abbreviated),
         base_url_hash(base_url)
     )
@@ -313,18 +322,18 @@ pub fn member_scoped_flight_key(
 
 /// Prefix matching every cached variant of one package computed from ONE
 /// authorized member list (#4240), and nothing computed from any other list.
-pub fn member_list_prefix(repo_key: &str, package: &str, member_list: &str) -> String {
-    key_head(repo_key, package, Some(member_list))
+pub fn member_list_prefix(repo_id: uuid::Uuid, package: &str, member_list: &str) -> String {
+    key_head(repo_id, package, Some(member_list))
 }
 
 /// Prefix matching every cached variant (full/corgi x identity/gzip x any
 /// base URL x any member list) of one package in one repo.
-pub fn invalidation_prefix(repo_key: &str, package: &str) -> String {
-    key_head(repo_key, package, None)
+pub fn invalidation_prefix(repo_id: uuid::Uuid, package: &str) -> String {
+    key_head(repo_id, package, None)
 }
 
-/// Recover the [`invalidation_prefix`] from a full cache key. Repo keys and
-/// npm package names cannot contain `:`, so the prefix is everything up to
+/// Recover the [`invalidation_prefix`] from a full cache key. Repository ids
+/// and npm package names cannot contain `:`, so the prefix is everything up to
 /// and including the second separator.
 fn key_invalidation_prefix(key: &str) -> String {
     let mut end = 0;
@@ -576,7 +585,14 @@ impl PackumentCacheBackend for InProcessPackumentCache {
 /// ETag, so it is rejected by [`decode_redis_entry`] and surfaces as a miss
 /// that recomputes. That is the intended upgrade path — serving a v1 entry
 /// with a fabricated ETag would hand clients a tag that never revalidates.
-const REDIS_ENTRY_VERSION: u8 = 2;
+///
+/// Bumped to 3 when entries became keyed by repository id instead of
+/// repository key. The encoding is unchanged; the bump moves
+/// [`REDIS_ENTRY_NAMESPACE`] so the new keyspace holds only id-keyed entries.
+/// A repository key may itself look like a UUID, so a key-scoped v2 entry
+/// left in Redis by an earlier release must never be readable as an id-scoped
+/// one: in the new namespace it is simply absent, and it expires by its TTL.
+const REDIS_ENTRY_VERSION: u8 = 3;
 
 /// Milliseconds since the Unix epoch. Redis entries store their write time so
 /// freshness is computed client-side; wall-clock time (not `Instant`) because
@@ -1192,8 +1208,8 @@ impl NpmPackumentCache {
     }
 
     /// Capture the package's invalidation generation before a compute starts.
-    pub fn begin_store(&self, repo_key: &str, package: &str) -> StoreGuard {
-        let prefix = invalidation_prefix(repo_key, package);
+    pub fn begin_store(&self, repo_id: uuid::Uuid, package: &str) -> StoreGuard {
+        let prefix = invalidation_prefix(repo_id, package);
         let (epoch, generation) = self.generation_of(&prefix);
         StoreGuard {
             epoch,
@@ -1218,12 +1234,12 @@ impl NpmPackumentCache {
         }
     }
 
-    /// Drop every cached variant of `package` in `repo_key` (all Accept
+    /// Drop every cached variant of `package` in repository `repo_id` (all Accept
     /// variants, encodings and base URLs) and bump the package's generation
     /// so in-flight computes started before this write cannot re-install
     /// pre-write data.
-    pub async fn invalidate_package(&self, repo_key: &str, package: &str) {
-        let prefix = invalidation_prefix(repo_key, package);
+    pub async fn invalidate_package(&self, repo_id: uuid::Uuid, package: &str) {
+        let prefix = invalidation_prefix(repo_id, package);
         {
             let mut state = self
                 .invalidation_generations
@@ -1258,9 +1274,14 @@ impl NpmPackumentCache {
     /// is that a compute for this same list that started before the 404 can
     /// re-store its pre-404 document, which that list's next refresh evicts
     /// again.
-    pub async fn invalidate_member_list(&self, repo_key: &str, package: &str, member_list: &str) {
+    pub async fn invalidate_member_list(
+        &self,
+        repo_id: uuid::Uuid,
+        package: &str,
+        member_list: &str,
+    ) {
         self.backend
-            .invalidate_prefix(&member_list_prefix(repo_key, package, member_list))
+            .invalidate_prefix(&member_list_prefix(repo_id, package, member_list))
             .await;
     }
 
@@ -1397,30 +1418,31 @@ pub async fn invalidate_package_and_virtuals(
     db: &sqlx::PgPool,
     cache: &NpmPackumentCache,
     repo_id: uuid::Uuid,
-    repo_key: &str,
     package: &str,
 ) {
-    let mut repo_keys = vec![repo_key.to_string()];
-    cache.invalidate_package(repo_key, package).await;
-    for virtual_key in virtual_repo_keys(db, repo_id).await {
-        cache.invalidate_package(&virtual_key, package).await;
-        repo_keys.push(virtual_key);
+    // Entries are keyed by repository id ([`key_head`]), so the scopes named
+    // here, locally and to the other replicas, are ids too.
+    let mut repo_ids = vec![repo_id];
+    repo_ids.extend(virtual_repo_ids(db, repo_id).await);
+    for id in &repo_ids {
+        cache.invalidate_package(*id, package).await;
     }
     // After the local invalidation, so the emitting replica's own delivery is
     // an idempotent no-op and receiving replicas recompute from the already
     // committed write.
-    crate::services::cache_invalidation::notify_npm_packument_invalidated(db, &repo_keys, package)
+    let scopes: Vec<String> = repo_ids.iter().map(uuid::Uuid::to_string).collect();
+    crate::services::cache_invalidation::notify_npm_packument_invalidated(db, &scopes, package)
         .await;
 }
 
-/// Keys of every virtual repository containing `repo_id` as a member —
+/// Ids of every virtual repository containing `repo_id` as a member,
 /// recursively, so a write to a leaf invalidates the packuments of every
 /// ANCESTOR virtual, not only its direct parents (#3840). Failures degrade
 /// to an empty list: the member repo itself is still invalidated, and
 /// virtual entries age out through the TTL floor.
-pub async fn virtual_repo_keys(db: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<String> {
+pub async fn virtual_repo_ids(db: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<uuid::Uuid> {
     crate::services::repository_service::RepositoryService::new(db.clone())
-        .virtual_ancestor_keys(repo_id)
+        .virtual_ancestor_ids(repo_id)
         .await
 }
 
@@ -1429,6 +1451,15 @@ pub async fn virtual_repo_keys(db: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<St
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    // Repository ids standing in for the repositories the tests name: every
+    // key is scoped by repository id, since a repository key can be reused.
+    const NPM_REMOTE: uuid::Uuid = uuid::Uuid::from_u128(0x1001);
+    const NPM_VIRTUAL: uuid::Uuid = uuid::Uuid::from_u128(0x1002);
+    const NPM_MAIN: uuid::Uuid = uuid::Uuid::from_u128(0x1003);
+    const REPO: uuid::Uuid = uuid::Uuid::from_u128(0x1004);
+    const R: uuid::Uuid = uuid::Uuid::from_u128(0x1005);
+    const NPM_ALL: uuid::Uuid = uuid::Uuid::from_u128(0x1006);
 
     fn entry(body: &'static [u8]) -> CachedPackument {
         CachedPackument {
@@ -1474,14 +1505,22 @@ mod tests {
     }
 
     #[test]
-    fn remote_keys_keep_their_historical_layout() {
-        // Literal, not re-derived: a Remote key change would orphan every
-        // existing shared-cache entry on upgrade.
-        let key = cache_key("npm-remote", "left-pad", false, true, "http://a");
-        assert!(key.starts_with("npm-remote:left-pad:full:gzip:"), "{key}");
+    fn remote_keys_are_scoped_by_repository_id() {
+        // Literal, not re-derived. The repository segment is the repository
+        // id: a repository key can be reused by a different repository, and
+        // an entry cached for one must never answer for the other.
+        let key = cache_key(NPM_REMOTE, "left-pad", false, true, "http://a");
+        assert!(
+            key.starts_with("00000000-0000-0000-0000-000000001001:left-pad:full:gzip:"),
+            "{key}"
+        );
+        assert_ne!(
+            invalidation_prefix(NPM_REMOTE, "left-pad"),
+            invalidation_prefix(NPM_MAIN, "left-pad")
+        );
         assert_eq!(
-            flight_key("npm-remote", "left-pad", true, "http://a"),
-            member_scoped_flight_key("npm-remote", "left-pad", None, true, "http://a")
+            flight_key(NPM_REMOTE, "left-pad", true, "http://a"),
+            member_scoped_flight_key(NPM_REMOTE, "left-pad", None, true, "http://a")
         );
     }
 
@@ -1489,37 +1528,25 @@ mod tests {
     fn member_scoped_keys_nest_under_both_eviction_prefixes() {
         let list_a = member_list_digest(&ids(2));
         let list_b = member_list_digest(&ids(1));
-        let key_a = member_scoped_cache_key(
-            "npm-virtual",
-            "pkg",
-            Some(&list_a),
-            false,
-            false,
-            "http://a",
-        );
-        let key_b = member_scoped_cache_key(
-            "npm-virtual",
-            "pkg",
-            Some(&list_b),
-            false,
-            false,
-            "http://a",
-        );
-        let remote = cache_key("npm-virtual", "pkg", false, false, "http://a");
+        let key_a =
+            member_scoped_cache_key(NPM_VIRTUAL, "pkg", Some(&list_a), false, false, "http://a");
+        let key_b =
+            member_scoped_cache_key(NPM_VIRTUAL, "pkg", Some(&list_b), false, false, "http://a");
+        let remote = cache_key(NPM_VIRTUAL, "pkg", false, false, "http://a");
 
         // A publish drops every list's entries...
-        let package = invalidation_prefix("npm-virtual", "pkg");
+        let package = invalidation_prefix(NPM_VIRTUAL, "pkg");
         assert!(key_a.starts_with(&package) && key_b.starts_with(&package));
         assert_eq!(key_invalidation_prefix(&key_a), package);
         // ...and a list's own prefix selects that list and nothing else.
-        let prefix_a = member_list_prefix("npm-virtual", "pkg", &list_a);
+        let prefix_a = member_list_prefix(NPM_VIRTUAL, "pkg", &list_a);
         assert!(key_a.starts_with(&prefix_a));
         assert!(!key_b.starts_with(&prefix_a));
         assert!(!remote.starts_with(&prefix_a));
         // Different lists never coalesce onto one refresh.
         assert_ne!(
-            member_scoped_flight_key("npm-virtual", "pkg", Some(&list_a), false, "http://a"),
-            member_scoped_flight_key("npm-virtual", "pkg", Some(&list_b), false, "http://a")
+            member_scoped_flight_key(NPM_VIRTUAL, "pkg", Some(&list_a), false, "http://a"),
+            member_scoped_flight_key(NPM_VIRTUAL, "pkg", Some(&list_b), false, "http://a")
         );
     }
 
@@ -1566,17 +1593,17 @@ mod tests {
         let list_a = member_list_digest(&ids(2));
         let list_b = member_list_digest(&ids(1));
         let key = |list: &str, gzip| {
-            member_scoped_cache_key("npm-virtual", "pkg", Some(list), false, gzip, "http://a")
+            member_scoped_cache_key(NPM_VIRTUAL, "pkg", Some(list), false, gzip, "http://a")
         };
         for list in [&list_a, &list_b] {
             for gzip in [false, true] {
                 cache.store(&key(list, gzip), entry(b"{}")).await;
             }
         }
-        let guard = cache.begin_store("npm-virtual", "pkg");
+        let guard = cache.begin_store(NPM_VIRTUAL, "pkg");
 
         cache
-            .invalidate_member_list("npm-virtual", "pkg", &list_a)
+            .invalidate_member_list(NPM_VIRTUAL, "pkg", &list_a)
             .await;
         for gzip in [false, true] {
             assert!(cache.lookup(&key(&list_a, gzip)).await.is_none());
@@ -1593,7 +1620,7 @@ mod tests {
         );
 
         // A publish still drops every list.
-        cache.invalidate_package("npm-virtual", "pkg").await;
+        cache.invalidate_package(NPM_VIRTUAL, "pkg").await;
         assert!(cache.lookup(&key(&list_b, false)).await.is_none());
     }
 
@@ -1634,64 +1661,58 @@ mod tests {
     #[test]
     fn cache_key_shape_and_dimensions() {
         let base = "https://registry.example.test";
-        let key = cache_key("npm-main", "lodash", false, true, base);
+        let key = cache_key(NPM_MAIN, "lodash", false, true, base);
         assert!(
-            key.starts_with("npm-main:lodash:full:gzip:"),
+            key.starts_with(&format!("{NPM_MAIN}:lodash:full:gzip:")),
             "unexpected key prefix: {key}"
         );
         // Base-URL dimension: 16 hex chars, stable, and distinct per host.
         let hash = key.rsplit(':').next().unwrap();
         assert_eq!(hash.len(), 16);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(cache_key("npm-main", "lodash", false, true, base), key);
-        let other = cache_key(
-            "npm-main",
-            "lodash",
-            false,
-            true,
-            "http://other.example.test",
-        );
+        assert_eq!(cache_key(NPM_MAIN, "lodash", false, true, base), key);
+        let other = cache_key(NPM_MAIN, "lodash", false, true, "http://other.example.test");
         assert_ne!(key, other, "distinct base URLs must produce distinct keys");
 
         // Accept and encoding dimensions.
-        let corgi = cache_key("npm-main", "@scope/pkg", true, false, base);
-        assert!(corgi.starts_with("npm-main:@scope/pkg:corgi:identity:"));
+        let corgi = cache_key(NPM_MAIN, "@scope/pkg", true, false, base);
+        assert!(corgi.starts_with(&format!("{NPM_MAIN}:@scope/pkg:corgi:identity:")));
     }
 
     #[test]
     fn flight_key_shares_encodings() {
         let base = "https://registry.example.test";
-        let gzip_key = cache_key("r", "p", true, true, base);
-        let identity_key = cache_key("r", "p", true, false, base);
+        let gzip_key = cache_key(R, "p", true, true, base);
+        let identity_key = cache_key(R, "p", true, false, base);
         assert_ne!(gzip_key, identity_key);
         // One flight covers both encodings of the same packument...
         assert_eq!(
-            flight_key("r", "p", true, base),
-            flight_key("r", "p", true, base)
+            flight_key(R, "p", true, base),
+            flight_key(R, "p", true, base)
         );
         // ...but not the other Accept variant or another base URL.
         assert_ne!(
-            flight_key("r", "p", true, base),
-            flight_key("r", "p", false, base)
+            flight_key(R, "p", true, base),
+            flight_key(R, "p", false, base)
         );
         assert_ne!(
-            flight_key("r", "p", true, base),
-            flight_key("r", "p", true, "http://other.example.test")
+            flight_key(R, "p", true, base),
+            flight_key(R, "p", true, "http://other.example.test")
         );
     }
 
     #[test]
     fn invalidation_prefix_matches_all_variants_of_one_package() {
         let base = "https://registry.example.test";
-        let prefix = invalidation_prefix("repo", "pkg");
+        let prefix = invalidation_prefix(REPO, "pkg");
         for abbreviated in [false, true] {
             for gzip in [false, true] {
-                assert!(cache_key("repo", "pkg", abbreviated, gzip, base).starts_with(&prefix));
+                assert!(cache_key(REPO, "pkg", abbreviated, gzip, base).starts_with(&prefix));
             }
         }
-        assert!(!cache_key("repo", "pkg2", false, false, base).starts_with(&prefix));
+        assert!(!cache_key(REPO, "pkg2", false, false, base).starts_with(&prefix));
         // "pkg" must not shadow packages it merely prefixes lexically.
-        assert!(!cache_key("repo", "pkg-extra", false, false, base).starts_with(&prefix));
+        assert!(!cache_key(REPO, "pkg-extra", false, false, base).starts_with(&prefix));
     }
 
     // -- in-process backend ------------------------------------------------------
@@ -1768,24 +1789,24 @@ mod tests {
             for gzip in [false, true] {
                 backend
                     .set(
-                        &cache_key("repo", "pkg", abbreviated, gzip, base),
+                        &cache_key(REPO, "pkg", abbreviated, gzip, base),
                         "",
                         entry(b"{}"),
                     )
                     .await;
             }
         }
-        let survivor = cache_key("repo", "other", false, false, base);
+        let survivor = cache_key(REPO, "other", false, false, base);
         backend.set(&survivor, "", entry(b"{}")).await;
 
         backend
-            .invalidate_prefix(&invalidation_prefix("repo", "pkg"))
+            .invalidate_prefix(&invalidation_prefix(REPO, "pkg"))
             .await;
 
         for abbreviated in [false, true] {
             for gzip in [false, true] {
                 assert!(backend
-                    .get(&cache_key("repo", "pkg", abbreviated, gzip, base))
+                    .get(&cache_key(REPO, "pkg", abbreviated, gzip, base))
                     .await
                     .is_none());
             }
@@ -1854,7 +1875,7 @@ mod tests {
     #[test]
     fn key_invalidation_prefix_recovers_prefix() {
         let base = "https://registry.example.test";
-        for (repo, package) in [("repo", "pkg"), ("npm-all", "@scope/name")] {
+        for (repo, package) in [(REPO, "pkg"), (NPM_ALL, "@scope/name")] {
             let key = cache_key(repo, package, true, true, base);
             assert_eq!(
                 key_invalidation_prefix(&key),
@@ -1868,11 +1889,11 @@ mod tests {
 
     #[test]
     fn redis_index_key_is_namespaced_per_prefix() {
-        let index = RedisPackumentCache::index_key(&invalidation_prefix("repo", "pkg"));
-        assert_eq!(index, "ak:npm-packument:v2:idx:repo:pkg:");
+        let index = RedisPackumentCache::index_key(&invalidation_prefix(REPO, "pkg"));
+        assert_eq!(index, format!("ak:npm-packument:v3:idx:{REPO}:pkg:"));
         assert_eq!(
             RedisPackumentCache::namespaced("entry"),
-            "ak:npm-packument:v2:entry"
+            "ak:npm-packument:v3:entry"
         );
         assert_eq!(
             RedisPackumentCache::lease_key("flight"),
@@ -1880,7 +1901,7 @@ mod tests {
         );
         assert_ne!(
             index,
-            RedisPackumentCache::index_key(&invalidation_prefix("repo", "other"))
+            RedisPackumentCache::index_key(&invalidation_prefix(REPO, "other"))
         );
     }
 
@@ -1981,9 +2002,9 @@ mod tests {
             return;
         };
         // Unique repo segment per run so reruns never see leftover state.
-        let repo = format!("it-{}", uuid::Uuid::new_v4().simple());
+        let repo = uuid::Uuid::new_v4();
         let base = "https://registry.example.test";
-        let prefix = invalidation_prefix(&repo, "pkg");
+        let prefix = invalidation_prefix(repo, "pkg");
 
         // Round trip both encodings through a real server, including the
         // framing (binary body, content type, stored-at derived age).
@@ -1991,7 +2012,7 @@ mod tests {
             (false, entry(b"{\"name\":\"x\"}")),
             (true, gz_entry(b"\x1f\x8b!")),
         ] {
-            let key = cache_key(&repo, "pkg", false, gzip, base);
+            let key = cache_key(repo, "pkg", false, gzip, base);
             backend
                 .try_set(&key, &prefix, e.clone())
                 .await
@@ -2004,11 +2025,11 @@ mod tests {
             assert_eq!(hit.entry, e);
             assert!(hit.age < Duration::from_secs(5), "age must be near zero");
         }
-        let survivor_key = cache_key(&repo, "other", false, false, base);
+        let survivor_key = cache_key(repo, "other", false, false, base);
         backend
             .try_set(
                 &survivor_key,
-                &invalidation_prefix(&repo, "other"),
+                &invalidation_prefix(repo, "other"),
                 entry(b"{}"),
             )
             .await
@@ -2021,7 +2042,7 @@ mod tests {
             .await
             .expect("invalidate against live Redis");
         for gzip in [false, true] {
-            let key = cache_key(&repo, "pkg", false, gzip, base);
+            let key = cache_key(repo, "pkg", false, gzip, base);
             assert_eq!(
                 backend.try_get(&key).await.expect("get after invalidate"),
                 None,
@@ -2043,18 +2064,18 @@ mod tests {
         let list_a = member_list_digest(&[uuid::Uuid::from_bytes([1; 16])]);
         let list_b = member_list_digest(&[uuid::Uuid::from_bytes([2; 16])]);
         for list in [&list_a, &list_b] {
-            let key = member_scoped_cache_key(&repo, "pkg", Some(list), false, false, base);
+            let key = member_scoped_cache_key(repo, "pkg", Some(list), false, false, base);
             backend
                 .try_set(&key, &prefix, entry(b"{}"))
                 .await
                 .expect("set member-list entry");
         }
         backend
-            .try_invalidate_prefix(&member_list_prefix(&repo, "pkg", &list_a))
+            .try_invalidate_prefix(&member_list_prefix(repo, "pkg", &list_a))
             .await
             .expect("narrow invalidate");
-        let key_a = member_scoped_cache_key(&repo, "pkg", Some(&list_a), false, false, base);
-        let key_b = member_scoped_cache_key(&repo, "pkg", Some(&list_b), false, false, base);
+        let key_a = member_scoped_cache_key(repo, "pkg", Some(&list_a), false, false, base);
+        let key_b = member_scoped_cache_key(repo, "pkg", Some(&list_b), false, false, base);
         assert_eq!(backend.try_get(&key_a).await.expect("get a"), None);
         assert!(backend.try_get(&key_b).await.expect("get b").is_some());
         backend
@@ -2075,7 +2096,7 @@ mod tests {
 
         // Cleanup.
         let _ = backend
-            .try_invalidate_prefix(&invalidation_prefix(&repo, "other"))
+            .try_invalidate_prefix(&invalidation_prefix(repo, "other"))
             .await;
     }
 
@@ -2666,9 +2687,9 @@ mod tests {
     async fn store_guarded_lands_when_no_invalidation_raced() {
         let backend = Arc::new(InProcessPackumentCache::new(Duration::from_secs(3600)));
         let cache = NpmPackumentCache::new(backend, Duration::from_secs(300));
-        let key = cache_key("repo", "pkg", false, false, "http://localhost");
+        let key = cache_key(REPO, "pkg", false, false, "http://localhost");
 
-        let guard = cache.begin_store("repo", "pkg");
+        let guard = cache.begin_store(REPO, "pkg");
         cache.store_guarded(&guard, &key, entry(b"fresh")).await;
         assert!(
             cache.lookup(&key).await.is_some(),
@@ -2685,12 +2706,10 @@ mod tests {
         // the upstream feed drives invalidations at npm-churn rates).
         let backend = Arc::new(FixedAgeBackend::new(None));
         let cache = NpmPackumentCache::new(backend.clone(), Duration::from_secs(300));
-        let guard = cache.begin_store("repo", "pkg");
-        cache.invalidate_package("repo", "pkg").await;
+        let guard = cache.begin_store(REPO, "pkg");
+        cache.invalidate_package(REPO, "pkg").await;
         for i in 0..INVALIDATION_GENERATIONS_MAX {
-            cache
-                .invalidate_package("repo", &format!("sweep-{i}"))
-                .await;
+            cache.invalidate_package(REPO, &format!("sweep-{i}")).await;
         }
         cache
             .store_guarded(&guard, "repo:pkg:full:identity:x", entry(b"stale"))
@@ -2707,13 +2726,13 @@ mod tests {
     async fn store_guarded_skips_after_racing_invalidation() {
         let backend = Arc::new(InProcessPackumentCache::new(Duration::from_secs(3600)));
         let cache = NpmPackumentCache::new(backend, Duration::from_secs(300));
-        let key = cache_key("repo", "pkg", false, false, "http://localhost");
+        let key = cache_key(REPO, "pkg", false, false, "http://localhost");
 
         // A compute captures its guard, then a publish invalidates the
         // package before the compute finishes: the store must be dropped so
         // pre-write data is never re-installed over the newer write.
-        let guard = cache.begin_store("repo", "pkg");
-        cache.invalidate_package("repo", "pkg").await;
+        let guard = cache.begin_store(REPO, "pkg");
+        cache.invalidate_package(REPO, "pkg").await;
         cache.store_guarded(&guard, &key, entry(b"pre-write")).await;
         assert!(
             cache.lookup(&key).await.is_none(),
@@ -2721,15 +2740,15 @@ mod tests {
         );
 
         // Other packages are unaffected: their generation did not change.
-        let other_key = cache_key("repo", "other", false, false, "http://localhost");
-        let other_guard = cache.begin_store("repo", "other");
+        let other_key = cache_key(REPO, "other", false, false, "http://localhost");
+        let other_guard = cache.begin_store(REPO, "other");
         cache
             .store_guarded(&other_guard, &other_key, entry(b"ok"))
             .await;
         assert!(cache.lookup(&other_key).await.is_some());
 
         // A guard taken AFTER the invalidation stores normally again.
-        let fresh_guard = cache.begin_store("repo", "pkg");
+        let fresh_guard = cache.begin_store(REPO, "pkg");
         cache
             .store_guarded(&fresh_guard, &key, entry(b"post-write"))
             .await;
