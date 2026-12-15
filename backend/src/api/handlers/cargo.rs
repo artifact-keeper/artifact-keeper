@@ -323,11 +323,19 @@ fn build_download_url(dl_url: &str, name: &str, version: &str) -> String {
     .iter()
     .any(|marker| dl_url.contains(marker));
     if is_template {
-        dl_url
-            .replace("{crate}", name)
-            .replace("{version}", version)
-            .replace("{lowerprefix}", &cargo_dl_prefix(&name.to_lowercase()))
-            .replace("{prefix}", &cargo_dl_prefix(name))
+        // One pass (GHSA-pmhv-9r7x-w9rh): the name and version come from the
+        // request path, so a marker inside them must not be expanded again.
+        let lowerprefix = cargo_dl_prefix(&name.to_lowercase());
+        let prefix = cargo_dl_prefix(name);
+        crate::util::template::expand_markers(
+            dl_url,
+            &[
+                ("{crate}", name),
+                ("{version}", version),
+                ("{lowerprefix}", &lowerprefix),
+                ("{prefix}", &prefix),
+            ],
+        )
     } else {
         let base = dl_url.trim_end_matches('/');
         format!("{}/{}/{}/download", base, name, version)
@@ -6591,6 +6599,22 @@ mod tests {
         assert_eq!(
             url,
             "https://dl.example.com/in/fl/Inflector/0.11.4/download"
+        );
+    }
+
+    /// GHSA-pmhv-9r7x-w9rh: a marker inside the requested name or version is
+    /// text, not a placeholder, so it cannot pull the version or a `/`-bearing
+    /// prefix into the crate segment of the upstream URL.
+    #[test]
+    fn test_build_download_url_does_not_expand_markers_in_the_request() {
+        let dl = "https://dl.example.com/{lowerprefix}/{crate}/{version}/download";
+        assert_eq!(
+            build_download_url(dl, "a{version}", "1.0.0"),
+            "https://dl.example.com/a{/ve/a{version}/1.0.0/download"
+        );
+        assert_eq!(
+            build_download_url(dl, "serde", "{prefix}"),
+            "https://dl.example.com/se/rd/serde/{prefix}/download"
         );
     }
 
