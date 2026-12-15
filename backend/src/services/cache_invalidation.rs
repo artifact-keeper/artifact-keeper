@@ -189,9 +189,13 @@ pub async fn apply_invalidation_event(
         InvalidationEvent::RepositoryChanged { old_key, new_key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, old_key).await;
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, new_key).await;
+            // The proxy's key lookup and sidecar memo, so a rename or a
+            // create elsewhere is not answered from them here.
+            crate::services::proxy_service::forget_repository_keys(&[old_key, new_key]).await;
         }
         InvalidationEvent::RepositoryDeleted { key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, key).await;
+            crate::services::proxy_service::forget_repository_keys(&[key]).await;
         }
         InvalidationEvent::PermissionsChanged => {
             handles.permission_service.invalidate_cache();
@@ -229,6 +233,8 @@ pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     handles.repo_cache.write().await.clear();
     handles.repo_miss_cache.write().await.clear();
     handles.permission_service.invalidate_cache();
+    // Repository renames, creates and deletes may have been missed too.
+    crate::services::proxy_service::forget_all_repository_keys().await;
     counter!("ak_cache_invalidation_conservative_flushes_total").increment(1);
     tracing::info!(
         flushed_token_entries,

@@ -152,6 +152,57 @@ async fn invalidate_proxy_metadata_lru(metadata_key: &str) {
     proxy_metadata_lru().await.invalidate(metadata_key).await;
 }
 
+/// Single-flight lease of a buffered fill of `cache_key` for repository
+/// `repo_id`. The repository id is part of the lease: the cache key names the
+/// repository by its key, which a rename or a delete frees for another
+/// repository, and a request for the new holder must never wait on (and then
+/// take the bytes of) a fill the previous holder started.
+fn hydration_lease_key(repo_id: Uuid, cache_key: &str) -> String {
+    format!("proxy-cache:{repo_id}:{cache_key}")
+}
+
+/// Streaming counterpart of [`hydration_lease_key`]: a follower attaches to
+/// the leader's upstream body, so it must be the same repository's leader.
+fn stream_lease_key(repo_id: Uuid, cache_key: &str) -> String {
+    format!("proxy-stream:{repo_id}:{cache_key}")
+}
+
+/// How long [`repo_identity_by_key`](ProxyService) trusts a key lookup.
+const REPO_IDENTITY_TTL: Duration = Duration::from_secs(30);
+
+/// `(id, format)` of the repository holding a key, memoized for the key-only
+/// cache read paths. Process-wide so a repository rename or delete, here or on
+/// another replica (`cache_invalidation`), can evict it through
+/// [`forget_repository_keys`].
+static REPO_IDENTITY_BY_KEY: once_cell::sync::Lazy<
+    Cache<String, Option<(Uuid, RepositoryFormat)>>,
+> = once_cell::sync::Lazy::new(|| {
+    Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(REPO_IDENTITY_TTL)
+        .build()
+});
+
+/// Forget what this process memoized about the repositories holding `keys`:
+/// the key-to-repository lookup and the cache-sidecar LRU (whose entries are
+/// keyed by storage keys that embed a repository key). Called when a key
+/// changes hands: a rename, a delete, a create. The sidecar LRU is flushed
+/// whole because it cannot be filtered by repository; those events are rare
+/// and the LRU refills from storage within one read per entry.
+pub async fn forget_repository_keys(keys: &[&str]) {
+    for key in keys {
+        REPO_IDENTITY_BY_KEY.invalidate(*key).await;
+    }
+    proxy_metadata_lru().await.invalidate_all();
+}
+
+/// [`forget_repository_keys`] for every key, when key changes may have been
+/// missed (the invalidation listener's start and reconnect).
+pub async fn forget_all_repository_keys() {
+    REPO_IDENTITY_BY_KEY.invalidate_all();
+    proxy_metadata_lru().await.invalidate_all();
+}
+
 /// Upper bound on how long a cache read will wait for an in-flight streaming
 /// publish tail (#3335). The tail — staging `copy`, staging delete, ETag pin,
 /// sidecar write — is normally a few milliseconds on filesystem backends and
@@ -3665,6 +3716,9 @@ pub(crate) struct CachePersister {
     /// Per-Remote cache cap (#4660): a commit schedules an eviction run.
     /// `None` in the unit tests that build a persister on its own.
     cap: Option<Arc<ProxyCacheCap>>,
+    /// The deployment's cache scope, for [`Self::still_holds_key`]. `None` in
+    /// the unit tests that build a persister on its own, which skips the check.
+    scope: Option<ProxyCacheScope>,
 }
 
 impl CachePersister {
@@ -3674,6 +3728,65 @@ impl CachePersister {
             db,
             storage,
             cap: None,
+            scope: None,
+        }
+    }
+
+    /// Check, before each commit, that the repository still holds the key
+    /// its cache key was built from ([`Self::still_holds_key`]).
+    pub(crate) fn with_scope(mut self, scope: ProxyCacheScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Whether repository `repository_id` still holds the repository key that
+    /// `cache_key` was built from.
+    ///
+    /// A fill resolves its repository when the request starts and commits
+    /// when the upstream body is complete, which for a large download can be
+    /// minutes later. If the repository was renamed or deleted meanwhile, the
+    /// key it wrote under may already belong to another repository, which
+    /// would then serve these bytes as its own; the key's new holder purged the
+    /// prefix when it claimed the key, so nothing else removes them. Such a
+    /// fill is not committed. A repository row that is gone entirely (the end
+    /// of a delete job, which renamed the row away from its key first) is not
+    /// treated as a change of hands, and neither is a failed lookup: the
+    /// purge every claim runs covers what either leaves behind.
+    async fn still_holds_key(
+        db: &PgPool,
+        scope: Option<&ProxyCacheScope>,
+        repository_id: Uuid,
+        cache_key: &str,
+    ) -> bool {
+        let Some(scope) = scope else {
+            return true;
+        };
+        match sqlx::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(db)
+            .await
+        {
+            Ok(Some(key)) => {
+                let holds = cache_key.starts_with(&scope.repo_root(&key));
+                if !holds {
+                    tracing::info!(
+                        repository_id = %repository_id,
+                        repo_key = %key,
+                        cache_key = %cache_key,
+                        "repository key changed while the proxy fill ran; not caching it"
+                    );
+                }
+                holds
+            }
+            Ok(None) => true,
+            Err(e) => {
+                tracing::debug!(
+                    repository_id = %repository_id,
+                    error = %e,
+                    "repository key lookup before a proxy-cache commit failed; committing"
+                );
+                true
+            }
         }
     }
 
@@ -3728,6 +3841,10 @@ impl CachePersister {
 
         // Calculate checksum
         let checksum = StorageService::calculate_hash(content);
+
+        if !Self::still_holds_key(&self.db, self.scope.as_ref(), repository_id, cache_key).await {
+            return Ok(());
+        }
 
         // #1618 S9: body → sidecar write ordering. Store content first so we
         // can read the backend's ETag back for the integrity-revalidation
@@ -3922,6 +4039,7 @@ impl CachePersister {
         // upsert the persisted proxy-cache catalog row (#2218/#2270) with the
         // TRUE `bytes_written`/checksum, once the tee has fully written the body.
         let catalog_db = self.db.clone();
+        let scope = self.scope.clone();
         // #4542: serves recorded from here on were fed by this fill.
         let fill_started = Utc::now();
         let cap = self.cap.clone();
@@ -4060,6 +4178,17 @@ impl CachePersister {
                                 discard_staging(&storage_clone, &staging_key).await;
                                 return;
                             }
+                        }
+                        if !CachePersister::still_holds_key(
+                            &catalog_db,
+                            scope.as_ref(),
+                            template.repository_id,
+                            &cache_key_for_writer,
+                        )
+                        .await
+                        {
+                            discard_staging(&storage_clone, &staging_key).await;
+                            return;
                         }
                         // Publish: copy the validated staging object onto the
                         // live key via the backend's native copy (atomic —
@@ -6347,8 +6476,9 @@ const LAST_STALE_SERVED_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Short-TTL memo of the repository facts every mutable-path freshness gate
 /// consults (#3832, #4640, #4581): the `cache_ttl_secs` override by repository
 /// id, the `on_upstream_not_found` policy by repository id, the
-/// `stale_if_error_grace_secs` override by repository id, and the
-/// `(id, format)` of a repository by key for the key-only read paths. Without
+/// `stale_if_error_grace_secs` override by repository id. (The `(id, format)`
+/// of a repository by key, for the key-only read paths, is the process-wide
+/// [`REPO_IDENTITY_BY_KEY`], so a key change can evict it.) Without
 /// it the read-time TTL clamp, the 404/410 keep policy and the grace lookup
 /// would each add a database round trip to a mutable-path read.
 #[derive(Clone)]
@@ -6357,7 +6487,6 @@ struct TtlPolicyCache {
     /// #4640: `on_upstream_not_found` per repository, memoized so a stale entry
     /// revalidated repeatedly does not re-read `repository_config` every time.
     upstream_not_found: Cache<Uuid, OnUpstreamNotFound>,
-    repo_by_key: Cache<String, Option<(Uuid, RepositoryFormat)>>,
     /// Per-repository `stale_if_error_grace_secs` override (#4581), same
     /// short-TTL memoization as `overrides`. `None` means "no override".
     stale_grace: Cache<Uuid, Option<i64>>,
@@ -6376,10 +6505,6 @@ impl TtlPolicyCache {
                 .time_to_live(TTL_POLICY_CACHE_TTL)
                 .build(),
             upstream_not_found: Cache::builder()
-                .max_capacity(Self::CAPACITY)
-                .time_to_live(TTL_POLICY_CACHE_TTL)
-                .build(),
-            repo_by_key: Cache::builder()
                 .max_capacity(Self::CAPACITY)
                 .time_to_live(TTL_POLICY_CACHE_TTL)
                 .build(),
@@ -6450,8 +6575,9 @@ impl ProxyService {
 
         let cache_store = CacheStore::new(Arc::clone(&storage), cache_scope.clone());
         let cache_cap = ProxyCacheCap::new(db.clone(), Arc::clone(&storage), cache_scope.clone());
-        let cache_persister =
-            CachePersister::new(db.clone(), Arc::clone(&storage)).with_cap(Arc::clone(&cache_cap));
+        let cache_persister = CachePersister::new(db.clone(), Arc::clone(&storage))
+            .with_cap(Arc::clone(&cache_cap))
+            .with_scope(cache_scope.clone());
         let upstream_client = Arc::new(UpstreamClient::new(db.clone(), http_client));
         // #1631 layer 1/3: select the single-flight coordinator from config.
         // Defaults to the in-process buffered coordinator; multi-replica
@@ -6557,6 +6683,12 @@ impl ProxyService {
     /// Remote member's winning serve through it (#3844).
     pub(crate) fn db(&self) -> &PgPool {
         &self.db
+    }
+
+    /// The storage the proxy cache is kept on, for the key-change handling in
+    /// [`crate::services::proxy_cache_rekey`].
+    pub(crate) fn cache_storage(&self) -> &Arc<StorageService> {
+        &self.storage
     }
 
     /// The upstream client's read timeout (`PROXY_UPSTREAM_READ_TIMEOUT_SECS`,
@@ -7560,7 +7692,7 @@ impl ProxyService {
         // the single-flight lease, without contacting upstream.
         let full_url = self.gated_upstream_url(repo, fetch_path).await?;
 
-        let hydration_lease_key = format!("proxy-cache:{}", cache_key);
+        let hydration_lease_key = hydration_lease_key(repo.id, &cache_key);
         // #1631 layer 1: buffered single-flight via the injected coordinator
         // seam (was a direct `coordinate_proxy_hydration` call). The streaming
         // path below (`fetch_artifact_streaming`) is the layer-2 plug-in point.
@@ -8448,7 +8580,7 @@ impl ProxyService {
         // Cache miss: elect a single streaming leader. The leader opens
         // upstream once and tees to client + cache; followers subscribe to its
         // broadcast. `Ok(None)` means fall back / re-enter.
-        let stream_lease_key = format!("proxy-stream:{cache_key}");
+        let stream_lease_key = stream_lease_key(repo.id, &cache_key);
         let handle = self
             .coordinator
             .coordinate_stream(&stream_lease_key, || {
@@ -10587,7 +10719,7 @@ impl ProxyService {
     /// in-process cache so a key-only cache read does not query the database
     /// per request. A lookup error is not cached.
     async fn repo_identity_by_key(&self, repo_key: &str) -> Option<(Uuid, RepositoryFormat)> {
-        if let Some(hit) = self.ttl_policy_cache.repo_by_key.get(repo_key).await {
+        if let Some(hit) = REPO_IDENTITY_BY_KEY.get(repo_key).await {
             return hit;
         }
         let found = sqlx::query_as::<_, (Uuid, RepositoryFormat)>(
@@ -10597,8 +10729,7 @@ impl ProxyService {
         .fetch_optional(&self.db)
         .await
         .ok()?;
-        self.ttl_policy_cache
-            .repo_by_key
+        REPO_IDENTITY_BY_KEY
             .insert(repo_key.to_string(), found.clone())
             .await;
         found
@@ -12081,6 +12212,35 @@ impl ProxyService {
                 quarantine_until,
             )
             .await
+    }
+
+    /// Cache `body` at `path` for repository `repository_id` holding
+    /// `repo_key`, through the same buffered write a fill commits with.
+    #[cfg(test)]
+    pub(crate) async fn cache_bytes_for_test(
+        &self,
+        repository_id: Uuid,
+        repo_key: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let cache_key = Self::cache_storage_key(&self.cache_scope, repo_key, path)?;
+        let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        self.cache_artifact(
+            &cache_key,
+            &metadata_key,
+            &Bytes::copy_from_slice(body),
+            Some("application/octet-stream".to_string()),
+            None,
+            None,
+            None,
+            None,
+            86_400,
+            repository_id,
+            path,
+            None,
+        )
+        .await
     }
 
     /// Resolve the Package Age Policy hold window for a newly cached proxy
@@ -23165,7 +23325,7 @@ mod tests {
             Box::pin(futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|i| (i, rx))
             }));
-        let leader = coordinate_stream_fanout(&format!("proxy-stream:{cache_key}"), || async {
+        let leader = coordinate_stream_fanout(&stream_lease_key(repo.id, &cache_key), || async {
             Ok(StreamHandle {
                 body: leader_body,
                 headers: Default::default(),
