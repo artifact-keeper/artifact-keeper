@@ -1825,4 +1825,175 @@ mod tests {
         tdh::cleanup_user(&fx.pool, other_id).await;
         fx.teardown().await;
     }
+
+    /// #7217: the repository delete removes the permission rules that target
+    /// the repository, through the issue's path: a group rule created with
+    /// `POST /api/v1/permissions`, `DELETE /api/v1/repositories/{key}`, the
+    /// job run to `done`, then `GET /api/v1/permissions`. Rules on another
+    /// repository, on a project, and a project rule that happens to carry the
+    /// deleted repository's id stay, and so does the group. A repository
+    /// created under the freed key starts without the old rules.
+    #[tokio::test]
+    async fn deleting_a_repository_removes_its_permission_rules_7217() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let (other_repo, _, _) = tdh::create_repo(&fx.pool, "local", "docker").await;
+        let (group_id, _) = tdh::create_group(&fx.pool).await;
+        let project_id: Uuid =
+            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                .bind(format!("p7217-{}", Uuid::new_v4()))
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let permissions = || {
+            tdh::router_with_auth(
+                crate::api::handlers::permissions::router(),
+                fx.state.clone(),
+                admin(&fx),
+            )
+        };
+        let create = |target_type: &'static str, target_id: Uuid| {
+            let body = serde_json::json!({
+                "principal_type": "group",
+                "principal_id": group_id,
+                "target_type": target_type,
+                "target_id": target_id,
+                "actions": ["read"],
+            });
+            let req = tdh::post(
+                "/".to_string(),
+                "application/json",
+                bytes::Bytes::from(body.to_string()),
+            );
+            async move {
+                let (status, body) = tdh::send(permissions(), req).await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                created["id"].as_str().unwrap().to_string()
+            }
+        };
+        let doomed = create("repository", fx.repo_id).await;
+        let other = create("repository", other_repo).await;
+        let on_project = create("project", project_id).await;
+        let same_id_project = create("project", fx.repo_id).await;
+        let listed = || async {
+            let (status, body) = tdh::send(
+                permissions(),
+                tdh::get(format!("/?principal_id={group_id}&per_page=100")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed().await.len(), 4);
+
+        let (status, body) = delete_key(&fx, &fx.repo_key).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let job = run_to_completion(&fx.state, job_id).await;
+        assert_eq!(
+            (job.status.as_str(), job.phase.as_str()),
+            ("completed", "done")
+        );
+
+        let after = listed().await;
+        assert!(
+            !after.contains(&doomed),
+            "the deleted repository's rule is still listed: {after:?}"
+        );
+        for kept in [&other, &on_project, &same_id_project] {
+            assert!(after.contains(kept), "rule {kept} must stay: {after:?}");
+        }
+        let (status, _) = tdh::send(permissions(), tdh::get(format!("/{doomed}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let group_kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1)")
+                .bind(group_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert!(group_kept, "the group itself is not deleted");
+
+        // Rules name the repository id, not its key.
+        let (reused, _, _) = tdh::create_repo(&fx.pool, "local", "docker").await;
+        sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+            .bind(reused)
+            .bind(&fx.repo_key)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let (status, body) =
+            tdh::send(permissions(), tdh::get(format!("/?target_id={reused}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 0, "{page}");
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(group_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job_id)
+            .execute(&fx.pool)
+            .await;
+        for sql in [
+            "DELETE FROM repositories WHERE id = ANY($1)",
+            "DELETE FROM projects WHERE id = ANY($1)",
+            "DELETE FROM groups WHERE id = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql)
+                .bind(vec![other_repo, reused, project_id, group_id])
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+    }
+
+    /// #7217: the rules go with the repository row on any delete path, a
+    /// multi-row delete included, not only through the delete job.
+    #[tokio::test]
+    async fn any_repository_row_delete_removes_its_permission_rules_7217() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (a, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (b, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (kept, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (group_id, _) = tdh::create_group(&pool).await;
+        for repo in [a, b, kept] {
+            tdh::grant_permission(&pool, "group", group_id, "repository", repo, &["read"]).await;
+        }
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![a, b])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT target_id FROM permissions WHERE principal_id = $1 ORDER BY target_id",
+        )
+        .bind(group_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(kept)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+        assert_eq!(left, vec![kept]);
+    }
 }
