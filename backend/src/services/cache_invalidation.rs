@@ -79,8 +79,9 @@ pub const CACHE_INVALIDATION_VERSION: u8 = 1;
 pub enum InvalidationEvent {
     /// `api_tokens.revoked_at` transitioned NULL → non-NULL.
     ApiTokenRevoked { token_id: Uuid },
-    /// The user was deactivated (`users.is_active` → false) or hard-deleted;
-    /// every cached API-token validation for them must be rejected.
+    /// The user was deactivated (`users.is_active` → false), hard-deleted, or
+    /// had `users.is_admin` changed (migration 472); no cached API-token
+    /// validation for them may be answered from the cache.
     UserApiTokensInvalidated { user_id: Uuid },
     /// An auth-relevant column of `repositories` changed (`key`, `format`,
     /// `repo_type`, `upstream_url`, `storage_backend`, `storage_path`,
