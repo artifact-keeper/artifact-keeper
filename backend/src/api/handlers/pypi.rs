@@ -4198,6 +4198,8 @@ async fn serve_file(
     // the cache may have been refilled after the row was written.
     let mut served_size = artifact.size_bytes;
     let mut served_sha = artifact.checksum_sha256.clone();
+    // The length of a refetched body, when one was refetched (#7212)
+    let refetched_len = std::sync::OnceLock::<Option<u64>>::new();
     let stream = if repo.repo_type == RepositoryType::Remote {
         if let (Some(ref upstream_url), Some(ref proxy)) =
             (&repo.upstream_url, &state.proxy_service)
@@ -4265,6 +4267,7 @@ async fn serve_file(
                     Err(resp) => return Err(resp),
                 }
             }
+            let refetched_len = &refetched_len;
             get_remote_cached_or_refetch_stream(
                 storage.clone(),
                 &artifact.storage_key,
@@ -4274,7 +4277,7 @@ async fn serve_file(
                     // cache hits straight from storage, and the index_path is
                     // only needed on a cache miss when we re-fetch upstream.
                     let index_path = fetch_pypi_upstream_index_path(&state.db, repo.id).await;
-                    fetch_from_pypi_remote_streaming(
+                    let result = fetch_from_pypi_remote_streaming(
                         proxy,
                         repo.id,
                         repo_key,
@@ -4287,7 +4290,9 @@ async fn serve_file(
                         // written back to the stored object it replaces.
                         false,
                     )
-                    .await
+                    .await?;
+                    let _ = refetched_len.set(result.content_length);
+                    Ok(result)
                 },
             )
             .await?
@@ -4304,14 +4309,22 @@ async fn serve_file(
     // the artifact is not ours.
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
 
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, pypi_content_type(filename))
         .header(
             "Content-Disposition",
             format!("attachment; filename=\"{}\"", filename),
-        )
-        .header(CONTENT_LENGTH, served_size.to_string())
+        );
+    // A refetched body the upstream sent without a length goes out chunked:
+    // with a Content-Length hyper stops reading at that many bytes, so the
+    // cache tees under it would never see the upstream end and keep nothing
+    match refetched_len.get() {
+        Some(Some(len)) => response = response.header(CONTENT_LENGTH, len.to_string()),
+        Some(None) if !ctx.is_head => {}
+        _ => response = response.header(CONTENT_LENGTH, served_size.to_string()),
+    }
+    Ok(response
         .header("X-PyPI-File-SHA256", &served_sha)
         .body(Body::from_stream(stream))
         .unwrap())
@@ -4506,8 +4519,9 @@ async fn proxy_cache_object_verdict(
 ///   deterministically observes the warmed entry.
 /// * Best-effort: a write failure is logged but never fails the in-flight
 ///   download. A truncated write-back (client disconnect, short read, or upstream
-///   error mid-stream) is detected against `expected_len` and the partial cache
-///   entry is deleted so no corrupt blob is ever served warm.
+///   error mid-stream) is detected against `expected_len`, or for a body with no
+///   length by the upstream EOF never being reached (#7212), and the partial
+///   cache entry is deleted so no corrupt blob is ever served warm.
 fn tee_refetch_to_storage(
     storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
     storage_key: String,
@@ -4519,6 +4533,8 @@ fn tee_refetch_to_storage(
     // chunk is dropped, so the written-back blob matches the served bytes.
     let (tx, rx) = tokio::sync::mpsc::channel::<crate::error::Result<Bytes>>(16);
     let writer_key = storage_key.clone();
+    let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let complete_writer = std::sync::Arc::clone(&complete);
     let writer = tokio::spawn(async move {
         let rx_stream =
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
@@ -4527,18 +4543,22 @@ fn tee_refetch_to_storage(
                 // Compensate for a partial write (the default put_stream commits
                 // whatever it received when the channel closes cleanly): if the
                 // written length does not match the advertised length, delete the
-                // truncated entry so it is never served as a warm hit.
-                if let Some(expected) = expected_len {
-                    if w.bytes_written != expected {
-                        tracing::warn!(
-                            storage_key = %writer_key,
-                            expected,
-                            written = w.bytes_written,
-                            "streaming write-back of refetched PyPI payload was truncated; \
-                             deleting partial cache entry"
-                        );
-                        let _ = storage.delete(&writer_key).await;
-                    }
+                // truncated entry so it is never served as a warm hit. Without
+                // a length, a stream dropped before upstream EOF closes the
+                // channel just like a finished one (#7212).
+                let truncated = match expected_len {
+                    Some(expected) => w.bytes_written != expected,
+                    None => !complete_writer.load(std::sync::atomic::Ordering::Acquire),
+                };
+                if truncated {
+                    tracing::warn!(
+                        storage_key = %writer_key,
+                        expected = ?expected_len,
+                        written = w.bytes_written,
+                        "streaming write-back of refetched PyPI payload was truncated; \
+                         deleting partial cache entry"
+                    );
+                    let _ = storage.delete(&writer_key).await;
                 }
             }
             Err(e) => {
@@ -4553,8 +4573,8 @@ fn tee_refetch_to_storage(
     });
 
     futures::stream::unfold(
-        (upstream, Some(tx), Some(writer)),
-        |(mut upstream, mut tx, mut writer)| async move {
+        (upstream, Some(tx), Some(writer), complete),
+        |(mut upstream, mut tx, mut writer, complete)| async move {
             match upstream.next().await {
                 Some(Ok(bytes)) => {
                     if let Some(sender) = tx.as_ref() {
@@ -4564,7 +4584,7 @@ fn tee_refetch_to_storage(
                             tx = None;
                         }
                     }
-                    Some((Ok(bytes), (upstream, tx, writer)))
+                    Some((Ok(bytes), (upstream, tx, writer, complete)))
                 }
                 Some(Err(e)) => {
                     // Propagate the error to the writer so the default put_stream
@@ -4575,11 +4595,12 @@ fn tee_refetch_to_storage(
                             .await;
                     }
                     let io_err = std::io::Error::other(e.to_string());
-                    Some((Err(io_err), (upstream, None, writer)))
+                    Some((Err(io_err), (upstream, None, writer, complete)))
                 }
                 None => {
                     // EOF: closing the channel lets put_stream commit; await it so
                     // a subsequent request observes the warmed entry.
+                    complete.store(true, std::sync::atomic::Ordering::Release);
                     drop(tx);
                     if let Some(handle) = writer.take() {
                         let _ = handle.await;
@@ -12981,6 +13002,262 @@ mod tests {
         );
         assert_eq!(puts[0].0, storage_key);
         assert_eq!(puts[0].1, Bytes::from_static(b"refetched-bytes"));
+    }
+
+    /// An upstream for `project` that answers its simple index with an empty
+    /// page and every file with `body` sent chunked (no `Content-Length`) in
+    /// two pieces. With `stall` it stops after the first piece and keeps the
+    /// connection open, with `sized` it sends the file with its length
+    /// (#7212).
+    async fn spawn_chunked_pypi_upstream(body: Vec<u8>, stall: bool, sized: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let body = std::sync::Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let body = std::sync::Arc::clone(&body);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&request);
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    if path.ends_with('/') {
+                        let page = "<html><body></body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                            page.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    if sized {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        let _ = socket.flush().await;
+                        return;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let (first, rest) = body.split_at(body.len() / 2);
+                    for (i, piece) in [first, rest].into_iter().enumerate() {
+                        if i == 1 && stall {
+                            let _ = socket.flush().await;
+                            let _ = socket.read(&mut buf).await;
+                            return;
+                        }
+                        let _ = socket
+                            .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                            .await;
+                        let _ = socket.write_all(piece).await;
+                        let _ = socket.write_all(b"\r\n").await;
+                    }
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// #7212 through the real PyPI file route on a real HTTP server, with
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` off, over an upstream that
+    /// sends the file chunked:
+    /// * a complete refetch of a row whose stored object is missing is kept
+    ///   at the row's key (the PyPI write-back), and a complete refetch of an
+    ///   unvouched proxy-cache row commits its sidecar (the proxy tee). The
+    ///   response used to carry the row's `Content-Length`, so hyper stopped
+    ///   reading at that many bytes and neither tee saw the upstream end
+    /// * a refetch whose client hangs up after the first piece leaves nothing
+    ///   at the row's key. On main the prefix stayed and was served as the
+    ///   whole file
+    /// * a refetch the upstream sends with a length keeps its
+    ///   `Content-Length`, a chunked one goes out without
+    #[tokio::test]
+    async fn test_chunked_refetch_through_the_file_route_7212() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let wheel: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = std::sync::Arc::new(
+            std::sync::Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                fx.pool.clone(),
+                &storage_path,
+            ))
+            .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+                finish_fill_on_disconnect: false,
+                ..Default::default()
+            }),
+        );
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage_path, proxy.clone());
+
+        // (project, row storage key, stalling upstream, upstream sends a length)
+        let local = |p: &str| format!("pypi-local/{p}/{p}-1.0.0-py3-none-any.whl");
+        let cases = [
+            ("wbkept", local("wbkept"), false, false),
+            (
+                "pckept",
+                format!(
+                    "proxy-cache/{}/simple/pckept/pckept-1.0.0-py3-none-any.whl/__content__",
+                    fx.repo_key
+                ),
+                false,
+                false,
+            ),
+            ("wbcut", local("wbcut"), true, false),
+            ("wbsized", local("wbsized"), false, true),
+        ];
+        let mut outcomes = Vec::new();
+        for (project, storage_key, stall, sized) in cases {
+            let filename = format!("{project}-1.0.0-py3-none-any.whl");
+            let upstream = spawn_chunked_pypi_upstream(wheel.clone(), stall, sized).await;
+            let mut repo_info = fx.repo_info("remote", Some(&upstream));
+            repo_info.format = "pypi".to_string();
+            sqlx::query(
+                "INSERT INTO artifacts ( \
+                     repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key, uploaded_by \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(fx.repo_id)
+            .bind(format!("simple/{project}/{filename}"))
+            .bind(project)
+            .bind("1.0.0")
+            .bind(wheel.len() as i64)
+            .bind(sha256_hex(&Bytes::from(wheel.clone())))
+            .bind("application/zip")
+            .bind(&storage_key)
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .expect("seed artifact row");
+
+            let app = {
+                let (state, repo_info, repo_key, filename) = (
+                    state.clone(),
+                    repo_info.clone(),
+                    fx.repo_key.clone(),
+                    filename.clone(),
+                );
+                axum::Router::new().route(
+                    "/f",
+                    axum::routing::get(move || async move {
+                        match super::serve_file(
+                            &state,
+                            &repo_info,
+                            &repo_key,
+                            &proj(project),
+                            &filename,
+                            None,
+                            &Default::default(),
+                        )
+                        .await
+                        {
+                            Ok(r) | Err(r) => r,
+                        }
+                    }),
+                )
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut response = reqwest::get(format!("http://{address}/f"))
+                .await
+                .expect("the file route answers");
+            let status = response.status();
+            let content_length = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .map(|v| v.to_str().unwrap_or_default().to_string());
+            let mut received = Vec::new();
+            if stall {
+                if let Ok(Some(chunk)) = response.chunk().await {
+                    received.extend_from_slice(&chunk);
+                }
+                drop(response);
+            } else {
+                received = response
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default();
+            }
+            // A cut fill leaves nothing to wait for, give its writer a moment
+            if stall {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let kept = loop {
+                let kept = if storage_key.starts_with("proxy-cache/") {
+                    let metadata_key =
+                        crate::services::proxy_service::ProxyService::cache_metadata_key(
+                            proxy.cache_scope(),
+                            &fx.repo_key,
+                            &format!("simple/{project}/{filename}"),
+                        )
+                        .expect("metadata key");
+                    proxy
+                        .load_cache_metadata_pub(&metadata_key)
+                        .await
+                        .map(|m| m.size_bytes as usize)
+                } else {
+                    state
+                        .storage_for_repo(&repo_info.storage_location())
+                        .expect("repo storage")
+                        .get(&storage_key)
+                        .await
+                        .ok()
+                        .map(|b| b.len())
+                };
+                if stall || kept == Some(wheel.len()) || tokio::time::Instant::now() > deadline {
+                    break kept;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            server.abort();
+            outcomes.push((
+                project,
+                status,
+                content_length,
+                received.len() == wheel.len(),
+                kept,
+            ));
+        }
+        fx.teardown().await;
+
+        let full = wheel.len();
+        let length = Some(full.to_string());
+        assert_eq!(
+            outcomes,
+            vec![
+                ("wbkept", StatusCode::OK, None, true, Some(full)),
+                ("pckept", StatusCode::OK, None, true, Some(full)),
+                ("wbcut", StatusCode::OK, None, false, None),
+                ("wbsized", StatusCode::OK, length, true, Some(full)),
+            ],
+            "(project, status, Content-Length, whole body received, bytes kept)"
+        );
     }
 
     /// Storage double whose `put` always fails. The handler must still
