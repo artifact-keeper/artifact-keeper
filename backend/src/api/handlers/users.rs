@@ -619,6 +619,13 @@ pub async fn update_user(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
+    // The pre-mark above cannot reject an API-token validation that read the
+    // user between it and this UPDATE: that entry is dated after the mark.
+    // Marking again now that the change is committed does.
+    if privilege_changed || matches!(payload.is_active, Some(false)) {
+        invalidate_user_token_cache_entries(id);
+    }
+
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
     // admin is no longer pending a password change, and is never re-evaluated
     // on its own. Reactivating that account while it is still flagged
