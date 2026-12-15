@@ -876,19 +876,20 @@ pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Op
 }
 
 /// Global record of users whose API-token cache entries have been forcibly
-/// invalidated (e.g. when an admin sets `is_active=false`). The value is the
-/// Unix timestamp of the invalidation so cache entries inserted before that
-/// point are rejected even on cache hit, without waiting for the
+/// invalidated (an admin sets `is_active=false`, or `is_admin` changes). The
+/// value is the moment of the invalidation: a cache entry whose validation
+/// began at or before it is not answered from, and the request is validated
+/// against the database instead, without waiting for the
 /// `API_TOKEN_CACHE_TTL_SECS` window to elapse. Entries are pruned after
 /// twice the cache TTL since beyond that any stale cache entry has expired
-/// on its own and the `WHERE is_active = true` SQL filter takes over.
+/// on its own.
 ///
-/// **Replica scope:** this map is per-process. In multi-replica deployments
-/// (Helm chart `replicas > 1`), a deactivation processed by replica A is not
-/// visible to replicas B..N, so cache hits on those replicas continue
-/// authorising the user for up to `API_TOKEN_CACHE_TTL_SECS` (5 min). A
-/// follow-up in v1.2.0 will move the invalidation signal into the database
-/// (or a Redis pub-sub channel) so it is observed by every replica.
+/// **Replica scope:** this map is per-process. Other replicas learn of a
+/// deactivation, a delete or a change of `is_admin` from the
+/// `user_api_tokens_invalidated` notification the database sends for them
+/// (migrations 142 and 472) and mark the user in their own map. A replica
+/// whose listener is disconnected at that moment is covered only by the cache
+/// TTL (5 min) for an entry it inserts after its reconnect flush.
 static API_TOKEN_USER_INVALIDATIONS: OnceLock<RwLock<HashMap<Uuid, Instant>>> = OnceLock::new();
 
 fn api_token_user_invalidation_map() -> &'static RwLock<HashMap<Uuid, Instant>> {
@@ -1134,24 +1135,28 @@ fn try_acquire_permit_from(
 /// Mark every cached API-token validation belonging to `user_id` as stale and
 /// also flush matching entries from every registered long-lived cache.
 ///
-/// Called when the user is deactivated (`is_active=false`), hard-deleted, or
-/// otherwise loses the right to authenticate. Subsequent cache hits for any
-/// of that user's API tokens will be rejected immediately, closing the up-to
+/// Called when the user is deactivated (`is_active=false`), hard-deleted,
+/// loses or gains `is_admin`, or otherwise changes what their tokens may do.
+/// Subsequent cache hits for any of that user's API tokens are not answered
+/// from the cache: they fall through to database validation, which refuses an
+/// inactive user and reads the current `is_admin`. That closes the up-to
 /// `API_TOKEN_CACHE_TTL_SECS` window during which the cache would otherwise
-/// continue accepting them. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS`
-/// are pruned on each call to keep memory bounded.
+/// keep answering. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS` are
+/// pruned on each call to keep memory bounded.
 ///
-/// **Call ordering (LOW-5 TOCTOU mitigation):** invoke this BEFORE the SQL
-/// `UPDATE users SET is_active=false` (or `DELETE`). Pre-marking is
-/// fail-secure: if the SQL fails the worst case is a small false-positive
-/// on cache rejection (forcing one extra DB re-validation), while the
-/// timestamp guarantees that any cache entry already in flight is rejected
-/// by the time the SQL commits.
+/// **Call ordering:** call this AFTER the write has committed. A cache entry
+/// is dated from before its validation read the user row, so any validation
+/// that saw the old row is older than a mark made after the commit. Calling
+/// it BEFORE the write as well (LOW-5) is harmless and narrows the window in
+/// which other entries are served; on its own it is not enough, because a
+/// validation that starts between the mark and the commit reads the old row
+/// and is dated after the mark.
 ///
 /// **Replica scope:** this function is per-process. See the docstring on
-/// [`API_TOKEN_USER_INVALIDATIONS`] for the multi-replica caveat.
+/// [`API_TOKEN_USER_INVALIDATIONS`] for how other replicas are told.
 pub fn invalidate_user_token_cache_entries(user_id: Uuid) {
-    // 1) Record the invalidation timestamp BEFORE any SQL has committed.
+    // 1) Record the moment of the invalidation: entries whose validation
+    //    began at or before it are not answered from.
     if let Ok(mut map) = api_token_user_invalidation_map().write() {
         map.insert(user_id, Instant::now());
         // Note: the heavy retain-prune still runs here on insert as a safety
@@ -1220,8 +1225,16 @@ pub fn flush_all_api_token_cache_entries() -> usize {
     flushed
 }
 
-/// Returns true if a cache entry inserted at `cached_at` should be rejected
-/// because the user's API tokens have been invalidated since it was cached.
+/// Whether a federated sign-in changed an existing user's `is_admin`: `was`
+/// is the value before the sign-in's write (`None` for a user it created).
+pub(crate) fn federated_sign_in_changed_admin(was: Option<bool>, now: bool) -> bool {
+    was.is_some_and(|was| was != now)
+}
+
+/// Returns true if a cache entry dated `cached_at` (the moment its validation
+/// began) must not be answered from because the user's API tokens have been
+/// invalidated at or after that moment. The caller then validates against the
+/// database.
 pub(crate) fn is_user_api_tokens_invalidated_after(user_id: Uuid, cached_at: Instant) -> bool {
     if let Ok(map) = api_token_user_invalidation_map().read() {
         if let Some(&invalidated_at) = map.get(&user_id) {
@@ -3118,18 +3131,17 @@ impl AuthService {
                             return Err(AppError::Authentication("API token expired".to_string()));
                         }
                     }
-                    // Reject if the user has been deactivated (or hard-deleted)
-                    // since this entry was cached. Without this check, a cached
-                    // validation would keep accepting requests for up to
-                    // `API_TOKEN_CACHE_TTL_SECS` (5 min) after `is_active`
-                    // flipped to false, even though the SQL filter
-                    // `WHERE id = $1 AND is_active = true` would now reject.
-                    if is_user_api_tokens_invalidated_after(entry.validation.user.id, *cached_at) {
-                        return Err(AppError::Authentication(
-                            "User account is deactivated".to_string(),
-                        ));
+                    // Do not answer from an entry cached at or before the
+                    // user's last invalidation (deactivation, delete, or a
+                    // change of `is_admin`): fall through and validate against
+                    // the database, which refuses an inactive user and reads
+                    // the current `is_admin`. Without this check a cached
+                    // validation would keep answering for up to
+                    // `API_TOKEN_CACHE_TTL_SECS` (5 min) after the change.
+                    // The fresh validation below replaces the entry.
+                    if !is_user_api_tokens_invalidated_after(entry.validation.user.id, *cached_at) {
+                        return Ok(entry.validation.clone());
                     }
-                    return Ok(entry.validation.clone());
                 }
             }
         }
@@ -3218,6 +3230,15 @@ impl AuthService {
                     .await;
             });
         }
+
+        // The cache entry is dated from BEFORE the user is read, not from when
+        // it is inserted. An invalidation that lands after the change commits
+        // (the handler's own, or the cross-replica notification) is then
+        // always at or after this instant for any validation that could have
+        // read the pre-change row, so `is_user_api_tokens_invalidated_after`
+        // rejects the entry. Dated at insert, an entry built from the old row
+        // could look newer than the invalidation and live its whole TTL.
+        let read_started = Instant::now();
 
         // Fetch user
         let user = sqlx::query_as!(
@@ -3321,7 +3342,7 @@ impl AuthService {
                 token_id: stored_token.id,
                 expires_at: stored_token.expires_at,
             };
-            cache.insert(cache_key, (entry, Instant::now()));
+            cache.insert(cache_key, (entry, read_started));
         }
 
         Ok(validation)
@@ -3857,6 +3878,9 @@ impl AuthService {
         // self-invalidation guard). No floored-second watermark is needed.
         if privilege_changed {
             invalidate_user_tokens(user_id);
+            // API tokens carry `is_admin` in the validation cache, which the
+            // JWT watermark above does not reach.
+            invalidate_user_token_cache_entries(user_id);
         }
 
         Ok(())
@@ -3918,6 +3942,18 @@ impl AuthService {
         // federated principal may only be provisioned when auto-create is on;
         // otherwise the login is rejected rather than silently creating a user.
         guard_federated_provisioning(existing_user.is_some(), credentials.auto_create_users)?;
+
+        // What `is_admin` was before this sign-in rewrites it from the
+        // provider's mapping, to tell a real change from a repeat of the same
+        // value.
+        let was_admin: Option<bool> = match existing_user {
+            Some(existing_id) => sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                .bind(existing_id)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?,
+            None => None,
+        };
 
         let user = if let Some(existing_id) = existing_user {
             // Update existing user with latest information from provider.
@@ -4007,6 +4043,17 @@ impl AuthService {
                 }
             })?
         };
+
+        // The write above has already set `is_admin` from the provider's
+        // mapping, so `apply_role_mapping` sees no change of it and marks
+        // nothing when the role set is the same. Mark here, after that write,
+        // when it changed the value: this replica must not wait for the
+        // notification to stop serving a demoted administrator's cached API
+        // tokens. A sign-in that leaves `is_admin` as it was marks nothing, so
+        // an ordinary login costs the user's cached tokens nothing.
+        if federated_sign_in_changed_admin(was_admin, user.is_admin) {
+            invalidate_user_token_cache_entries(user.id);
+        }
 
         // Apply role mapping
         self.apply_role_mapping(user.id, &role_mapping).await?;
@@ -5186,6 +5233,203 @@ mod tests {
         assert_eq!(empty.allowed_repo_ids, AccessScope::Restricted(vec![]));
         assert!(!empty.allowed_repo_ids.grants(repo_a));
         assert!(!empty.allowed_repo_ids.grants(repo_b));
+    }
+
+    /// A change of `users.is_admin` is broadcast on the cache-invalidation
+    /// channel, whoever writes it, so every replica drops the user's cached
+    /// API-token validations. Before migration 472 only deactivation and
+    /// delete were, and a demoted admin's API tokens stayed admin on the other
+    /// replicas for the cache lifetime.
+    #[tokio::test]
+    async fn admin_change_is_broadcast_for_api_token_caches() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen("ak_cache_invalidation_v1")
+            .await
+            .expect("listen");
+        async fn heard(
+            listener: &mut sqlx::postgres::PgListener,
+            user_id: Uuid,
+            wait_ms: u64,
+        ) -> bool {
+            let needle = user_id.to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+            while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, listener.recv()).await {
+                if n.payload().contains(&needle)
+                    && n.payload().contains("user_api_tokens_invalidated")
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        let set_admin = |value: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE users SET is_admin = $2, updated_at = NOW() WHERE id = $1")
+                    .bind(user_id)
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .expect("update is_admin");
+            }
+        };
+
+        set_admin(true).await;
+        let promoted = heard(&mut listener, user_id, 3000).await;
+        set_admin(false).await;
+        let demoted = heard(&mut listener, user_id, 3000).await;
+        // Re-applying the same value is not a change and stays silent.
+        set_admin(false).await;
+        let unchanged = heard(&mut listener, user_id, 300).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(promoted, "a promotion must be broadcast");
+        assert!(demoted, "a demotion must be broadcast");
+        assert!(!unchanged, "an unchanged is_admin must not be broadcast");
+    }
+
+    /// A demotion reaches API tokens already cached as admin, through each of
+    /// the ways it arrives: the cross-replica notification (modelled by the
+    /// listener's call), and an SSO role sync on the same replica.
+    #[tokio::test]
+    async fn demoted_admin_api_token_is_not_served_from_cache() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let promote = || async {
+            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("promote");
+            invalidate_user_token_cache_entries(user_id);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(user_id, "demotion", vec!["admin".to_string()], None)
+            .await
+            .expect("mint API token");
+
+        // 1) A validation that read the user before the demotion committed,
+        //    followed by the invalidation that arrives after the commit.
+        promote().await;
+        let racing = svc.validate_api_token(&token).await.expect("validates");
+        assert!(racing.user.is_admin, "premise: cached as admin");
+        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("demote");
+        invalidate_user_token_cache_entries(user_id);
+        let after_notify = svc.validate_api_token(&token).await.expect("validates");
+
+        // 2) SSO role sync demotes on this replica.
+        promote().await;
+        let cached = svc.validate_api_token(&token).await.expect("validates");
+        assert!(cached.user.is_admin, "premise: cached as admin");
+        svc.apply_role_mapping(
+            user_id,
+            &RoleMapping {
+                is_admin: Some(false),
+                roles: vec![],
+            },
+        )
+        .await
+        .expect("role sync");
+        let after_role_sync = svc.validate_api_token(&token).await.expect("validates");
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            !after_notify.user.is_admin,
+            "the demoted user stays active, so the token still validates, without admin"
+        );
+        assert!(
+            !after_role_sync.user.is_admin,
+            "an SSO demotion must drop the cached admin validation"
+        );
+    }
+
+    /// An entry dated at or before the user's last invalidation is not an
+    /// error: the token is validated against the database again. A user who
+    /// was only demoted (or whose update failed after the pre-mark) keeps
+    /// working; a deactivated one is refused by the query itself.
+    #[tokio::test]
+    async fn invalidated_cache_entry_falls_back_to_the_database() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(
+                user_id,
+                "fallback",
+                vec!["read:artifacts".to_string()],
+                None,
+            )
+            .await
+            .expect("mint API token");
+        svc.validate_api_token(&token).await.expect("cached");
+        // Date the invalidation after the entry without dropping the entry,
+        // which is what a validation in flight during the change leaves.
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let still_active = svc.validate_api_token(&token).await;
+
+        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("deactivate");
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let deactivated = svc.validate_api_token(&token).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            still_active.is_ok(),
+            "an active user is re-validated, not refused"
+        );
+        assert!(deactivated.is_err(), "a deactivated user is refused");
+    }
+
+    /// A federated sign-in marks the user's cached API tokens only when it
+    /// changed `is_admin`: not for a new account, and not when the provider
+    /// repeats the value the account already has.
+    #[test]
+    fn federated_sign_in_marks_only_a_change_of_admin() {
+        assert!(federated_sign_in_changed_admin(Some(true), false));
+        assert!(federated_sign_in_changed_admin(Some(false), true));
+        assert!(!federated_sign_in_changed_admin(Some(true), true));
+        assert!(!federated_sign_in_changed_admin(Some(false), false));
+        assert!(!federated_sign_in_changed_admin(None, true));
+        assert!(!federated_sign_in_changed_admin(None, false));
     }
 
     /// #4228: deleting repositories must only ever NARROW a restricted
