@@ -10441,7 +10441,6 @@ async fn persist_generic_staged_upload(
     if let Some((target, staged_native)) = native {
         let context = super::generic_put_finalize::FinalizeContext {
             repository_id: repo.id,
-            repository_key: &key,
             artifact_path: &artifact.path,
             size_bytes: artifact.size_bytes,
             checksum_sha256: &artifact.checksum_sha256,
@@ -12155,10 +12154,7 @@ pub async fn delete_artifact(
     if repo.format == RepositoryFormat::Npm {
         if let Some(package) = crate::api::handlers::npm::npm_package_name_from_artifact_path(&path)
         {
-            crate::api::handlers::npm::invalidate_packument_caches(
-                &state, repo.id, &repo.key, package,
-            )
-            .await;
+            crate::api::handlers::npm::invalidate_packument_caches(&state, repo.id, package).await;
         }
     }
 

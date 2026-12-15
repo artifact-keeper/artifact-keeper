@@ -106,7 +106,6 @@ pub(crate) struct StagedAlpine {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FinalizeContext<'a> {
     pub repository_id: Uuid,
-    pub repository_key: &'a str,
     pub artifact_path: &'a str,
     pub size_bytes: i64,
     pub checksum_sha256: &'a str,
@@ -688,13 +687,8 @@ pub(crate) async fn record(
                     Some(serde_json::json!({ "format": "npm" })),
                 )
                 .await;
-            super::npm::invalidate_packument_caches(
-                state,
-                context.repository_id,
-                context.repository_key,
-                &target.name,
-            )
-            .await;
+            super::npm::invalidate_packument_caches(state, context.repository_id, &target.name)
+                .await;
         }
         StagedNativeFinalize::Pypi(pypi) => {
             let StagedPypi {
