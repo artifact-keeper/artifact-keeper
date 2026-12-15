@@ -1,5 +1,0 @@
----
-section: Security
-issues: [#7182]
----
-- **PyPI indexes no longer list distributions that are held in quarantine or rejected** (#7182, GHSA-jgxc-xr3r-4jch). The package index and JSON API still showed such files and their metadata although downloading them was refused; they are now left out, so installers resolve among the files that can be downloaded.
