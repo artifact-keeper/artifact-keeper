@@ -1381,6 +1381,9 @@ struct ArchiveArtifactOwners {
     archived_locations: std::collections::HashMap<Uuid, StorageLocation>,
     /// Repository id -> the key the archive recorded for it.
     archived_keys: std::collections::HashMap<Uuid, String>,
+    /// Storage key -> the `(repository id, checksum_sha256)` of every
+    /// archived `artifacts` row that names it, de-duplicated (#6976).
+    checksums: std::collections::HashMap<String, Vec<(Uuid, String)>>,
 }
 
 /// Read [`ArchiveArtifactOwners`] out of extracted archive entries.
@@ -1431,6 +1434,18 @@ fn archive_artifact_owners(entries: &[(std::path::PathBuf, Vec<u8>)]) -> Archive
                 ) else {
                     continue;
                 };
+                if let Some(checksum) = row
+                    .get("checksum_sha256")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let checksums = owners.checksums.entry(storage_key.to_string()).or_default();
+                    if !checksums
+                        .iter()
+                        .any(|(repository, c)| *repository == repository_id && c == checksum)
+                    {
+                        checksums.push((repository_id, checksum.to_string()));
+                    }
+                }
                 let repositories = owners.owners.entry(storage_key.to_string()).or_default();
                 if !repositories.contains(&repository_id) {
                     repositories.push(repository_id);
@@ -1548,6 +1563,92 @@ fn capped_list(items: &[String], max: usize) -> String {
         0 => listed,
         more => format!("{listed} and {more} more"),
     }
+}
+
+/// A live `artifacts` row that points at an archived object's storage key,
+/// with where its repository reads that key (#6976).
+#[derive(Debug, Clone, PartialEq)]
+struct LiveObjectRow {
+    repository_id: Uuid,
+    repository_key: String,
+    path: String,
+    checksum: String,
+    location: StorageLocation,
+}
+
+impl LiveObjectRow {
+    /// How a restore names this row's object to an operator.
+    fn describe(&self, storage_key: &str) -> String {
+        format!(
+            "{} in repository {} (storage key {})",
+            self.path, self.repository_key, storage_key
+        )
+    }
+}
+
+/// Whether two repository locations read `storage_key` from the same stored
+/// object (#6976), as [`StorageRegistry::backend_for`] resolves them.
+///
+/// A filesystem location roots its own `FilesystemStorage` at its path, so
+/// two filesystem repositories share the object only when their paths are
+/// the same directory (compared by path components, so a trailing `/` does
+/// not matter), or when the key is in a bucket-root namespace that resolves
+/// at the global root (`bucket_root`: the registry has one, #3368). Every
+/// other backend name resolves to one shared, registered instance that
+/// ignores the path, so the same backend name means the same object.
+fn same_stored_object(
+    a: &StorageLocation,
+    b: &StorageLocation,
+    storage_key: &str,
+    bucket_root: bool,
+) -> bool {
+    if a.backend != b.backend {
+        return false;
+    }
+    if !crate::storage::backend_is_repo_isolated(&a.backend) {
+        return true;
+    }
+    std::path::Path::new(&a.path) == std::path::Path::new(&b.path)
+        || (bucket_root && crate::storage::key_is_bucket_root_anchored(storage_key))
+}
+
+/// The rows of `live` that changed since the backup (#6976). `archived` is
+/// what the archive's own `artifacts` rows record for the object, as
+/// `(repository id, checksum)`. A live row changed when its checksum is none
+/// of those the archive recorded for its own repository. A row of a
+/// repository the archive has no row for (one created since, or one outside
+/// the backup that reads the same object) is compared with every archived
+/// checksum of the object instead.
+///
+/// A restore must not write the object where any changed row reads it: it
+/// does not replace existing rows, so the newer row would describe the older
+/// bytes. Distinct repositories can hold different content under one
+/// coordinate key, each in its own directory, and an archive carries one
+/// object per key, so another repository's archived checksum says nothing
+/// about the bytes this row needs: hence the row's own repository first.
+///
+/// Empty, so the object is written, when no live row reads it, when every
+/// live row matches the archive (rewriting repairs lost or damaged bytes),
+/// or when the archive records no checksum for the key (a legacy archive, an
+/// OCI blob key) and there is nothing to compare with.
+fn rows_changed_since_backup<'a>(
+    archived: &[(Uuid, String)],
+    live: impl IntoIterator<Item = &'a LiveObjectRow>,
+) -> Vec<&'a LiveObjectRow> {
+    if archived.is_empty() {
+        return Vec::new();
+    }
+    live.into_iter()
+        .filter(|row| {
+            let own_repository = archived
+                .iter()
+                .any(|(repository, _)| *repository == row.repository_id);
+            !archived
+                .iter()
+                .filter(|(repository, _)| !own_repository || *repository == row.repository_id)
+                .any(|(_, checksum)| checksum.trim().eq_ignore_ascii_case(row.checksum.trim()))
+        })
+        .collect()
 }
 
 /// Check a repository location taken from an archive (not from the live
@@ -3095,7 +3196,10 @@ impl BackupService {
         // their bytes back under their own storage path instead of the global
         // root, and a key shared by several repositories is restored to every
         // one of them (#5053). Legacy archives with no such rows, and services
-        // without a registry, keep the historical global-handle behavior.
+        // without a registry, keep the historical global-handle behavior. An
+        // object whose live row no longer has the checksum the archive
+        // recorded for it changed since the backup, and is kept as it is
+        // (#6976).
         if options.restore_artifacts {
             if let Err(e) = self
                 .restore_objects(
@@ -3193,6 +3297,13 @@ impl BackupService {
     /// [`Self::resolve_restore_locations`] gives it. A per-object write
     /// failure is collected into `result`; an archive that differs from what
     /// pass one verified, or that cannot be read, ends the pass with an error.
+    ///
+    /// An object is not written where a live `artifacts` row reads it with a
+    /// checksum the archive did not record for it ([`rows_changed_since_backup`],
+    /// #6976): the artifact changed since the backup, and the table pass
+    /// keeps that newer row.
+    /// Such objects are kept as they are, are not counted as restored, and
+    /// are reported in one `result.errors` entry.
     async fn restore_objects(
         &self,
         storage_path: &str,
@@ -3202,18 +3313,21 @@ impl BackupService {
         restores_rows: bool,
         result: &mut RestoreResult,
     ) -> Result<()> {
+        let mut owners = archive_artifact_owners(entries);
+        let archived_checksums = std::mem::take(&mut owners.checksums);
         let artifact_locations = match &self.storage_registry {
             Some(registry) => {
-                self.resolve_restore_locations(
-                    registry,
-                    archive_artifact_owners(entries),
-                    restores_rows,
-                    result,
-                )
-                .await?
+                self.resolve_restore_locations(registry, owners, restores_rows, result)
+                    .await?
             }
             None => std::collections::HashMap::new(),
         };
+        let bucket_root = self
+            .storage_registry
+            .as_ref()
+            .is_some_and(|registry| registry.filesystem_bucket_root().is_some());
+        // Objects left as they are because they changed since the backup.
+        let mut kept: Vec<String> = Vec::new();
         // Pass two streams each artifact from the archive to its locations.
         // A restore is exempt from the disk usage threshold (#5191): an
         // operator restoring from a backup needs it to complete. It is logged.
@@ -3233,9 +3347,34 @@ impl BackupService {
                 stream_artifact_entries(compressed, limits, archive_len, &digests, tx)
             });
             while let Some(RestoreEntry { storage_key, body }) = restored.recv().await {
+                // A dropped body is fine: the reader keeps reading and
+                // checking the entry. The live rows are read here, just
+                // before this object's writes, rather than once for the
+                // whole pass; a redeploy landing between this read and the
+                // write is not covered (restore races, #6969).
+                let archived = archived_checksums
+                    .get(&storage_key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let live = match self.live_object_rows(&storage_key, archived).await {
+                    Ok(live) => live,
+                    Err(e) => {
+                        result.errors.push(format!(
+                            "Failed to restore {storage_key}: could not compare it with the live \
+                             artifact rows: {e}"
+                        ));
+                        continue;
+                    }
+                };
                 let (Some(registry), Some(locations)) =
                     (&self.storage_registry, artifact_locations.get(&storage_key))
                 else {
+                    // Where the global handle writes cannot be matched to a
+                    // repository's location, so every live row counts.
+                    if let Some(row) = rows_changed_since_backup(archived, &live).first() {
+                        kept.push(row.describe(&storage_key));
+                        continue;
+                    }
                     match self.storage.put_stream(&storage_key, body).await {
                         Ok(_) => result.artifacts_restored += 1,
                         Err(e) => result
@@ -3252,6 +3391,16 @@ impl BackupService {
                 let mut copy_from = None;
                 let mut restored_everywhere = true;
                 for location in locations {
+                    let here = live.iter().filter(|row| {
+                        same_stored_object(location, &row.location, &storage_key, bucket_root)
+                    });
+                    // Skipped before the stream is taken, so a later
+                    // location still receives it.
+                    if let Some(row) = rows_changed_since_backup(archived, here).first() {
+                        restored_everywhere = false;
+                        kept.push(row.describe(&storage_key));
+                        continue;
+                    }
                     let write = match registry.backend_for(location) {
                         Ok(backend) => {
                             restore_to(backend, &storage_key, body.take(), copy_from.as_ref()).await
@@ -3279,7 +3428,64 @@ impl BackupService {
                 .await
                 .map_err(|e| AppError::Internal(format!("restore write pass: {e}")))??;
         }
+        if !kept.is_empty() {
+            tracing::warn!(
+                objects = kept.len(),
+                "restore kept stored artifact objects that changed since the backup: {}",
+                capped_list(&kept, 5)
+            );
+            result.errors.push(format!(
+                "kept {} stored artifact object(s) as they are because they changed since this \
+                 backup: {}. Their archived versions were not restored: a restore does not \
+                 replace existing artifact rows, so writing the older bytes under the newer rows \
+                 would make every download of those artifacts fail its integrity check.",
+                kept.len(),
+                capped_list(&kept, 5)
+            ));
+        }
         Ok(())
+    }
+
+    /// The live `artifacts` rows, trashed ones included (one restored from
+    /// the trash must still match its bytes), that point at `storage_key`,
+    /// with where each one's repository reads it (#6976). None are read when
+    /// the archive recorded no checksum for the key (`archived` is empty):
+    /// there is nothing to compare them with.
+    async fn live_object_rows(
+        &self,
+        storage_key: &str,
+        archived: &[(Uuid, String)],
+    ) -> Result<Vec<LiveObjectRow>> {
+        if archived.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(Uuid, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT r.id, r.key, a.path, a.checksum_sha256::text, r.storage_backend, \
+             r.storage_path \
+             FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+             WHERE a.storage_key = $1",
+        )
+        .bind(storage_key)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(repository_id, repository_key, path, checksum, backend, location_path)| {
+                    LiveObjectRow {
+                        repository_id,
+                        repository_key,
+                        path,
+                        checksum,
+                        location: StorageLocation {
+                            backend,
+                            path: location_path,
+                        },
+                    }
+                },
+            )
+            .collect())
     }
 
     /// Parse `manifest.json` out of already-extracted archive entries.
@@ -3740,6 +3946,10 @@ mod archive_feed_tests;
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod object_pass_tests;
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod changed_object_tests;
 
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
