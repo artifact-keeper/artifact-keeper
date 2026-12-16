@@ -45927,6 +45927,75 @@ mod proxy_scan_block_tests {
         ));
     }
 
+    /// Review 6575: the referrer query must decode with fix-evidence columns
+    /// present so a matching row does not turn the #4380 rescue into 423.
+    #[tokio::test]
+    async fn blob_needed_by_servable_image_decodes_fix_evidence_columns() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+
+        let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:config","size":1},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:layer","size":1}]}"#;
+        let manifest_digest = compute_sha256(manifest);
+        record_manifest_blob_refs(&fx.pool, fx.repo_id, &manifest_digest, manifest)
+            .await
+            .expect("record manifest refs");
+
+        ProxyScanService::new(fx.pool.clone())
+            .record_verdict_with_catalog(
+                manifest_digest.strip_prefix("sha256:").unwrap(),
+                "grype",
+                "clean",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(false),
+                Some("low"),
+                Some("grype-1.0.0-test"),
+                Some(fx.repo_id),
+                Some(1),
+                None,
+            )
+            .await
+            .expect("record verdict");
+
+        let scan_cfg =
+            crate::services::scan_config_service::ScanConfigService::new(fx.pool.clone());
+        let repo = OciRepoInfo {
+            id: fx.repo_id,
+            key: fx.repo_key.clone(),
+            location: crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            },
+            repo_type: "remote".to_string(),
+            upstream_url: None,
+            visibility: crate::models::repository::RepositoryVisibility::Public,
+            image: "app".to_string(),
+        };
+
+        let needed = blob_needed_by_servable_image(
+            &fx.state,
+            &scan_cfg,
+            &repo,
+            &[("remote", fx.repo_id)],
+            &[],
+            &[fx.repo_id],
+            "sha256:layer",
+            crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny,
+        )
+        .await
+        .expect("query should decode referrer row");
+
+        cleanup_proxy_scan_row(&fx.pool, manifest_digest.strip_prefix("sha256:").unwrap()).await;
+        fx.teardown().await;
+
+        assert!(needed, "a clean referrer should keep the blob servable");
+    }
+
     /// #4380: through a virtual, the stricter action of the virtual and the
     /// member applies.
     #[test]
