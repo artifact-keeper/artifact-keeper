@@ -11630,6 +11630,9 @@ async fn count_docker_tag_rows(
 /// pick up every (parent, child) edge in one round trip. Children
 /// without a matching artifact row contribute zero, which mirrors the
 /// `download_blob` fallback behavior for missing children.
+///
+/// Each child counts once per parent (#6845), however many image names or
+/// Virtual members hold a row with its checksum.
 async fn fetch_index_child_sizes(
     db: &sqlx::PgPool,
     repository_ids: &[Uuid],
@@ -11639,16 +11642,20 @@ async fn fetch_index_child_sizes(
 
     let rows = sqlx::query(
         r#"SELECT
-                r.parent_digest AS parent_digest,
-                COALESCE(SUM(a.size_bytes), 0)::BIGINT AS child_total
-            FROM oci_manifest_refs r
-            LEFT JOIN artifacts a
-              ON a.repository_id = r.repository_id
-             AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-             AND a.is_deleted = false
-            WHERE r.repository_id = ANY($1)
-              AND r.parent_digest = ANY($2)
-            GROUP BY r.parent_digest"#,
+                c.parent_digest AS parent_digest,
+                COALESCE(SUM(c.size_bytes), 0)::BIGINT AS child_total
+            FROM (
+                SELECT r.parent_digest, MAX(a.size_bytes) AS size_bytes
+                FROM oci_manifest_refs r
+                LEFT JOIN artifacts a
+                  ON a.repository_id = r.repository_id
+                 AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                 AND a.is_deleted = false
+                WHERE r.repository_id = ANY($1)
+                  AND r.parent_digest = ANY($2)
+                GROUP BY r.parent_digest, r.child_digest
+            ) c
+            GROUP BY c.parent_digest"#,
     )
     .bind(repository_ids)
     .bind(index_digests)
