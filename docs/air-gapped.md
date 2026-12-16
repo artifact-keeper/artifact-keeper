@@ -375,6 +375,8 @@ replaces the environment, it does not merge with it. The proxy URL may carry
 credentials; it is encrypted at rest and redacted in responses and logs. Read
 it back with `GET /api/v1/repositories/{key}/egress-proxy`.
 
+If the backend has no DNS for external names and the forward proxy resolves them (a Squid in a restricted network), set `AK_ENV_PROXY_RESOLVES_DESTINATIONS=true`. A proxied host name the backend's resolver answers without an address (NXDOMAIN, SERVFAIL) is then sent to the proxy instead of being refused. Still refused: IP literals in refused ranges, the blocked names (`localhost`, cloud metadata names), a lookup that times out, and, when they do not resolve here, single-label names and names under `.internal`, `.local`, `.localdomain`, `.home.arpa`, `.svc`, `.consul`, `.lan`, `.corp`, `.home`, `.intranet`, `.private` or `.test`. A name that resolves here is still checked against its addresses, and `NO_PROXY` destinations still connect directly and are checked at connect time. The setting applies to every client that uses the environment proxy, webhook, SSO and internal-service requests included. The proxy then decides alone where such a name goes, and a name whose DNS an attacker controls can be made to fail here, so the proxy's destination policy must refuse loopback, link-local, cloud metadata and internal ranges. A default Squid does not: add a `dst` ACL that denies `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1`, `fc00::/7` and `fe80::/10`.
+
 On a seeding or low-side instance, pointing every Remote at a logging forward
 proxy gives you a ledger of every upstream request, which the checklist below
 uses.
