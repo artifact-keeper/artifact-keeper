@@ -265,7 +265,7 @@ pub async fn list_users(
     // Shared clamp: per_page=0 would otherwise divide by zero in total_pages
     // and saturate to u32::MAX (#1783 LOW). See clamp_per_page docs.
     let per_page = crate::api::handlers::repositories::clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.

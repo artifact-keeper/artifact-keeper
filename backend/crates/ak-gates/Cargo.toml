@@ -1,0 +1,26 @@
+[package]
+name = "ak-gates"
+description = "Pure security decision functions of artifact-keeper-backend, small enough to model-check with Kani"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# No dependencies by default, on purpose (#6830): Kani compiles this crate and
+# nothing else, so a proof run takes seconds instead of a build of the whole
+# backend. A decision function belongs here only if it is pure: plain values
+# in, a plain value out, no database, clock, I/O or async.
+#
+# `sqlx` is the one optional dependency. The backend turns it on to get the
+# column decoders for the types defined here (the orphan rule does not let the
+# backend write them itself). Kani builds without it.
+[dependencies]
+sqlx = { workspace = true, optional = true }
+
+[features]
+sqlx = ["dep:sqlx"]
+
+# `cfg(kani)` is set by `cargo kani` only; tell rustc it is a known name so the
+# proof modules do not trip `unexpected_cfgs` under `-D warnings`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

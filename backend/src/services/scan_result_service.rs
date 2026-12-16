@@ -225,11 +225,9 @@ pub(crate) fn compute_security_score(
     medium: i32,
     low: i32,
 ) -> (i32, Grade) {
-    let penalty = critical * Severity::Critical.penalty_weight()
-        + high * Severity::High.penalty_weight()
-        + medium * Severity::Medium.penalty_weight()
-        + low * Severity::Low.penalty_weight();
-    let score = (100 - penalty).clamp(0, 100);
+    // `ak_gates::bounds::security_score`: the weights of
+    // `Severity::penalty_weight`, summed without overflow.
+    let score = ak_gates::bounds::security_score(critical, high, medium, low);
     let grade = Grade::from_score(score);
     (score, grade)
 }
