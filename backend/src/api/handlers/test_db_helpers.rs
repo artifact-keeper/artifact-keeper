@@ -3851,6 +3851,64 @@ pub(crate) async fn enable_proxy_quarantine(pool: &PgPool, repo_id: Uuid, minute
     crate::services::quarantine_service::invalidate_config_cache(repo_id);
 }
 
+/// An upstream file for [`assert_age_policy_statuses`]: its path, body, and
+/// whether upstream dates it now (`young`) or in 2015.
+pub(crate) struct DatedFile {
+    pub path: &'static str,
+    pub body: Vec<u8>,
+    pub young: bool,
+}
+
+/// #7237: GET each request path (relative to the repository) in order from a
+/// public Remote of `format` under a one day Package Age Policy, proxying an
+/// upstream that serves `files` with their dates, and assert its status.
+pub(crate) async fn assert_age_policy_statuses(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    files: Vec<DatedFile>,
+    expected: &[(&str, StatusCode)],
+) {
+    use wiremock::matchers::{method, path};
+    let Some(fx) = Fixture::setup("remote", format).await else {
+        return;
+    };
+    publish_repo(&fx.pool, fx.repo_id).await;
+    let upstream = wiremock::MockServer::start().await;
+    let date = |young: bool| {
+        let at = if young {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::from_timestamp(1_445_412_480, 0).expect("2015")
+        };
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    };
+    for file in files {
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{}", file.path)))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", date(file.young).as_str())
+                    .set_body_bytes(file.body),
+            )
+            .mount(&upstream)
+            .await;
+    }
+    let (state, _cache) = rewire_remote_proxy(&fx, &upstream.uri()).await;
+    enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+    let mut got = Vec::new();
+    for (request, _) in expected {
+        let app = router_anon(router(), state.clone());
+        let (status, _) = send(app, get(format!("/{}/{request}", fx.repo_key))).await;
+        got.push((*request, status));
+    }
+    crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    fx.teardown().await;
+    assert_eq!(
+        got, expected,
+        "{format} Remote under the Package Age Policy"
+    );
+}
+
 /// Build a state whose scanner service holds exactly the given mock leaf
 /// scanners, wired over the fixture's storage + a real proxy service. Shared
 /// by the #2976 verdict-freshness handler tests across formats so each format
