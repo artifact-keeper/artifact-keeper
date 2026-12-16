@@ -56,7 +56,14 @@ const VERSION_UPSERT_CTE: &str = r#"
 // question, not a delete, and the catalog row is the only record there is.
 
 /// `EXISTS` test for a live `artifacts` row backing one `package_versions`
-/// row. Expects `p` (packages) and `pv` (package_versions) in scope.
+/// row. Expects `p` (packages), `pv` (package_versions) and `r`
+/// (repositories) in scope.
+///
+/// In an OCI repository a manifest row must be one of the package's own
+/// image (`v2/<image>/manifests/<reference>`, #6845): every name holding the
+/// same manifest has a row with its digest, so a digest match alone kept an
+/// image listed after all its rows were deleted. `v2/-/<image>` is the shape
+/// older imports wrote (`oci_migration_reindex::manifest_row_image`).
 ///
 /// The quarantine arm is the same predicate the download path
 /// (`quarantine_service::check_download_allowed`) and the catalog backfill
@@ -73,6 +80,14 @@ const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
             WHERE a_live.repository_id = p.repository_id
               AND a_live.checksum_sha256 = pv.checksum_sha256
               AND a_live.is_deleted = false
+              AND (
+                    r.format NOT IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                    OR a_live.path NOT LIKE 'v2/%/manifests/%'
+                    OR a_live.path IN (
+                        'v2/' || p.name || '/manifests/' || substring(a_live.path FROM '[^/]*$'),
+                        'v2/-/' || p.name || '/manifests/' || substring(a_live.path FROM '[^/]*$')
+                    )
+              )
               AND (
                     a_live.quarantine_status IS NULL
                     OR a_live.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
