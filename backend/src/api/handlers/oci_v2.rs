@@ -1857,19 +1857,9 @@ fn upload_session_size_error(max_upload_size_bytes: u64) -> Response {
         .into_oci_response()
 }
 
-fn upload_session_body_limit(existing_bytes: i64, max_upload_size_bytes: u64) -> usize {
-    if max_upload_size_bytes == 0 {
-        return usize::MAX;
-    }
-    let existing_bytes = match u64::try_from(existing_bytes) {
-        Ok(value) => value,
-        Err(_) => return 0,
-    };
-    max_upload_size_bytes
-        .saturating_sub(existing_bytes)
-        .try_into()
-        .unwrap_or(usize::MAX)
-}
+// How many more bytes an upload session may take: the cap less what it
+// already holds; a cap of 0 is no cap, a negative stored size admits nothing.
+use ak_gates::bounds::upload_session_body_limit;
 
 fn reject_oversized_content_length(
     headers: &HeaderMap,
