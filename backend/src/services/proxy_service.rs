@@ -13291,6 +13291,8 @@ impl ProxyService {
     /// `Last-Modified` on every publish, so one young release used to hold the
     /// whole listing and every older version with it. The young version's
     /// file is still held when it is fetched.
+    /// A repository index (Debian, RPM, Alpine, Conda, Helm) is never held
+    /// either (#7237): upstream re-dates it on every sync.
     async fn quarantine_until_for_new_entry(
         &self,
         repo: &Repository,
