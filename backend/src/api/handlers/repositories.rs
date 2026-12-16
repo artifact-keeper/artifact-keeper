@@ -352,7 +352,9 @@ pub(crate) async fn require_repo_admin(
 /// own ACLs — must use [`member_read_visibility`] instead.
 ///
 /// * anonymous              -> public repositories only
-/// * repo-scoped API token  -> exactly the token's allowed set. This arm is
+/// * repo-scoped API token  -> exactly the token's allowed set, which
+///   `list_repositories` narrows to what the owner lists
+///   (GHSA-gj2p-hv3v-g2cr). This arm is
 ///   checked BEFORE the admin arm (#3901): token scope is confinement, not
 ///   a privilege boundary, so an admin holding a repository-scoped token is
 ///   narrowed to the token's set exactly as
@@ -4946,13 +4948,24 @@ pub async fn list_repositories(
     // The listing must reflect ONLY what this caller may see — including, for
     // a repo-scoped token, only the token's allowed repositories rather than
     // every repo the owning user can reach.
-    let visibility = visibility_for_auth(auth.as_ref());
-    // The LISTING is token scope alone (its documented contract); the
+    let service = RepositoryService::new(state.db.clone());
+    // GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not a
+    // grant. A selector may name any repository when the token is minted, so
+    // a restricted token lists those of its repositories that its owner's own
+    // session would list (not private, or granted), never more.
+    let visibility = match (visibility_for_auth(auth.as_ref()), auth.as_ref()) {
+        (RepoVisibility::Ids(ids), Some(a)) => RepoVisibility::Ids(
+            service
+                .filter_visible_repo_ids(&ids, &RepoVisibility::User(a.user_id))
+                .await?,
+        ),
+        (visibility, _) => visibility,
+    };
+    // The LISTING is token scope within what the owner lists; the
     // per-virtual byte AGGREGATE is `require_visible` in full, because its
     // members are other repositories with their own ACLs. See
     // [`member_read_visibility`] for why they differ.
     let member_visibility = member_read_visibility(auth.as_ref());
-    let service = RepositoryService::new(state.db.clone());
     let (repos, total) = service
         .list(
             offset,

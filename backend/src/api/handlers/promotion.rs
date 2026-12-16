@@ -655,8 +655,20 @@ fn ensure_skip_policy_check_authorized(is_admin: bool, skip_policy_check: bool) 
 /// genuine super-admin still passes via their NULL-scoped grant, while a
 /// tenant-scoped admin is rejected for a repository in a tenant they do not own.
 ///
-/// Public repositories carry no tenant boundary, so they always pass — mirroring
-/// the public-repo short-circuit in `require_repo_write_access` / `require_visible`.
+/// A public repository can be read by anyone, so it passes as a SOURCE. It does
+/// not pass as a target (GHSA-gj2p-hv3v-g2cr): the promotion writes into it,
+/// and being public says who may read a repository, not who may publish to it.
+/// Callers pass `repo_is_public` as `true` only for a public source.
+///
+/// A public target therefore takes exactly the check a private one does, and
+/// nothing beyond it. That holds for an admin too: an unrestricted admin
+/// (session or token) passes into a public target exactly where it would pass
+/// into a private one, that is with a grant on it (creating a repository gives
+/// its creator one) or a global role assignment. The bootstrap and SSO admins
+/// hold no global role assignment, so they need such a grant on a target they
+/// did not create, public or private alike. A tenant-bound admin cannot be told
+/// apart from them by anything but its grants, which is why no admin bypass
+/// exists here.
 ///
 /// Split out as a pure boolean so the allow/deny decision is unit-testable
 /// without a database; the DB lookup lives in [`require_promotion_tenant_access`].
@@ -682,7 +694,7 @@ pub(crate) async fn require_promotion_tenant_access(
     source: &crate::models::repository::Repository,
     target: &crate::models::repository::Repository,
 ) -> Result<()> {
-    for repo in [source, target] {
+    for (repo, is_target) in [(source, false), (target, true)] {
         // TENANT-GATE-ONLY (#3331). The question here is literally tenant
         // OWNERSHIP — "is this repository in a tenant this principal holds" —
         // asked of the source and target of a promotion, and deliberately
@@ -697,7 +709,11 @@ pub(crate) async fn require_promotion_tenant_access(
                 crate::services::repository_service::RepoAccess::TenantOnly,
             )
             .await?;
-        if !promotion_tenant_access_allowed(repo.is_public, has_grant) {
+        // GHSA-gj2p-hv3v-g2cr: a public TARGET still takes a grant. It used
+        // to pass like a public source, so an admin-capable principal bound to
+        // one tenant's staging repository could publish into any public
+        // repository of the instance.
+        if !promotion_tenant_access_allowed(repo.is_public && !is_target, has_grant) {
             return Err(AppError::Authorization(format!(
                 "You are not authorized to promote into the '{}' repository's tenant",
                 repo.key
@@ -812,6 +828,18 @@ async fn authorize_and_resolve_promotion(
     // Before the release link is read, so neither its target nor the 400 of
     // `enforce_release_target_link` can describe an out-of-scope source.
     require_repo_in_scope_or_missing(auth, source_repo.id)?;
+    // GHSA-gj2p-hv3v-g2cr: a promotion copies the source's bytes out, so the
+    // caller must be able to read it, and one who cannot gets the missing-key
+    // 404 before anything below describes the repository (the release-link
+    // 400s, the shape check's 400, the tenant gate's 403 naming the key).
+    // `promote:artifacts` stands in for `read:artifacts`, as on rejection.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
 
     // Resolve the target: explicit request field, or linked release repo from config.
     let target_key = resolve_effective_target(&state.db, requested_target, source_repo.id).await?;
@@ -2175,16 +2203,21 @@ pub async fn promote_artifacts_bulk(
             "skip_policy_check admin override used for bulk promotion"
         );
     }
-    // Unlike the single route (gate before shape, #1376), the shape check runs
-    // first here: it is batch-wide and the gate is per item, so a mis-shaped
-    // batch is refused with 400 before any item's gate is evaluated.
-    validate_promotion_repos(&source_repo, &target_repo)?;
-
     // Tenant-ownership gate (campaign-#4 systemic authz). Enforced once for the
     // whole batch since source/target are fixed across all items; rejects a
     // cross-tenant bulk promotion (corp artifacts -> globex repo) with 403.
+    //
+    // GHSA-gj2p-hv3v-g2cr: ahead of the shape check, as on the single route.
+    // The shape check's 400 says what type and format a repository has, and
+    // used to say it of a target the caller holds no grant on.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &target_repo)
         .await?;
+
+    // Unlike the single route (gate before shape, #1376), the shape check runs
+    // before the quality gate here: it is batch-wide and the gate is per item,
+    // so a mis-shaped batch is refused with 400 before any item's gate is
+    // evaluated.
+    validate_promotion_repos(&source_repo, &target_repo)?;
 
     // Approval gate (promotion-approval-gate-bypass). When the source requires
     // approval, each artifact must independently consume its own APPROVED +
@@ -2722,8 +2755,17 @@ pub async fn reject_artifact(
     require_repo_in_scope_or_missing(&auth, source_repo.id)?;
     let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
     ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    // The shared gate words its refusal for a promotion; say what was refused
+    // here.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AppError::Authorization(_) => AppError::Authorization(format!(
+                "You are not authorized to reject artifacts in the '{}' repository's tenant",
+                source_repo.key
+            )),
+            other => other,
+        })?;
 
     if source_repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -3715,8 +3757,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_tenant_access_public_repo_always_allowed() {
-        // Public repos carry no tenant boundary, so they pass even without a grant.
+    fn test_tenant_access_open_source_repo_allowed() {
+        // A public source passes without a grant. Callers never pass a target
+        // as open (GHSA-gj2p-hv3v-g2cr).
         assert!(promotion_tenant_access_allowed(true, false));
         assert!(promotion_tenant_access_allowed(true, true));
     }
@@ -6807,6 +6850,8 @@ mod tests {
             let admin = make_admin(&pool, "b5153a").await;
             let tenant_admin = make_tenant_admin(&pool, "b5153t").await;
             grant_repo(&pool, tenant_admin, src).await;
+            // GHSA-gj2p-hv3v-g2cr: a public target takes a grant like any other.
+            grant_repo(&pool, tenant_admin, tgt).await;
             tdh::publish_repo(&pool, tgt).await;
             sqlx::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
@@ -7013,6 +7058,80 @@ mod tests {
             assert!(target_has_artifact(&pool, tgt, "st").await);
 
             cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        /// GHSA-gj2p-hv3v-g2cr: a public target carries no tenant, but writing
+        /// into it is still a write: an admin bound to the source has no
+        /// standing in the target until it holds a grant there.
+        #[tokio::test]
+        async fn test_promote_into_public_target_takes_a_grant() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-pub-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-pub-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "pub-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "pub-open-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            tdh::publish_repo(&pool, tgt).await;
+            let corp_admin = make_tenant_admin(&pool, "pub-corp").await;
+            grant_repo(&pool, corp_admin, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pub").await;
+
+            let single = || {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(corp_admin)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+            };
+            let refused_single = single().await;
+            let refused_bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copied_when_refused = target_has_artifact(&pool, tgt, "pub").await;
+            // Control: the grant is the only thing missing.
+            grant_repo(&pool, corp_admin, tgt).await;
+            let granted = single().await;
+            let copied_when_granted = target_has_artifact(&pool, tgt, "pub").await;
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+
+            assert!(
+                matches!(refused_single, Err(AppError::Authorization(_))),
+                "single: {:?}",
+                refused_single.map(|r| r.0.promoted)
+            );
+            assert!(
+                matches!(refused_bulk, Err(AppError::Authorization(_))),
+                "bulk: {:?}",
+                refused_bulk.map(|_| ())
+            );
+            assert!(
+                !copied_when_refused,
+                "the artifact must not reach the public repository"
+            );
+            assert!(
+                granted.is_ok_and(|r| r.0.promoted),
+                "a grant on the public target promotes"
+            );
+            assert!(copied_when_granted);
         }
 
         // ---- #2042: grantable promote:artifacts scope on service-account tokens
@@ -8601,6 +8720,11 @@ mod tests {
             async fn reject_in_public_staging_outside_allowlist_denied() {
                 let Some(w) = world().await else { return };
                 let p1 = make_artifact(&w.pool, w.public, &w.pub_storage, "v5vh-p1").await;
+                // Rejecting writes to the repository, and a public repository
+                // is open to read only (GHSA-gj2p-hv3v-g2cr), so the owner
+                // holds a grant here: what differs between the two calls is
+                // the token's allowlist alone.
+                grant_repo(&w.pool, w.owner, w.public).await;
                 let req = || RejectArtifactRequest {
                     reason: "x".to_string(),
                     notes: None,

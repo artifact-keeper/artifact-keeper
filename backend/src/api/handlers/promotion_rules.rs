@@ -236,7 +236,7 @@ fn eval_to_response(eval: &RuleEvaluationResult) -> RuleEvaluationResponse {
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_rules(
+pub(crate) async fn list_rules(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Query(query): Query<ListRulesQuery>,
@@ -276,7 +276,7 @@ async fn list_rules(
     ),
     security(("bearer_auth" = []))
 )]
-async fn create_rule(
+pub(crate) async fn create_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<CreateRuleRequest>,
@@ -356,7 +356,7 @@ async fn get_rule(
     ),
     security(("bearer_auth" = []))
 )]
-async fn update_rule(
+pub(crate) async fn update_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
@@ -397,7 +397,7 @@ async fn update_rule(
     ),
     security(("bearer_auth" = []))
 )]
-async fn delete_rule(
+pub(crate) async fn delete_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
