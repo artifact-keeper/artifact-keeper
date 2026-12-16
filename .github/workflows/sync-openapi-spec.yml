@@ -79,7 +79,9 @@ jobs:
         with:
           toolchain: 1.98.0
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      # No shared Rust cache: this job generates the OpenAPI spec that is
+      # pushed to artifact-keeper-api by push-spec. Restoring a main-scope cache
+      # here would let a poisoned cache influence the generated spec (#6764).
 
       # Bounded (#6272): scripts/ci/apt-install-bounded.sh caps each download
       # attempt and retries on azure.archive.ubuntu.com.
@@ -152,9 +154,13 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Setup Node
+        # No package-manager cache: this job lints the spec that gates push-spec.
+        # A restored cache would let poisoned npm cache content influence the
+        # check that protects the published spec (#6764).
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
+          package-manager-cache: false
 
       - name: Lint the spec as artifact-keeper-api's required check does
         working-directory: .api-lint
