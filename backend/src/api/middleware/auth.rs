@@ -353,9 +353,11 @@ impl AuthExtension {
     /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
     /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin
-            && self.has_scope("admin")
-            && matches!(self.allowed_repo_ids, AccessScope::Admin);
+        self.is_admin = ak_gates::access::effective_admin(
+            self.is_admin,
+            self.has_scope("admin"),
+            !matches!(self.allowed_repo_ids, AccessScope::Admin),
+        );
         self
     }
 
@@ -378,7 +380,8 @@ impl AuthExtension {
     /// the error message.
     pub fn require_unscoped_admin(&self, what: &str) -> crate::error::Result<()> {
         self.require_admin()?;
-        if matches!(self.allowed_repo_ids, AccessScope::Restricted(_)) {
+        let token_is_unrestricted = !matches!(self.allowed_repo_ids, AccessScope::Restricted(_));
+        if !ak_gates::access::unscoped_admin_allowed(self.is_admin, token_is_unrestricted) {
             return Err(AppError::Authorization(format!(
                 "Repository-scoped tokens cannot access {what}"
             )));
@@ -3195,7 +3198,7 @@ pub(crate) fn extract_visibility_token(request: &Request) -> ExtractedToken<'_> 
 /// separates the two is which principals satisfy the ACL baseline once there,
 /// not whether an anonymous caller is turned away -- neither admits one.
 pub(crate) fn should_allow_repo_access(visibility: RepositoryVisibility, has_auth: bool) -> bool {
-    visibility.allows_anonymous_read() || has_auth
+    ak_gates::access::should_allow_repo_access(visibility.into(), has_auth)
 }
 
 /// Return true when the HTTP method is a write operation (POST, PUT, PATCH,
