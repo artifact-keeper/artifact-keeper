@@ -241,7 +241,6 @@ impl AuthExtension {
         self.replication_marked = crate::api::handlers::is_replication_request(headers);
         self
     }
-    }
 
     /// Repo-scope authorization decision for this principal, as an explicit
     /// [`AccessScope`].
