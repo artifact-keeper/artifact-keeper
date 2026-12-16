@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
 use crate::services::policy_service::PolicyService;
-use crate::services::scan_state::{classify_scan_state, ScanState, ScanStateRow, SCAN_STATE_SQL};
+use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyViolation {
@@ -903,8 +903,14 @@ impl PromotionPolicyService {
             .bind(artifact_id)
             .fetch_all(&self.db)
             .await?;
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
 
-        Ok(classify_scan_state(&rows))
+        Ok(crate::services::scan_state::classify_gated_scan_state(
+            &rows,
+            &latest_completed,
+        ))
     }
 
     #[cfg(test)]

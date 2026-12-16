@@ -847,10 +847,17 @@ pub fn verdict_is_reusable_under(
     if !fresh {
         return false;
     }
-    if action.is_fail_closed() && verdict == VERDICT_CLEAN {
+    if action.is_fail_closed() {
+        // A stored `error` is no verdict at all: the gate scans again rather
+        // than serving it as clean.
+        if verdict == VERDICT_ERROR {
+            return false;
+        }
         // Fail-closed: "not provably stale" is not good enough for a clean
         // verdict; require provably-current provenance.
-        return matches!((stored_version, current_version), (Some(_), Some(_)));
+        if verdict == VERDICT_CLEAN {
+            return matches!((stored_version, current_version), (Some(_), Some(_)));
+        }
     }
     true
 }

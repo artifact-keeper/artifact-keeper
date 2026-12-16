@@ -439,6 +439,21 @@ impl QualityCheckService {
         Ok(check_result_id)
     }
 
+    /// [`Self::recalculate_artifact_health`], only if the artifact has a health row.
+    pub async fn refresh_existing_health(&self, artifact_id: Uuid) -> Result<()> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifact_health_scores WHERE artifact_id = $1)",
+        )
+        .bind(artifact_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists {
+            self.recalculate_artifact_health(artifact_id).await?;
+        }
+        Ok(())
+    }
+
     /// Recalculate the composite health score for a single artifact.
     pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
         // 1. Get all completed quality check results for this artifact
@@ -481,6 +496,16 @@ impl QualityCheckService {
         .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // That score only subtracts for findings, so an operating-system package
+        // nobody graded would weigh in as a perfect one. It has no security
+        // component until a scan grades it.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        let ungraded =
+            crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed);
+        let security_score = security_score.filter(|_| !ungraded);
 
         // 3. Compute component scores
         let metadata_score: Option<i32> = rows
@@ -731,13 +756,31 @@ impl QualityCheckService {
                 }
             }
         }
-        check_min_score(
-            &mut violations,
-            "min_security_score",
-            "Security",
-            gate.min_security_score,
-            health.security_score.unwrap_or(0),
-        );
+        // A security score only subtracts for findings, so a package nobody graded
+        // would read as a perfect one. It cannot meet a minimum.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        if crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed) {
+            if let Some(min) = gate.min_security_score {
+                violations.push(QualityGateViolation {
+                    rule: "min_security_score".to_string(),
+                    expected: format!(">= {min}"),
+                    actual: "not graded".to_string(),
+                    message: "Security score: this operating-system package has not been \
+                              graded against a distribution release"
+                        .to_string(),
+                });
+            }
+        } else {
+            check_min_score(
+                &mut violations,
+                "min_security_score",
+                "Security",
+                gate.min_security_score,
+                health.security_score.unwrap_or(0),
+            );
+        }
         check_min_score(
             &mut violations,
             "min_quality_score",

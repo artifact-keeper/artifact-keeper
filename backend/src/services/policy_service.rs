@@ -1139,7 +1139,15 @@ impl PolicyService {
                 .fetch_all(&self.db)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-        let scan_state = crate::services::scan_state::classify_scan_state(&scan_state_rows);
+        // What each scanner last concluded, not its latest row: a rescan that
+        // crashed has not graded a package the scan before it could not grade.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        let scan_state = crate::services::scan_state::classify_gated_scan_state(
+            &scan_state_rows,
+            &latest_completed,
+        );
 
         // #4994: read only when some applicable policy sets `block_uncataloged`.
         let uncataloged = if policies.iter().any(|p| p.block_uncataloged) {

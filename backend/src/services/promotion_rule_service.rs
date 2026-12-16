@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::promotion::PromotionRule;
 use crate::models::security::AcceptedGradeStatus;
-use crate::services::scan_state::{classify_scan_state, ScanState, ScanStateRow, SCAN_STATE_SQL};
+use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -398,8 +398,15 @@ impl PromotionRuleService {
         // A `not_applicable` scan state (scanning genuinely does not apply to
         // this artifact's format) and a `completed` scan both pass through to
         // the count-based check -- they must NOT be treated as unscanned.
+        //
+        // A completed scan that could not grade an operating-system package
+        // records no findings, so the counts would pass it: its state is read
+        // first, and `os_release_unknown` is a violation whatever the counts say.
         if let Some(ref max_severity) = rule.max_cve_severity {
-            if let Some(scan) = self
+            let state = self.get_scan_state(artifact_id).await?;
+            if state == ScanState::Inconclusive {
+                violations.extend(check_scan_state_for_cve_rule(state));
+            } else if let Some(scan) = self
                 .get_latest_scan(artifact_id, rule.target_repo_id, promoter_may_acknowledge)
                 .await?
             {
@@ -413,9 +420,8 @@ impl PromotionRuleService {
                     violations.push(v);
                 }
             } else {
-                // No completed scan: classify the overall scan state and block
-                // only when the artifact is genuinely unscanned.
-                let state = self.get_scan_state(artifact_id).await?;
+                // No completed scan: block only when the artifact is genuinely
+                // unscanned.
                 if let Some(v) = check_scan_state_for_cve_rule(state) {
                     violations.push(v);
                 }
@@ -602,8 +608,14 @@ impl PromotionRuleService {
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
 
-        Ok(classify_scan_state(&rows))
+        Ok(crate::services::scan_state::classify_gated_scan_state(
+            &rows,
+            &latest_completed,
+        ))
     }
 
     /// Severity counts across the latest completed scan of EVERY scanner.

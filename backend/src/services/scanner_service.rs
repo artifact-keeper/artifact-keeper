@@ -3359,6 +3359,70 @@ pub(crate) fn format_expects_pin(repository_format: &str, filename: &str) -> boo
         .is_some()
 }
 
+/// Whether a hosted `filename` in a `repository_format` repository is an
+/// operating-system package: graded only against a distribution release, so an
+/// upload with none established assessed nothing.
+pub(crate) fn hosted_file_is_os_package(repository_format: &str, filename: &str) -> bool {
+    let Some(format) = crate::models::repository::RepositoryFormat::ALL
+        .iter()
+        .find(|f| f.as_key() == repository_format)
+    else {
+        return false;
+    };
+    let lower = filename.to_ascii_lowercase();
+    match format.handler_key() {
+        "debian" => [".deb", ".udeb", ".ddeb"]
+            .iter()
+            .any(|ext| lower.ends_with(ext)),
+        "rpm" => lower.ends_with(".rpm"),
+        "alpine" => lower.ends_with(".apk"),
+        _ => false,
+    }
+}
+
+/// The `repository_config` key of a hosted repository's distribution setting.
+pub(crate) const OS_RELEASE_CONFIG_KEY: &str = "os_release";
+
+/// A hosted repository's distribution setting. `Ok(None)` when unset, or a stored
+/// value this build no longer has a feed for. A failed read is an error: a package
+/// must not be graded without the check against a setting that may exist.
+pub(crate) async fn load_os_release_setting(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+) -> std::result::Result<Option<OsRelease>, sqlx::Error> {
+    let value: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repository_id)
+    .bind(OS_RELEASE_CONFIG_KEY)
+    .fetch_optional(db)
+    .await?;
+    Ok(value
+        .as_deref()
+        .and_then(|value| value.split_once(':'))
+        .and_then(|(id, version)| OsRelease::new(id, version)))
+}
+
+/// Whether `filename` is named as an operating-system package in a repository
+/// with no distribution: `generic` and the formats that alias its handler.
+pub(crate) fn file_is_os_package_in_generic(repository_format: &str, filename: &str) -> bool {
+    crate::models::repository::RepositoryFormat::ALL
+        .iter()
+        .find(|f| f.as_key() == repository_format)
+        .is_some_and(|f| f.handler_key() == "generic")
+        && cached_path_names_os_package(filename)
+}
+
+/// Whether a cached object is named as an operating-system package, in any
+/// repository: verdicts are per digest, so a rescan through a `generic` Remote
+/// grades the same bytes.
+pub(crate) fn cached_path_names_os_package(cache_path: &str) -> bool {
+    let lower = cache_path.to_ascii_lowercase();
+    [".deb", ".udeb", ".ddeb", ".rpm", ".apk"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// Whether an on-demand rescan (#3396) of the object cached at `cache_path`
 /// in a repository with `handler_key` must see the CVE engine catalog
 /// SOMETHING before a zero-finding result may be recorded as `clean`.
@@ -3468,8 +3532,11 @@ pub(crate) fn format_expects_catalog(repository_format: &str, filename: &str) ->
         "cargo" => lower.ends_with(".crate"),
         "nuget" | "chocolatey" | "powershell" => lower.ends_with(".nupkg"),
         "maven" | "gradle" => lower.ends_with(".jar"),
-        "debian" => lower.ends_with(".deb"),
+        "debian" => [".deb", ".udeb", ".ddeb"]
+            .iter()
+            .any(|ext| lower.ends_with(ext)),
         "rpm" => lower.ends_with(".rpm"),
+        "alpine" => lower.ends_with(".apk"),
         "generic" => generic_archive_expects_catalog(&lower),
         _ => false,
     }
@@ -5586,7 +5653,7 @@ impl ComponentEcosystem {
     }
 
     /// The ecosystem prefix of [`ExpectedComponent::pin_identity`].
-    fn identity_token(self) -> &'static str {
+    pub(crate) fn identity_token(self) -> &'static str {
         match self {
             ComponentEcosystem::Npm => "npm",
             ComponentEcosystem::Python => "python",
@@ -5678,6 +5745,23 @@ impl OsRelease {
         }
     }
 
+    /// Whether this release still receives advisories on `today`, so that an
+    /// empty result means something. The bundled feed also covers ended releases,
+    /// which grade little or nothing, and unreleased ones (Debian's next, Fedora's
+    /// next): only an instance administrator may name either as a repository's
+    /// distribution. See [`MAINTAINED_OS_RELEASES`]. Alpine's rolling `edge` has no
+    /// end.
+    pub fn is_maintained_on(&self, today: chrono::NaiveDate) -> bool {
+        if self.id == "alpine" && self.version_id == "edge" {
+            return true;
+        }
+        MAINTAINED_OS_RELEASES
+            .iter()
+            .find(|(id, version, _)| *id == self.id && *version == self.version_id)
+            .and_then(|(_, _, end)| chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").ok())
+            .is_some_and(|end| today <= end)
+    }
+
     /// `None` for a family outside [`Self::KNOWN_IDS`], a version that is
     /// not dotted digits (`12`, `22.04`, `3.19`; Alpine also accepts `edge`),
     /// or a release the bundled engine has no feed for
@@ -5715,6 +5799,31 @@ impl OsRelease {
         format!("{}:{}", self.id, self.version_id)
     }
 }
+
+/// Each released distribution still receiving ordinary advisories, and its last
+/// day (`endoflife.date`, read 2026-11-04). Paid or volunteer extended support does
+/// not count: Debian 11 LTS and Ubuntu 20.04 ESM are past their ends here. A release
+/// missing from this table, or past its date, only needs an instance administrator,
+/// so a table that has gone stale cannot take a repository down. Add new releases
+/// as they ship; `test_maintained_os_releases_are_current` warns when one is due.
+pub(crate) const MAINTAINED_OS_RELEASES: &[(&str, &str, &str)] = &[
+    ("debian", "12", "2028-06-30"),
+    ("debian", "13", "2030-06-30"),
+    ("ubuntu", "22.04", "2027-06-01"),
+    ("ubuntu", "24.04", "2029-05-31"),
+    ("ubuntu", "26.04", "2031-05-29"),
+    ("ubuntu", "26.10", "2027-07-01"),
+    ("rhel", "8", "2029-05-31"),
+    ("rhel", "9", "2032-05-31"),
+    ("rhel", "10", "2035-05-31"),
+    ("fedora", "43", "2026-12-01"),
+    ("fedora", "44", "2027-06-02"),
+    ("fedora", "45", "2027-12-08"),
+    ("amzn", "2023", "2029-06-30"),
+    ("alpine", "3.22", "2027-05-01"),
+    ("alpine", "3.23", "2027-11-01"),
+    ("alpine", "3.24", "2028-06-01"),
+];
 
 /// The OS-package half of an [`ExpectedComponent`] (#4111, #4112, #4113):
 /// the release it is graded against and the fields of the package's own
@@ -10648,6 +10757,67 @@ impl ScannerService {
             artifact.version.as_deref(),
         )
         .filter(|pin| pin_agrees_with_content(&content, pin, upload_filename));
+        // An operating-system package is pinned from its own metadata and the
+        // repository's distribution setting, so there is no registry coordinate
+        // to cross-check. Unreadable settings leave it ungraded, never guessed.
+        use crate::services::os_package_metadata::HostedOsIdentity;
+        let os_identity = if hosted_file_is_os_package(&repository_format, upload_filename) {
+            Some(
+                match load_os_release_setting(&self.db, artifact.repository_id).await {
+                    Ok(setting) => {
+                        crate::services::os_package_metadata::hosted_os_package_identity(
+                            &repository_format,
+                            &artifact.path,
+                            &content,
+                            setting.as_ref(),
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            artifact_id = %artifact_id, error = %e,
+                            "could not read the repository's distribution setting; \
+                             leaving this operating-system package ungraded"
+                        );
+                        HostedOsIdentity::Unreadable
+                    }
+                },
+            )
+        } else {
+            None
+        };
+        let os_package_unreadable = matches!(os_identity, Some(HostedOsIdentity::Unreadable));
+        let (os_not_graded, os_release_note, upload_pin) = match os_identity {
+            Some(HostedOsIdentity::Pinned { pin, source }) => {
+                let label = pin.os.as_ref().map(|os| os.release.label());
+                (
+                    None,
+                    label.map(|label| format!("graded against {label}, from {source}")),
+                    Some(*pin),
+                )
+            }
+            Some(HostedOsIdentity::Unknown | HostedOsIdentity::Unreadable) => (
+                Some(crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON),
+                None,
+                None,
+            ),
+            Some(HostedOsIdentity::Disagrees) => (
+                Some(crate::services::scan_state::OS_RELEASE_DISAGREES_REASON),
+                None,
+                None,
+            ),
+            None => (None, None, upload_pin),
+        };
+        // No distribution to grade it on: a file named as an operating-system
+        // package in the generic family, and in any other format a file that
+        // really is one. There the name alone is not enough (an Android `.apk`
+        // in a Maven repository is not an Alpine package), so the bytes decide,
+        // and bytes that do not read as a package are scanned as any other file.
+        use crate::services::os_package_metadata::content_is_os_package_named;
+        let mut os_named_in_generic =
+            file_is_os_package_in_generic(&repository_format, upload_filename);
+        if !os_named_in_generic && !hosted_file_is_os_package(&repository_format, upload_filename) {
+            os_named_in_generic = content_is_os_package_named(upload_filename, &content);
+        }
 
         // A format that SHOULD pin but produced no trustworthy pin graded
         // nothing gradeable, so its clean verdict is not authoritative: record
@@ -10795,7 +10965,9 @@ impl ScannerService {
             // The bypass_dedup flag (#1469) short-circuits this so the explicit
             // "rescan now" path cannot be silently fed a cached result that was
             // exactly what the caller was trying to escape from.
-            let reusable = if bypass_dedup {
+            // A scan recorded for these bytes without a release is no answer for
+            // a package that has none either.
+            let reusable = if bypass_dedup || os_not_graded.is_some() || os_named_in_generic {
                 None
             } else {
                 self.scan_result_service
@@ -11113,6 +11285,7 @@ impl ScannerService {
                     // component with 2 real vulnerabilities, and openssl
                     // (.conda) as one component with 0 findings; both were
                     // wrongly floored to F before this guard.
+                    let generic_os_ungraded = os_named_in_generic && findings.is_empty();
                     let uncataloged = expects_catalog
                         && matches!(&cataloged, Some(c) if c.is_empty())
                         && findings.is_empty()
@@ -11407,19 +11580,42 @@ impl ScannerService {
                     // PARTIAL — a pin-downgraded scan still graded cataloged
                     // content and stays gradeable, while a scan that cataloged
                     // nothing graded nothing and must fail closed.
-                    let (effective_completeness, completeness_reason) = if uncataloged {
-                        (
-                            ScanCompleteness::NotCataloged,
-                            Some(format!(
+                    let (effective_completeness, completeness_reason) =
+                        if let Some(reason) = os_not_graded {
+                            // A package nobody could read keeps its `not_cataloged`
+                            // floor on the grade (#4036). A readable one with no
+                            // release is only incomplete, whatever it cataloged.
+                            (
+                                if os_package_unreadable && uncataloged {
+                                    ScanCompleteness::NotCataloged
+                                } else {
+                                    ScanCompleteness::Partial
+                                },
+                                Some(reason.to_string()),
+                            )
+                        } else if generic_os_ungraded {
+                            (
+                                ScanCompleteness::Partial,
+                                Some(
+                                    crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON
+                                        .to_string(),
+                                ),
+                            )
+                        } else if uncataloged {
+                            (
+                                ScanCompleteness::NotCataloged,
+                                Some(format!(
                                 "{} cataloged no components; artifact contents were not recognized",
                                 scanner.name()
                             )),
-                        )
-                    } else if pin_downgraded {
-                        (ScanCompleteness::Partial, None)
-                    } else {
-                        (scan_completeness, None)
-                    };
+                            )
+                        } else if pin_downgraded {
+                            (ScanCompleteness::Partial, None)
+                        } else {
+                            // Where a graded OS package's release came from, so the
+                            // verdict can be audited.
+                            (scan_completeness, os_release_note.clone())
+                        };
                     // #4154: provisional pessimistic write, see CatalogSetTally.
                     let provisional = CatalogSetTally::is_provisional(
                         expects_catalog,
@@ -11626,6 +11822,20 @@ impl ScannerService {
         self.scan_result_service
             .recalculate_score(artifact.repository_id)
             .await?;
+
+        // A rescan changes what an operating-system package's stored health says, and
+        // nothing else would recalculate it: a quality gate reads that row. A package
+        // with no row (RPM and Alpine uploads do not run quality checks) gets none
+        // here, so a gate still has nothing to evaluate for it.
+        if hosted_file_is_os_package(&repository_format, upload_filename) || os_named_in_generic {
+            if let Err(e) =
+                crate::services::quality_check_service::QualityCheckService::new(self.db.clone())
+                    .refresh_existing_health(artifact_id)
+                    .await
+            {
+                warn!(artifact_id = %artifact_id, error = %e, "could not refresh the artifact's health score");
+            }
+        }
 
         // Submit SBOM to Dependency-Track if integration is configured.
         // Generates a CycloneDX SBOM from the scan_packages inventory

@@ -1048,6 +1048,7 @@ macro_rules! reusable_scan_filters {
          AND scan_type = $2 \
          AND status = 'completed' \
          AND scan_completeness <> 'not_cataloged' \
+         AND COALESCE(scan_completeness_reason, '') NOT LIKE 'the distribution release of this%' \
          AND origin = 'local_scan' \
          AND pin_identity IS NOT DISTINCT FROM $5 \
          AND completed_at > NOW() - (CASE WHEN findings_count = 0 THEN $4 ELSE $3 END || ' days')::interval"
@@ -1791,6 +1792,10 @@ impl ScanResultService {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         // 1. Reusable completed scan for these exact bytes (the #1373 path).
+        //    Not a scan that left an operating-system package ungraded: the
+        //    scanner never reuses one, so it would run again on this very row,
+        //    and a failure would then overwrite the row that says the package
+        //    is ungraded. Such a rescan gets a row of its own.
         let completed: Option<(Uuid,)> = sqlx::query_as(
             r#"
             SELECT id
@@ -1800,6 +1805,7 @@ impl ScanResultService {
               AND scan_type = $3
               AND status = 'completed'
               AND origin = 'local_scan'
+              AND COALESCE(scan_completeness_reason, '') <> ALL($6)
               AND completed_at > NOW() - (
                   CASE WHEN findings_count = 0 THEN $5 ELSE $4 END || ' days'
               )::interval
@@ -1812,6 +1818,11 @@ impl ScanResultService {
         .bind(scan_type)
         .bind(ttl_days.to_string())
         .bind(zero_findings_ttl_days.to_string())
+        .bind(vec![
+            crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON,
+            crate::services::scan_state::OS_RELEASE_DISAGREES_REASON,
+            crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON,
+        ])
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
