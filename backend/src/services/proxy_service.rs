@@ -2243,15 +2243,28 @@ enum StreamWriteOutcome {
     /// stream was truncated/interrupted mid-body. Committing it would poison
     /// the cache and serve a corrupt archive (#1912).
     RejectTruncated { expected: u64, actual: u64 },
+    /// The tee went away before the upstream body was complete (a cancelled
+    /// fill), so the bytes written are a prefix of unknown length (#7212).
+    RejectIncomplete { actual: u64 },
 }
 
 /// Classify a completed streaming cache write. `expected_len` is the upstream
 /// `Content-Length` when known; truncation is only enforced when it is present
 /// (a chunked/auto-decompressed response strips it, so we cannot validate and
-/// must not falsely reject).
-fn classify_stream_write(bytes_written: u64, expected_len: Option<u64>) -> StreamWriteOutcome {
+/// must not falsely reject). `upstream_complete` says the tee saw the end of
+/// the upstream body, the only signal a body without a length has (#7212).
+fn classify_stream_write(
+    bytes_written: u64,
+    expected_len: Option<u64>,
+    upstream_complete: bool,
+) -> StreamWriteOutcome {
     if bytes_written == 0 {
         return StreamWriteOutcome::RejectEmpty;
+    }
+    if !upstream_complete {
+        return StreamWriteOutcome::RejectIncomplete {
+            actual: bytes_written,
+        };
     }
     match expected_len {
         Some(expected) if bytes_written != expected => StreamWriteOutcome::RejectTruncated {
@@ -4465,6 +4478,12 @@ impl CachePersister {
         }
         let tee_digest_slot = Arc::new(std::sync::Mutex::new(None::<String>));
         let tee_digest_slot_writer = Arc::clone(&tee_digest_slot);
+        // #7212: set at upstream EOF, or at the last advertised byte, before
+        // `tx` is dropped. A tee dropped earlier (its fill cancelled) closes
+        // the channel the same way a finished body does, so without this a
+        // body with no `Content-Length` committed whatever prefix it had.
+        let upstream_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_complete_writer = Arc::clone(&upstream_complete);
 
         // Spawn the storage writer. It consumes the channel as a stream
         // and calls put_stream against a private staging key, never
@@ -4506,7 +4525,11 @@ impl CachePersister {
                 .await;
 
             match put_result {
-                Ok(result) => match classify_stream_write(result.bytes_written, expected_len) {
+                Ok(result) => match classify_stream_write(
+                    result.bytes_written,
+                    expected_len,
+                    upstream_complete_writer.load(std::sync::atomic::Ordering::Acquire),
+                ) {
                     StreamWriteOutcome::Commit => {
                         // #2274 digest-gated commit: when the caller pinned an
                         // expected content-addressable digest (the OCI
@@ -4880,8 +4903,8 @@ impl CachePersister {
                         }
                     }
                     rejected => {
-                        // Reject path for both guards (#1365 empty, #1912
-                        // truncated): writing a sidecar would mark a corrupt
+                        // Reject path for every guard (#1365 empty, #1912
+                        // truncated, #7212 incomplete): writing a sidecar would mark a corrupt
                         // object as a fresh cache hit. An empty body (a 204, a
                         // 200 with `Content-Length: 0`, or a HEAD-style probe
                         // reaching the download path) would serve
@@ -4900,6 +4923,14 @@ impl CachePersister {
                         // serving rejected bytes from this key, because none
                         // were ever written there.
                         match rejected {
+                            StreamWriteOutcome::RejectIncomplete { actual } => {
+                                tracing::debug!(
+                                    cache_key = %cache_key_for_writer,
+                                    written_bytes = actual,
+                                    "proxy cache fill ended before the upstream body did; not \
+                                     caching the partial object (#7212)"
+                                );
+                            }
                             StreamWriteOutcome::RejectTruncated { expected, actual } => {
                                 tracing::warn!(
                                     cache_key = %cache_key_for_writer,
@@ -5029,6 +5060,8 @@ impl CachePersister {
                                     publish_entry
                                         .tail
                                         .store(true, std::sync::atomic::Ordering::Release);
+                                    upstream_complete
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     if let Some(hasher) = tee_hasher.take() {
                                         if let Ok(mut slot) = tee_digest_slot.lock() {
                                             *slot = Some(hasher.finalize_hex());
@@ -5083,6 +5116,7 @@ impl CachePersister {
             publish_entry
                 .tail
                 .store(true, std::sync::atomic::Ordering::Release);
+            upstream_complete.store(true, std::sync::atomic::Ordering::Release);
             // upstream EOF: publish the tee-computed digest (when a
             // non-SHA-256 commit gate is in play and no `Content-Length` was
             // advertised, #3487) BEFORE dropping tx, so the writer's
@@ -17710,20 +17744,28 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_empty() {
         assert_eq!(
-            classify_stream_write(0, None),
+            classify_stream_write(0, None, true),
             StreamWriteOutcome::RejectEmpty
         );
         assert_eq!(
-            classify_stream_write(0, Some(10)),
+            classify_stream_write(0, Some(10), true),
+            StreamWriteOutcome::RejectEmpty
+        );
+        // A tee dropped before its first byte (a HEAD) still reads as empty
+        assert_eq!(
+            classify_stream_write(0, None, false),
             StreamWriteOutcome::RejectEmpty
         );
     }
 
     #[test]
     fn test_classify_stream_write_commits_when_length_unknown_or_matching() {
-        assert_eq!(classify_stream_write(11, None), StreamWriteOutcome::Commit);
         assert_eq!(
-            classify_stream_write(11, Some(11)),
+            classify_stream_write(11, None, true),
+            StreamWriteOutcome::Commit
+        );
+        assert_eq!(
+            classify_stream_write(11, Some(11), true),
             StreamWriteOutcome::Commit
         );
     }
@@ -17731,7 +17773,7 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_size_mismatch() {
         assert_eq!(
-            classify_stream_write(11, Some(100)),
+            classify_stream_write(11, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 11,
@@ -17739,12 +17781,24 @@ mod tests {
         );
         // A body longer than advertised is equally corrupt; reject it too.
         assert_eq!(
-            classify_stream_write(120, Some(100)),
+            classify_stream_write(120, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 120,
             }
         );
+    }
+
+    /// #7212: a tee dropped before the upstream body ended never commits,
+    /// whatever it wrote and whether or not a length was advertised.
+    #[test]
+    fn test_classify_stream_write_rejects_an_incomplete_body_7212() {
+        for expected_len in [None, Some(11), Some(100)] {
+            assert_eq!(
+                classify_stream_write(11, expected_len, false),
+                StreamWriteOutcome::RejectIncomplete { actual: 11 }
+            );
+        }
     }
 
     /// #1912 regression: a truncated upstream body (bytes written < the
@@ -24837,6 +24891,141 @@ mod tests {
                     let _ = socket.write_all(&vec![b'p'; sent]).await;
                     let _ = socket.flush().await;
                     let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// #7212 through the real serve path: a cold fill over an upstream that
+    /// sends its body chunked (no `Content-Length`) and is cancelled with its
+    /// client commits nothing, with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`
+    /// off and with no detached-fill permit free. On main the prefix got a
+    /// sidecar and a catalog row, and the next request was served it from the
+    /// cache as the whole object.
+    #[tokio::test]
+    async fn test_cancelled_chunked_fill_commits_nothing_7212() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let path = "big.bin";
+        for (label, settings) in [
+            (
+                "finish fill off",
+                crate::config::ProxyUpstreamSettings {
+                    finish_fill_on_disconnect: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "no detached permit",
+                crate::config::ProxyUpstreamSettings {
+                    max_detached_fills: 0,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (upstream, hits) = spawn_stalled_chunked_upstream(65536).await;
+            let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "generic").await;
+            let tmp = std::env::temp_dir().join(format!("ak-7212-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("create tmp dir");
+            let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                pool.clone(),
+                tmp.to_str().unwrap(),
+            ))
+            .with_upstream_settings(settings);
+            let mut repo = wiremock_remote_repo(&repo_key, &upstream, tmp.to_str().unwrap());
+            repo.id = repo_id;
+
+            let handle = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the first fetch starts");
+            assert_eq!(
+                handle.content_length, None,
+                "{label}: the upstream is chunked"
+            );
+            let metadata_key =
+                ProxyService::cache_metadata_key(proxy.cache_scope(), &repo_key, path)
+                    .expect("metadata key");
+            let mut fill_done = tee_publish_done(&metadata_key).expect("a cold fill tees");
+            let mut body = handle.body;
+            let first = body.next().await.expect("a first chunk").expect("chunk ok");
+            assert!(!first.is_empty());
+            drop(body);
+            tokio::time::timeout(Duration::from_secs(10), fill_done.wait_for(|done| *done))
+                .await
+                .expect("the fill ends")
+                .expect("publish signal");
+
+            let sidecar = proxy.load_cache_metadata_pub(&metadata_key).await;
+            let catalog_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count catalog rows");
+            let again = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the second fetch starts");
+            drop(again);
+            let upstream_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+
+            tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&repo_dir);
+
+            assert!(
+                sidecar.is_none(),
+                "{label}: no sidecar vouches for the prefix, got {:?}",
+                sidecar.map(|m| m.size_bytes)
+            );
+            assert_eq!(catalog_rows, 0, "{label}: no catalog row for the prefix");
+            assert_eq!(
+                upstream_hits, 2,
+                "{label}: the next request goes upstream again"
+            );
+        }
+    }
+
+    /// An upstream that answers `200` with a chunked body, sends one chunk of
+    /// `sent` bytes and then stalls with the connection open (#7212). Returns
+    /// the base URL and a counter of the requests it answered.
+    async fn spawn_stalled_chunked_upstream(
+        sent: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{sent:x}\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&vec![b'c'; sent]).await;
+                    let _ = socket.write_all(b"\r\n").await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut buf).await;
                 });
             }
         });
