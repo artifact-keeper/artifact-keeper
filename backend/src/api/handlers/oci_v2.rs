@@ -13419,7 +13419,7 @@ async fn blob_needed_by_servable_image(
         r#"
         SELECT DISTINCT mbr.repository_id, mbr.manifest_digest,
                psr.verdict, psr.scanned_at, psr.scanner_version, psr.max_severity,
-               psr.has_fix_available
+               psr.max_fixable_severity, psr.has_fix_available
         FROM manifest_blob_refs mbr
         LEFT JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
