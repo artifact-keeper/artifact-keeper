@@ -1351,7 +1351,7 @@ pub fn router() -> Router<SharedState> {
         // Download
         .route(
             "/:repo_key/api/v1/crates/:name/:version/download",
-            get(download),
+            get(download_to_client),
         )
         // Sparse index — index/ prefixed paths (legacy / internal)
         .route("/:repo_key/index/1/:name", get(sparse_index_1))
@@ -2083,6 +2083,28 @@ async fn publish(
 // ---------------------------------------------------------------------------
 // GET /cargo/{repo_key}/api/v1/crates/{name}/{version}/download — Download
 // ---------------------------------------------------------------------------
+
+/// [`download`] as the route answers it (#7261).
+///
+/// Cargo fails a build on a `423` and retries a `503` (`net.retry`). Under
+/// `fail_closed`, a crate whose scan is still queued or running when the
+/// request stops waiting is refused `423 scan_pending`. That includes a pull
+/// turned away because the repository already has its maximum number of pulls
+/// waiting on scans, which a `cargo fetch` reaches easily. A retry joins that
+/// scan or finds its verdict, so the refusal goes to the client as `503` with
+/// `Retry-After`, as the npm tarball routes do (#5273). A `423` no retry
+/// resolves is left as it is, and so is everything else. [`download`] itself
+/// keeps answering `423`: a Virtual walk ends on that status.
+async fn download_to_client(
+    state: State<SharedState>,
+    auth: Extension<Option<AuthExtension>>,
+    path: Path<(String, String, String)>,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    download(state, auth, path, ctx)
+        .await
+        .map_err(proxy_helpers::scan_pending_as_retryable_503)
+}
 
 async fn download(
     State(state): State<SharedState>,
@@ -10134,6 +10156,93 @@ mod age_gate_tests {
                 "a withheld pull records nothing"
             );
             rig.teardown().await;
+        }
+
+        /// #7261: a crate whose scan is still running when the request stops
+        /// waiting is refused with a status cargo retries. The download route
+        /// answers `503` with `Retry-After` and the `scan_pending` body where it
+        /// answered a `423` that fails the build; `download` underneath still
+        /// answers the `423` a Virtual walk ends on. The no-scanner `423` below
+        /// (`remote_fail_closed_inconclusive_is_locked`) stays a `423`: no retry
+        /// resolves it. The scan outlasts both requests in real time.
+        #[tokio::test]
+        async fn download_route_answers_a_pending_scan_503_with_retry_after_7261() {
+            use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+            use crate::services::scanner_service::test_helpers::{
+                MockCveRescan, VersionedCveScanner,
+            };
+
+            let (name, version) = ("slowscan-crate", "1.0.0");
+            let Some(fx) = tdh::Fixture::setup("remote", "cargo").await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            let (_unscanned_state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+            tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/api/v1/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(crate_bytes(name, version)))
+                .mount(&server)
+                .await;
+            let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+            let state = tdh::build_scan_state_with_leaf_scanners(
+                &fx,
+                &storage_path,
+                vec![std::sync::Arc::new(VersionedCveScanner::new(
+                    Some("grype-0.84.0-test"),
+                    MockCveRescan::Hang(std::time::Duration::from_secs(120)),
+                ))],
+            );
+            let answer_in = std::time::Duration::from_secs(1);
+            let uri = format!(
+                "/cargo/{}/api/v1/crates/{name}/{version}/download",
+                fx.repo_key
+            );
+
+            // What cargo is sent, through the mounted route.
+            let (status, body, headers) = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + answer_in,
+                    tdh::send_with_headers(
+                        tdh::router_anon(mounted_router(), state.clone()),
+                        tdh::get(uri),
+                    ),
+                )
+                .await;
+            // What the handler underneath answers, on a retry that joins the scan.
+            let inner = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + answer_in,
+                    crate::api::handlers::cargo::download(
+                        State(state.clone()),
+                        Extension(None),
+                        Path((fx.repo_key.clone(), name.to_string(), version.to_string())),
+                        crate::api::middleware::download_telemetry::DownloadContext::default(),
+                    ),
+                )
+                .await;
+            fx.teardown().await;
+
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cargo retries a 503 and fails the build on a 423"
+            );
+            assert_eq!(
+                headers[axum::http::header::RETRY_AFTER],
+                proxy_helpers::SCAN_PENDING_RETRY_AFTER_SECS
+                    .to_string()
+                    .as_str()
+            );
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("scan_pending JSON");
+            assert_eq!(json["error"], "scan_pending");
+
+            let inner = match inner {
+                Ok(r) => panic!("the retry must wait on the scan too, got {}", r.status()),
+                Err(resp) => resp,
+            };
+            assert_eq!(inner.status(), StatusCode::LOCKED);
+            assert!(inner.headers().get("Retry-After").is_none());
         }
 
         /// Fail-closed with no verdict and no scanner: 423, never the bytes.
