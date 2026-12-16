@@ -14268,20 +14268,27 @@ async fn held_descriptor_sizes(
 /// so their `artifacts` rows exist by the time the index is tagged). Same
 /// join the `docker_tag` grouping endpoint uses (`fetch_index_child_sizes`
 /// in repositories.rs). Best-effort: sizing must not fail the push.
+///
+/// Each child counts once (#6845): every image name holding the child has
+/// its own `artifacts` row with the same checksum.
 pub(crate) async fn index_child_artifact_size_sum(
     db: &PgPool,
     repo_id: Uuid,
     parent_digest: &str,
 ) -> i64 {
     sqlx::query_scalar::<_, i64>(
-        r#"SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT
-           FROM oci_manifest_refs r
-           JOIN artifacts a
-             ON a.repository_id = r.repository_id
-            AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-            AND a.is_deleted = false
-           WHERE r.repository_id = $1
-             AND r.parent_digest = $2"#,
+        r#"SELECT COALESCE(SUM(c.size_bytes), 0)::BIGINT
+           FROM (
+               SELECT MAX(a.size_bytes) AS size_bytes
+               FROM oci_manifest_refs r
+               JOIN artifacts a
+                 ON a.repository_id = r.repository_id
+                AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                AND a.is_deleted = false
+               WHERE r.repository_id = $1
+                 AND r.parent_digest = $2
+               GROUP BY r.child_digest
+           ) c"#,
     )
     .bind(repo_id)
     .bind(parent_digest)
@@ -28495,6 +28502,279 @@ mod manifest_digest_db_tests {
             "the untagged index pulls by digest"
         );
         assert_eq!(child_get, StatusCode::OK, "and so does its child");
+    }
+
+    // -----------------------------------------------------------------
+    // #6845: one image under two names in one repository.
+    // -----------------------------------------------------------------
+
+    /// Push the same two-platform image under `image:tag` (children by
+    /// digest, then the index by tag) and return the image size: each
+    /// child's config and layer, counted once.
+    async fn push_two_platform_image(rig: &ScopeRig, image: &str, tag: &str) -> i64 {
+        let mut entries = Vec::new();
+        let mut image_size = 0i64;
+        for arch in ["amd64", "arm64"] {
+            let config = format!("{{\"architecture\":\"{arch}\",\"issue\":6845}}").into_bytes();
+            let layer = format!("6845 layer bytes for {arch}")
+                .repeat(16)
+                .into_bytes();
+            rig.push_blob(image, &config).await;
+            rig.push_blob(image, &layer).await;
+            let child = scope_image_manifest(&config, &layer, &format!("6845-{arch}"));
+            let digest = sha256_digest(&child);
+            rig.push_manifest(image, &digest, SCOPE_MANIFEST_CT, &child)
+                .await;
+            image_size += (config.len() + layer.len()) as i64;
+            entries.push(serde_json::json!({
+                "mediaType": SCOPE_MANIFEST_CT,
+                "digest": digest,
+                "size": child.len(),
+                "platform": {"architecture": arch, "os": "linux"},
+            }));
+        }
+        let index = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": entries,
+            }))
+            .unwrap(),
+        );
+        rig.push_manifest(image, tag, SCOPE_INDEX_CT, &index).await;
+        image_size
+    }
+
+    /// `size_bytes` of every package `GET /api/v1/packages` lists for the
+    /// repository, by name.
+    async fn listed_package_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/?repository_key={}&search=size-repro",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `total_size_bytes` of every tag the Artifacts tab lists with
+    /// `group_by=docker_tag`, by `image:tag`.
+    async fn grouped_tag_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::repositories::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/{}/artifacts?group_by=docker_tag",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("artifacts json");
+        v["docker_tags"]
+            .as_array()
+            .expect("docker_tags")
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}:{}",
+                        t["image"].as_str().unwrap(),
+                        t["tag"].as_str().unwrap()
+                    ),
+                    t["total_size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_in_packages_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let listed = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            listed,
+            [
+                ("size-repro/a".to_string(), size),
+                ("size-repro/b".to_string(), size)
+            ]
+            .into(),
+            "the second name must not record the image twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_grouped_by_tag_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let grouped = grouped_tag_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            grouped,
+            [
+                ("size-repro/a:1".to_string(), size),
+                ("size-repro/b:1".to_string(), size)
+            ]
+            .into(),
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_one_name_delists_it_while_the_other_holds_the_image_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 \
+             AND path LIKE 'v2/size-repro/b/%' AND is_deleted = false ORDER BY path",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&rig.fx.pool)
+        .await
+        .expect("b's artifacts");
+        assert_eq!(paths.len(), 3, "the index and two children: {paths:?}");
+        for path in &paths {
+            let app = tdh::router_with_auth(
+                crate::api::handlers::repositories::router(),
+                rig.fx.state.clone(),
+                tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+            );
+            let (status, body) = tdh::send(
+                app,
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/{}/artifacts/{path}", rig.fx.repo_key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "delete {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let after_delete = listed_package_sizes(&rig).await;
+        // Another push of the same index under the remaining name.
+        push_two_platform_image(&rig, "size-repro/a", "1").await;
+        let after_repush = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        let only_a: std::collections::BTreeMap<String, i64> =
+            [("size-repro/a".to_string(), size)].into();
+        assert_eq!(after_delete, only_a, "the deleted name leaves the listing");
+        assert_eq!(
+            after_repush, only_a,
+            "and stays out when the other name pushes the same index"
+        );
+    }
+
+    /// Migration 482 lowers a size recorded once per name to the image size
+    /// and leaves a smaller one, a larger one that is no multiple and a
+    /// single-platform image alone. Run in a transaction that is rolled back,
+    /// so other tests never see its writes.
+    #[tokio::test]
+    async fn migration_482_resizes_a_tag_recorded_once_per_name_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        rig.push_image("size-repro/c", "1", "6845-single").await;
+        push_two_platform_image(&rig, "size-repro/d", "1").await;
+        let mut tx = rig.fx.pool.begin().await.expect("begin");
+        // A smaller value, what main recorded for the second name, an image
+        // manifest's own size, and a larger value that is no multiple.
+        for (name, recorded) in [
+            ("size-repro/a", size - 1),
+            ("size-repro/b", 2 * size),
+            ("size-repro/c", 7),
+            ("size-repro/d", size + 1),
+        ] {
+            sqlx::query(
+                "UPDATE package_versions pv SET size_bytes = $3 FROM packages p \
+                 WHERE pv.package_id = p.id AND p.repository_id = $1 AND p.name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed version size");
+            sqlx::query(
+                "UPDATE packages SET size_bytes = $3 WHERE repository_id = $1 AND name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed package size");
+        }
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/482_oci_index_package_size_once_per_child.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration 482");
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT p.name, p.size_bytes, pv.size_bytes FROM packages p \
+             JOIN package_versions pv ON pv.package_id = p.id \
+             WHERE p.repository_id = $1 ORDER BY p.name",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("sizes");
+        tx.rollback().await.expect("rollback");
+        rig.teardown().await;
+
+        assert_eq!(
+            rows,
+            vec![
+                ("size-repro/a".to_string(), size - 1, size - 1),
+                ("size-repro/b".to_string(), size, size),
+                ("size-repro/c".to_string(), 7, 7),
+                ("size-repro/d".to_string(), size + 1, size + 1),
+            ]
+        );
     }
 }
 
