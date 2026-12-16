@@ -10783,6 +10783,117 @@ mod tests {
         server.verify().await;
     }
 
+    /// #6789: a redirect on a chunked-upload PATCH is named, the session is
+    /// cancelled, and the landing GET is never followed.
+    #[tokio::test]
+    async fn chunked_patch_redirected_by_the_peer_names_the_redirect_6789() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, true).await;
+        let server = wiremock::MockServer::start().await;
+        let landing = format!("{}/landing?token=t", server.uri());
+        let session_id = Uuid::new_v4();
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({ "session_id": session_id })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", landing.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = replication_client_builder().build().expect("client");
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &client, &task, &server.uri()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("a redirected chunked PATCH fails");
+        assert_eq!(
+            err,
+            format!(
+                "Peer endpoint redirects (HTTP 302, Location: {}/landing); \
+                 configure the peer's final URL",
+                server.uri()
+            )
+        );
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        server.verify().await;
+    }
+
+    /// #6789: a redirect on the chunked session-complete PUT is named, the
+    /// session is cancelled, and the landing GET is never followed.
+    #[tokio::test]
+    async fn chunked_complete_redirected_by_the_peer_names_the_redirect_6789() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, true).await;
+        let server = wiremock::MockServer::start().await;
+        let landing = format!("{}/landing?token=t", server.uri());
+        let session_id = Uuid::new_v4();
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({ "session_id": session_id })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/api/v1/uploads/[^/]+/complete$"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", landing.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = replication_client_builder().build().expect("client");
+        let task = claim_one(&f).await;
+        let result = transfer_with(&f, &client, &task, &server.uri()).await;
+        let state = task_state(&f, f.task_ids[0]).await;
+        teardown_claim_fixture(&f).await;
+
+        let err = result.expect_err("a redirected chunked complete fails");
+        assert_eq!(
+            err,
+            format!(
+                "Peer endpoint redirects (HTTP 307, Location: {}/landing); \
+                 configure the peer's final URL",
+                server.uri()
+            )
+        );
+        assert_eq!((state.0.as_str(), state.1), ("failed", 1), "{state:?}");
+        server.verify().await;
+    }
+
     /// #6637 follow-up: the storage read error wins over whatever the peer
     /// answered, so a peer that rejects a body cut short by a failing read
     /// is not blamed for it.
