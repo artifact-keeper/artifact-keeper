@@ -159,13 +159,11 @@ fn content_range(start: u64, len: u64, total: Option<u64>) -> String {
         Some(t) => t.to_string(),
         None => "*".to_string(),
     };
-    if len == 0 {
+    match ak_gates::bounds::chunk_last_byte(start, len) {
         // No bytes in this request: used for the terminal "finalize" PUT when
         // the upload ended exactly on a chunk boundary, or a zero-byte object.
-        format!("bytes */{}", total_str)
-    } else {
-        let end = start + len - 1;
-        format!("bytes {}-{}/{}", start, end, total_str)
+        None => format!("bytes */{}", total_str),
+        Some(end) => format!("bytes {}-{}/{}", start, end, total_str),
     }
 }
 

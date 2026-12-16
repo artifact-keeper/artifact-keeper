@@ -49,10 +49,7 @@ impl AccessScope {
     /// [`Restricted`](AccessScope::Restricted) grants only repositories present
     /// in its allowlist — so `Restricted(vec![])` grants nothing.
     pub fn grants(&self, repo_id: Uuid) -> bool {
-        match self {
-            AccessScope::Admin => true,
-            AccessScope::Restricted(ids) => ids.contains(&repo_id),
-        }
+        ak_gates::scope::scope_grants(self.as_allowed_repo_ids(), &repo_id)
     }
 
     /// Borrow this scope as the legacy `Option<&[Uuid]>` view without
