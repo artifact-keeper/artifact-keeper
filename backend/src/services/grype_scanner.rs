@@ -1698,6 +1698,18 @@ impl GrypeScanner {
         for pattern in excludes {
             command.args(["--exclude", pattern]);
         }
+        // #7258: grype's image library (stereoscope) stages image layers under
+        // TMPDIR. Left to the process default that is /tmp, which deployments
+        // size small (the chart's backend emptyDir is 256Mi), so one image scan
+        // could evict the pod. Give each run a private directory inside the
+        // scan workspace, the volume sized for scans. Dropped (and removed)
+        // when this function returns or its future is cancelled, which also
+        // cleans up after a run killed mid-scan. If it cannot be created the
+        // child keeps the inherited TMPDIR, as before.
+        let tmp_dir = self.grype_tmp_dir();
+        if let Some(dir) = &tmp_dir {
+            command.env("TMPDIR", dir.path());
+        }
         // #5942: bounded by SCANNER_PROCESS_TIMEOUT_SECS when set; past it
         // the child is killed (kill_on_drop above).
         let output =
@@ -1741,6 +1753,27 @@ impl GrypeScanner {
             cataloged,
             inventory,
         })
+    }
+
+    /// A private TMPDIR for one grype run under `<scan workspace>/grype-tmp`
+    /// (#7258); see [`Self::run_grype_with_catalog`]. `None` when it cannot be
+    /// created: the scan then runs with the inherited TMPDIR rather than fail.
+    fn grype_tmp_dir(&self) -> Option<tempfile::TempDir> {
+        let parent = PathBuf::from(&self.scan_workspace).join("grype-tmp");
+        let created = std::fs::create_dir_all(&parent)
+            .and_then(|()| tempfile::Builder::new().prefix("run-").tempdir_in(&parent));
+        match created {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                tracing::warn!(
+                    "Cannot create a Grype temp directory under {}: {}. Grype \
+                     uses the process temp directory for this scan.",
+                    parent.display(),
+                    e
+                );
+                None
+            }
+        }
     }
 
     /// A BOM sidecar path for a target with no scan workspace of its own
@@ -5576,6 +5609,78 @@ mod tests {
             .expect_err("a scan without grype must fail, never come back clean");
         assert!(err.to_string().contains(GRYPE_NOT_INSTALLED), "{err}");
         assert!(!marker.exists(), "no grype process may start without grype");
+    }
+
+    /// #7258: grype stages image layers under TMPDIR, so every run gets a
+    /// private TMPDIR inside the scan workspace, removed when the run ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_runs_with_a_private_tmpdir_in_the_scan_workspace_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        // Records its TMPDIR, writes into it as stereoscope would, and answers
+        // an empty report.
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > '{}'\n\
+                 echo layer > \"$TMPDIR/layer.tar\" || exit 3\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let scanner = GrypeScanner::new(workspace.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake));
+
+        let run = scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the fake grype run succeeds");
+        assert!(run.report.matches.is_empty());
+
+        let tmpdir = PathBuf::from(std::fs::read_to_string(&seen).expect("TMPDIR recorded"));
+        assert!(
+            tmpdir.starts_with(workspace.path().join("grype-tmp")),
+            "grype must get a TMPDIR inside the scan workspace, got {}",
+            tmpdir.display()
+        );
+        assert!(
+            !tmpdir.exists(),
+            "the per-run TMPDIR and what grype left in it are removed after the run"
+        );
+    }
+
+    /// An unusable scan workspace does not fail the scan over its temp
+    /// directory: grype then runs with the inherited TMPDIR, as before #7258.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_keeps_the_inherited_tmpdir_when_the_workspace_is_unusable_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"${{TMPDIR:-unset}}\" > '{}'\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let scanner =
+            GrypeScanner::new("/dev/null/no-workspace".to_string()).with_binary(Some(fake));
+        assert!(scanner.grype_tmp_dir().is_none());
+
+        scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the scan still runs without a private TMPDIR");
+        let tmpdir = std::fs::read_to_string(&seen).expect("TMPDIR recorded");
+        assert!(
+            !tmpdir.starts_with("/dev/null"),
+            "no TMPDIR is set when the workspace is unusable, got {tmpdir}"
+        );
     }
 
     #[test]
