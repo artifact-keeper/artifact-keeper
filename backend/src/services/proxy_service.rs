@@ -13318,6 +13318,7 @@ impl ProxyService {
             None,
             None,
             86_400,
+            false,
             repository_id,
             path,
             None,
