@@ -1769,6 +1769,7 @@ mod tests {
         // never be blocked by this gate.
         assert!(!block_unscanned_violated(true, ScanState::Completed));
         assert!(!block_unscanned_violated(true, ScanState::NotApplicable));
+        assert!(block_unscanned_violated(true, ScanState::Inconclusive));
     }
 
     #[test]
@@ -2130,6 +2131,559 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert scan_result");
+    }
+
+    /// Migration 483 confined to one repository's scans. The migration walks
+    /// every `scan_results` row and commits as it goes (`-- no-transaction`), so
+    /// it cannot run inside a transaction that is rolled back, and run as it is
+    /// beside other tests it would rewrite and lock their rows. Only the page it
+    /// walks is narrowed here: the update under test is the file's own.
+    fn migration_483_for_repository(repository_id: Uuid) -> String {
+        const MIGRATION: &str =
+            include_str!("../../migrations/483_scan_results_os_package_not_graded.sql");
+        const PAGE: &str = "WHERE id > cursor_id";
+        assert_eq!(
+            MIGRATION.matches(PAGE).count(),
+            1,
+            "migration 483's page query changed"
+        );
+        let scoped = format!("{PAGE} AND repository_id = '{repository_id}'");
+        MIGRATION.replace(PAGE, &scoped)
+    }
+
+    /// Migration 483 on rows from before OS packages were graded: a zero-finding
+    /// unpinned scan of one stops reading as complete, and only that. The package
+    /// stays downloadable under `block_unscanned`, because the gate runs on every
+    /// download and refusing them would take the repository offline at upgrade.
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn test_migration_483_marks_only_ungraded_os_rows_and_refuses_nothing() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        // (format, path, scan type, findings, pin, marked)
+        const CASES: &[(&str, &str, &str, i32, Option<&str>, bool)] = &[
+            (
+                "debian",
+                "pool/main/c/c/c_1-1_amd64.deb",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            ("rpm", "packages/c-1-1.x86_64.rpm", "grype", 0, None, true),
+            (
+                "alpine",
+                "v3.22/main/x86_64/c-1-r0.apk",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            ("generic", "files/c_1-1_amd64.deb", "grype", 0, None, true),
+            ("github", "files/c-1-1.x86_64.rpm", "grype", 0, None, true),
+            ("mise", "files/c-1-r0.apk", "grype", 0, None, true),
+            ("aqua", "files/c_1-1_amd64.deb", "grype", 0, None, true),
+            (
+                "debian",
+                "pool/main/c/c/d_1-1_amd64.deb",
+                "grype",
+                3,
+                None,
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/e_1-1_amd64.deb",
+                "grype",
+                0,
+                Some("debian|e|1-1|debian:12"),
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/x_1-1_amd64.deb",
+                "external",
+                0,
+                None,
+                false,
+            ),
+            ("debian", "dists/stable/Release", "grype", 0, None, false),
+            ("generic", "files/notes.txt", "grype", 0, None, false),
+            ("npm", "c/-/c-1.0.0.tgz", "grype", 0, None, false),
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.jar",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            // Any other format, by extension: a stray package. Not an `.apk`,
+            // which there is nearly always an Android one.
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.deb",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.apk",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/c-1-r0.apk",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            ("pypi", "packages/c-1-1.x86_64.rpm", "grype", 0, None, true),
+        ];
+        for (format, path, scan_type, findings, pin, marked) in CASES {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'critical', true, false, true)",
+            )
+            .bind(format!("m483-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert policy");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                path,
+                path,
+                "c",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"payload"),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "completed", 60).await;
+            sqlx::query(
+                "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 100, 'A') \
+                 ON CONFLICT (repository_id) DO NOTHING",
+            )
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("seed a score");
+            sqlx::query(
+                "UPDATE scan_results SET findings_count = $2, pin_identity = $3 \
+                 WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .bind(findings)
+            .bind(pin)
+            .execute(&fx.pool)
+            .await
+            .expect("shape the row");
+
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration_483_for_repository(
+                fx.repo_id,
+            )))
+            .execute(&fx.pool)
+            .await
+            .expect("run the migration");
+
+            let (completeness, reason): (String, Option<String>) = sqlx::query_as(
+                "SELECT scan_completeness, scan_completeness_reason FROM scan_results \
+                 WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read the row");
+            assert_eq!(completeness == "partial", *marked, "{format} {path}");
+            let expected = marked.then_some(if matches!(*format, "debian" | "rpm" | "alpine") {
+                crate::services::scan_state::OS_PACKAGE_NOT_REGRADED_REASON
+            } else {
+                crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON
+            });
+            assert_eq!(reason.as_deref(), expected, "{format} {path}");
+            assert_ne!(
+                reason.as_deref(),
+                Some(crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON),
+                "a migrated row must not be refused at upgrade"
+            );
+            // The stored score stays: a missing row would read `unrated`
+            // and refuse the whole repository at upgrade.
+            let score: Option<i32> = sqlx::query_scalar(
+                "SELECT score FROM repo_security_scores WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("read the score");
+            assert_eq!(score, Some(100), "{format} {path}");
+            let result = PolicyService::new(fx.pool.clone())
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            assert!(
+                result.allowed || *findings > 0,
+                "{format} {path}: {:?}",
+                result.violations
+            );
+            fx.teardown().await;
+        }
+    }
+
+    /// An older row with findings must not be graded again at upgrade.
+    /// `artifact_current_scan_ids` grades the newest complete row and what came
+    /// after it, or every row when none is complete, so turning the newer
+    /// zero-finding row `partial` would count the older findings in the gate
+    /// again, and the upgrade would refuse a package it serves today. That holds
+    /// for an older complete scan and for one that failed after writing its
+    /// findings, whose `findings_count` was never set.
+    #[tokio::test]
+    async fn test_migration_483_does_not_resurrect_older_findings() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', true, false, true)",
+        )
+        .bind(format!("m483-old-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let svc = PolicyService::new(fx.pool.clone());
+        let mut outcomes = Vec::new();
+        for (older_status, counted) in [("completed", 1), ("failed", 0)] {
+            let path = format!("pool/main/c/c/c-{older_status}_1-1_amd64.deb");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &path,
+                &path,
+                "c",
+                "1",
+                "application/octet-stream",
+                bytes::Bytes::from(format!("payload {older_status}")),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", older_status, 3600).await;
+            let older: Uuid =
+                sqlx::query_scalar("SELECT id FROM scan_results WHERE artifact_id = $1")
+                    .bind(artifact)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .expect("older row");
+            sqlx::query(
+                "UPDATE scan_results SET findings_count = $2, high_count = $2 WHERE id = $1",
+            )
+            .bind(older)
+            .bind(counted)
+            .execute(&fx.pool)
+            .await
+            .expect("older counts");
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
+                 VALUES ($1, $2, 'high', 'old finding', 'grype')",
+            )
+            .bind(older)
+            .bind(artifact)
+            .execute(&fx.pool)
+            .await
+            .expect("older finding");
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 60).await;
+            let before = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration_483_for_repository(
+                fx.repo_id,
+            )))
+            .execute(&fx.pool)
+            .await
+            .expect("run the migration");
+
+            let after = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            outcomes.push((older_status, before, after));
+        }
+        fx.teardown().await;
+        for (older_status, before, after) in outcomes {
+            assert!(before.allowed, "{older_status}: {:?}", before.violations);
+            assert!(after.allowed, "{older_status}: {:?}", after.violations);
+        }
+    }
+
+    /// `block_unscanned` refuses an operating-system package whose release is
+    /// unknown, and a later scan that graded it lifts the refusal. Other formats'
+    /// incomplete scans are not touched: `partial` and `not_cataloged` rows with
+    /// their own reasons stay allowed, as do completed scans in every format.
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn test_block_unscanned_refuses_only_an_os_release_unknown_scan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        const CASES: &[(&str, &str, &str, &str, Option<&str>, bool)] = &[
+            (
+                "debian",
+                "pool/main/c/curl/curl_1-1_amd64.deb",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "rpm",
+                "packages/curl-1-1.x86_64.rpm",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "alpine",
+                "edge/main/x86_64/curl-1-r0.apk",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/curl/curl_1-1+deb12u1_amd64.deb",
+                "complete",
+                "complete",
+                None,
+                true,
+            ),
+            (
+                "npm",
+                "left-pad/-/left-pad-1.0.0.tgz",
+                "complete",
+                "partial",
+                None,
+                true,
+            ),
+            (
+                "pypi",
+                "simple/foo/foo-1.0.tar.gz",
+                "complete",
+                "not_cataloged",
+                Some("Grype cataloged no components; artifact contents were not recognized"),
+                true,
+            ),
+            (
+                "maven",
+                "com/example/a/1.0/a-1.0.jar",
+                "complete",
+                "complete",
+                None,
+                true,
+            ),
+            (
+                "cargo",
+                "crates/foo/foo-1.0.0.crate",
+                "complete",
+                "partial",
+                None,
+                true,
+            ),
+            (
+                "generic",
+                "files/a.deb",
+                "complete",
+                "not_cataloged",
+                Some("no scanner cataloged this package"),
+                true,
+            ),
+        ];
+        for (format, path, older, newer, reason, allowed) in CASES {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'critical', true, false, true)",
+            )
+            .bind(format!("os-unknown-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert policy");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                path,
+                path,
+                "a",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"payload"),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 3600).await;
+            sqlx::query("UPDATE scan_results SET scan_completeness = $2 WHERE artifact_id = $1")
+                .bind(artifact)
+                .bind(older)
+                .execute(&fx.pool)
+                .await
+                .expect("older row");
+            seed_scan_3142(
+                &fx.pool,
+                artifact,
+                fx.repo_id,
+                "dependency",
+                "completed",
+                60,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE scan_results SET scan_completeness = $2, scan_completeness_reason = $3 \
+                 WHERE artifact_id = $1 AND scan_type = 'dependency'",
+            )
+            .bind(artifact)
+            .bind(newer)
+            .bind(reason)
+            .execute(&fx.pool)
+            .await
+            .expect("newer row");
+
+            let svc = PolicyService::new(fx.pool.clone());
+            let result = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            assert_eq!(
+                result.allowed, *allowed,
+                "{format} {path}: {:?}",
+                result.violations
+            );
+            if !allowed {
+                assert!(
+                    result.violations[0].contains("os_release_unknown"),
+                    "{:?}",
+                    result.violations
+                );
+                // A later scan by the same engine that graded the package.
+                seed_scan_3142(&fx.pool, artifact, fx.repo_id, "dependency", "completed", 0).await;
+                let lifted = svc
+                    .evaluate_artifact(artifact, fx.repo_id)
+                    .await
+                    .expect("evaluate");
+                assert!(lifted.allowed, "{format}: {:?}", lifted.violations);
+            }
+            fx.teardown().await;
+        }
+    }
+
+    /// A rescan that fails after a scan that could not grade an operating-system
+    /// package does not turn it back into a scanned one: with `block_on_fail` off,
+    /// `block_unscanned` still refuses it as `os_release_unknown`. Only a later
+    /// scan by that scanner that completes lifts the refusal.
+    #[tokio::test]
+    async fn test_a_failed_rescan_does_not_lift_os_release_unknown() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("os-failed-rescan-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let path = "pool/main/c/curl/curl_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "curl",
+            "1-1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        let svc = PolicyService::new(fx.pool.clone());
+
+        // Both scanners completed without a release to grade against.
+        for scan_type in ["dependency", "grype"] {
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "completed", 3600).await;
+        }
+        sqlx::query(
+            "UPDATE scan_results SET scan_completeness = 'partial', \
+                 scan_completeness_reason = $2 WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .bind(OS_RELEASE_UNKNOWN_REASON)
+        .execute(&fx.pool)
+        .await
+        .expect("inconclusive rows");
+        let first = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+
+        // The rescan fails for every scanner: each scanner's latest row is now
+        // `failed`, and the inconclusive rows are still the only completed ones.
+        for scan_type in ["dependency", "grype"] {
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "failed", 600).await;
+        }
+        let failed = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+
+        // One scanner grades it; the other still has not.
+        seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 60).await;
+        let half = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        seed_scan_3142(&fx.pool, artifact, fx.repo_id, "dependency", "completed", 0).await;
+        let graded = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        fx.teardown().await;
+
+        for (name, result) in [("first", &first), ("failed", &failed), ("half", &half)] {
+            assert!(!result.allowed, "{name}: {:?}", result.violations);
+            assert!(
+                result.violations[0].contains("os_release_unknown"),
+                "{name}: {:?}",
+                result.violations
+            );
+        }
+        assert!(graded.allowed, "{:?}", graded.violations);
     }
 
     /// End-to-end regression test for the `block_on_fail` fail-open (#3142).

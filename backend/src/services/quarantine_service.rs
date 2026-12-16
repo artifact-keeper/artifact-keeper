@@ -1936,6 +1936,33 @@ pub fn validate_duration(minutes: i64) -> i64 {
 mod tests {
     use super::*;
 
+    /// Why, when nobody could grade the package; never a policy name or a finding.
+    #[test]
+    fn test_policy_gate_refusal_says_why_only_for_an_unknown_release() {
+        let unknown = "Policy 'secret-name': artifact has not been scanned (os_release_unknown)";
+        let message = |violations: &[String]| match policy_gate_refusal(violations, false) {
+            Err(AppError::Authorization(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        let why = message(&[unknown.to_string()]);
+        assert_eq!(why, OS_RELEASE_REFUSAL);
+        assert!(!why.contains("secret-name"));
+        let neutral = "Artifact download is blocked by the repository's scan policy";
+        assert_eq!(
+            message(&["Policy 'p': 3 findings at or above high".to_string()]),
+            neutral
+        );
+        assert_eq!(
+            message(&[
+                unknown.to_string(),
+                "Policy 'p': latest scan failed".to_string()
+            ]),
+            neutral
+        );
+        assert_eq!(message(&[]), neutral);
+        assert!(policy_gate_refusal(&[], true).is_ok());
+    }
+
     /// [`admin_quarantine_allowed`] on a column value given as text.
     fn admin_text(status: Option<&str>) -> bool {
         admin_quarantine_allowed(QuarantineStatus::from_column(status))

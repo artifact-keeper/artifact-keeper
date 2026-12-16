@@ -2509,6 +2509,52 @@ mod tests {
     /// format: fresh-clean serves, fresh-vulnerable blocks, and every
     /// no-reusable-verdict case forks on the action (fail-closed scans
     /// inline, fail-open serves pending + async scan).
+    /// A stored `error` is no verdict at all, so `fail_closed` must not serve it
+    /// as clean. The gate scans again, and an inconclusive result is `423`.
+    /// Nothing writes this token today; the schema's CHECK still admits it.
+    #[test]
+    fn decide_serve_does_not_serve_a_stored_error_under_fail_closed() {
+        let now = Utc::now();
+        let live = Some("grype-0.84.0");
+        let fresh = now - Duration::days(1);
+        let mut errored = row(VERDICT_CLEAN, fresh, live);
+        errored.verdict = VERDICT_ERROR.to_string();
+        assert_eq!(
+            decide_serve(Some(&errored), live, ProxyScanAction::FailClosed, 30, now),
+            ServeDecision::ScanInline
+        );
+        assert!(!verdict_is_reusable(
+            VERDICT_ERROR,
+            fresh,
+            live,
+            live,
+            ProxyScanAction::FailClosed,
+            30,
+            now
+        ));
+        // A verdict the write path does produce is untouched.
+        assert_eq!(
+            decide_serve(
+                Some(&row(VERDICT_CLEAN, fresh, live)),
+                live,
+                ProxyScanAction::FailClosed,
+                30,
+                now
+            ),
+            ServeDecision::ServeCached
+        );
+        assert_eq!(
+            decide_serve(
+                Some(&row(VERDICT_VULNERABLE, fresh, live)),
+                live,
+                ProxyScanAction::FailClosed,
+                30,
+                now
+            ),
+            ServeDecision::BlockCached
+        );
+    }
+
     #[test]
     fn decide_serve_truth_table() {
         let now = Utc::now();

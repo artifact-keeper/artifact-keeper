@@ -1600,6 +1600,463 @@ mod tests {
         }
     }
 
+    fn deb_control(version: &str, extra: &str) -> Vec<u8> {
+        super::test_support::deb_with_control(&format!(
+            "Package: curl\nVersion: {version}\nArchitecture: amd64\n\
+             Maintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>\n{extra}\
+             Description: x\n"
+        ))
+    }
+
+    fn hosted_os_package_pin(format: &str, path: &str, bytes: &[u8]) -> Option<ExpectedComponent> {
+        match hosted_os_package_identity(format, path, bytes, None) {
+            HostedOsIdentity::Pinned { pin, .. } => Some(*pin),
+            _ => None,
+        }
+    }
+
+    fn hosted_label(format: &str, path: &str, bytes: &[u8]) -> Option<String> {
+        hosted_os_package_pin(format, path, bytes)
+            .map(|pin| pin.os.expect("an OS pin").release.label())
+    }
+
+    /// `(release, source)`, `"unknown"` or `"disagrees"`.
+    fn with_setting(format: &str, path: &str, bytes: &[u8], setting: (&str, &str)) -> String {
+        let setting =
+            crate::services::scanner_service::OsRelease::new(setting.0, setting.1).unwrap();
+        match hosted_os_package_identity(format, path, bytes, Some(&setting)) {
+            HostedOsIdentity::Pinned { pin, source } => {
+                format!("{} from {source}", pin.os.expect("OS pin").release.label())
+            }
+            HostedOsIdentity::Unknown => "unknown".to_string(),
+            HostedOsIdentity::Unreadable => "unreadable".to_string(),
+            HostedOsIdentity::Disagrees => "disagrees".to_string(),
+        }
+    }
+
+    /// The repository's distribution covers a package naming none. A package
+    /// naming the same one keeps its own source; one naming another is not
+    /// graded as either.
+    #[test]
+    fn the_repository_setting_covers_what_a_package_does_not_name() {
+        const SETTING: &str = "the repository's distribution setting";
+        let d = |v: &str, extra: &str| deb_control(v, extra);
+        let deb12 = ("debian", "12");
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("2.10-3", ""), deb12),
+            format!("debian:12 from {SETTING}")
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1+deb12u1", ""), deb12),
+            "debian:12 from the package's version marker"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1+deb11u1", ""), deb12),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1~bpo11+1", ""), deb12),
+            "disagrees"
+        );
+        // A derivative's package is not adopted as Debian's.
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1ubuntu1", ""), deb12),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1", "Origin: Ubuntu\n"), deb12),
+            "disagrees"
+        );
+        // Ubuntu carries versions it synced from Debian.
+        let noble = ("ubuntu", "24.04");
+        for version in ["1.0-1ubuntu1", "1.0-1", "1.0-1+deb12u1"] {
+            assert_eq!(
+                with_setting("debian", "p.deb", &d(version, ""), noble),
+                format!("ubuntu:24.04 from {SETTING}"),
+                "{version}"
+            );
+        }
+
+        let rpm = |release: &str| {
+            super::test_support::minimal_rpm("curl", None, "7.76.1", release, "x86_64", &[])
+        };
+        let el9 = ("rhel", "9");
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1.el9"), el9),
+            "rhel:9 from the package's dist tag"
+        );
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1.el8"), el9),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1"), el9),
+            format!("rhel:9 from {SETTING}")
+        );
+
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = curl\npkgver = 8.14.1-r4\narch = x86_64\n",
+        ]);
+        let a322 = ("alpine", "3.22");
+        assert_eq!(
+            with_setting("alpine", "v3.22/main/x86_64/c.apk", &apk, a322),
+            "alpine:3.22 from the upload's branch"
+        );
+        assert_eq!(
+            with_setting("alpine", "v3.21/main/x86_64/c.apk", &apk, a322),
+            "disagrees"
+        );
+        // `edge` is where an upload naming no branch lands, so the setting covers
+        // it, and a repository that really holds edge says so.
+        assert_eq!(
+            with_setting("alpine", "edge/main/x86_64/c.apk", &apk, a322),
+            format!("alpine:3.22 from {SETTING}")
+        );
+        assert_eq!(
+            with_setting("alpine", "edge/main/x86_64/c.apk", &apk, ("alpine", "edge")),
+            format!("alpine:edge from {SETTING}")
+        );
+
+        // A setting does not make unreadable bytes gradeable.
+        assert_eq!(
+            with_setting("debian", "p.deb", b"not a package", deb12),
+            "unreadable"
+        );
+
+        // A version naming another Ubuntu release disagrees; one naming none, or
+        // the same one, does not. A Debian marker on Ubuntu is a synced package.
+        for (version, expected) in [
+            ("1.0-1ubuntu0.22.04.1", "disagrees".to_string()),
+            ("1.0-1~22.04.1", "disagrees".to_string()),
+            (
+                "1.0-1ubuntu0.24.04.1",
+                format!("ubuntu:24.04 from {SETTING}"),
+            ),
+            ("8.5.0-2ubuntu10.16", format!("ubuntu:24.04 from {SETTING}")),
+            ("7.88.1-10+deb12u15", format!("ubuntu:24.04 from {SETTING}")),
+        ] {
+            assert_eq!(
+                with_setting("debian", "p.deb", &d(version, ""), noble),
+                expected,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_fits_only_its_format() {
+        use crate::services::scanner_service::OsRelease;
+        let fits = |h: &str, id: &str, v: &str| {
+            os_release_fits_handler(h, &OsRelease::new(id, v).unwrap())
+        };
+        assert!(fits("debian", "debian", "12"));
+        assert!(fits("debian", "ubuntu", "24.04"));
+        assert!(fits("rpm", "rhel", "9"));
+        assert!(fits("rpm", "fedora", "39"));
+        assert!(fits("rpm", "amzn", "2023"));
+        assert!(fits("alpine", "alpine", "edge"));
+        assert!(!fits("debian", "rhel", "9"));
+        assert!(!fits("rpm", "debian", "12"));
+        assert!(!fits("alpine", "debian", "12"));
+        assert!(!fits("generic", "debian", "12"));
+    }
+
+    /// AlmaLinux writes the tag after `module_`; Rocky after `module+`.
+    #[test]
+    fn a_modular_dist_tag_names_its_release() {
+        for (release, label) in [
+            ("3.module_el8.10.0+3858+6ad51f9f", "rhel:8"),
+            ("3.module+el8.4.0+10000+abcdef", "rhel:8"),
+            ("14.el9_0.5", "rhel:9"),
+            ("1.fc39", "fedora:39"),
+        ] {
+            assert_eq!(
+                rpm_release_from_dist_tag(release)
+                    .map(|r| r.label())
+                    .as_deref(),
+                Some(label),
+                "{release}"
+            );
+        }
+        for release in ["1", "1.module_foo", "1.foo_bar"] {
+            assert_eq!(rpm_release_from_dist_tag(release), None, "{release}");
+        }
+    }
+
+    /// The word alone is not Ubuntu: a Debian team's name or a maintainer's
+    /// address still grades on the marker. Ubuntu's own teams do not.
+    #[test]
+    fn only_ubuntus_own_maintainers_name_a_derivative() {
+        let with_maintainer = |m: &str| {
+            super::test_support::deb_with_control(&format!(
+                "Package: a\nVersion: 1.0-1+deb12u1\nArchitecture: amd64\nMaintainer: {m}\n"
+            ))
+        };
+        for m in [
+            "Debian+Ubuntu MATE Packaging Team <debian-mate@lists.debian.org>",
+            "Some Developer <dev@ubuntu.com>",
+            "Ubuntu Developers <ubuntu-packaging-guide@packages.debian.org>",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "p.deb", &with_maintainer(m)).as_deref(),
+                Some("debian:12"),
+                "{m}"
+            );
+        }
+        for m in [
+            "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
+            "Ubuntu Core Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
+            "Kubuntu Developers <kubuntu-devel@lists.ubuntu.com>",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "p.deb", &with_maintainer(m)),
+                None,
+                "{m}"
+            );
+        }
+    }
+
+    /// A hosted `.deb` is pinned only on a release marker at the very end of
+    /// its revision. Anything a derivative could have left is unknown, never
+    /// graded as Debian.
+    #[test]
+    fn a_hosted_deb_grades_only_on_an_unambiguous_debian_marker() {
+        for (version, label) in [
+            ("7.88.1-10+deb12u15", "debian:12"),
+            ("3.0.11-1~deb12u2", "debian:12"),
+            ("1:2.0-1+deb11u1", "debian:11"),
+            ("1.0-1+deb13", "debian:13"),
+            ("1.0-1+deb12u1+b2", "debian:12"),
+            ("1.0-1~bpo12+1", "debian:12"),
+            ("2.0-1+deb13u1~bpo12+1", "debian:12"),
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control(version, "")).as_deref(),
+                Some(label),
+                "{version}"
+            );
+        }
+        for version in [
+            "7.88.1-10",
+            "1.0",
+            "1.0-1ubuntu1",
+            "8.5.0-2ubuntu10.6",
+            "1.0-1+deb12u1ubuntu1",
+            "1.0-1+deb12u1build1",
+            "1.0-1+deb12u1+rpi1",
+            "1.0-1+deb12u1+rpt1",
+            "1.0-1+deb12u1kali1",
+            "1.0-1+kali1+deb12u1",
+            "1.0-1~bpo24.04.1",
+            "0.960+bzr41+deb10-4",
+            "1.0-1+deb99u1",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control(version, "")),
+                None,
+                "{version}"
+            );
+        }
+    }
+
+    /// A Debian-looking version in a package whose control file names another
+    /// distribution is unknown too.
+    #[test]
+    fn a_hosted_deb_naming_a_derivative_is_unknown() {
+        for extra in [
+            "Original-Maintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>\n",
+            "Origin: Ubuntu\n",
+            "Origin: Kali\n",
+            "Bugs: https://bugs.launchpad.net/ubuntu/+filebug\n",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control("1.0-1+deb12u1", extra)),
+                None,
+                "{extra}"
+            );
+        }
+        let ubuntu_maintainer = super::test_support::deb_with_control(
+            "Package: curl\nVersion: 1.0-1+deb12u1\nArchitecture: amd64\n\
+             Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n",
+        );
+        assert_eq!(
+            hosted_label("debian", "pool/x.deb", &ubuntu_maintainer),
+            None
+        );
+        assert_eq!(
+            hosted_label(
+                "debian",
+                "pool/x.deb",
+                &deb_control("1.0-1+deb12u1", "Origin: Debian\n")
+            )
+            .as_deref(),
+            Some("debian:12")
+        );
+    }
+
+    /// The pin carries what the proxy path's pin carries, so both grade alike.
+    #[test]
+    fn a_hosted_deb_pin_matches_the_proxied_pin() {
+        let bytes = super::test_support::deb_with_control(
+            "Package: libssl3\nSource: openssl (3.0.11-1)\nVersion: 3.0.11-1~deb12u2\n\
+             Architecture: amd64\nMaintainer: Debian OpenSSL Team <x@lists.debian.org>\n",
+        );
+        let pin = hosted_os_package_pin("debian", "pool/x.deb", &bytes).expect("pinned");
+        assert_eq!(
+            pin.pin_identity(),
+            "debian|libssl3|3.0.11-1~deb12u2|debian:12"
+        );
+        assert_eq!(pin.os.as_ref().unwrap().source.as_deref(), Some("openssl"));
+    }
+
+    #[test]
+    fn a_hosted_rpm_grades_on_its_dist_tag() {
+        let rpm = |release: &str| {
+            super::test_support::minimal_rpm("curl", None, "7.76.1", release, "x86_64", &[])
+        };
+        for (release, label) in [
+            ("14.el9_0.5", "rhel:9"),
+            ("1.el8", "rhel:8"),
+            ("3.fc39", "fedora:39"),
+            ("1.amzn2023", "amzn:2023"),
+        ] {
+            assert_eq!(
+                hosted_label("rpm", "packages/x.rpm", &rpm(release)).as_deref(),
+                Some(label),
+                "{release}"
+            );
+        }
+        for release in ["1", "1.suse", "1.el99"] {
+            assert_eq!(
+                hosted_label("rpm", "packages/x.rpm", &rpm(release)),
+                None,
+                "{release}"
+            );
+        }
+        let with_epoch =
+            super::test_support::minimal_rpm("curl", Some(1), "7.76.1", "14.el9", "x86_64", &[]);
+        assert_eq!(
+            hosted_os_package_pin("rpm", "packages/x.rpm", &with_epoch)
+                .expect("pinned")
+                .pin_identity(),
+            "rpm|curl|1:7.76.1-14.el9|rhel:9"
+        );
+    }
+
+    /// Only a branch naming a release counts: `edge` is the default an upload
+    /// that names no branch lands on, and is not a statement about the package.
+    #[test]
+    fn a_hosted_apk_grades_on_a_named_branch_only() {
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = libcurl\npkgver = 8.14.1-r4\narch = x86_64\norigin = curl\n",
+        ]);
+        assert_eq!(
+            hosted_label("alpine", "v3.22/main/x86_64/libcurl-8.14.1-r4.apk", &apk).as_deref(),
+            Some("alpine:3.22")
+        );
+        for path in [
+            "edge/main/x86_64/libcurl-8.14.1-r4.apk",
+            "latest-stable/main/x86_64/libcurl-8.14.1-r4.apk",
+            "v9.99/main/x86_64/libcurl-8.14.1-r4.apk",
+            "libcurl-8.14.1-r4.apk",
+        ] {
+            assert_eq!(hosted_label("alpine", path, &apk), None, "{path}");
+        }
+    }
+
+    /// Bytes that are not a readable package of the format, and any other
+    /// format, establish nothing.
+    #[test]
+    fn hosted_os_pin_needs_a_readable_package_of_the_format() {
+        for (format, path) in [
+            ("debian", "pool/x.deb"),
+            ("rpm", "packages/x.rpm"),
+            ("alpine", "v3.22/main/x86_64/x.apk"),
+        ] {
+            assert!(hosted_os_package_pin(format, path, b"not a package").is_none());
+        }
+        let deb = deb_control("1.0-1+deb12u1", "");
+        for format in ["npm", "generic", "pypi", "rpm", "alpine", "not-a-format"] {
+            assert!(
+                hosted_os_package_pin(format, "v3.22/x.deb", &deb).is_none(),
+                "{format}"
+            );
+        }
+    }
+
+    /// A rescan grades on the release its stored verdict was graded on, which
+    /// is the only source for a Debian package whose suite named it; with none
+    /// stored, on what a hosted upload would use, plus a proxied `edge`.
+    #[test]
+    fn a_rescan_grades_on_the_stored_release_then_the_package() {
+        let label = |handler: &str, path: &str, bytes: &[u8], stored: Option<&str>| {
+            rescan_os_package_pin(handler, path, bytes, stored)
+                .map(|pin| pin.os.expect("an OS pin").release.label())
+        };
+        let no_marker = deb_control("7.88.1-10", "");
+        let marked = deb_control("7.88.1-10+deb12u15", "");
+        let stored = Some("debian|curl|7.88.1-10|debian:12");
+        assert_eq!(
+            label("debian", "p.deb", &no_marker, stored).as_deref(),
+            Some("debian:12")
+        );
+        assert_eq!(label("debian", "p.deb", &no_marker, None), None);
+        assert_eq!(
+            label("debian", "p.deb", &marked, None).as_deref(),
+            Some("debian:12")
+        );
+        // Ubuntu's suite named its release, so a marker is not read over it.
+        assert_eq!(
+            label(
+                "debian",
+                "p.deb",
+                &marked,
+                Some("debian|curl|x|ubuntu:22.04")
+            )
+            .as_deref(),
+            Some("ubuntu:22.04")
+        );
+        // Another ecosystem's pin, or one naming no release, says nothing.
+        assert_eq!(
+            label("debian", "p.deb", &no_marker, Some("npm|curl|1")),
+            None
+        );
+        assert_eq!(
+            label(
+                "debian",
+                "p.deb",
+                &no_marker,
+                Some("debian|curl|x|debian:99")
+            ),
+            None
+        );
+
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = curl\npkgver = 8.14.1-r4\narch = x86_64\n",
+        ]);
+        assert_eq!(
+            label("alpine", "v3.22/main/x86_64/c.apk", &apk, None).as_deref(),
+            Some("alpine:3.22")
+        );
+        assert_eq!(
+            label("alpine", "edge/main/x86_64/c.apk", &apk, None).as_deref(),
+            Some("alpine:edge")
+        );
+        assert_eq!(
+            label("alpine", "latest-stable/main/x86_64/c.apk", &apk, None),
+            None
+        );
+
+        let rpm = super::test_support::minimal_rpm("curl", None, "7.76.1", "14.el9", "x86_64", &[]);
+        assert_eq!(
+            label("rpm", "P/c.rpm", &rpm, None).as_deref(),
+            Some("rhel:9")
+        );
+        // A file of another handler, or bytes that are no package, are not pinned.
+        assert_eq!(label("generic", "c.rpm", &rpm, stored), None);
+        assert_eq!(label("debian", "p.deb", b"not a package", stored), None);
+    }
+
     #[test]
     fn an_os_package_is_pinned_only_with_a_release() {
         use crate::services::scanner_service::{ComponentEcosystem, OsRelease};

@@ -17226,7 +17226,16 @@ mod tests {
         stored: Option<StoredRescanRow<'_>>,
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
-        format!("{:?}", rescan_replacement(stored, new))
+        format!("{:?}", rescan_replacement(stored, new, None))
+    }
+
+    /// [`decide`] for a rescan that graded the bytes as `rescan_pin`.
+    fn decide_pinned(
+        stored: Option<StoredRescanRow<'_>>,
+        new: &crate::services::scanner_service::ProxyScanVerdict,
+        rescan_pin: &str,
+    ) -> String {
+        format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
     }
 
     /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
@@ -17286,7 +17295,7 @@ mod tests {
                         max_severity: Some("high"),
                     };
                     if matches!(
-                        rescan_replacement(Some(stored), &new),
+                        rescan_replacement(Some(stored), &new, None),
                         RescanReplacement::Refuse(_)
                     ) {
                         continue; // inconclusive: the stored row is untouched
@@ -17471,6 +17480,71 @@ mod tests {
         );
         assert_eq!(
             decide(npm_row(), &rescan_verdict(Some(Severity::Low), Some(1))),
+            "Replace"
+        );
+    }
+
+    /// GHSA-x3mh-8r9w-7f29: a rescan that pinned an operating-system package
+    /// on the release its stored verdict was graded on graded the same
+    /// coordinate, so it replaces that verdict in either direction. A rescan
+    /// pinned as anything else is held to the #5628 rule, like an unpinned one.
+    #[test]
+    fn rescan_pinned_as_the_stored_coordinate_replaces_its_verdict() {
+        use crate::models::security::Severity;
+        let deb12 = "debian|openssl|3.0.11-1~deb12u2|debian:12";
+        let deb11 = "debian|openssl|3.0.11-1~deb12u2|debian:11";
+        let sev = Some("critical");
+        let critical = |pin| Some(stored_row("vulnerable", Some(1), Some(pin), sev));
+        for new in [
+            rescan_verdict(None, Some(1)),
+            rescan_verdict(None, None),
+            rescan_verdict(Some(Severity::Low), Some(1)),
+            rescan_verdict(Some(Severity::Critical), Some(1)),
+        ] {
+            assert_eq!(decide_pinned(critical(deb12), &new, deb12), "Replace");
+        }
+        // Graded on another release: not the stored coordinate.
+        assert_eq!(
+            decide_pinned(critical(deb12), &rescan_verdict(None, Some(1)), deb11),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Low), Some(1)),
+                deb11
+            ),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Critical), Some(1)),
+                deb11
+            ),
+            format!("ReplaceKeepingPin({deb12:?})")
+        );
+        // A stored blocking verdict with no pin keeps the catalog-size rule.
+        let unpinned = |cataloged| Some(stored_row("vulnerable", cataloged, None, Some("high")));
+        assert_eq!(
+            decide_pinned(unpinned(Some(1)), &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(unpinned(Some(3)), &rescan_verdict(None, Some(1)), deb12),
+            "Refuse(ScanFailed)"
+        );
+        // Nothing stored, or a stored clean: recorded.
+        assert_eq!(
+            decide_pinned(None, &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(
+                Some(stored_row("clean", Some(1), Some(deb11), None)),
+                &rescan_verdict(None, Some(1)),
+                deb12
+            ),
             "Replace"
         );
     }

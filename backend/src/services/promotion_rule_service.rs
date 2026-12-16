@@ -1124,6 +1124,99 @@ mod tests {
         assert_eq!(json["violations"].as_array().unwrap().len(), 1);
     }
 
+    /// A rule with `max_cve_severity` refuses an operating-system package whose
+    /// scan completed without a release to grade against: that scan recorded no
+    /// findings, so the counts alone would pass it. A rescan that fails leaves it
+    /// refused, and a scan that graded it passes.
+    #[tokio::test]
+    async fn test_max_cve_severity_refuses_an_ungraded_os_package() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let path = "pool/main/c/curl/curl_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "curl",
+            "1-1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        let rule = PromotionRule {
+            id: Uuid::new_v4(),
+            name: "cve-rule".to_string(),
+            source_repo_id: fx.repo_id,
+            target_repo_id: fx.repo_id,
+            is_enabled: true,
+            max_cve_severity: Some("high".to_string()),
+            allowed_licenses: None,
+            require_signature: false,
+            min_staging_hours: None,
+            max_artifact_age_days: None,
+            min_health_score: None,
+            auto_promote: true,
+            accepted_grade_status: "any".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let svc = PromotionRuleService::new(fx.pool.clone());
+        let mut seen = Vec::new();
+        // (status, reason, age in seconds), oldest first: could not grade, then
+        // the rescan failed, then a scan that graded it.
+        let scans: [(&str, Option<&str>, f64); 3] = [
+            ("completed", Some(OS_RELEASE_UNKNOWN_REASON), 120.0),
+            ("failed", None, 60.0),
+            ("completed", None, 0.0),
+        ];
+        for (status, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     findings_count, critical_count, high_count, medium_count, low_count, \
+                     info_count, scan_completeness, scan_completeness_reason, completed_at, \
+                     created_at) \
+                 VALUES ($1, $2, $3, 'grype', $6, 0, 0, 0, 0, 0, 0, 'partial', $4, \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(reason)
+            .bind(age)
+            .bind(status)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+            let evaluation = svc
+                .evaluate_artifact(artifact, &rule, false)
+                .await
+                .expect("evaluate");
+            seen.push((evaluation.passed, evaluation.violations));
+        }
+        fx.teardown().await;
+        assert!(!seen[0].0, "an ungraded package passed a CVE rule");
+        assert!(
+            seen[0].1.iter().any(|v| v.contains("os_release_unknown")),
+            "{:?}",
+            seen[0].1
+        );
+        // A rescan that failed is not a scan that graded it.
+        assert!(!seen[1].0, "a failed rescan lifted the refusal");
+        assert!(
+            seen[1].1.iter().any(|v| v.contains("os_release_unknown")),
+            "{:?}",
+            seen[1].1
+        );
+        assert!(seen[2].0, "{:?}", seen[2].1);
+    }
+
     #[test]
     fn test_create_input_serialization_roundtrip() {
         let input = CreatePromotionRuleInput {

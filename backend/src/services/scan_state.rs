@@ -392,6 +392,105 @@ mod tests {
         ScanStateRow {
             status: status.to_string(),
             error_message: error_message.map(|s| s.to_string()),
+            scan_completeness_reason: None,
+        }
+    }
+
+    fn completed_with_reason(reason: &str) -> ScanStateRow {
+        ScanStateRow {
+            scan_completeness_reason: Some(reason.to_string()),
+            ..row("completed", None)
+        }
+    }
+
+    /// An operating-system package with no release is refused by every gate
+    /// that honours `block_unscanned`, even though its scans completed.
+    #[test]
+    fn test_os_release_unknown_is_inconclusive_and_unscanned() {
+        let unknown = completed_with_reason(OS_RELEASE_UNKNOWN_REASON);
+        let state = classify_gated_scan_state(
+            &[unknown.clone(), row("completed", None)],
+            &[unknown, row("completed", None)],
+        );
+        assert_eq!(state, ScanState::Inconclusive);
+        assert!(state.is_unscanned());
+        assert_eq!(state.reason_token(), "os_release_unknown");
+    }
+
+    /// A package disagreeing with the repository's distribution is refused too;
+    /// the rows the upgrade or a generic repository writes are not.
+    #[test]
+    fn test_which_os_reasons_are_refused() {
+        let rows = [completed_with_reason(OS_RELEASE_DISAGREES_REASON)];
+        assert_eq!(
+            classify_gated_scan_state(&rows, &rows),
+            ScanState::Inconclusive
+        );
+        for reason in [OS_PACKAGE_IN_GENERIC_REASON, OS_PACKAGE_NOT_REGRADED_REASON] {
+            let rows = [completed_with_reason(reason)];
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                ScanState::Completed
+            );
+        }
+        assert!(OS_RELEASE_UNKNOWN_REASON.starts_with(OS_RELEASE_REASON_PREFIX));
+        assert!(OS_RELEASE_DISAGREES_REASON.starts_with(OS_RELEASE_REASON_PREFIX));
+        assert!(OS_RELEASE_UNKNOWN_REASON.contains("/security/os-release"));
+        // The reuse query excludes these by this prefix, as a literal.
+        assert!(crate::services::scan_result_service::FIND_REUSABLE_SCAN_SQL
+            .contains(&format!("NOT LIKE '{}", &OS_RELEASE_REASON_PREFIX[..32])));
+    }
+
+    /// A later scan that graded the package supersedes the inconclusive one: the
+    /// old row is still in the full set, but no longer the latest completed one.
+    #[test]
+    fn test_a_later_graded_scan_clears_inconclusive() {
+        let history = [
+            completed_with_reason(OS_RELEASE_UNKNOWN_REASON),
+            row("completed", None),
+        ];
+        assert_eq!(
+            classify_gated_scan_state(&history, &[row("completed", None)]),
+            ScanState::Completed
+        );
+    }
+
+    /// `classify_scan_state` is shared with the promotion paths and stays
+    /// any-completed-wins, and no other format's incomplete row is inconclusive:
+    /// only the exact reason counts. The strings are the ones those paths write.
+    #[test]
+    fn test_other_incomplete_scans_keep_their_gating() {
+        let others = [
+            completed_with_reason(
+                "Grype cataloged no components; artifact contents were not recognized",
+            ),
+            completed_with_reason("no scanner cataloged this package"),
+            completed_with_reason("partial rootfs extraction"),
+            row("completed", None),
+        ];
+        for other in &others {
+            let rows = [other.clone()];
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                ScanState::Completed
+            );
+            assert!(!any_scanner_inconclusive(&rows));
+        }
+        assert_eq!(
+            classify_scan_state(&[completed_with_reason(OS_RELEASE_UNKNOWN_REASON)]),
+            ScanState::Completed,
+            "the shared classifier itself is unchanged"
+        );
+        for rows in [
+            vec![row("failed", Some("boom"))],
+            vec![row("running", None)],
+            vec![not_applicable_row()],
+            vec![],
+        ] {
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                classify_scan_state(&rows)
+            );
         }
     }
 
@@ -452,6 +551,7 @@ mod tests {
                 "{RETRYING_AFTER_FAILURE_PREFIX}grype did not finish within \
                  SCANNER_PROCESS_TIMEOUT_SECS=30s"
             )),
+            scan_completeness_reason: None,
         };
         assert!(retrying.is_retrying_after_failure());
         assert!(
@@ -667,6 +767,7 @@ mod tests {
         (status, message).prop_map(|(status, error_message)| ScanStateRow {
             status: status.to_string(),
             error_message,
+            scan_completeness_reason: None,
         })
     }
 
