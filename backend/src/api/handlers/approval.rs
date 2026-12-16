@@ -1628,9 +1628,7 @@ pub struct ApprovalApiDoc;
 
 /// Normalize pagination parameters with defaults and bounds.
 fn normalize_approval_pagination(page: Option<u32>, per_page: Option<u32>) -> (u32, u32, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_within(page, per_page, 20, 0, 100);
     (page, per_page, offset)
 }
 

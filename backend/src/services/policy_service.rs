@@ -21,45 +21,21 @@ use crate::models::security::{
     Severity,
 };
 use crate::services::artifact_origin::{ArtifactOrigin, ALL_KINDS};
+#[cfg(test)]
 use crate::services::scan_state::ScanState;
 
-/// Whether the `block_unscanned` gate should fire for an artifact in the given
-/// aggregate scan state (#1649).
-///
-/// Fires when the policy enables it AND the artifact is "genuinely unscanned"
-/// per [`ScanState::is_unscanned`] — i.e. it has no completed scan and the
-/// reason is not "scanning does not apply". This deliberately fires on
-/// `Failed` / `InProgress` / `NeverScanned`, closing the gap where a `failed`
-/// or `pending` scan row used to satisfy the old `latest_scan.is_none()` check
-/// and let the artifact bypass the gate. Pure / unit-testable.
-fn block_unscanned_violated(block_unscanned: bool, scan_state: ScanState) -> bool {
-    block_unscanned && scan_state.is_unscanned()
-}
-
-/// Whether the `block_uncataloged` gate fires (#4994): the policy sets it and
-/// some scanner's latest completed scan cataloged nothing
-/// ([`crate::services::scan_state::ANY_LATEST_UNCATALOGED_SQL`]).
-pub(crate) fn block_uncataloged_violated(block_uncataloged: bool, uncataloged: bool) -> bool {
-    block_uncataloged && uncataloged
-}
+// The scan-policy decisions, proved in `ak_gates::scan`: `block_unscanned`
+// fires on `Failed` / `InProgress` / `NeverScanned` (#1649) and
+// `block_uncataloged` when some scanner's latest completed scan cataloged
+// nothing (#4994).
+pub(crate) use ak_gates::scan::block_uncataloged_violated;
+use ak_gates::scan::{block_unscanned_violated, PostScanGates};
 
 /// The reason `block_uncataloged` gives, shared by the download and promotion
 /// gates.
 pub(crate) const UNCATALOGED_VIOLATION: &str =
     "no scanner could catalog the artifact (scan_completeness not_cataloged), \
      so its zero findings mean nothing was assessed";
-
-/// Which post-scan gates apply to an artifact, derived from its `scan_results`
-/// rows.
-#[derive(Debug, PartialEq, Eq)]
-struct PostScanGates {
-    /// At least one scanner's LATEST row is a genuine failure, so
-    /// `block_on_fail` may fire (#3142).
-    block_on_fail_applies: bool,
-    /// Findings are on record for this artifact, so the `max_severity`
-    /// threshold check must run.
-    severity_applies: bool,
-}
 
 /// Decide which post-scan gates apply from the artifact's scan rows.
 ///
@@ -106,16 +82,18 @@ struct PostScanGates {
 /// unacknowledged critical on record, served 200. Grading whenever there is
 /// something to grade cannot produce a false block, because the threshold
 /// query returns zero when no finding meets the policy's severity.
-/// Pure / unit-testable.
+///
+/// The rule itself is `ak_gates::scan::post_scan_gates`, where it is proved.
 fn post_scan_gates(
     any_scanner_failed: bool,
     has_completed_scan: bool,
     has_unacknowledged_findings: bool,
 ) -> PostScanGates {
-    PostScanGates {
-        block_on_fail_applies: any_scanner_failed,
-        severity_applies: has_completed_scan || has_unacknowledged_findings,
-    }
+    ak_gates::scan::post_scan_gates(
+        any_scanner_failed,
+        has_completed_scan,
+        has_unacknowledged_findings,
+    )
 }
 
 /// Allowed values for `scan_policies.max_severity`, mirroring the DB CHECK
