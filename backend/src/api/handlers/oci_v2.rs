@@ -4304,6 +4304,9 @@ pub enum VirtualBlobResolution {
     RemoteStream {
         result: crate::services::proxy_service::StreamingFetchResult,
     },
+    /// #7234: a Remote member's fresh proxy-cache copy, answered with the
+    /// presigned `307` a direct pull of the member gets. Never built for HEAD
+    Redirect(Response),
 }
 
 /// Pure constructor for the `Local` arm of [`VirtualBlobResolution`].
@@ -4742,6 +4745,19 @@ async fn try_resolve_virtual_blob(
                 let mut timed_out = false;
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
+                    // #7234: the same redirect as a direct pull of the member
+                    if !is_head {
+                        if let Some(redirect) = oci_blob_redirect::try_proxy_cached_blob_redirect(
+                            state,
+                            &member.key,
+                            &upstream_path,
+                            digest,
+                        )
+                        .await
+                        {
+                            return Ok(Some((VirtualBlobResolution::Redirect(redirect), None)));
+                        }
+                    }
                     // A member without the blob (404) or any upstream error
                     // maps to `Err`; skip it and try the next candidate /
                     // member, preserving the existing member-selection walk.
@@ -7798,6 +7814,8 @@ async fn handle_head_blob(
                     "application/octet-stream",
                     false,
                 ),
+                // The walk never redirects a HEAD (`is_head`)
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // HEAD: headers only. #3149 — build the EXACT response the
                     // matching GET would return and then drop the body, rather
@@ -8664,6 +8682,7 @@ async fn handle_get_blob(
                     "application/octet-stream",
                     true,
                 ),
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // #2274: stream the resolved member layer straight to the
                     // client (teed into the proxy cache) with the mandatory
@@ -22109,7 +22128,9 @@ mod tests {
                 assert_eq!(content.as_ref(), b"layer-bytes");
                 assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
             }
-            VirtualBlobResolution::Local { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Local { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("Remote variant constructed but a different variant matched");
             }
         }
@@ -22306,7 +22327,9 @@ mod tests {
                 assert_eq!(storage_key, "oci-blobs/sha256:abc");
                 assert_eq!(member.id, member_id);
             }
-            VirtualBlobResolution::Remote { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Remote { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("expected Local variant from local_blob_resolution");
             }
         }
@@ -24934,6 +24957,190 @@ mod virtual_blob_streaming_fallback_tests {
         drop(server);
         cleanup(&pool, &[virt_id, member_id]).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A Remote member whose proxy cache holds a fresh copy of the blob, on a
+    /// presign-capable cache backend (#7234). Returns the state, the cache
+    /// backend, the member's id and key, and the digest
+    async fn presigned_cached_member(
+        pool: &sqlx::PgPool,
+        upstream: &str,
+        presign: bool,
+    ) -> (
+        crate::api::SharedState,
+        std::sync::Arc<tdh::PresignMemBackend>,
+        Uuid,
+        String,
+        String,
+    ) {
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(pool.clone(), scope.clone());
+        let tmp = std::env::temp_dir().join(format!("oci-v7234-{}", Uuid::new_v4()));
+        let tmp = tmp.to_str().unwrap();
+        let state = if presign {
+            tdh::build_state_with_proxy_presigned(pool.clone(), tmp, proxy)
+        } else {
+            tdh::build_state_with_proxy(pool.clone(), tmp, proxy)
+        };
+        let (member_id, member_key) = insert_remote_repo(pool, upstream).await;
+        let digest = format!("sha256:{}", sha256_hex(b"cached-body"));
+        let path = upstream_blob_path("myimage", &digest);
+        let content_key = crate::services::proxy_service::ProxyService::cache_storage_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        backend.seed_fresh_entry(&content_key, &meta_key);
+        (state, backend, member_id, member_key, digest)
+    }
+
+    async fn get_blob(
+        state: &crate::api::SharedState,
+        virt_key: &str,
+        digest: &str,
+    ) -> (StatusCode, Bytes, HeaderMap) {
+        let image = format!("{virt_key}/myimage");
+        let resp =
+            super::handle_get_blob(state, &anon_headers(), "http://localhost", &image, digest)
+                .await;
+        tdh::collect_response(resp).await
+    }
+
+    /// #7234: a Virtual resolving a Remote member's fresh cached blob answers
+    /// the same presigned 307 a direct pull of the member gets, also when the
+    /// member sits under a nested Virtual. HEAD still answers 200.
+    ///
+    /// FAILS ON MAIN (200, the cached layer streamed through the backend).
+    #[tokio::test]
+    async fn virtual_redirects_a_remote_members_cached_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let (state, _backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        let (outer_id, outer_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, outer_id, virt_id, 1).await;
+
+        let mut failures = Vec::new();
+        for key in [&virt_key, &outer_key] {
+            let (status, body, headers) = get_blob(&state, key, &digest).await;
+            let location = tdh::header_str(&headers, LOCATION).unwrap_or_default();
+            let dcd = tdh::header_str(
+                &headers,
+                axum::http::header::HeaderName::from_static("docker-content-digest"),
+            );
+            if status != StatusCode::TEMPORARY_REDIRECT
+                || !body.is_empty()
+                || !location.contains("X-Amz-Signature")
+                || !location.contains(&format!("{member_key}/v2/myimage/blobs/{digest}"))
+                || dcd.as_deref() != Some(digest.as_str())
+            {
+                failures.push(format!("{key}: {status} location={location:?} dcd={dcd:?}"));
+            }
+        }
+        let head = super::handle_head_blob(
+            &state,
+            &anon_headers(),
+            "http://localhost",
+            &format!("{virt_key}/myimage"),
+            &digest,
+        )
+        .await;
+        let (head_status, _, head_headers) = tdh::collect_response(head).await;
+
+        cleanup(&pool, &[outer_id, virt_id, member_id]).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(head_status, StatusCode::OK, "HEAD must never redirect");
+        assert!(tdh::header_str(&head_headers, LOCATION).is_none());
+    }
+
+    /// #7234: the redirect never gets past what the streaming serve refuses.
+    /// A copy inside its Package Age Policy hold answers the hold, a member
+    /// the caller cannot read is not signed, and without presigned downloads
+    /// the cached layer streams as before.
+    #[tokio::test]
+    async fn virtual_does_not_redirect_a_refused_member_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let mut ids = Vec::new();
+        let mut got = Vec::new();
+
+        let (state, backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        tdh::enable_proxy_quarantine(&pool, member_id, 60 * 24).await;
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let path = upstream_blob_path("myimage", &digest);
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let mut meta: crate::services::proxy_service::CacheMetadata =
+            serde_json::from_slice(&tdh::fresh_cache_sidecar_bytes()).unwrap();
+        meta.quarantine_until = Some(chrono::Utc::now() + chrono::Duration::days(1));
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .insert(meta_key, Bytes::from(serde_json::to_vec(&meta).unwrap()));
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("held", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+            .bind(member_id)
+            .execute(&pool)
+            .await
+            .expect("make member private");
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("private member", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), false).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("presign off", get_blob(&state, &virt_key, &digest).await));
+
+        cleanup(&pool, &ids).await;
+        let got: Vec<_> = got
+            .iter()
+            .map(|(case, (status, body, headers))| {
+                (
+                    *case,
+                    *status,
+                    tdh::header_str(headers, LOCATION).is_some(),
+                    &body[..] == b"cached-body",
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("held", StatusCode::CONFLICT, false, false),
+                ("private member", StatusCode::NOT_FOUND, false, false),
+                ("presign off", StatusCode::OK, false, true),
+            ],
+            "(case, status, redirected, layer served)"
+        );
     }
 
     /// `handle_head_blob` for the same virtual member returns 200 + headers
