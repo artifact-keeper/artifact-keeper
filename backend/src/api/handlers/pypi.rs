@@ -1026,36 +1026,12 @@ async fn simple_project(
 
     // Find all artifacts that belong to this package.
     // We normalize the name for matching: replace [_.-]+ with - then lowercase.
-    let artifacts = sqlx::query!(
-        r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.created_at,
-               am.metadata as "metadata?"
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND LOWER(REPLACE(REPLACE(REPLACE(a.name, '_', '-'), '.', '-'), '--', '-')) = $2
-        ORDER BY a.created_at DESC
-        "#,
-        repo.id,
-        normalized.as_str()
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(map_db_err)?;
-
-    let simple_artifacts: Vec<SimpleProjectArtifact> = artifacts
-        .into_iter()
-        .map(|a| SimpleProjectArtifact {
-            path: a.path,
-            version: a.version,
-            size_bytes: a.size_bytes,
-            checksum_sha256: a.checksum_sha256,
-            metadata: a.metadata,
-            upload_time: Some(a.created_at),
-        })
-        .collect();
+    // A distribution the download gate refuses is not advertised
+    // (GHSA-jgxc-xr3r-4jch); a project whose every distribution is withheld
+    // answers as one that is not here.
+    let simple_artifacts = fetch_simple_project_listing(&state.db, repo.id, normalized.as_str())
+        .await?
+        .served;
 
     if simple_artifacts.is_empty() {
         // For remote repos, proxy the simple index from upstream
@@ -1218,6 +1194,11 @@ async fn simple_project(
             };
 
             let mut local_artifacts: Vec<SimpleProjectArtifact> = Vec::new();
+            // Distributions of local members the download gate refuses: not
+            // advertised (GHSA-jgxc-xr3r-4jch), but still files the owning
+            // local provides when the Case-A profile below is derived, so
+            // withholding one never widens what a remote member contributes.
+            let mut local_withheld: Vec<SimpleProjectArtifact> = Vec::new();
             let mut remote_response: Option<(Bytes, Option<String>)> = None;
             // #2967 R4: true when the surfaced remote_response came from a
             // SUPPRESSED member and has already been reduced to its
@@ -1237,33 +1218,10 @@ async fn simple_project(
                 {
                     continue;
                 }
-                let member_rows = sqlx::query!(
-                    r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.created_at,
-               am.metadata as "metadata?"
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND LOWER(REPLACE(REPLACE(REPLACE(a.name, '_', '-'), '.', '-'), '--', '-')) = $2
-        ORDER BY a.created_at DESC
-        "#,
-                    member.id,
-                    normalized.as_str()
-                )
-                .fetch_all(&state.db)
-                .await
-                .map_err(map_db_err)?;
-
-                local_artifacts.extend(member_rows.into_iter().map(|a| SimpleProjectArtifact {
-                    path: a.path,
-                    version: a.version,
-                    size_bytes: a.size_bytes,
-                    checksum_sha256: a.checksum_sha256,
-                    metadata: a.metadata,
-                    upload_time: Some(a.created_at),
-                }));
+                let member_listing =
+                    fetch_simple_project_listing(&state.db, member.id, normalized.as_str()).await?;
+                local_artifacts.extend(member_listing.served);
+                local_withheld.extend(member_listing.withheld);
             }
 
             // Ownership / dependency-confusion guard (#1600), superseding the
@@ -1296,6 +1254,7 @@ async fn simple_project(
                 OwnedWheelProfile::from_filenames(
                     local_artifacts
                         .iter()
+                        .chain(&local_withheld)
                         .map(|a| a.path.rsplit('/').next().unwrap_or(a.path.as_str())),
                 )
             } else {
@@ -5798,6 +5757,9 @@ fn extract_metadata_from_sdist(content: &[u8]) -> Option<String> {
 /// `info.name` surfaces.
 #[derive(sqlx::FromRow)]
 struct PypiJsonArtifact {
+    id: uuid::Uuid,
+    quarantine_status: Option<String>,
+    quarantine_until: Option<chrono::DateTime<Utc>>,
     name: String,
     version: Option<String>,
     path: String,
@@ -5829,15 +5791,94 @@ impl PypiJsonArtifact {
     }
 }
 
-/// Every non-deleted distribution of `normalized` in one repository, newest
-/// first. Same name predicate as `simple_project`.
+/// Every non-deleted distribution of `normalized` in one repository that the
+/// download gate serves, newest first. Same name predicate as
+/// `simple_project`.
+///
+/// The JSON API renders a distribution's core metadata (`requires_dist`,
+/// summary, author, digest), the same fields its `.metadata` sibling carries,
+/// so a distribution that is held, rejected or refused by the repository's
+/// scan policy is left out here as it is refused there
+/// (GHSA-jgxc-xr3r-4jch). The quarantine status is read with the row; the
+/// scan-policy half is the listing decision generated indexes use, cached for
+/// up to a minute, and a decision that cannot be evaluated leaves the
+/// distribution out.
 async fn fetch_pypi_json_artifacts(
     db: &PgPool,
     repo_id: uuid::Uuid,
     normalized: &str,
 ) -> Result<Vec<PypiJsonArtifact>, Response> {
+    Ok(fetch_pypi_project_distributions(db, repo_id, normalized)
+        .await?
+        .0)
+}
+
+/// Every non-deleted distribution of `normalized` in one repository, newest
+/// first, split into the ones the download gate serves and the ones it
+/// refuses (held, rejected, or refused by the repository's scan policy), by
+/// the listing decision generated indexes use (`listing_refusals`).
+async fn fetch_pypi_project_distributions(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized: &str,
+) -> Result<(Vec<PypiJsonArtifact>, Vec<PypiJsonArtifact>), Response> {
+    let artifacts = fetch_pypi_json_artifact_rows(db, repo_id, normalized).await?;
+    let candidates: Vec<crate::services::quarantine_service::ListingCandidate<'_>> = artifacts
+        .iter()
+        .map(|a| crate::services::quarantine_service::ListingCandidate {
+            artifact_id: a.id,
+            quarantine_status: a.quarantine_status.as_deref(),
+            quarantine_until: a.quarantine_until,
+        })
+        .collect();
+    let refused = crate::services::quarantine_service::listing_refusals(db, repo_id, &candidates)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    Ok(artifacts
+        .into_iter()
+        .partition(|a| !refused.contains(&a.id)))
+}
+
+/// A project's stored distributions in one repository as simple-index
+/// entries, split like [`fetch_pypi_project_distributions`].
+///
+/// Every entry the simple index advertises carries the file's digest and, for
+/// a wheel, the PEP 658 `core-metadata` flag, so a distribution the download
+/// gate refuses is `withheld`: left out of the index as its `.metadata` and
+/// its bytes are refused (GHSA-jgxc-xr3r-4jch).
+struct SimpleProjectListing {
+    served: Vec<SimpleProjectArtifact>,
+    withheld: Vec<SimpleProjectArtifact>,
+}
+
+async fn fetch_simple_project_listing(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized: &str,
+) -> Result<SimpleProjectListing, Response> {
+    let (served, withheld) = fetch_pypi_project_distributions(db, repo_id, normalized).await?;
+    let entry = |a: PypiJsonArtifact| SimpleProjectArtifact {
+        path: a.path,
+        version: a.version,
+        size_bytes: a.size_bytes,
+        checksum_sha256: a.checksum_sha256,
+        metadata: a.metadata,
+        upload_time: Some(a.created_at),
+    };
+    Ok(SimpleProjectListing {
+        served: served.into_iter().map(entry).collect(),
+        withheld: withheld.into_iter().map(entry).collect(),
+    })
+}
+
+async fn fetch_pypi_json_artifact_rows(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized: &str,
+) -> Result<Vec<PypiJsonArtifact>, Response> {
     sqlx::query_as::<_, PypiJsonArtifact>(
-        "SELECT a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, a.created_at, \
+        "SELECT a.id, a.quarantine_status, a.quarantine_until, \
+                a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, a.created_at, \
                 am.metadata \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -17593,6 +17634,264 @@ mod tests {
         assert_eq!(&meta_body[..], metadata);
     }
 
+    /// The PEP 658 sidecar follows the wheel's download gate: a rejected
+    /// wheel answers 403 on both routes, a held one 409, and a wheel that is
+    /// served still serves its metadata.
+    #[tokio::test]
+    async fn metadata_of_a_withheld_wheel_is_refused_like_the_wheel() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
+            return;
+        };
+        let repo_info = fx.repo_info("local", None);
+        let wheel = "heldpkg-1.0.0-py3-none-any.whl";
+        let metadata =
+            b"Metadata-Version: 2.1\nName: heldpkg\nVersion: 1.0.0\nRequires-Dist: secretdep\n";
+        seed_distribution(
+            &fx.state,
+            &fx.pool,
+            fx.user_id,
+            &repo_info,
+            "heldpkg",
+            "1.0.0",
+            wheel,
+            Some("heldpkg/1.0.0"),
+            &wheel_with_many_entries("heldpkg-1.0.0", metadata, 16),
+        )
+        .await;
+        let mut seen = Vec::new();
+        for state_sql in [
+            "quarantine_status = NULL, quarantine_until = NULL",
+            "quarantine_status = 'rejected'",
+            "quarantine_status = 'quarantined', quarantine_until = NULL",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE artifacts SET {state_sql} WHERE repository_id = $1"
+            )))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("set quarantine state");
+            let (wheel_status, _) = tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::get(format!("/{}/simple/heldpkg/{wheel}", fx.repo_key)),
+            )
+            .await;
+            let (meta_status, _) = tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::get(format!("/{}/simple/heldpkg/{wheel}.metadata", fx.repo_key)),
+            )
+            .await;
+            // The JSON API renders the same core metadata: a withheld
+            // distribution is not in it, on the project or the release route.
+            let mut json = Vec::new();
+            for route in ["heldpkg/json", "heldpkg/1.0.0/json"] {
+                let (status, body) = tdh::send(
+                    fx.router_with_auth(super::router()),
+                    tdh::get(format!("/{}/pypi/{route}", fx.repo_key)),
+                )
+                .await;
+                // The file entry (name, digest, size) is what the fixture
+                // stores; a withheld distribution contributes none of it.
+                json.push((status, String::from_utf8_lossy(&body).contains(wheel)));
+            }
+            seen.push((wheel_status, meta_status, json));
+        }
+        fx.teardown().await;
+
+        let served = vec![(StatusCode::OK, true); 2];
+        let withheld = vec![(StatusCode::NOT_FOUND, false); 2];
+        assert_eq!(
+            seen,
+            vec![
+                (StatusCode::OK, StatusCode::OK, served),
+                (
+                    StatusCode::FORBIDDEN,
+                    StatusCode::FORBIDDEN,
+                    withheld.clone()
+                ),
+                (StatusCode::CONFLICT, StatusCode::CONFLICT, withheld),
+            ],
+            "(wheel, metadata, JSON API project and release) for served, rejected, held"
+        );
+    }
+
+    /// The simple index advertises a file's digest and its PEP 658
+    /// `core-metadata` flag, so a distribution the download gate refuses is
+    /// not listed (GHSA-jgxc-xr3r-4jch): not by its own repository, and not
+    /// through a virtual repository, in HTML or PEP 691 JSON. A served
+    /// version of the same project stays listed, and a project whose every
+    /// distribution is withheld answers as one that is not here.
+    #[tokio::test]
+    async fn simple_index_leaves_out_a_withheld_distribution() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", "pypi").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(fx.repo_id)
+        .bind(member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("attach member");
+        let info = tdh::make_repo_info(member_id, &member_key, &member_dir, "local", None);
+        let served = "listpkg-1.0.0-py3-none-any.whl";
+        let held = "listpkg-2.0.0-py3-none-any.whl";
+        for (version, wheel) in [("1.0.0", served), ("2.0.0", held)] {
+            let metadata = format!("Metadata-Version: 2.1\nName: listpkg\nVersion: {version}\n");
+            seed_distribution(
+                &fx.state,
+                &fx.pool,
+                fx.user_id,
+                &info,
+                "listpkg",
+                version,
+                wheel,
+                Some(&format!("listpkg/{version}")),
+                &wheel_with_many_entries(&format!("listpkg-{version}"), metadata.as_bytes(), 16),
+            )
+            .await;
+        }
+        let index = |repo_key: String, accept: &'static str| {
+            let req = axum::http::Request::builder()
+                .uri(format!("/{repo_key}/simple/listpkg/"))
+                .header("accept", accept)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tdh::send(fx.router_with_auth(super::router()), req)
+        };
+        let mut seen = Vec::new();
+        for state_sql in [
+            "quarantine_status = NULL, quarantine_until = NULL",
+            "quarantine_status = 'rejected'",
+            "quarantine_status = 'quarantined', quarantine_until = NULL",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE artifacts SET {state_sql} WHERE repository_id = $1 AND path LIKE '%2.0.0%'"
+            )))
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("set quarantine state");
+            for repo_key in [member_key.clone(), fx.repo_key.clone()] {
+                for accept in ["text/html", PEP691_JSON_CONTENT_TYPE] {
+                    let (status, body) = index(repo_key.clone(), accept).await;
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    seen.push((status, body.contains(served), body.contains(held)));
+                }
+            }
+        }
+        // Every distribution withheld: the project is not advertised at all.
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1")
+            .bind(member_id)
+            .execute(&fx.pool)
+            .await
+            .expect("reject every distribution");
+        let (direct_all_withheld, _) = index(member_key.clone(), "text/html").await;
+
+        cleanup_virtual_member(&fx.pool, member_id, &member_dir).await;
+        fx.teardown().await;
+
+        let mut expected = vec![(StatusCode::OK, true, true); 4];
+        expected.extend(vec![(StatusCode::OK, true, false); 8]);
+        assert_eq!(
+            seen, expected,
+            "(status, lists 1.0.0, lists 2.0.0) for direct and virtual, HTML and JSON, \
+             with 2.0.0 served, rejected, held"
+        );
+        assert_eq!(direct_all_withheld, StatusCode::NOT_FOUND);
+    }
+
+    /// Through a virtual repository the refusal is final: a lower-priority
+    /// member holding the same filename must not answer for the member that
+    /// owns and withholds it.
+    #[tokio::test]
+    async fn virtual_metadata_stops_at_a_member_that_withholds_the_wheel() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let wheel = "heldpkg-1.0.0-py3-none-any.whl";
+        let mut members = Vec::new();
+        for (priority, body) in [(0, "first"), (1, "second")] {
+            let (id, key, dir) = tdh::create_repo(&fx.pool, "local", "pypi").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(id)
+                .execute(&fx.pool)
+                .await
+                .expect("public member");
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(fx.repo_id)
+            .bind(id)
+            .bind(priority)
+            .execute(&fx.pool)
+            .await
+            .expect("attach member");
+            let info = tdh::make_repo_info(id, &key, &dir, "local", None);
+            let metadata =
+                format!("Metadata-Version: 2.1\nName: heldpkg\nVersion: 1.0.0\nSummary: {body}\n");
+            seed_distribution(
+                &fx.state,
+                &fx.pool,
+                fx.user_id,
+                &info,
+                "heldpkg",
+                "1.0.0",
+                wheel,
+                Some("heldpkg/1.0.0"),
+                &wheel_with_many_entries("heldpkg-1.0.0", metadata.as_bytes(), 16),
+            )
+            .await;
+            members.push((id, dir));
+        }
+        let uri = format!("/{}/simple/heldpkg/{wheel}.metadata", fx.repo_key);
+        let (before, before_body) =
+            tdh::send(fx.router_with_auth(super::router()), tdh::get(uri.clone())).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1")
+            .bind(members[0].0)
+            .execute(&fx.pool)
+            .await
+            .expect("reject the first member's wheel");
+        let (after, after_body) =
+            tdh::send(fx.router_with_auth(super::router()), tdh::get(uri)).await;
+
+        for (id, dir) in &members {
+            cleanup_virtual_member(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+
+        assert_eq!(
+            before,
+            StatusCode::OK,
+            "premise: resolves through the virtual"
+        );
+        assert!(
+            String::from_utf8_lossy(&before_body).contains("Summary: first"),
+            "premise: the first member answers"
+        );
+        assert_eq!(
+            after,
+            StatusCode::FORBIDDEN,
+            "the rejection is final, got {}",
+            String::from_utf8_lossy(&after_body)
+        );
+    }
+
     /// Drive a `.metadata` request for [`TORCH_WHEEL`] against a Remote repo
     /// configured exactly as the #3886 report (flat layout,
     /// `pypi_upstream_index_path = ""`, upstream `<host>/whl/cpu`). The index
@@ -25263,6 +25562,9 @@ mod legacy_json_xmlrpc_unit_tests {
         pkg_info: Option<serde_json::Value>,
     ) -> PypiJsonArtifact {
         PypiJsonArtifact {
+            id: uuid::Uuid::new_v4(),
+            quarantine_status: None,
+            quarantine_until: None,
             name: "ak-jlab-ext".to_string(),
             version: Some(version.to_string()),
             path: format!("ak-jlab-ext/{version}/{filename}"),
@@ -27630,6 +27932,42 @@ mod duplicate_entry_tests {
         assert!(established(
             &identities_for_test(&file, DupFormat::Pypi, sdist_name, &ok_sdist).1
         ));
+    }
+
+    /// pip's tarfile names the README `PKG-INFO` after a global pax `path`
+    #[tokio::test]
+    async fn an_sdist_with_a_global_pax_path_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let project = crate::formats::pypi_name::NormalizedProjectName::parse("demo").unwrap();
+        let file = PypiScannedFile {
+            proxy: &proxy,
+            upstream_url: "http://upstream.invalid",
+            project: &project,
+            index_path: "simple/demo/",
+        };
+        let record = b"28 path=demo-1.0.0/PKG-INFO\n";
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut g = tar::Header::new_ustar();
+        g.set_path("pax_global_header").unwrap();
+        g.set_size(record.len() as u64);
+        g.set_entry_type(tar::EntryType::XGlobalHeader);
+        g.set_cksum();
+        builder.append(&g, &record[..]).unwrap();
+        let mut tar = builder.into_inner().unwrap();
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&tar_with(&[
+            (
+                "demo-1.0.0/PKG-INFO",
+                b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n",
+            ),
+            ("demo-1.0.0/README", b"Requires-Dist: other\n"),
+        ]));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let sdist = gz.finish().unwrap();
+        let (own, gate) = identities_for_test(&file, DupFormat::Pypi, "demo-1.0.0.tar.gz", &sdist);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
     }
 }
 

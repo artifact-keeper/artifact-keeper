@@ -121,6 +121,71 @@ fn report_lifecycle_cycle(results: &[PolicyExecutionResult]) {
     metrics_service::record_cleanup("lifecycle", totals.items_removed() as u64);
 }
 
+/// The blob-GC readiness gate (#1408): whether every live image manifest has
+/// its `manifest_blob_refs`, so a live mark and sweep may run this tick.
+///
+/// While some manifest lacks refs, the refs backfill runs again before the
+/// gate is re-checked (#6970). The startup pass runs once, so a transient
+/// read failure there used to keep blob GC off until the next restart. The
+/// backfill is additive and idempotent, and a pass still running elsewhere
+/// in this process is not repeated.
+pub(crate) async fn blob_gc_refs_ready(
+    service: &crate::services::storage_gc_service::StorageGcService,
+    gate_db: &PgPool,
+) -> bool {
+    use crate::services::manifest_blob_refs_backfill as backfill;
+    match backfill::any_live_manifest_missing_refs(gate_db).await {
+        Ok(false) => return true,
+        Ok(true) => {}
+        Err(e) => {
+            tracing::warn!(
+                "Blob GC: could not verify manifest_blob_refs readiness ({}); \
+                 forcing dry-run this tick",
+                e
+            );
+            return false;
+        }
+    }
+    if let Some(stats) = backfill::run_backfill_exclusive(gate_db, service.storage_registry()).await
+    {
+        tracing::info!(
+            candidates_scanned = stats.candidates_scanned,
+            edges_inserted = stats.edges_inserted,
+            candidates_failed = stats.candidates_failed,
+            "Blob GC: retried the manifest_blob_refs backfill for the readiness gate"
+        );
+    }
+    match backfill::any_live_manifest_missing_refs(gate_db).await {
+        Ok(false) => true,
+        Ok(true) => {
+            // #3285: name the offending digests. Without this, diagnosing a
+            // stuck gate meant reconstructing the gate query by hand against
+            // the database.
+            let blockers = backfill::list_live_manifests_missing_refs(
+                gate_db,
+                backfill::GATE_BLOCKER_SAMPLE_LIMIT,
+            )
+            .await
+            .unwrap_or_default();
+            tracing::warn!(
+                blocking_manifests = %backfill::describe_gate_blockers(&blockers),
+                "Blob GC: manifest_blob_refs is incomplete for one or more live \
+                 image manifests (backfill unfinished or partially failed); \
+                 forcing dry-run this tick and retrying next tick"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Blob GC: could not verify manifest_blob_refs readiness ({}); \
+                 forcing dry-run this tick",
+                e
+            );
+            false
+        }
+    }
+}
+
 /// The remainder of the scheduled storage-GC tick (#3503): the blob-GC
 /// mark + sweep behind their dry-run/readiness gates, then the post-GC
 /// storage-stats recompute.
@@ -186,49 +251,16 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
     //     object storage briefly unreachable when bodies were
     //     read) would make live layers look orphaned and GC would
     //     delete them. We skip the *live* pass while refs are
-    //     incomplete or the readiness query itself fails; the
-    //     next tick re-checks and resumes once refs are complete.
+    //     incomplete or the readiness query itself fails. Each
+    //     live tick retries the backfill first (#6970), so GC
+    //     resumes once refs are complete, without a restart.
     //
     //  2. Dry-run default: unless BLOB_GC_ENABLED is set, the
     //     pass runs in dry-run mode and never deletes. A dry-run
     //     pass is always safe to run, even when the readiness
     //     gate is not yet satisfied, so we only enforce the gate
     //     when about to delete for real.
-    let mut blob_gc_dry_run_this_tick = blob_gc_dry_run;
-    if !blob_gc_dry_run_this_tick {
-        match crate::services::manifest_blob_refs_backfill::any_live_manifest_missing_refs(gate_db)
-            .await
-        {
-            Ok(true) => {
-                // #3285: name the offending digests. Without this,
-                // diagnosing a stuck gate meant reconstructing the
-                // gate query by hand against the database.
-                let blockers =
-                    crate::services::manifest_blob_refs_backfill::list_live_manifests_missing_refs(
-                        gate_db,
-                        crate::services::manifest_blob_refs_backfill::GATE_BLOCKER_SAMPLE_LIMIT,
-                    )
-                    .await
-                    .unwrap_or_default();
-                tracing::warn!(
-                    blocking_manifests = %crate::services::manifest_blob_refs_backfill::describe_gate_blockers(&blockers),
-                    "Blob GC: manifest_blob_refs is incomplete for one or more live \
-                     image manifests (startup backfill unfinished or partially \
-                     failed); forcing dry-run this tick and retrying next tick"
-                );
-                blob_gc_dry_run_this_tick = true;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Blob GC: could not verify manifest_blob_refs readiness ({}); \
-                     forcing dry-run this tick",
-                    e
-                );
-                blob_gc_dry_run_this_tick = true;
-            }
-            Ok(false) => {}
-        }
-    }
+    let blob_gc_dry_run_this_tick = blob_gc_dry_run || !blob_gc_refs_ready(service, gate_db).await;
 
     // Two-phase mark-and-sweep (#1660). Phase A marks aged orphan
     // candidates (`pending_delete_at`, a pure row update with no
@@ -1422,6 +1454,49 @@ impl ScheduledJob for RecatalogJob {
     }
 }
 
+/// Proxy-cache placeholder sweep (#6648): deletes the catalog placeholders
+/// older than the fill timeout, left by fills that never committed. One
+/// replica at a time; the lease is renewed for the whole pass and a lost lease
+/// stops it between batches.
+struct PlaceholderSweepJob {
+    db: PgPool,
+    older_than: Duration,
+}
+
+/// Scheduler lease of [`PlaceholderSweepJob`].
+const PLACEHOLDER_SWEEP_LEASE_NAME: &str = "proxy_cache_placeholder_sweep";
+
+impl ScheduledJob for PlaceholderSweepJob {
+    async fn tick(&mut self) {
+        use crate::services::proxy_catalog;
+        let (db, older_than) = (&self.db, self.older_than);
+        with_renewed_lease(
+            db,
+            PLACEHOLDER_SWEEP_LEASE_NAME,
+            300.0,
+            "Another replica owns the proxy-cache placeholder sweep lease",
+            |lost| async move {
+                match proxy_catalog::sweep_unfilled_placeholders(
+                    db,
+                    older_than,
+                    proxy_catalog::PLACEHOLDER_SWEEP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        removed = n,
+                        "Removed proxy-cache placeholders of fills that never committed"
+                    ),
+                    Err(e) => tracing::warn!("Proxy-cache placeholder sweep failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Chunked upload session cleanup + orphaned staging sweeps.
 ///
 /// #1654: the DB-tracked session reaper only covers uploads that inserted a
@@ -2014,6 +2089,15 @@ pub fn spawn_all(
             ));
         }
     }
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(300),
+        secs(3600),
+        Delay,
+        PlaceholderSweepJob {
+            db: db.clone(),
+            older_than: crate::services::proxy_service::fill_timeout(&config.proxy_upstream),
+        },
+    ));
     // Off with PROXY_CACHE_RECATALOG_INTERVAL_SECS=0.
     if let Some(proxy) = proxy_service.as_ref() {
         use crate::services::proxy_cache_recatalog as recatalog;
@@ -4286,6 +4370,101 @@ mod tests {
             before,
             "a tick that lost its lease must abandon its remaining workloads: \
              the post-GC storage-stats recompute must not have run"
+        );
+    }
+
+    /// #6970 (OB1): the startup `manifest_blob_refs` backfill ran once, so a
+    /// manifest it could not read then (a storage blip) kept the readiness
+    /// gate closed, and blob GC off, until a restart. The gate now retries the
+    /// backfill: a live tagged manifest without refs whose body is readable
+    /// has its refs after one gate check. The global gate verdict depends on
+    /// every other test's rows, so only this manifest's refs are asserted.
+    #[tokio::test]
+    async fn blob_gc_readiness_gate_retries_the_refs_backfill_6970() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::storage::StorageLocation;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let registry = std::sync::Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let seed = uuid::Uuid::new_v4().simple().to_string();
+        let config = format!("sha256:{}{}", seed, seed);
+        let layer = format!("sha256:{}{}", seed.chars().rev().collect::<String>(), seed);
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config,
+                "size": 2
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer,
+                "size": 3
+            }]
+        })
+        .to_string();
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()))
+        );
+        registry
+            .backend_for(&StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fixture.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("filesystem backend")
+            .put(
+                &format!("oci-manifests/{digest}"),
+                bytes::Bytes::from(body.clone()),
+            )
+            .await
+            .expect("store the manifest body");
+        // Tagged with no refs: what a startup backfill that failed to read the
+        // body leaves behind.
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'gate/retry', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
+        )
+        .bind(fixture.repo_id)
+        .bind(&digest)
+        .execute(&fixture.pool)
+        .await
+        .expect("insert tagged manifest");
+
+        let gc = crate::services::storage_gc_service::StorageGcService::new(
+            fixture.pool.clone(),
+            registry,
+        );
+        let _ = blob_gc_refs_ready(&gc, &fixture.pool).await;
+
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(fixture.repo_id)
+        .bind(&digest)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("count refs");
+        let _ = sqlx::query("DELETE FROM manifest_blob_refs WHERE repository_id = $1")
+            .bind(fixture.repo_id)
+            .execute(&fixture.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fixture.repo_id)
+            .execute(&fixture.pool)
+            .await;
+        fixture.teardown().await;
+
+        assert_eq!(
+            refs, 2,
+            "a closed readiness gate must retry the refs backfill, which records the \
+             config and layer refs of a manifest it can read now"
         );
     }
 

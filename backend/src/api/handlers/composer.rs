@@ -897,13 +897,16 @@ fn v1_template_path(template: &str, package: Option<&str>, hash: Option<&str>) -
     if template.contains("://") {
         return None;
     }
-    let mut path = template.to_string();
-    if let Some(pkg) = package {
-        path = path.replace("%package%", pkg);
-    }
-    if let Some(h) = hash {
-        path = path.replace("%hash%", h);
-    }
+    // One pass (GHSA-pmhv-9r7x-w9rh): the package name comes from the request,
+    // so a placeholder inside it is never expanded. A placeholder left unfilled
+    // stays literal and is refused below, as is a name that contains one.
+    let path = crate::util::template::expand_markers(
+        template,
+        &[
+            ("%package%", package.unwrap_or("%package%")),
+            ("%hash%", hash.unwrap_or("%hash%")),
+        ],
+    );
     if path.contains("%package%") || path.contains("%hash%") {
         return None;
     }
@@ -3095,6 +3098,16 @@ mod tests {
             Some("h")
         )
         .is_none());
+    }
+
+    /// GHSA-pmhv-9r7x-w9rh: a placeholder inside the requested package name is
+    /// never filled with the upstream hash; such a name gets no path at all.
+    #[test]
+    fn test_v1_template_path_does_not_expand_placeholders_in_the_package() {
+        assert!(
+            v1_template_path("/p/%package%$%hash%.json", Some("a/%hash%"), Some("bb22")).is_none()
+        );
+        assert!(v1_template_path("/lazy/%package%.json", Some("a/%package%"), None).is_none());
     }
 
     #[test]

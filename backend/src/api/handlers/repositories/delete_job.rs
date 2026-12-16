@@ -831,19 +831,16 @@ async fn cleanup(state: &SharedState, job: &ClaimedJob) {
     purge_proxy_cache(state, job).await;
 }
 
-/// Purge the proxy-cache subtree of the repository's original key, unless a
-/// repository has been created under that key since: what is cached there is
-/// then that repository's own. Best-effort, like the synchronous delete was.
+/// Purge the proxy-cache subtree of the repository's original key.
+/// Best-effort, like the synchronous delete was.
+///
+/// It runs even when a repository has taken the key since. That repository
+/// purged the key when it claimed it (`proxy_cache_rekey`), so what is there
+/// now is its own cache, which it refetches; skipping the purge instead would
+/// trust that claim to have caught everything. What a failed purge leaves is
+/// removed by the next claim of the key, before anything can serve it.
 async fn purge_proxy_cache(state: &SharedState, job: &ClaimedJob) {
-    let key_reused: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1)")
-            .bind(&job.row.repository_key)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(true);
-    if key_reused {
-        return;
-    }
+    crate::services::proxy_service::forget_repository_keys(&[&job.row.repository_key]).await;
     if let Some(proxy) = state.proxy_service.as_ref() {
         match proxy.purge_repo_cache(&job.row.repository_key).await {
             Ok(purged) if purged > 0 => tracing::info!(

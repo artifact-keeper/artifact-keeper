@@ -3363,6 +3363,152 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    let written = persist_manifest_in_tx(
+        tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::Upsert,
+    )
+    .await?;
+    Ok(written.moved_from)
+}
+
+/// How [`persist_manifest_in_tx`] writes the `oci_tags` row for `tag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagWrite {
+    /// A push: the tag names this manifest from now on, whatever it named
+    /// before.
+    Upsert,
+    /// A repair (#6805): create the tag only if it does not exist yet. A tag
+    /// that already names another manifest is left alone, and this manifest
+    /// is registered under its digest instead, the way a push by digest
+    /// records it, so it stays pullable by digest under this image.
+    KeepExisting,
+}
+
+/// Result of [`persist_manifest_in_tx`].
+#[derive(Debug, Default)]
+struct PersistedManifest {
+    /// As [`upsert_tag_returning_moved_from`]: the digest the written tag
+    /// named before when the write changed it, `Some("")` for a new tag.
+    moved_from: Option<String>,
+    /// [`TagWrite::KeepExisting`] only: the other digest the tag already
+    /// named, which this write left in place.
+    kept_digest: Option<String>,
+}
+
+/// [`persist_tag_and_refs`] for a repair (#6805): writes the manifest's refs
+/// and records, and creates `tag` only when no `oci_tags` row exists for it.
+/// When the tag already names another manifest (a newer push, or one that
+/// lands while the repair runs), that mapping is kept and this manifest is
+/// registered under its digest instead. Returns the digest the tag kept, or
+/// `None` when this manifest now holds the tag.
+///
+/// The `INSERT ... ON CONFLICT DO NOTHING` serializes against a concurrent
+/// push's upsert on the `oci_tags` unique key, so whichever order they run
+/// in, the push's mapping survives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_tag_if_absent_and_refs(
+    pool: &PgPool,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let written = persist_manifest_in_tx(
+        &mut tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::KeepExisting,
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(previous) = written.moved_from {
+        // The reference actually written: `tag`, or the digest when the tag
+        // was kept.
+        let reference = if written.kept_digest.is_some() {
+            manifest_digest
+        } else {
+            tag
+        };
+        crate::services::mcp_packages::record_pin_drift(
+            pool,
+            repo_id,
+            name,
+            reference,
+            &previous,
+            manifest_digest,
+        )
+        .await;
+    }
+    Ok(written.kept_digest)
+}
+
+/// Create the `oci_tags` row for `tag` unless one exists. Returns `Ok(None)`
+/// when this call created it, `Ok(Some(digest))` with the digest the
+/// existing row names otherwise (empty if it vanished in between).
+async fn insert_tag_if_absent(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let inserted: Option<i32> = sqlx::query_scalar(
+        r#"INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (repository_id, name, tag) DO NOTHING
+           RETURNING 1"#,
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .bind(manifest_digest)
+    .bind(manifest_content_type)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if inserted.is_some() {
+        return Ok(None);
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT manifest_digest FROM oci_tags \
+         WHERE repository_id = $1 AND name = $2 AND tag = $3",
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(Some(existing.unwrap_or_default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_manifest_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+    tag_write: TagWrite,
+) -> Result<PersistedManifest, sqlx::Error> {
     // 0. #6581: the per-(repository, digest) manifest lock on this manifest
     //    and, for an index, its children, before any index write, so a
     //    lifecycle unwind of the same digests either sees this push's rows
@@ -3377,15 +3523,49 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
     //    the drift after its commit).
-    let moved_from = upsert_tag_returning_moved_from(
-        tx,
-        repo_id,
-        name,
-        tag,
-        manifest_digest,
-        manifest_content_type,
-    )
-    .await?;
+    //    #6805: a repair (`KeepExisting`) never moves an existing tag.
+    let mut written = PersistedManifest::default();
+    match tag_write {
+        TagWrite::Upsert => {
+            written.moved_from = upsert_tag_returning_moved_from(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?;
+        }
+        TagWrite::KeepExisting => {
+            match insert_tag_if_absent(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?
+            {
+                // Created: a new tag, as the upsert reports it.
+                None => written.moved_from = Some(String::new()),
+                Some(existing) if existing == manifest_digest => {}
+                Some(existing) => {
+                    written.moved_from = upsert_tag_returning_moved_from(
+                        tx,
+                        repo_id,
+                        name,
+                        manifest_digest,
+                        manifest_digest,
+                        manifest_content_type,
+                    )
+                    .await?;
+                    written.kept_digest = Some(existing);
+                }
+            }
+        }
+    }
 
     // 2. Reference recording, in the SAME transaction. A failure here rolls
     //    the tag back when `tx` is dropped without a commit.
@@ -3530,7 +3710,7 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
         .await?;
     crate::services::oci_image_scope::mark_if_new_in_tx(tx, repo_id, manifest_digest).await?;
 
-    Ok(moved_from)
+    Ok(written)
 }
 
 /// The `oci_tags` upsert every tag write shares, returning the digest the tag
@@ -7311,6 +7491,9 @@ async fn enforce_blob_scan_reblock(
     // image the manifest gate serves?" release below.
     let mut gated_scope: Vec<Uuid> = Vec::new();
     let mut scope_gate = crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny;
+    // `(member, nested virtual)` for every virtual between the requested one
+    // and a gated member (GHSA-cfmw-q8vq-q4gv).
+    let mut nested_on_path: Vec<(Uuid, Uuid)> = Vec::new();
     let status = if repo.repo_type == RepositoryType::Virtual {
         // UNFILTERED-ENFORCEMENT (#3323): this walk computes a DENY-set (the
         // scan-verdict blocklist), not a response body. Narrowing it by caller
@@ -7341,13 +7524,64 @@ async fn enforce_blob_scan_reblock(
             .is_proxy_scan_enabled(repo.id)
             .await
             .unwrap_or(true);
+        // A virtual nested between this one and a member is a pane an
+        // operator configures like any other: its `scan_on_proxy` keeps the
+        // gate on for the members under it, and it is an owner for the
+        // severity gate and the staleness release below, exactly as the
+        // requested virtual is (GHSA-cfmw-q8vq-q4gv).
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        let nested = match proxy_helpers::nested_virtuals_between(&state.db, repo.id, &member_ids)
+            .await
+        {
+            Ok(nested) => nested,
+            Err(_) => {
+                tracing::warn!(
+                    repo = %repo.key, digest = %lookup_digest,
+                    "nested virtual enumeration failed during blob scan-verdict check; withholding"
+                );
+                return Err(oci_error(
+                    StatusCode::LOCKED,
+                    "DENIED",
+                    "blob scan status is unavailable; retry shortly",
+                ));
+            }
+        };
+        let mut nested_enabled: std::collections::HashMap<Uuid, bool> =
+            std::collections::HashMap::new();
+        for (_, nested_id) in &nested {
+            if !nested_enabled.contains_key(nested_id) {
+                let enabled = scan_cfg
+                    .is_proxy_scan_enabled(*nested_id)
+                    .await
+                    .unwrap_or(true);
+                nested_enabled.insert(*nested_id, enabled);
+            }
+        }
         let mut gated_ids: Vec<Uuid> = Vec::with_capacity(members.len());
         for m in &members {
-            if virtual_enabled || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
+            let through_nested = nested
+                .iter()
+                .any(|(member, nested_id)| *member == m.id && nested_enabled[nested_id]);
+            if virtual_enabled
+                || through_nested
+                || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
             {
                 gated_ids.push(m.id);
                 ref_owners.push((m.repo_type.as_str(), m.id));
             }
+        }
+        // Only a nested virtual on the way to a member whose refs are gated
+        // is an owner: one on a sibling branch has no say over this blob, and
+        // counting it would refuse layers of a manifest its own chain serves.
+        nested_on_path = nested
+            .into_iter()
+            .filter(|(member, _)| gated_ids.contains(member))
+            .collect();
+        let mut owning_nested: Vec<Uuid> = nested_on_path.iter().map(|(_, n)| *n).collect();
+        owning_nested.sort();
+        owning_nested.dedup();
+        for nested_id in owning_nested {
+            ref_owners.push((repo.repo_type.as_str(), nested_id));
         }
         // #3025 OR-of-both-sides, applied to the #3259 staleness release
         // too: a fail-closed VIRTUAL keeps stale blocks on across its whole
@@ -7424,6 +7658,7 @@ async fn enforce_blob_scan_reblock(
                 &scan_cfg,
                 repo,
                 &ref_owners,
+                &nested_on_path,
                 &gated_scope,
                 lookup_digest,
                 scope_gate,
@@ -7588,6 +7823,18 @@ async fn enforce_hosted_blob_scope(
     }
 }
 
+/// An `oci_blobs` row the blob GC has not marked for its sweep (#6970).
+#[derive(sqlx::FromRow)]
+struct LiveBlob {
+    size_bytes: i64,
+    storage_key: String,
+}
+
+/// [`LiveBlob`] of repository `$1` and digest `$2`, or no row when the blob is
+/// absent or marked `pending_delete_at`.
+const LIVE_BLOB_SQL: &str = "SELECT size_bytes, storage_key FROM oci_blobs \
+     WHERE repository_id = $1 AND digest = $2 AND pending_delete_at IS NULL";
+
 async fn handle_head_blob(
     state: &SharedState,
     headers: &HeaderMap,
@@ -7666,13 +7913,15 @@ async fn handle_head_blob(
             return resp;
         }
     }
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        repo.id,
-        lookup_digest
-    )
-    .fetch_optional(&state.db)
-    .await;
+    // #6970: a blob marked for the GC sweep is not reported present. A client
+    // told it exists skips the upload, and the sweep could delete it before
+    // the manifest that needs it lands. The 404 makes the client upload it,
+    // and the upload clears the mark.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(repo.id)
+        .bind(&lookup_digest)
+        .fetch_optional(&state.db)
+        .await;
 
     match blob {
         Ok(Some(b)) => {
@@ -8719,6 +8968,38 @@ async fn handle_get_blob(
 /// SAME repository is honoured too: it registers nothing but that link (the
 /// repository already holds the bytes and is charged for them), so a client
 /// can reuse a layer under a new image name without uploading it again.
+/// Lock a mount's source and target `oci_blobs` rows and report whether the
+/// mount may go ahead (#6970): the source row is still there and not marked
+/// for the GC sweep. The sweep deletes only a marked row, under this same
+/// lock, so a mount holding it cannot register bytes the sweep is reclaiming.
+///
+/// When the target does not share the source's object (filesystem
+/// repositories at different paths), the mount relies on the target's own
+/// copy, so the target's row must be there too: a missing one may have just
+/// been claimed by the sweep. The upsert that follows clears its mark under
+/// the lock taken here. Rows are locked in one order, so two mounts in
+/// opposite directions cannot deadlock.
+async fn lock_mount_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+    target_id: Uuid,
+    digest: &str,
+    shares_object: bool,
+) -> sqlx::Result<bool> {
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT repository_id, pending_delete_at IS NULL FROM oci_blobs \
+         WHERE repository_id = ANY($1) AND digest = $2 \
+         ORDER BY repository_id FOR UPDATE",
+    )
+    .bind(vec![source_id, target_id])
+    .bind(digest)
+    .fetch_all(&mut **tx)
+    .await?;
+    let source_live = rows.iter().any(|(id, live)| *id == source_id && *live);
+    let target_held = rows.iter().any(|(id, _)| *id == target_id);
+    Ok(source_live && (shares_object || target_held))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_mount_blob(
     state: &SharedState,
@@ -8761,14 +9042,14 @@ async fn try_mount_blob(
         }
     }
 
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        source.id,
-        canonical
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()??;
+    // #6970: a source blob marked for the GC sweep is not mounted, as HEAD
+    // does not report it. The locked re-check below makes it final.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(source.id)
+        .bind(&canonical)
+        .fetch_optional(&state.db)
+        .await
+        .ok()??;
 
     // The object must already be readable through the TARGET's backend.
     let storage = state.storage_for_repo(target_location).ok()?;
@@ -8792,11 +9073,40 @@ async fn try_mount_blob(
             .body(Body::empty())
             .unwrap()
     };
+    // #6970: the storage probe above ran without a lock, and the sweep may
+    // have claimed the source row since. Lock the rows and re-check before
+    // anything is registered, so the mount either sees the sweep's claim and
+    // falls back to an upload, or holds the row the sweep must lock first.
+    let mut tx = state.db.begin().await.ok()?;
+    let shares_object = source.location.backend == target_location.backend
+        && (target_location.backend != "filesystem" || source.location == *target_location);
+    match lock_mount_rows(
+        &mut tx,
+        source.id,
+        target_repo_id,
+        &canonical,
+        shares_object,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                digest = %canonical,
+                "OCI blob mount declined: the blob is marked for or claimed by the GC sweep"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(digest = %canonical, "OCI blob mount row lock failed: {}", e);
+            return None;
+        }
+    }
     if source.id == target_repo_id {
         // Same repository: the bytes and their quota charge are already
         // here; only the target image's claim is new.
         if let Err(e) = crate::services::oci_image_scope::link_blob(
-            &state.db,
+            &mut *tx,
             target_repo_id,
             target_image,
             &canonical,
@@ -8804,6 +9114,10 @@ async fn try_mount_blob(
         .await
         {
             tracing::warn!(digest = %canonical, "OCI same-repository blob mount link failed: {}", e);
+            return None;
+        }
+        if let Err(e) = tx.commit().await {
+            tracing::warn!(digest = %canonical, "OCI same-repository blob mount commit failed: {}", e);
             return None;
         }
         tracing::debug!(
@@ -8817,7 +9131,6 @@ async fn try_mount_blob(
     // admitted against the target's storage quotas like an upload (#4422).
     // A denial answers 403; a failed check falls back to a normal upload, as
     // every other unsatisfiable mount does.
-    let mut tx = state.db.begin().await.ok()?;
     if let Err(outcome) = mount_quota_refusal(
         super::publish_quota::locked_oci_blob_denial(
             &mut tx,
@@ -13060,15 +13373,20 @@ pub(crate) fn manifest_gate_serves_referrer(
 /// needed by an image the manifest gate serves? (#4380.)
 ///
 /// Answers over the same reference set the block was computed from
-/// (`gated_scope`: this repository, or a virtual's gated members). `Ok(false)`
+/// (`gated_scope`: this repository, or a virtual's gated members).
+/// `nested_on_path` names, for each member, the virtuals nested between the
+/// requested virtual and it; their scan action counts toward that member's
+/// posture like the requested virtual's does. `Ok(false)`
 /// keeps the block. A config read fault on an owner makes that owner's images
 /// count as not served (fail closed); a query fault is returned so the caller
 /// withholds with its usual `423`.
+#[allow(clippy::too_many_arguments)]
 async fn blob_needed_by_servable_image(
     state: &SharedState,
     scan_cfg: &crate::services::scan_config_service::ScanConfigService,
     repo: &OciRepoInfo,
     ref_owners: &[(&str, Uuid)],
+    nested_on_path: &[(Uuid, Uuid)],
     gated_scope: &[Uuid],
     blob_digest: &str,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
@@ -13117,12 +13435,32 @@ async fn blob_needed_by_servable_image(
             if *repo_type == RepositoryType::Local || *repo_type == RepositoryType::Staging {
                 ReferrerPosture::Hosted
             } else {
-                match scan_cfg.proxy_scan_action(*owner_id).await {
-                    Ok(a) => ReferrerPosture::Proxy(match virtual_action {
-                        Some(v) => stricter_proxy_scan_action(v, a),
-                        None => a,
-                    }),
-                    Err(_) => ReferrerPosture::Unknown,
+                // The member's own action, the requested virtual's, and that
+                // of every virtual nested between them: stricter wins, as the
+                // manifest gate combines them (`chain_policy`).
+                let mut sides = vec![*owner_id];
+                sides.extend(
+                    nested_on_path
+                        .iter()
+                        .filter(|(member, _)| member == owner_id)
+                        .map(|(_, nested)| *nested),
+                );
+                let mut combined = virtual_action;
+                let mut unreadable = false;
+                for side in sides {
+                    match scan_cfg.proxy_scan_action(side).await {
+                        Ok(a) => {
+                            combined = Some(match combined {
+                                Some(c) => stricter_proxy_scan_action(c, a),
+                                None => a,
+                            });
+                        }
+                        Err(_) => unreadable = true,
+                    }
+                }
+                match combined {
+                    Some(action) if !unreadable => ReferrerPosture::Proxy(action),
+                    _ => ReferrerPosture::Unknown,
                 }
             };
         postures.insert(*owner_id, posture);
@@ -40884,6 +41222,240 @@ mod cross_repo_session_regression_tests {
             .execute(&pool)
             .await;
     }
+
+    async fn head_blob(
+        state: &SharedState,
+        repo_key: &str,
+        image: &str,
+        auth: &str,
+        digest: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("HEAD")
+            .uri(format!("/{}/{}/blobs/{}", repo_key, image, digest))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn mount_blob(
+        state: &SharedState,
+        target: &str,
+        auth: &str,
+        digest: &str,
+        from: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/{}/blobs/uploads/?mount={}&from={}",
+                target, digest, from
+            ))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Stamp the blob GC's sweep mark on a blob, as its mark phase does.
+    async fn mark_for_sweep(pool: &PgPool, repo_id: Uuid, digest: &str) {
+        sqlx::query(
+            "UPDATE oci_blobs SET pending_delete_at = NOW() - INTERVAL '2 hours' \
+             WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .expect("mark blob for sweep");
+    }
+
+    async fn blob_rows(pool: &PgPool, repo_id: Uuid, digest: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// #6970 (O1): `HEAD` answered 200 for a blob the GC had marked, so the
+    /// client skipped its upload, the sweep deleted it and the manifest that
+    /// needed it was still accepted. A marked blob answers 404, and the upload
+    /// the client then makes clears the mark.
+    #[tokio::test]
+    async fn head_on_a_blob_marked_for_sweep_answers_404_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_docker_repo(&pool, "head6970").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-blob-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+
+        let live = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        mark_for_sweep(&pool, repo_id, &digest).await;
+        let marked = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+        let reuploaded = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+
+        cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+        assert_eq!(live, StatusCode::OK, "an unmarked blob is present");
+        assert_eq!(
+            marked,
+            StatusCode::NOT_FOUND,
+            "a blob marked for the sweep must not be reported present"
+        );
+        assert_eq!(
+            reuploaded,
+            StatusCode::OK,
+            "the upload the 404 triggers clears the mark"
+        );
+    }
+
+    /// #6970 (O2): a mount from a blob marked for the sweep registered it for
+    /// the target, then the sweep deleted the bytes. Both a cross-repository
+    /// and a same-repository mount now fall back to an upload session (202).
+    #[tokio::test]
+    async fn mount_from_a_blob_marked_for_sweep_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "mnt6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "mnt6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+        mark_for_sweep(&pool, src_id, &digest).await;
+
+        let cross = mount_blob(
+            &state,
+            &format!("{dst_key}/myimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+        let same = mount_blob(
+            &state,
+            &format!("{src_key}/otherimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            cross,
+            StatusCode::ACCEPTED,
+            "a cross-repository mount of a marked blob must fall back to an upload session"
+        );
+        assert_eq!(target_rows, 0, "the declined mount registers nothing");
+        assert_eq!(
+            same,
+            StatusCode::ACCEPTED,
+            "a same-repository mount of a marked blob must fall back to an upload session"
+        );
+    }
+
+    /// #6970 (O2): the mount read the source row without a lock, so a sweep
+    /// that claimed the row after that read still let the mount register the
+    /// blob for the target while the sweep deleted its bytes. The open
+    /// transaction below holds the source row as the sweep's claim does and
+    /// deletes it. The mount must wait for it and fall back to an upload.
+    #[tokio::test]
+    async fn mount_racing_the_sweep_claim_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "race6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "race6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("racing-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+
+        let mut claim = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2 FOR UPDATE")
+            .bind(src_id)
+            .bind(&digest)
+            .fetch_all(&mut *claim)
+            .await
+            .unwrap();
+
+        let mount = tokio::spawn({
+            let state = state.clone();
+            let auth = auth.clone();
+            let digest = digest.clone();
+            let target = format!("{dst_key}/myimage");
+            let from = format!("{src_key}/myimage");
+            async move { mount_blob(&state, &target, &auth, &digest, &from).await }
+        });
+        // Let the mount reach the source row lock. A mount that never takes
+        // it finishes instead, and the asserts below catch that.
+        for _ in 0..100 {
+            if mount.is_finished() {
+                break;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE '%ORDER BY repository_id FOR UPDATE%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+            .bind(src_id)
+            .bind(&digest)
+            .execute(&mut *claim)
+            .await
+            .unwrap();
+        claim.commit().await.unwrap();
+
+        let status = mount.await.unwrap();
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a mount whose source row the sweep claimed must fall back to an upload session"
+        );
+        assert_eq!(
+            target_rows, 0,
+            "the mount must not register a blob the sweep is deleting"
+        );
+    }
 }
 
 // ===========================================================================
@@ -47520,8 +48092,7 @@ mod proxy_scan_block_tests {
     async fn proxy_download_rows(pool: &sqlx::PgPool, repo_id: Uuid) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM proxy_download_statistics s \
-             JOIN proxy_cache_artifacts a ON a.id = s.proxy_cache_id \
-             WHERE a.repository_id = $1",
+             WHERE s.repository_id = $1",
         )
         .bind(repo_id)
         .fetch_one(pool)
@@ -49335,6 +49906,136 @@ mod virtual_scan_gate_tests {
             clean_status,
             StatusCode::OK,
             "positive control: the clean sibling still serves through the virtual"
+        );
+    }
+
+    /// GHSA-cfmw-q8vq-q4gv at the blob seam: only a virtual NESTED between
+    /// the requested virtual and the member enables scanning. A layer of the
+    /// vulnerable image pulled by digest through the outer virtual is still
+    /// blocked; the clean sibling is the positive control, and with the nested
+    /// virtual's scanning off again the same pull serves.
+    #[tokio::test]
+    async fn blob_via_outer_virtual_honours_a_nested_virtuals_scanning() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnest").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        let get = |digest: String| {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        let before = get(fx.vuln_cfg.clone()).await;
+        // Only the nested virtual enables scanning.
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let vuln_status = get(fx.vuln_cfg.clone()).await;
+        let clean_status = get(fx.clean_cfg.clone()).await;
+        sqlx::query("UPDATE scan_configs SET scan_on_proxy = false WHERE repository_id = $1")
+            .bind(fx.virt_id)
+            .execute(&fx.pool)
+            .await
+            .expect("disable scan_on_proxy on the nested virtual");
+        let after_disable = get(fx.vuln_cfg.clone()).await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            before,
+            StatusCode::OK,
+            "control: with scanning off everywhere the blob serves through the outer virtual"
+        );
+        assert_eq!(
+            vuln_status,
+            StatusCode::FORBIDDEN,
+            "a nested virtual's scanning must keep the blob blocked through the outer virtual"
+        );
+        assert_eq!(
+            clean_status,
+            StatusCode::OK,
+            "the clean sibling still serves"
+        );
+        assert_eq!(
+            after_disable,
+            StatusCode::OK,
+            "with the nested virtual's scanning off the blob serves again"
+        );
+    }
+
+    /// GHSA-cfmw-q8vq-q4gv, the #4380 release: a layer of a vulnerable image
+    /// is handed out when another image that references it would be served.
+    /// Whether that other, unscanned image would be served depends on the scan
+    /// action of every virtual on the way to the member, so a fail-closed
+    /// NESTED virtual keeps the layer blocked through the outer virtual, and a
+    /// fail-open one releases it.
+    #[tokio::test]
+    async fn blob_release_through_an_outer_virtual_follows_the_nested_virtuals_action() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnrel").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        // A second image, never scanned, shares the vulnerable image's config.
+        let unscanned = format!("sha256:{:0>64}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'config')",
+        )
+        .bind(&unscanned)
+        .bind(&fx.vuln_cfg)
+        .bind(fx.member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("shared blob ref");
+        let get = || {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            let digest = fx.vuln_cfg.clone();
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let fail_open = get().await;
+        sqlx::query(
+            "UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = $1",
+        )
+        .bind(fx.virt_id)
+        .execute(&fx.pool)
+        .await
+        .expect("nested virtual fail_closed");
+        let fail_closed = get().await;
+
+        let _ = sqlx::query("DELETE FROM manifest_blob_refs WHERE manifest_digest = $1")
+            .bind(&unscanned)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            fail_open,
+            StatusCode::OK,
+            "control: a fail-open chain serves the unscanned image, so the shared layer is released"
+        );
+        assert_eq!(
+            fail_closed,
+            StatusCode::FORBIDDEN,
+            "a fail-closed nested virtual would not serve the unscanned image, so the layer stays blocked"
         );
     }
 

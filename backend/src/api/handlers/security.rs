@@ -12742,6 +12742,120 @@ mod tests {
         );
     }
 
+    /// #6794: findings written by one INSERT share severity and `created_at`,
+    /// so without a unique last sort key the pages overlapped and some
+    /// findings were never returned.
+    #[tokio::test]
+    async fn test_list_findings_pages_are_disjoint_6794_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let art = seed_artifact_row(&fx.pool, fx.repo_id).await;
+        let (scan_id, _) = seed_scan_with_finding(&fx.pool, fx.repo_id, art).await;
+        sqlx::query("DELETE FROM scan_findings WHERE scan_result_id = $1")
+            .bind(scan_id)
+            .execute(&fx.pool)
+            .await
+            .expect("clear seed finding");
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+             source, is_acknowledged) \
+             SELECT $1, $2, 'high', 'finding ' || n, 'CVE-2024-' || (1000 + n), 'grype', false \
+             FROM generate_series(1, 30) AS n",
+        )
+        .bind(scan_id)
+        .bind(art)
+        .execute(&fx.pool)
+        .await
+        .expect("seed 30 findings");
+
+        let mut pages = Vec::new();
+        for page in 1..=5 {
+            pages.push(
+                list_findings(
+                    State(fx.state.clone()),
+                    Extension(tdh::make_auth(fx.user_id, &fx.username)),
+                    Path(scan_id),
+                    Query(ListFindingsQuery {
+                        page: Some(page),
+                        per_page: Some(7),
+                        ..Default::default()
+                    }),
+                )
+                .await,
+            );
+        }
+
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut fetched = 0;
+        for page in pages {
+            let page = page.expect("member may page the findings").0;
+            assert_eq!(page.total, 30);
+            fetched += page.items.len();
+            for item in page.items {
+                assert!(seen.insert(item.id), "finding {} on two pages", item.id);
+            }
+        }
+        assert_eq!(fetched, 30);
+        assert_eq!(seen.len(), 30, "every finding comes back exactly once");
+    }
+
+    /// #6794: the scan listing pages by `created_at`, which ties for scans
+    /// written in one statement.
+    #[tokio::test]
+    async fn test_list_scans_pages_are_disjoint_6794_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let art = seed_artifact_row(&fx.pool, fx.repo_id).await;
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+             findings_count, started_at, completed_at) \
+             SELECT $1, $2, 'dependency', 'completed', 0, NOW(), NOW() \
+             FROM generate_series(1, 30)",
+        )
+        .bind(art)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed 30 scans");
+
+        let mut pages = Vec::new();
+        for page in 1..=5 {
+            pages.push(
+                list_scans(
+                    State(fx.state.clone()),
+                    Extension(tdh::make_auth(fx.user_id, &fx.username)),
+                    Query(ListScansQuery {
+                        repository_id: Some(fx.repo_id),
+                        page: Some(page),
+                        per_page: Some(7),
+                        ..Default::default()
+                    }),
+                )
+                .await,
+            );
+        }
+
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        let mut seen = std::collections::HashSet::new();
+        for page in pages {
+            let page = page.expect("member may page the scans").0;
+            assert_eq!(page.total, 30);
+            for item in page.items {
+                assert!(seen.insert(item.id), "scan {} on two pages", item.id);
+            }
+        }
+        assert_eq!(seen.len(), 30, "every scan comes back exactly once");
+    }
+
     // -----------------------------------------------------------------------
     // #3411: external findings ingestion.
     // -----------------------------------------------------------------------

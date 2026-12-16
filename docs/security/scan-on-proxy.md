@@ -97,8 +97,36 @@ way.
 (after `./` and empty path components are dropped), in the archive itself or,
 for a conda `.conda`, across its payload tars, is inconclusive before any of
 the checks above run. The metadata check reads one copy of a manifest and the
-scan workspace unpacks the other, so neither can be vouched for. Published
-packages do not carry repeated paths.
+scan workspace unpacks the other, so neither can be vouched for. The one
+exception is a tar (npm, crates, gems, sdists, conda `.tar.bz2`, ...) whose
+copies of a path are all regular files with the same mode and the same bytes:
+every reader gets the same file, whichever copy it takes. pnpm publishes the
+`main` file twice this way, once under a `./` prefix (#6918). Copies that
+differ in any way, links, and copies named by a pax or GNU long-name record
+are still inconclusive, and so is any repeat in a zip or across a `.conda`'s
+payload tars.
+
+**Tar data past the end.** A tar that goes on after its first zero block, or
+after a header that does not read, is inconclusive the same way. The metadata
+check and the scan workspace stop there, while npm only stops at two zero
+blocks in a row and skips a bad header, so it installs entries nothing
+scanned. Published packages end in zero padding.
+
+**Gzip members.** A gzip stream can hold several members one after the other,
+and npm and pip decode all of them. The duplicate check, the metadata readers
+and the scan workspace read every member too, under the same decompression
+budget as a single one, so a file in a later member is scanned and a repeat
+across members is caught. Zero bytes after the last member (up to 1 MiB) are
+padding, which Python's gzip and Node's zlib skip; any other byte there, or a
+longer run of zeros, is inconclusive like tar data past the end.
+
+**Global pax headers.** A tar whose global pax header carries `path`,
+`linkpath`, `size` or a `GNU.sparse.` record is inconclusive the same way.
+pip's tarfile applies a global `path`, `linkpath` and `size` to every later
+member (a global `path` puts them all on one name, and the last one wins), and
+npm applies a global `linkpath`, while the metadata check and the scan
+workspace ignore the header, so the client installs files nothing scanned. A
+global `comment`, as `git archive` writes, is accepted.
 
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM

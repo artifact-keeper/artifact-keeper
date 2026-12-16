@@ -34,6 +34,12 @@ use crate::models::repository::RepositoryType;
 
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 
+/// Ceiling on a batch request body. A batch is JSON naming objects by oid and
+/// size (about 100 bytes each, git-lfs sends 100 per request by default), and
+/// an anonymous caller reaches it on a public repository (#6757), so it must
+/// not inherit the 2 GB object ceiling before `Bytes` buffers it.
+const BATCH_BODY_MAX_BYTES: usize = 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -41,7 +47,10 @@ const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 pub fn router() -> Router<SharedState> {
     Router::new()
         // Batch API
-        .route("/:repo_key/objects/batch", post(batch))
+        .route(
+            "/:repo_key/objects/batch",
+            post(batch).layer(DefaultBodyLimit::max(BATCH_BODY_MAX_BYTES)),
+        )
         // Object upload and download
         .route(
             "/:repo_key/objects/:oid",
@@ -330,8 +339,9 @@ async fn batch(
     // Upload requires authentication AND repository write authorization.
     //
     // `repo_visibility_middleware` routes the batch POST through the read path
-    // because it is the download/upload *negotiation* (a read-only member and a
-    // public-repo non-member must be able to `git lfs pull`). That means the
+    // because it is the download/upload *negotiation* (a read-only member, a
+    // public-repo non-member and, on a public repository, an anonymous caller
+    // must be able to `git lfs pull`, #6757). That means the
     // upload branch is responsible for its own write gate: authentication alone
     // is not sufficient — a read-only member / public-repo non-member must not
     // be able to negotiate an upload. Route the check through the canonical

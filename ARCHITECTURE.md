@@ -218,7 +218,9 @@ deployment that migrates in a separate Job before the rollout.
 `SKIP_MIGRATIONS=true` is also the supported **rollback** mechanism: an older binary refuses to
 start against a newer database because `sqlx` validates the applied ledger
 against the versions it embeds, and `SKIP_MIGRATIONS=true` takes a branch that
-never builds the `Migrator` at all. See
+never builds the `Migrator` at all. It only checks that every migration the
+binary embeds is applied, and refuses to start on a database behind the image
+(#6591). See
 [docs/operations/rollback.md](docs/operations/rollback.md) for the procedure,
 why it is safe, and the boundary condition where it stops holding. The
 discipline is strict:
