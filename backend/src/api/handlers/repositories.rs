@@ -13876,7 +13876,7 @@ async fn record_redirect_download(
 /// resumable downloads and media seeking); anything more exotic falls back to a
 /// full-body 200 response.
 #[derive(Debug, PartialEq, Eq)]
-enum RangeOutcome {
+pub(crate) enum RangeOutcome {
     /// No `Range` header, or a header we choose not to honour: serve full 200.
     Full,
     /// A satisfiable single range, as inclusive `(start, end)` byte offsets.
@@ -13896,7 +13896,7 @@ enum RangeOutcome {
 /// Multi-range (`bytes=0-1,2-3`) and unparseable headers degrade to
 /// [`RangeOutcome::Full`] rather than erroring, which is a valid server choice
 /// per the spec. A `total` of 0 is always served as `Full`.
-fn parse_byte_range(header_value: Option<&str>, total: u64) -> RangeOutcome {
+pub(crate) fn parse_byte_range(header_value: Option<&str>, total: u64) -> RangeOutcome {
     let value = match header_value {
         Some(v) => v.trim(),
         None => return RangeOutcome::Full,

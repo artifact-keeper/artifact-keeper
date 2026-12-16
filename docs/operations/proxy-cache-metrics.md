@@ -80,12 +80,15 @@ together.
 | `ak_proxy_detached_fills_limit` | gauge | | the `PROXY_UPSTREAM_MAX_DETACHED_FILLS` this process runs with |
 | `ak_proxy_fill_followers_inherited_total` | counter | | a request waiting on a buffered fill took that fill's fetch-deadline verdict instead of fetching again (see below) |
 
-`kind` is `buffered` or `stream_drain`. On `refused`:
+`kind` is `buffered`, `stream_drain` or `range_fill` (the whole-object fill a
+cold OCI blob range read from upstream starts, #6870). On `refused`:
 
 - a `buffered` fill runs in its request instead, so it is cancelled if the
   client goes away and a retry starts from scratch;
 - a `stream_drain` is not started, so the body is dropped unfinished and the
-  object is not cached.
+  object is not cached;
+- a `range_fill` is not started, so the object stays uncached until a later
+  read fills it.
 
 A `refused` rate that does not drop to zero means the cap is too low for the
 traffic. The first refusal, and then at most one a minute, is also logged at
