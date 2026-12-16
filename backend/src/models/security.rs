@@ -57,10 +57,10 @@ impl Severity {
     /// Penalty weight used in security score calculation.
     pub fn penalty_weight(self) -> i32 {
         match self {
-            Severity::Critical => 25,
-            Severity::High => 10,
-            Severity::Medium => 3,
-            Severity::Low => 1,
+            Severity::Critical => ak_gates::bounds::CRITICAL_PENALTY,
+            Severity::High => ak_gates::bounds::HIGH_PENALTY,
+            Severity::Medium => ak_gates::bounds::MEDIUM_PENALTY,
+            Severity::Low => ak_gates::bounds::LOW_PENALTY,
             Severity::Info => 0,
         }
     }
@@ -179,101 +179,11 @@ impl Severity {
     }
 }
 
-/// The value of `artifacts.quarantine_status` (#6824): the six values the
-/// column's CHECK constraint allows, plus [`QuarantineStatus::Unknown`] for
-/// anything else. A NULL column is `None` of an `Option<QuarantineStatus>`.
-///
-/// Decoding never fails: a value this build does not recognise (one a newer
-/// node writes during a rolling upgrade, wrong case, or anything written with
-/// the constraint dropped) decodes to `Unknown`, so a new status cannot turn
-/// an upgrade into an outage. Every decision denies on `Unknown`: the download
-/// gate refuses it (`quarantine_service::download_gate`, #6819).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuarantineStatus {
-    /// Proxy content not yet scanned. Downloads.
-    Unscanned,
-    /// Scanned, no findings. Downloads.
-    Clean,
-    /// A scan failed or flagged the artifact for attention. Downloads.
-    Flagged,
-    /// Held: blocks until `quarantine_until`, or until released when that is
-    /// NULL.
-    Quarantined,
-    /// Released from a hold. Downloads.
-    Released,
-    /// Rejected during security review. Never downloads.
-    Rejected,
-    /// A value this build does not recognise. Never downloads.
-    Unknown,
-}
-
-impl QuarantineStatus {
-    /// The values the column's CHECK constraint allows.
-    pub const KNOWN: [Self; 6] = [
-        Self::Unscanned,
-        Self::Clean,
-        Self::Flagged,
-        Self::Quarantined,
-        Self::Released,
-        Self::Rejected,
-    ];
-
-    /// Decode a stored value. Exact match only: `CLEAN` or `''` is `Unknown`.
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "unscanned" => Self::Unscanned,
-            "clean" => Self::Clean,
-            "flagged" => Self::Flagged,
-            "quarantined" => Self::Quarantined,
-            "released" => Self::Released,
-            "rejected" => Self::Rejected,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Decode a nullable column value.
-    pub fn from_column(raw: Option<&str>) -> Option<Self> {
-        raw.map(Self::parse)
-    }
-
-    /// The stored value. `Unknown` has none of its own: `"unknown"` is not a
-    /// value the CHECK constraint accepts, so a write of it fails, and read
-    /// back it decodes to `Unknown` again.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unscanned => "unscanned",
-            Self::Clean => "clean",
-            Self::Flagged => "flagged",
-            Self::Quarantined => "quarantined",
-            Self::Released => "released",
-            Self::Rejected => "rejected",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl sqlx::Type<sqlx::Postgres> for QuarantineStatus {
-    fn type_info() -> sqlx::postgres::PgTypeInfo {
-        <&str as sqlx::Type<sqlx::Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
-        <&str as sqlx::Type<sqlx::Postgres>>::compatible(ty)
-    }
-}
-
-/// Decodes to [`QuarantineStatus::Unknown`] rather than an error, whatever the
-/// stored text is.
-impl<'r> sqlx::Decode<'r, sqlx::Postgres> for QuarantineStatus {
-    fn decode(
-        value: sqlx::postgres::PgValueRef<'r>,
-    ) -> std::result::Result<Self, sqlx::error::BoxDynError> {
-        Ok(
-            <&str as sqlx::Decode<sqlx::Postgres>>::decode(value)
-                .map_or(Self::Unknown, Self::parse),
-        )
-    }
-}
+/// The value of `artifacts.quarantine_status` (#6824). Defined, with its
+/// column decoders, in the `ak-gates` crate beside the decisions taken on it
+/// (`ak_gates::quarantine`), where Kani checks them (#6830); this is the name
+/// the rest of the backend uses.
+pub use ak_gates::quarantine::QuarantineStatus;
 
 /// Security grade derived from numeric score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,12 +197,13 @@ pub enum Grade {
 
 impl Grade {
     pub fn from_score(score: i32) -> Self {
-        match score {
-            90.. => Grade::A,
-            75..=89 => Grade::B,
-            50..=74 => Grade::C,
-            25..=49 => Grade::D,
-            _ => Grade::F,
+        use ak_gates::bounds::GradeBand;
+        match ak_gates::bounds::grade_band(score) {
+            GradeBand::A => Grade::A,
+            GradeBand::B => Grade::B,
+            GradeBand::C => Grade::C,
+            GradeBand::D => Grade::D,
+            GradeBand::F => Grade::F,
         }
     }
 

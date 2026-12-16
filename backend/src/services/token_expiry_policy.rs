@@ -47,7 +47,7 @@ pub const TOKEN_POLICY_SETTING_KEY: &str = "security.api_token_expiry_policy";
 
 /// Hard ceiling on any token expiration, mirroring the `clamp(1, 3650)`
 /// historically applied in `generate_api_token`.
-pub const ABSOLUTE_MAX_EXPIRY_DAYS: i64 = 3650;
+pub const ABSOLUTE_MAX_EXPIRY_DAYS: i64 = ak_gates::policy::ABSOLUTE_MAX_EXPIRY_DAYS;
 
 /// Environment variables that pin (and break-glass override) the policy.
 /// The pin is active iff `API_TOKEN_EXPIRATION_REQUIRED` parses as a bool;
@@ -99,34 +99,33 @@ impl ApiTokenExpiryPolicy {
     /// own `[min_days, max_days]` range would make every defaulted mint fail,
     /// which is exactly the upgrade-lockout this feature is designed to avoid.
     pub fn validate(&self) -> Result<(), String> {
-        if self.min_days < 1 {
-            return Err("min_days must be at least 1".to_string());
-        }
-        if self.max_days < self.min_days {
-            return Err(format!(
+        use ak_gates::policy::ExpiryRuleError;
+        ak_gates::policy::validate_expiry_rule(&self.rule()).map_err(|e| match e {
+            ExpiryRuleError::MinBelowOne => "min_days must be at least 1".to_string(),
+            ExpiryRuleError::MaxBelowMin => format!(
                 "max_days ({}) must be >= min_days ({})",
                 self.max_days, self.min_days
-            ));
-        }
-        if self.max_days > ABSOLUTE_MAX_EXPIRY_DAYS {
-            return Err(format!(
+            ),
+            ExpiryRuleError::MaxAboveCeiling => format!(
                 "max_days ({}) must be <= {ABSOLUTE_MAX_EXPIRY_DAYS}",
                 self.max_days
-            ));
+            ),
+            ExpiryRuleError::DefaultOutOfRange(d) => format!(
+                "default_days ({d}) must fall within [min_days, max_days] = [{}, {}]",
+                self.min_days, self.max_days
+            ),
+        })
+    }
+
+    /// The policy as the numbers the decision in `ak-gates` is taken on.
+    fn rule(&self) -> ak_gates::policy::ExpiryRule {
+        ak_gates::policy::ExpiryRule {
+            require_expiration: self.require_expiration,
+            min_days: self.min_days,
+            max_days: self.max_days,
+            default_days: self.default_days,
+            apply_to_service_accounts: self.apply_to_service_accounts,
         }
-        if let Some(d) = self.default_days {
-            if d < self.min_days || d > self.max_days {
-                return Err(format!(
-                    "default_days ({d}) must fall within [min_days, max_days] = [{}, {}]",
-                    self.min_days, self.max_days
-                ));
-            }
-        }
-        // `require_expiration && default_days.is_none()` is legal but sharp:
-        // clients that omit expires_in_days will be rejected outright. Allowed
-        // (an operator may want exactly that) — validation only rejects
-        // self-contradiction.
-        Ok(())
     }
 
     /// Build the environment pin from raw env values. Returns `None` (no pin,
@@ -237,33 +236,26 @@ pub fn resolve_expiry(
     requested_days: Option<i64>,
     is_service_account: bool,
 ) -> Result<ResolvedExpiry, String> {
-    if !policy.require_expiration || (is_service_account && !policy.apply_to_service_accounts) {
-        return Ok(ResolvedExpiry {
-            expires_in_days: requested_days,
+    use ak_gates::policy::ExpiryDecision;
+    match ak_gates::policy::expiry_decision(&policy.rule(), requested_days, is_service_account) {
+        ExpiryDecision::Unconstrained(expires_in_days) => Ok(ResolvedExpiry {
+            expires_in_days,
             policy_applied: false,
-        });
-    }
-    match requested_days {
-        None => match policy.default_days {
-            Some(d) => Ok(ResolvedExpiry {
-                expires_in_days: Some(d),
-                policy_applied: true,
-            }),
-            None => Err(format!(
-                "This instance requires API tokens to expire: set expires_in_days \
-                 between {} and {} days",
-                policy.min_days, policy.max_days
-            )),
-        },
-        Some(d) if d < policy.min_days || d > policy.max_days => Err(format!(
+        }),
+        ExpiryDecision::Applied(d) => Ok(ResolvedExpiry {
+            expires_in_days: Some(d),
+            policy_applied: true,
+        }),
+        ExpiryDecision::RejectedMissing => Err(format!(
+            "This instance requires API tokens to expire: set expires_in_days \
+             between {} and {} days",
+            policy.min_days, policy.max_days
+        )),
+        ExpiryDecision::RejectedOutOfRange(d) => Err(format!(
             "expires_in_days ({d}) violates this instance's token expiration policy: \
              it must be between {} and {} days",
             policy.min_days, policy.max_days
         )),
-        Some(d) => Ok(ResolvedExpiry {
-            expires_in_days: Some(d),
-            policy_applied: true,
-        }),
     }
 }
 
@@ -346,10 +338,7 @@ pub fn cap_access_expiry(
     base_exp: DateTime<Utc>,
     credential_exp: Option<DateTime<Utc>>,
 ) -> DateTime<Utc> {
-    match credential_exp {
-        Some(cap) if cap < base_exp => cap,
-        _ => base_exp,
-    }
+    ak_gates::policy::cap_expiry(base_exp, credential_exp)
 }
 
 #[cfg(ak_test_shard = "services-2")]

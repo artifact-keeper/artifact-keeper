@@ -114,9 +114,8 @@ pub async fn list_crashes(
     State(state): State<SharedState>,
     Query(query): Query<ListCrashesQuery>,
 ) -> Result<Json<CrashListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     let service = CrashReportingService::new(state.db.clone());
     let (crashes, total) = service.list_all(offset, per_page as i64).await?;
