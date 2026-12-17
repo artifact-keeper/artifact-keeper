@@ -109,6 +109,7 @@ pub mod rpm_version_retention;
 pub mod saml_service;
 pub mod sbom_service;
 pub mod scan_config_service;
+pub mod scan_result_retention;
 pub mod scan_result_service;
 pub mod scan_state;
 pub mod scanner_adapter_client;
