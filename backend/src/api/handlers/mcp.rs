@@ -5614,6 +5614,49 @@ mod tests {
         env.teardown().await;
     }
 
+    /// #7274: the tree content applies the quarantine gate before it serves
+    /// the pinned document, as the download does. A holder of a quarantined
+    /// server.json got it with 200 there while the download answered 409
+    #[tokio::test]
+    async fn tree_content_refuses_a_quarantined_server_json_7274() {
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        tdh::publish_repo(&env.fx.pool, env.fx.repo_id).await;
+        env.config(mcp_packages::POLICY_KEY, "open").await;
+        let (npm, _) = env.npm_backing(&["1.0.0"]).await;
+        let d = doc(
+            "com.acme/held",
+            "1.0.0",
+            serde_json::json!({"packages": [npm_pkg("@acme/echo", Some("1.0.0"))]}),
+        );
+        assert_eq!(env.publish(&d).await.0, StatusCode::OK);
+        let _ = npm;
+        let key = env.fx.repo_key.clone();
+        let path = "servers/com.acme/held/1.0.0/server.json";
+        let id = env.server_artifact("com.acme/held", "1.0.0").await;
+        env.hold(id, Some("quarantined")).await;
+        let tree = || crate::api::handlers::tree::router();
+        let (s, b, _) = call(
+            env.fx.router_with_auth(tree()),
+            "GET",
+            &format!("/content?repository_key={key}&path={path}"),
+            None,
+        )
+        .await;
+        let downloads = || crate::api::handlers::repositories::download_router();
+        let (download, _, _) = call(
+            env.fx.router_with_auth(downloads()),
+            "GET",
+            &format!("/{key}/download/{path}"),
+            None,
+        )
+        .await;
+        env.teardown().await;
+        assert_eq!(download, StatusCode::CONFLICT);
+        assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+    }
+
     /// The tree browser (`/api/v1/tree`, `/api/v1/tree/content`) applies
     /// the serve decision: a reader gets no node for a held version (and no
     /// folder that only held versions fill) and the plain 404 for its

@@ -156,6 +156,123 @@ async fn authorize_tree_read(
     }
 }
 
+/// A repository whose rows a tree read covers.
+#[derive(sqlx::FromRow)]
+struct TreeRepo {
+    id: Uuid,
+    visibility: crate::models::repository::RepositoryVisibility,
+    storage_backend: String,
+    storage_path: String,
+    format: String,
+    repo_type: crate::models::repository::RepositoryType,
+}
+
+/// Look up `repo_key` and authorize the read on it (#1803), with the
+/// existence-hiding 404 on denial
+async fn resolve_tree_repo(
+    state: &SharedState,
+    auth: &Option<AuthExtension>,
+    repo_key: &str,
+) -> Result<TreeRepo> {
+    let repo: TreeRepo = sqlx::query_as(
+        "SELECT id, visibility, storage_backend, storage_path, format::text AS format, repo_type \
+         FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
+    )
+    .bind(repo_key)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound(format!("Repository '{}' not found", repo_key)))?;
+    authorize_tree_read(state, auth, repo.id, repo.visibility, repo_key).await?;
+    Ok(repo)
+}
+
+impl From<crate::models::repository::Repository> for TreeRepo {
+    fn from(m: crate::models::repository::Repository) -> Self {
+        TreeRepo {
+            id: m.id,
+            visibility: m.visibility,
+            storage_backend: m.storage_backend,
+            storage_path: m.storage_path,
+            format: m.format.as_key().to_string(),
+            repo_type: m.repo_type,
+        }
+    }
+}
+
+/// A Virtual's members this caller may read, in priority order, through the
+/// same read gate as a download through the Virtual (#3163, #3325). Nested
+/// Virtuals are flattened, and a failed lookup never widens the set.
+async fn virtual_members(
+    state: &SharedState,
+    auth: &Option<AuthExtension>,
+    virtual_id: Uuid,
+) -> Result<Vec<crate::models::repository::Repository>> {
+    use crate::api::handlers::proxy_helpers;
+    proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), virtual_id)
+        .await
+        .map_err(|resp| proxy_helpers::member_walk_app_error(&resp))
+}
+
+/// The repositories a tree read covers, in serve order: the repository
+/// itself, or a Virtual's members this caller may read (#7274). A Virtual
+/// holds no rows of its own, so reading its own id showed an empty tree.
+async fn tree_scope(
+    state: &SharedState,
+    auth: &Option<AuthExtension>,
+    repo: TreeRepo,
+) -> Result<Vec<TreeRepo>> {
+    if repo.repo_type != crate::models::repository::RepositoryType::Virtual {
+        return Ok(vec![repo]);
+    }
+    Ok(virtual_members(state, auth, repo.id)
+        .await?
+        .into_iter()
+        .map(TreeRepo::from)
+        .collect())
+}
+
+/// [`tree_scope`] for `/tree/content` of `path`, walked as the generic
+/// download walks a Virtual (#7274). When a non-Remote member owns the path,
+/// Remote members are left out (the B9 shadowing guard), and when Remote
+/// members stay in play the #4442 scan-on-proxy refusal applies, so the
+/// tree serves what the download serves and refuses where it refuses.
+async fn content_scope(
+    state: &SharedState,
+    auth: &Option<AuthExtension>,
+    repo: TreeRepo,
+    path: &str,
+) -> Result<std::result::Result<Vec<TreeRepo>, axum::response::Response>> {
+    use crate::api::handlers::proxy_helpers;
+    use crate::models::repository::RepositoryType;
+    if repo.repo_type != RepositoryType::Virtual {
+        return Ok(Ok(vec![repo]));
+    }
+    let members = virtual_members(state, auth, repo.id).await?;
+    let owns_locally = proxy_helpers::virtual_non_remote_owns_path(&state.db, repo.id, path)
+        .await
+        .map_err(|_| AppError::Internal("virtual shadowing-guard query failed".to_string()))?;
+    let remotes_in_play = !owns_locally && state.proxy_service.is_some();
+    if remotes_in_play {
+        let virtual_repo = state.create_repository_service().get_by_id(repo.id).await?;
+        if let Some(refusal) = crate::api::handlers::repositories::generic_route_virtual_refusal(
+            &state.db,
+            &virtual_repo,
+            &members,
+            path,
+        )
+        .await
+        {
+            return Ok(Err(refusal));
+        }
+    }
+    Ok(Ok(members
+        .into_iter()
+        .filter(|m| remotes_in_play || m.repo_type != RepositoryType::Remote)
+        .map(TreeRepo::from)
+        .collect()))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct TreeQuery {
     /// Repository key to browse
@@ -236,22 +353,14 @@ pub async fn get_tree(
         }
     };
 
-    // Verify repository exists and check visibility
-    let repo_row: Option<(Uuid, crate::models::repository::RepositoryVisibility)> = sqlx::query_as(
-        "SELECT id, visibility FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
-    )
-    .bind(&repo_key)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let (repo_id, visibility) = repo_row
-        .ok_or_else(|| AppError::NotFound(format!("Repository '{}' not found", repo_key)))?;
-
-    // Per-repo read authorization (#1803). These routes bypass
-    // repo_visibility_middleware, so enforce admin / public+token-scope /
-    // role-grant+token-scope here; deny with an existence-hiding 404.
-    authorize_tree_read(&state, &auth, repo_id, visibility, &repo_key).await?;
+    let repo = resolve_tree_repo(&state, &auth, &repo_key).await?;
+    let scope = tree_scope(&state, &auth, repo).await?;
+    let scope_ids: Vec<Uuid> = scope.iter().map(|r| r.id).collect();
+    let remote_ids: Vec<Uuid> = scope
+        .iter()
+        .filter(|r| r.repo_type == crate::models::repository::RepositoryType::Remote)
+        .map(|r| r.id)
+        .collect();
 
     let prefix = params.path.unwrap_or_default();
     let prefix_depth = if prefix.is_empty() {
@@ -260,43 +369,57 @@ pub async fn get_tree(
         prefix.chars().filter(|c| *c == '/').count() + 1
     };
 
-    // Query all artifact paths in this repository and derive tree structure.
+    // Query all artifact paths in the scope and derive tree structure.
     // We split each path, pick the segment at the current depth, and group.
-    let rows = sqlx::query!(
+    // For a path several members hold, the row a download through a Virtual
+    // serves comes first (#7274): a non-Remote member's, as the shadowing
+    // guard skips Remote members when one owns the path, then member
+    // priority.
+    #[derive(sqlx::FromRow)]
+    struct TreeRow {
+        id: Uuid,
+        repository_id: Uuid,
+        path: String,
+        size_bytes: i64,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+    let rows: Vec<TreeRow> = sqlx::query_as(
         r#"
         SELECT
             a.id,
+            a.repository_id,
             a.path,
             a.size_bytes,
             a.created_at
         FROM artifacts a
-        WHERE a.repository_id = $1
+        WHERE a.repository_id = ANY($1)
           AND a.is_deleted = false
           AND ($2 = '' OR a.path LIKE $2 || '%' ESCAPE '\')
-        ORDER BY a.path
+        ORDER BY a.path, a.repository_id = ANY($3), array_position($1, a.repository_id)
         "#,
-        repo_id,
-        // #3500: the requested folder is REQUEST input that becomes part of a
-        // `LIKE` pattern, so it must be escaped before it is bound. Unescaped,
-        // a `%` or `_` in the path acted as a wildcard and the listing pulled
-        // in sibling folders, and a backslash — Postgres's DEFAULT `LIKE`
-        // escape character — quoted the character after it, so browsing
-        // `a\b` returned `ab/`'s contents and hid `a\b`'s own.
-        //
-        // Escaped in Rust with `ESCAPE '\'`, rather than the `ESCAPE ''` the
-        // Maven rollup delete guards use (#3492/#3493): there the pattern is
-        // derived in SQL and `escape_like_literal` cannot reach it, and
-        // over-matching is the SAFE direction for a `NOT EXISTS` delete guard.
-        // Here the pattern is a bind parameter, and on a read path
-        // over-matching IS the defect — a folder listing that includes another
-        // folder's entries. Same rule the shared helper documents, applied to
-        // the operand shape this site actually has.
-        if prefix.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", crate::api::handlers::escape_like_literal(&prefix))
-        }
     )
+    .bind(&scope_ids)
+    // #3500: the requested folder is REQUEST input that becomes part of a
+    // `LIKE` pattern, so it must be escaped before it is bound. Unescaped,
+    // a `%` or `_` in the path acted as a wildcard and the listing pulled
+    // in sibling folders, and a backslash — Postgres's DEFAULT `LIKE`
+    // escape character — quoted the character after it, so browsing
+    // `a\b` returned `ab/`'s contents and hid `a\b`'s own.
+    //
+    // Escaped in Rust with `ESCAPE '\'`, rather than the `ESCAPE ''` the
+    // Maven rollup delete guards use (#3492/#3493): there the pattern is
+    // derived in SQL and `escape_like_literal` cannot reach it, and
+    // over-matching is the SAFE direction for a `NOT EXISTS` delete guard.
+    // Here the pattern is a bind parameter, and on a read path
+    // over-matching IS the defect — a folder listing that includes another
+    // folder's entries. Same rule the shared helper documents, applied to
+    // the operand shape this site actually has.
+    .bind(if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", crate::api::handlers::escape_like_literal(&prefix))
+    })
+    .bind(&remote_ids)
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -306,10 +429,18 @@ pub async fn get_tree(
     // as the generic artifact listing does. A held, refused, resolving,
     // unresolvable, draft or soft-deleted version contributes no node, and a
     // folder that held versions alone fill is left out. Other formats pass.
+    // Each row is decided on the member that holds it, and a path keeps its
+    // first visible row only.
     let mut gate = crate::api::handlers::mcp::GenericArtifactGate::new(&state, auth.as_ref());
-    let mut visible_rows = Vec::with_capacity(rows.len());
+    let mut visible_rows: Vec<TreeRow> = Vec::with_capacity(rows.len());
     for row in rows {
-        if gate.visible_listed(repo_id, &row.path).await {
+        if visible_rows
+            .last()
+            .is_some_and(|last| last.path == row.path)
+        {
+            continue;
+        }
+        if gate.visible_listed(row.repository_id, &row.path).await {
             visible_rows.push(row);
         }
     }
@@ -405,32 +536,9 @@ pub async fn get_content(
     Query(params): Query<ContentQuery>,
     base: crate::api::extractors::RequestBaseUrl,
 ) -> Result<axum::response::Response> {
-    // Verify repository exists and check visibility
-    let repo_row: Option<(
-        Uuid,
-        crate::models::repository::RepositoryVisibility,
-        String,
-        String,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, visibility, storage_backend, storage_path, format::text FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
-    )
-    .bind(&params.repository_key)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let repo = resolve_tree_repo(&state, &auth, &params.repository_key).await?;
+    let root_visibility = repo.visibility;
 
-    let (repo_id, visibility, storage_backend, storage_path, format) =
-        repo_row.ok_or_else(|| {
-            AppError::NotFound(format!("Repository '{}' not found", params.repository_key))
-        })?;
-
-    // Per-repo read authorization (#1803). These routes bypass
-    // repo_visibility_middleware, so enforce admin / public+token-scope /
-    // role-grant+token-scope here; deny with an existence-hiding 404.
-    authorize_tree_read(&state, &auth, repo_id, visibility, &params.repository_key).await?;
-
-    // Look up the artifact by repository_id + path
     #[derive(sqlx::FromRow)]
     struct ArtifactRow {
         id: uuid::Uuid,
@@ -439,83 +547,110 @@ pub async fn get_content(
         storage_key: String,
     }
 
-    let artifact = sqlx::query_as::<_, ArtifactRow>(
-        r#"
-        SELECT id, size_bytes, content_type, storage_key
-        FROM artifacts
-        WHERE repository_id = $1 AND path = $2 AND is_deleted = false
-        "#,
-    )
-    .bind(repo_id)
-    .bind(&params.path)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?
-    .ok_or_else(|| AppError::NotFound(format!("Artifact '{}' not found", params.path)))?;
-
-    // MCP serve decision (#5253): a server version a reader is not served
-    // now (draft, held, refused, resolving, unresolvable, soft-deleted, or
-    // matched by a deny list) is the same 404 as a path that does not exist,
-    // decided before any byte is read. A holder reads every stored version.
-    if !crate::api::handlers::mcp::GenericArtifactGate::new(&state, auth.as_ref())
-        .visible(repo_id, &params.path)
+    // The first repository in the scope that serves the path, in the order a
+    // download through a Virtual walks its members (#7274). A member without
+    // the path, whose MCP gate hides it or whose cache row nothing vouches
+    // for answers as though it had no row, and the walk goes on. A quarantine
+    // hold or a cache refusal is terminal, as on a download.
+    let mut served = None;
+    let mut gate = crate::api::handlers::mcp::GenericArtifactGate::new(&state, auth.as_ref());
+    let scope = match content_scope(&state, &auth, repo, &params.path).await? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(refusal),
+    };
+    for member in scope {
+        // Look up the artifact by repository_id + path
+        let artifact = sqlx::query_as::<_, ArtifactRow>(
+            r#"
+            SELECT id, size_bytes, content_type, storage_key
+            FROM artifacts
+            WHERE repository_id = $1 AND path = $2 AND is_deleted = false
+            "#,
+        )
+        .bind(member.id)
+        .bind(&params.path)
+        .fetch_optional(&state.db)
         .await
-    {
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some(artifact) = artifact else {
+            continue;
+        };
+
+        // MCP serve decision (#5253): a server version a reader is not served
+        // now (draft, held, refused, resolving, unresolvable, soft-deleted, or
+        // matched by a deny list) is the same 404 as a path that does not
+        // exist, decided before any byte is read. A holder reads every stored
+        // version.
+        if !gate.visible(member.id, &params.path).await {
+            continue;
+        }
+        // Check quarantine status before serving; an OCI manifest is gated with
+        // every alias of its digest (#5457).
+        crate::services::oci_manifests::enforce_path_download_gate(
+            &state.db,
+            artifact.id,
+            &params.path,
+        )
+        .await?;
+        // #5452: an MCP server version's content is its served (pinned)
+        // document, as the registry serves it, never the stored submission.
+        // The quarantine gate above applies to it as to the download.
+        if member.format == "mcp" {
+            if let Some(doc) =
+                crate::api::handlers::mcp::served_server_json(&state.db, artifact.id, base.as_str())
+                    .await?
+            {
+                return Ok(
+                    crate::api::handlers::repositories::mcp_server_json_response(&doc, false),
+                );
+            }
+        }
+
+        // #6433: a proxy-cache row is read only after its cache sidecar is
+        // checked: held is the 409, a refusal the 403, and one nothing vouches
+        // for is not shown.
+        match crate::api::handlers::proxy_helpers::vouched_row(
+            &state,
+            member.id,
+            Some(artifact),
+            |a| {
+                crate::api::handlers::proxy_helpers::ServedRowRef::new(
+                    &a.storage_key,
+                    Some(a.size_bytes),
+                )
+            },
+        )
+        .await
+        {
+            Ok(Some(artifact)) => {
+                served = Some((member, artifact));
+                break;
+            }
+            Ok(None) => continue,
+            Err(refusal) => return Ok(refusal),
+        }
+    }
+    let Some((member, artifact)) = served else {
         return Err(AppError::NotFound(format!(
             "Artifact '{}' not found",
             params.path
         )));
-    }
-    // #5452: an MCP server version's content is its served (pinned)
-    // document, as the registry serves it, never the stored submission.
-    if format == "mcp" {
-        if let Some(doc) =
-            crate::api::handlers::mcp::served_server_json(&state.db, artifact.id, base.as_str())
-                .await?
-        {
-            return Ok(crate::api::handlers::repositories::mcp_server_json_response(&doc, false));
-        }
-    }
+    };
 
     // Fetch content from storage
     let location = crate::storage::StorageLocation {
-        backend: storage_backend,
-        path: storage_path,
+        backend: member.storage_backend,
+        path: member.storage_path,
     };
     let storage = state.storage_for_repo(&location)?;
-    // Check quarantine status before serving; an OCI manifest is gated with
-    // every alias of its digest (#5457).
-    crate::services::oci_manifests::enforce_path_download_gate(
-        &state.db,
-        artifact.id,
-        &params.path,
-    )
-    .await?;
-    // #6433: a proxy-cache row is read only after its cache sidecar is
-    // checked: held is the 409, a refusal the 403, and one nothing vouches
-    // for is not shown.
-    let artifact = match crate::api::handlers::proxy_helpers::vouched_row(
-        &state,
-        repo_id,
-        Some(artifact),
-        |a| {
-            crate::api::handlers::proxy_helpers::ServedRowRef::new(
-                &a.storage_key,
-                Some(a.size_bytes),
-            )
-        },
-    )
-    .await
-    {
-        Ok(Some(artifact)) => artifact,
-        Ok(None) => {
-            return Err(AppError::NotFound(format!(
-                "Artifact '{}' not found",
-                params.path
-            )))
-        }
-        Err(refusal) => return Ok(refusal),
+    // A shared cache may keep the bytes only when the repository asked for
+    // and the one serving them are both public (#7274)
+    let visibility = if root_visibility == crate::models::repository::RepositoryVisibility::Public {
+        member.visibility
+    } else {
+        root_visibility
     };
+    let format = member.format;
 
     // #6465: a preview reads only its first `max_bytes` (at most
     // TREE_PREVIEW_MAX_BYTES), a download streams, so neither holds the whole
@@ -1739,5 +1874,404 @@ mod content_streaming_tests_6465 {
             StatusCode::OK,
             "the scoped admin token still browses A, inside its scope"
         );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod virtual_tree_tests_7274 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+
+    /// Seed `path` with `content` in a member repository
+    async fn seed(
+        state: &SharedState,
+        pool: &sqlx::PgPool,
+        member: (Uuid, &str, &std::path::Path),
+        path: &str,
+        content: &'static [u8],
+        user_id: Uuid,
+    ) -> Uuid {
+        let info = tdh::make_repo_info(member.0, member.1, member.2, "local", None);
+        tdh::seed_artifact(
+            state,
+            pool,
+            &info,
+            path,
+            path,
+            path.rsplit('/').next().unwrap_or(path),
+            "1.0.0",
+            "text/plain",
+            Bytes::from_static(content),
+            user_id,
+        )
+        .await
+    }
+
+    /// The names `GET /tree?path=<folder>` lists for `app`, sorted
+    async fn names(app: axum::Router, key: &str, folder: &str) -> Vec<String> {
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!("/?repository_key={key}&path={folder}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "GET /tree {key} {folder}");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("tree JSON");
+        let mut out: Vec<String> = v["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|n| n["name"].as_str().expect("name").to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// #7274: a Virtual's tree lists its members' files and `/content` serves
+    /// them, where it listed nothing and answered 404
+    #[tokio::test]
+    async fn virtual_tree_reads_its_members_7274() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (local, local_key, local_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (virt, virt_key, virt_dir) = tdh::create_repo(&pool, "virtual", "generic").await;
+        tdh::publish_repo(&pool, local).await;
+        tdh::publish_repo(&pool, virt).await;
+        tdh::link_virtual_member(&pool, virt, local, 0).await;
+        let state = tdh::build_state(pool.clone(), local_dir.to_str().unwrap());
+        seed(
+            &state,
+            &pool,
+            (local, &local_key, &local_dir),
+            "example/v1/manifest.json",
+            b"manifest-7274",
+            user_id,
+        )
+        .await;
+
+        let root = names(tdh::router_anon(router(), state.clone()), &virt_key, "").await;
+        let folder = names(
+            tdh::router_anon(router(), state.clone()),
+            &virt_key,
+            "example/v1",
+        )
+        .await;
+        let (status, body, headers) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!(
+                "/content?repository_key={virt_key}&path=example/v1/manifest.json"
+            )),
+        )
+        .await;
+
+        tdh::cleanup_member_repo(&pool, local, &local_dir).await;
+        tdh::cleanup(&pool, virt, user_id).await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+
+        assert_eq!(root, vec!["example"]);
+        assert_eq!(folder, vec!["manifest.json"]);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"manifest-7274");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
+    }
+
+    /// #7274: a member the caller may not read adds nothing to the Virtual's
+    /// tree and serves nothing through it, a token scoped to the Virtual
+    /// reaches the members its owner may read and one scoped elsewhere does
+    /// not, a path two members hold is listed once and served from the
+    /// member a download walks first, and a private member's bytes are not
+    /// marked for shared caches through a public Virtual
+    #[tokio::test]
+    async fn virtual_tree_keeps_member_gates_7274() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (first, first_key, first_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (second, second_key, second_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (private, private_key, private_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (other, _, other_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (virt, virt_key, virt_dir) = tdh::create_repo(&pool, "virtual", "generic").await;
+        for id in [first, second, virt] {
+            tdh::publish_repo(&pool, id).await;
+        }
+        tdh::grant_repo_role(&pool, private, user_id, "reader").await;
+        tdh::link_virtual_member(&pool, virt, first, 0).await;
+        tdh::link_virtual_member(&pool, virt, second, 1).await;
+        tdh::link_virtual_member(&pool, virt, private, 2).await;
+        let state = tdh::build_state(pool.clone(), first_dir.to_str().unwrap());
+        seed(
+            &state,
+            &pool,
+            (first, &first_key, &first_dir),
+            "dup.txt",
+            b"first",
+            user_id,
+        )
+        .await;
+        seed(
+            &state,
+            &pool,
+            (second, &second_key, &second_dir),
+            "dup.txt",
+            b"second",
+            user_id,
+        )
+        .await;
+        seed(
+            &state,
+            &pool,
+            (second, &second_key, &second_dir),
+            "only2.txt",
+            b"two",
+            user_id,
+        )
+        .await;
+        seed(
+            &state,
+            &pool,
+            (private, &private_key, &private_dir),
+            "secret.txt",
+            b"secret-7274",
+            user_id,
+        )
+        .await;
+
+        let content = |app: axum::Router, path: &str| {
+            let uri = format!("/content?repository_key={virt_key}&path={path}");
+            async move { tdh::send_with_headers(app, tdh::get(uri)).await }
+        };
+        let user = tdh::make_auth(user_id, &username);
+        let mut scoped_virtual = user.clone();
+        scoped_virtual.is_api_token = true;
+        scoped_virtual.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![virt]);
+        let mut scoped_elsewhere = user.clone();
+        scoped_elsewhere.is_api_token = true;
+        scoped_elsewhere.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![other]);
+
+        let anon_tree = names(tdh::router_anon(router(), state.clone()), &virt_key, "").await;
+        let anon_secret = content(tdh::router_anon(router(), state.clone()), "secret.txt").await;
+        let anon_dup = content(tdh::router_anon(router(), state.clone()), "dup.txt").await;
+        let user_tree = names(
+            tdh::router_with_auth(router(), state.clone(), user.clone()),
+            &virt_key,
+            "",
+        )
+        .await;
+        let user_secret = content(
+            tdh::router_with_auth(router(), state.clone(), user.clone()),
+            "secret.txt",
+        )
+        .await;
+        let virt_scoped_tree = names(
+            tdh::router_with_auth(router(), state.clone(), scoped_virtual.clone()),
+            &virt_key,
+            "",
+        )
+        .await;
+        let elsewhere_tree = names(
+            tdh::router_with_auth(router(), state.clone(), scoped_elsewhere.clone()),
+            &virt_key,
+            "",
+        )
+        .await;
+        let elsewhere_secret = content(
+            tdh::router_with_auth(router(), state.clone(), scoped_elsewhere),
+            "secret.txt",
+        )
+        .await;
+
+        for (id, dir) in [
+            (first, &first_dir),
+            (second, &second_dir),
+            (private, &private_dir),
+            (other, &other_dir),
+        ] {
+            tdh::cleanup_member_repo(&pool, id, dir).await;
+        }
+        tdh::cleanup(&pool, virt, user_id).await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+
+        assert_eq!(anon_tree, vec!["dup.txt", "only2.txt"]);
+        assert_eq!(anon_secret.0, StatusCode::NOT_FOUND);
+        assert!(!anon_secret.1.windows(11).any(|w| w == b"secret-7274"));
+        assert_eq!(anon_dup.0, StatusCode::OK);
+        assert_eq!(&anon_dup.1[..], b"first", "the member walked first serves");
+        assert_eq!(user_tree, vec!["dup.txt", "only2.txt", "secret.txt"]);
+        assert_eq!(user_secret.0, StatusCode::OK);
+        assert_eq!(&user_secret.1[..], b"secret-7274");
+        assert_eq!(
+            user_secret
+                .2
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=3600"),
+            "a private member's bytes stay out of shared caches"
+        );
+        assert_eq!(virt_scoped_tree, vec!["dup.txt", "only2.txt", "secret.txt"]);
+        assert_eq!(elsewhere_tree, vec!["dup.txt", "only2.txt"]);
+        assert_eq!(elsewhere_secret.0, StatusCode::NOT_FOUND);
+    }
+
+    /// A state with a proxy service, so Remote members are in play on a
+    /// Virtual walk as on the download route
+    fn proxy_state(pool: &sqlx::PgPool, dir: &std::path::Path) -> SharedState {
+        let dir = dir.to_str().expect("utf-8 temp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir);
+        tdh::build_state_with_proxy(pool.clone(), dir, proxy)
+    }
+
+    /// #7274, B9: when a hosted member owns a path, the Virtual's tree shows
+    /// and serves the hosted file, not a higher-priority Remote member's
+    /// cached copy, as the download does
+    #[tokio::test]
+    async fn virtual_tree_prefers_the_hosted_owner_over_a_remote_7274() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (remote, remote_key, remote_dir) = tdh::create_repo(&pool, "remote", "generic").await;
+        let (local, local_key, local_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (virt, virt_key, virt_dir) = tdh::create_repo(&pool, "virtual", "generic").await;
+        for id in [remote, local, virt] {
+            tdh::publish_repo(&pool, id).await;
+        }
+        tdh::link_virtual_member(&pool, virt, remote, 0).await;
+        tdh::link_virtual_member(&pool, virt, local, 1).await;
+        let state = proxy_state(&pool, &virt_dir);
+        seed(
+            &state,
+            &pool,
+            (remote, &remote_key, &remote_dir),
+            "x.tgz",
+            b"remote-bytes",
+            user_id,
+        )
+        .await;
+        let hosted = seed(
+            &state,
+            &pool,
+            (local, &local_key, &local_dir),
+            "x.tgz",
+            b"local",
+            user_id,
+        )
+        .await;
+
+        let (tree_status, tree) = tdh::send(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!("/?repository_key={virt_key}")),
+        )
+        .await;
+        let (status, body) = tdh::send(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!("/content?repository_key={virt_key}&path=x.tgz")),
+        )
+        .await;
+        let (download, download_body) = tdh::send(
+            tdh::router_anon(
+                crate::api::handlers::repositories::download_router(),
+                state.clone(),
+            ),
+            tdh::get(format!("/{virt_key}/download/x.tgz")),
+        )
+        .await;
+
+        for (id, dir) in [(remote, &remote_dir), (local, &local_dir)] {
+            tdh::cleanup_member_repo(&pool, id, dir).await;
+        }
+        tdh::cleanup(&pool, virt, user_id).await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+
+        assert_eq!(tree_status, StatusCode::OK);
+        let tree: serde_json::Value = serde_json::from_slice(&tree).expect("tree JSON");
+        let nodes = tree["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "{tree}");
+        assert_eq!(
+            nodes[0]["id"],
+            hosted.to_string(),
+            "the hosted row is listed"
+        );
+        assert_eq!(nodes[0]["size_bytes"], 5);
+        assert_eq!(
+            (download, &download_body[..]),
+            (StatusCode::OK, &b"local"[..])
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            &body[..],
+            b"local",
+            "the tree serves what the download serves"
+        );
+    }
+
+    /// #7274, #4442: a Virtual whose Remote member scans on proxy refuses the
+    /// member's cached file on the tree content as the download refuses it
+    #[tokio::test]
+    async fn virtual_tree_content_follows_the_scan_policy_refusal_7274() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (remote, remote_key, virt, virt_key) =
+            tdh::create_remote_and_virtual(&pool, "npm", "http://127.0.0.1:9").await;
+        tdh::publish_repo(&pool, virt).await;
+        tdh::enable_proxy_scan(&pool, remote, "fail_open").await;
+        let remote_dir = std::env::temp_dir().join(format!("ph-test-{remote}"));
+        let virt_dir = std::env::temp_dir().join(format!("ph-test-{virt}"));
+        let state = proxy_state(&pool, &virt_dir);
+        let path = "left-pad/-/left-pad-1.3.0.tgz";
+        seed(
+            &state,
+            &pool,
+            (remote, &remote_key, &remote_dir),
+            path,
+            b"cached-unscanned",
+            user_id,
+        )
+        .await;
+
+        let (status, body) = tdh::send(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!("/content?repository_key={virt_key}&path={path}")),
+        )
+        .await;
+        let (download, _) = tdh::send(
+            tdh::router_anon(
+                crate::api::handlers::repositories::download_router(),
+                state.clone(),
+            ),
+            tdh::get(format!("/{virt_key}/download/{path}")),
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            .bind(remote)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, remote, &remote_dir).await;
+        tdh::cleanup(&pool, virt, user_id).await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+
+        assert_eq!(download, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("refusal JSON");
+        assert_eq!(json["error"], "scan_on_proxy_route_required");
     }
 }
