@@ -338,6 +338,9 @@ mod tests {
         .execute(&pool)
         .await
         .expect("finish late");
+        // A failed scan created after the baseline is in the download gate's
+        // window (every row after the baseline counts).
+        let after_base = f.scan("image", "failed", "complete", 4790).await;
         // A queued scan older than the baseline is left for the queue.
         let running = f.scan("image", "running", "complete", 4950).await;
         // external: never superseded.
@@ -356,10 +359,12 @@ mod tests {
 
         assert_eq!(deleted, 2, "the two superseded image scans");
         assert!(!left.contains(&old1) && !left.contains(&old2));
-        for kept in [base, partial, late_fail, running, ext1, ext2, dep1, dep2] {
+        for kept in [
+            base, partial, late_fail, after_base, running, ext1, ext2, dep1, dep2,
+        ] {
             assert!(left.contains(&kept), "{kept} must be kept");
         }
-        assert_eq!(findings, 8, "the deleted scans' findings go with them");
+        assert_eq!(findings, 9, "the deleted scans' findings go with them");
     }
 
     /// Nothing younger than the period is deleted, superseded or not.
