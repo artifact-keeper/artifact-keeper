@@ -207,6 +207,21 @@ mod tests {
 
     use crate::api::handlers::test_db_helpers as tdh;
 
+    /// A prune pass is global, so the database tests below take turns: one
+    /// test's pass would otherwise delete another's fixture mid-test. nextest
+    /// runs each test in its own process, so this is a session advisory lock
+    /// on a connection of its own, released when the connection closes
+    /// (including on panic).
+    async fn serial(pool: &PgPool) -> sqlx::PgConnection {
+        let mut conn = pool.acquire().await.expect("connection").detach();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(0x5352_7233_i64)
+            .execute(&mut conn)
+            .await
+            .expect("retention test lock");
+        conn
+    }
+
     struct Fixture {
         pool: PgPool,
         repo_id: Uuid,
@@ -321,6 +336,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
+        let _serial = serial(&pool).await;
         let f = Fixture::new(pool.clone()).await;
         // image: two superseded scans (one failed), the baseline, and a
         // partial rescan after it, which the gate still grades.
@@ -374,6 +390,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
+        let _serial = serial(&pool).await;
         let f = Fixture::new(pool.clone()).await;
         let old = f.scan("image", "completed", "complete", 3000).await;
         let base = f.scan("image", "completed", "complete", 2900).await;
@@ -393,6 +410,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
+        let _serial = serial(&pool).await;
         let source = Fixture::new(pool.clone()).await;
         let copy = Fixture::new(pool.clone()).await;
         let old = source.scan("image", "completed", "complete", 5000).await;
