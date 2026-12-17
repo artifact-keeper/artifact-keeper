@@ -3139,7 +3139,13 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
     .await;
 
     match finalized {
-        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(result) if result.rows_affected() == 1 => {
+            crate::services::metrics_service::record_replication_transfer(
+                task.peer_instance_id,
+                true,
+                bytes_transferred,
+            );
+        }
         Ok(_) => {
             tracing::warn!(
                 "Sync task {} finished but its claim was lost (expired and recovered); \
@@ -3674,7 +3680,13 @@ async fn handle_transfer_failure_scoped(
     };
 
     match failed {
-        Ok(true) => {}
+        Ok(true) => {
+            crate::services::metrics_service::record_replication_transfer(
+                task.peer_instance_id,
+                false,
+                0,
+            );
+        }
         Ok(false) => {
             tracing::warn!(
                 "Sync task {} failed here but its claim was lost (expired and recovered); \
@@ -7270,6 +7282,36 @@ mod tests {
         assert_eq!((status.as_str(), retry_count, token), ("pending", 0, None));
 
         teardown_claim_fixture(&f).await;
+    }
+
+    /// #6550: a delivered transfer and a failed one each count once per peer,
+    /// and the delivered bytes are summed.
+    #[tokio::test]
+    async fn transfer_outcomes_are_counted_per_peer_6550() {
+        let Some(f) = setup_claim_fixture(2).await else {
+            return;
+        };
+        let claimed = claim_all(&f, 5, 5, "worker-6550", 60.0).await;
+        assert_eq!(claimed.len(), 2);
+
+        let recorder = crate::services::metrics_service::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            handle_transfer_success(&f.pool, &claimed[0], 3).await;
+            handle_transfer_failure(&f.pool, &claimed[1], "boom", fast_retry_policy()).await;
+        }
+        let out = handle.render();
+        teardown_claim_fixture(&f).await;
+
+        let peer = f.peer_id;
+        for line in [
+            format!("ak_replication_transfers_total{{peer_id=\"{peer}\",result=\"success\"}} 1"),
+            format!("ak_replication_transfers_total{{peer_id=\"{peer}\",result=\"failure\"}} 1"),
+            format!("ak_replication_transferred_bytes_total{{peer_id=\"{peer}\"}} 3"),
+        ] {
+            assert!(out.contains(&line), "missing {line} in: {out}");
+        }
     }
 
     // -----------------------------------------------------------------------
