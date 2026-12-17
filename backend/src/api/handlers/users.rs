@@ -152,7 +152,21 @@ pub struct ListUsersQuery {
     pub is_service_account: Option<bool>,
     pub page: Option<u32>,
     pub per_page: Option<u32>,
+    /// `username` (default), `email`, `display_name`, `auth_provider` or
+    /// `created_at` (#5844)
+    pub sort_by: Option<String>,
+    /// `asc` (default) or `desc`
+    pub sort_order: Option<String>,
 }
+
+/// Columns `GET /api/v1/users` sorts by, the first is the default (#5844)
+const USER_SORT_COLUMNS: &[(&str, &str)] = &[
+    ("username", "username"),
+    ("email", "email"),
+    ("display_name", "display_name"),
+    ("auth_provider", "auth_provider::text"),
+    ("created_at", "created_at"),
+];
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateUserRequest {
@@ -249,6 +263,7 @@ pub(crate) fn user_to_response(user: User) -> AdminUserResponse {
     params(ListUsersQuery),
     responses(
         (status = 200, description = "List of users", body = UserListResponse),
+        (status = 400, description = "Unknown sort_by or sort_order"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -274,12 +289,17 @@ pub async fn list_users(
         .as_ref()
         .map(|s| format!("%{}%", crate::api::handlers::escape_like_literal(s)));
 
-    let users = sqlx::query_as!(
-        User,
+    let order_by = crate::api::handlers::list_order_by(
+        USER_SORT_COLUMNS,
+        query.sort_by.as_deref(),
+        query.sort_order.as_deref(),
+        "id",
+    )?;
+    let users_sql = format!(
         r#"
         SELECT
             id, username, email, password_hash, display_name,
-            auth_provider as "auth_provider: AuthProvider",
+            auth_provider,
             external_id, is_admin, is_active, is_service_account, must_change_password,
             totp_secret, totp_enabled, totp_backup_codes, totp_verified_at,
             failed_login_attempts, locked_until, last_failed_login_at,
@@ -289,20 +309,21 @@ pub async fn list_users(
           AND ($2::boolean IS NULL OR is_active = $2)
           AND ($3::boolean IS NULL OR is_admin = $3)
           AND ($4::boolean IS NULL OR is_service_account = $4)
-        ORDER BY username
+        {order_by}
         OFFSET $5
         LIMIT $6
-        "#,
-        search_pattern,
-        query.is_active,
-        query.is_admin,
-        query.is_service_account,
-        offset,
-        per_page as i64
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+        "#
+    );
+    let users = sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(&*users_sql))
+        .bind(&search_pattern)
+        .bind(query.is_active)
+        .bind(query.is_admin)
+        .bind(query.is_service_account)
+        .bind(offset)
+        .bind(per_page as i64)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     // The pagination total is a SECOND statement over the same table, so every
     // filter added above must be added here too (#3634). Filtering only the page
@@ -2619,7 +2640,7 @@ mod tests {
             rest[start..start + end].trim_end().to_string()
         }
 
-        let page = where_clause(src, "let users = sqlx::query_as!(", "ORDER BY");
+        let page = where_clause(src, "let users_sql = format!(", "{order_by}");
         let count = where_clause(src, "let total = sqlx::query_scalar!(", "\"#");
 
         assert_eq!(
@@ -4959,5 +4980,70 @@ mod token_list_restriction_tests_6943 {
             assert!(t["repo_selector"].is_null(), "{uri}: {t}");
             assert_eq!(t["repository_ids"], repo, "{uri}: {t}");
         }
+    }
+}
+
+/// #5844: the user list sorts in SQL, so a sort covers every page
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod list_sort_tests_5844 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use axum::Extension;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn page_two_sorted_by_username_desc_is_the_true_second_page_5844() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let tag = Uuid::new_v4().simple().to_string();
+        let names: Vec<String> = (0..5).map(|i| format!("s5844-{tag}-{i}")).collect();
+        for name in &names {
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider) \
+                 VALUES ($1, $2, $3, 'x', 'local')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(name)
+            .bind(format!("{name}@example.test"))
+            .execute(&pool)
+            .await
+            .expect("seed user");
+        }
+        let auth = tdh::admin_auth(admin_id, &admin_name);
+        let app = || {
+            super::router()
+                .with_state(state.clone())
+                .layer(Extension(auth.clone()))
+        };
+
+        let (status, body) = tdh::send(
+            app(),
+            tdh::get(format!(
+                "/?search=s5844-{tag}&per_page=2&page=2&sort_by=username&sort_order=desc"
+            )),
+        )
+        .await;
+        let (bad, _) = tdh::send(app(), tdh::get("/?sort_by=password_hash".to_string())).await;
+
+        sqlx::query("DELETE FROM users WHERE username LIKE $1")
+            .bind(format!("s5844-{tag}-%"))
+            .execute(&pool)
+            .await
+            .ok();
+
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let got: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, [names[2].as_str(), names[1].as_str()]);
+        assert_eq!(bad, StatusCode::BAD_REQUEST);
     }
 }
