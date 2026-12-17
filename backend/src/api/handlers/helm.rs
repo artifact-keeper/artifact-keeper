@@ -5172,3 +5172,43 @@ mod hosted_serve_verification_4989_tests {
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `index.yaml` at its last publish, so on main it
+    /// was held and no chart resolved. The young chart stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_index_and_holds_the_young_chart_7237() {
+        let index = b"apiVersion: v1\nentries:\n  demo:\n    - name: demo\n      version: 1.0.0\n      urls: [charts/demo-1.0.0.tgz]\n    - name: demo\n      version: 2.0.0\n      urls: [charts/demo-2.0.0.tgz]\n";
+        tdh::assert_age_policy_statuses(
+            "helm",
+            super::router,
+            vec![
+                file("index.yaml", index, true),
+                file("charts/demo-1.0.0.tgz", b"old chart", false),
+                file("charts/demo-2.0.0.tgz", b"young chart", true),
+            ],
+            &[
+                ("index.yaml", OK),
+                ("charts/demo-1.0.0.tgz", OK),
+                ("charts/demo-2.0.0.tgz", HELD),
+            ],
+        )
+        .await;
+    }
+}

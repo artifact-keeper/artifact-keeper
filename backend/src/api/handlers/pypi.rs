@@ -1340,9 +1340,22 @@ async fn simple_project(
                         // below. Locals stay unfiltered (they are not gated);
                         // filtering the remote member here mirrors the direct
                         // simple-index path so a young version of a gated member
-                        // is not leaked through the virtual listing.
+                        // is not leaked through the virtual listing. The
+                        // member's own Package Age Policy hides its held files
+                        // the same way (#7177).
                         let ct = content_type.clone().unwrap_or_default();
-                        let content = if wants_json && ct.contains("json") {
+                        // Filter the body for what it is, whatever it is labelled
+                        // and whatever the client asked for, or it reaches the
+                        // union unfiltered (#7177). The label only decides a body
+                        // the sniff can't place.
+                        let (is_json, is_html) = match sniff_simple_index(&content) {
+                            SniffedSimpleIndex::Json => (true, false),
+                            SniffedSimpleIndex::Html => (false, true),
+                            SniffedSimpleIndex::Binary => {
+                                (ct.contains("json"), ct.contains("text/html"))
+                            }
+                        };
+                        let content = if is_json {
                             let filtered = filter_pypi_simple_json_response(
                                 &state,
                                 &member_info,
@@ -1352,7 +1365,7 @@ async fn simple_project(
                             )
                             .await;
                             Bytes::from(filtered)
-                        } else if ct.contains("text/html") {
+                        } else if is_html {
                             let filtered = filter_pypi_simple_html_response(
                                 &state,
                                 &member_info,
@@ -3114,6 +3127,20 @@ fn pypi_file_serve_key(
     )
 }
 
+/// Filter a rewritten PEP 691 JSON simple index for `repo`: the age gate
+/// first, then the Package Age Policy's held files (#7177).
+async fn filter_pypi_simple_json_response(
+    state: &SharedState,
+    repo: &RepoInfo,
+    effective_upstream: &str,
+    project: &str,
+    json: String,
+) -> String {
+    let json =
+        age_gate_pypi_simple_json_response(state, repo, effective_upstream, project, json).await;
+    hide_held_pypi_simple_json(state, repo, effective_upstream, project, json).await
+}
+
 /// Apply the age-gate listing filter to a rewritten PEP 691 JSON simple
 /// index (#1944). The JSON and HTML representations of one index must
 /// withhold the same young versions, or a JSON-negotiating client (modern
@@ -3123,7 +3150,7 @@ fn pypi_file_serve_key(
 /// resolution failure returns a structurally valid empty listing. The
 /// download path re-checks every version independently and fails closed, so
 /// enforcement never rests on this listing-side filter.
-async fn filter_pypi_simple_json_response(
+async fn age_gate_pypi_simple_json_response(
     state: &SharedState,
     repo: &RepoInfo,
     effective_upstream: &str,
@@ -3166,6 +3193,20 @@ async fn filter_pypi_simple_json_response(
     json
 }
 
+/// Filter a PyPI simple-index **HTML** body for `repo`: the age gate first,
+/// then the Package Age Policy's held files (#7177).
+async fn filter_pypi_simple_html_response(
+    state: &SharedState,
+    repo: &RepoInfo,
+    effective_upstream: &str,
+    project: &str,
+    html: String,
+) -> String {
+    let html =
+        age_gate_pypi_simple_html_response(state, repo, effective_upstream, project, html).await;
+    hide_held_pypi_simple_html(state, repo, effective_upstream, project, html).await
+}
+
 /// Age-gate a PyPI simple-index **HTML** body (PEP 503) for a single repo,
 /// dropping the download links of upstream versions younger than the repo's
 /// threshold. Sibling of [`filter_pypi_simple_json_response`] for the HTML
@@ -3173,7 +3214,7 @@ async fn filter_pypi_simple_json_response(
 /// loop can apply the SAME per-member filter (#2066). Returns the input
 /// unchanged when the gate is not applicable or the publish times cannot be
 /// resolved (same data-dependent behavior as the original inline block).
-async fn filter_pypi_simple_html_response(
+async fn age_gate_pypi_simple_html_response(
     state: &SharedState,
     repo: &RepoInfo,
     effective_upstream: &str,
@@ -3228,6 +3269,90 @@ async fn filter_pypi_simple_html_response(
         Ok(filtered) => filtered,
         Err(_) => html,
     }
+}
+
+/// The Package Age Policy of `repo` when it is on, so a listing only pays for
+/// the hold when there is one.
+async fn pypi_listing_hold(
+    state: &SharedState,
+    repo: &RepoInfo,
+) -> Option<crate::services::quarantine_service::QuarantineConfig> {
+    if repo.repo_type != RepositoryType::Remote {
+        return None;
+    }
+    let hold = crate::services::quarantine_service::resolve_config(&state.db, repo.id).await;
+    crate::services::quarantine_service::should_quarantine(&hold).then_some(hold)
+}
+
+/// Upload times per file and per version from the upstream JSON API, for the
+/// files a listing does not date itself. Empty when the upstream has no such
+/// API or it fails: those files stay listed and keep their own hold.
+async fn pypi_listing_upload_times(
+    state: &SharedState,
+    repo: &RepoInfo,
+    effective_upstream: &str,
+    project: &str,
+) -> crate::services::upstream_metadata::PypiUploadTimes {
+    let (Some(svc), Ok(client)) = (state.age_gate_service.as_ref(), metadata_http_client()) else {
+        return Default::default();
+    };
+    svc.metadata_cache()
+        .fetch_pypi_upload_times(&client, repo.id, effective_upstream, project)
+        .await
+        .unwrap_or_default()
+}
+
+/// Leave out of a Remote's PEP 691 listing the files its Package Age Policy
+/// still holds (#7177), so pip never picks a file whose download answers 409.
+async fn hide_held_pypi_simple_json(
+    state: &SharedState,
+    repo: &RepoInfo,
+    effective_upstream: &str,
+    project: &str,
+    json: String,
+) -> String {
+    use crate::services::quarantine_service::{
+        hide_held_pypi_json_files, pypi_json_has_undated_files,
+    };
+
+    let Some(hold) = pypi_listing_hold(state, repo).await else {
+        return json;
+    };
+    let Ok(mut index) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return json;
+    };
+    let upstream = if pypi_json_has_undated_files(&index) {
+        pypi_listing_upload_times(state, repo, effective_upstream, project).await
+    } else {
+        Default::default()
+    };
+    if !hide_held_pypi_json_files(&hold, &mut index, &upstream, Utc::now()) {
+        return json;
+    }
+    serde_json::to_string(&index).unwrap_or(json)
+}
+
+/// The HTML twin of [`hide_held_pypi_simple_json`].
+async fn hide_held_pypi_simple_html(
+    state: &SharedState,
+    repo: &RepoInfo,
+    effective_upstream: &str,
+    project: &str,
+    html: String,
+) -> String {
+    use crate::services::quarantine_service::{
+        hide_held_pypi_html_files, pypi_html_has_undated_files,
+    };
+
+    let Some(hold) = pypi_listing_hold(state, repo).await else {
+        return html;
+    };
+    let upstream = if pypi_html_has_undated_files(&html) {
+        pypi_listing_upload_times(state, repo, effective_upstream, project).await
+    } else {
+        Default::default()
+    };
+    hide_held_pypi_html_files(&hold, &html, &upstream, Utc::now()).unwrap_or(html)
 }
 
 /// `Accept` for the age gate's simple-index read: the PEP 691 representation
@@ -4198,6 +4323,8 @@ async fn serve_file(
     // the cache may have been refilled after the row was written.
     let mut served_size = artifact.size_bytes;
     let mut served_sha = artifact.checksum_sha256.clone();
+    // The length of a refetched body, when one was refetched (#7212)
+    let refetched_len = std::sync::OnceLock::<Option<u64>>::new();
     let stream = if repo.repo_type == RepositoryType::Remote {
         if let (Some(ref upstream_url), Some(ref proxy)) =
             (&repo.upstream_url, &state.proxy_service)
@@ -4265,6 +4392,7 @@ async fn serve_file(
                     Err(resp) => return Err(resp),
                 }
             }
+            let refetched_len = &refetched_len;
             get_remote_cached_or_refetch_stream(
                 storage.clone(),
                 &artifact.storage_key,
@@ -4274,7 +4402,7 @@ async fn serve_file(
                     // cache hits straight from storage, and the index_path is
                     // only needed on a cache miss when we re-fetch upstream.
                     let index_path = fetch_pypi_upstream_index_path(&state.db, repo.id).await;
-                    fetch_from_pypi_remote_streaming(
+                    let result = fetch_from_pypi_remote_streaming(
                         proxy,
                         repo.id,
                         repo_key,
@@ -4287,7 +4415,9 @@ async fn serve_file(
                         // written back to the stored object it replaces.
                         false,
                     )
-                    .await
+                    .await?;
+                    let _ = refetched_len.set(result.content_length);
+                    Ok(result)
                 },
             )
             .await?
@@ -4304,17 +4434,25 @@ async fn serve_file(
     // the artifact is not ours.
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
 
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, pypi_content_type(filename))
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", filename),
+        );
+    // A refetched body the upstream sent without a length goes out chunked:
+    // with a Content-Length hyper stops reading at that many bytes, so the
+    // cache tees under it would never see the upstream end and keep nothing
+    match refetched_len.get() {
+        Some(Some(len)) => response = response.header(CONTENT_LENGTH, len.to_string()),
+        Some(None) if !ctx.is_head => {}
+        _ => response = response.header(CONTENT_LENGTH, served_size.to_string()),
+    }
     Ok(proxy_helpers::revalidate_if_mutable(
         repo,
         &served_sha,
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, pypi_content_type(filename))
-            .header(
-                "Content-Disposition",
-                format!("attachment; filename=\"{}\"", filename),
-            )
-            .header(CONTENT_LENGTH, served_size.to_string())
+        response
             .header("X-PyPI-File-SHA256", &served_sha)
             .body(Body::from_stream(stream))
             .unwrap(),
@@ -4510,8 +4648,9 @@ async fn proxy_cache_object_verdict(
 ///   deterministically observes the warmed entry.
 /// * Best-effort: a write failure is logged but never fails the in-flight
 ///   download. A truncated write-back (client disconnect, short read, or upstream
-///   error mid-stream) is detected against `expected_len` and the partial cache
-///   entry is deleted so no corrupt blob is ever served warm.
+///   error mid-stream) is detected against `expected_len`, or for a body with no
+///   length by the upstream EOF never being reached (#7212), and the partial
+///   cache entry is deleted so no corrupt blob is ever served warm.
 fn tee_refetch_to_storage(
     storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
     storage_key: String,
@@ -4523,6 +4662,8 @@ fn tee_refetch_to_storage(
     // chunk is dropped, so the written-back blob matches the served bytes.
     let (tx, rx) = tokio::sync::mpsc::channel::<crate::error::Result<Bytes>>(16);
     let writer_key = storage_key.clone();
+    let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let complete_writer = std::sync::Arc::clone(&complete);
     let writer = tokio::spawn(async move {
         let rx_stream =
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
@@ -4531,18 +4672,22 @@ fn tee_refetch_to_storage(
                 // Compensate for a partial write (the default put_stream commits
                 // whatever it received when the channel closes cleanly): if the
                 // written length does not match the advertised length, delete the
-                // truncated entry so it is never served as a warm hit.
-                if let Some(expected) = expected_len {
-                    if w.bytes_written != expected {
-                        tracing::warn!(
-                            storage_key = %writer_key,
-                            expected,
-                            written = w.bytes_written,
-                            "streaming write-back of refetched PyPI payload was truncated; \
-                             deleting partial cache entry"
-                        );
-                        let _ = storage.delete(&writer_key).await;
-                    }
+                // truncated entry so it is never served as a warm hit. Without
+                // a length, a stream dropped before upstream EOF closes the
+                // channel just like a finished one (#7212).
+                let truncated = match expected_len {
+                    Some(expected) => w.bytes_written != expected,
+                    None => !complete_writer.load(std::sync::atomic::Ordering::Acquire),
+                };
+                if truncated {
+                    tracing::warn!(
+                        storage_key = %writer_key,
+                        expected = ?expected_len,
+                        written = w.bytes_written,
+                        "streaming write-back of refetched PyPI payload was truncated; \
+                         deleting partial cache entry"
+                    );
+                    let _ = storage.delete(&writer_key).await;
                 }
             }
             Err(e) => {
@@ -4557,8 +4702,8 @@ fn tee_refetch_to_storage(
     });
 
     futures::stream::unfold(
-        (upstream, Some(tx), Some(writer)),
-        |(mut upstream, mut tx, mut writer)| async move {
+        (upstream, Some(tx), Some(writer), complete),
+        |(mut upstream, mut tx, mut writer, complete)| async move {
             match upstream.next().await {
                 Some(Ok(bytes)) => {
                     if let Some(sender) = tx.as_ref() {
@@ -4568,7 +4713,7 @@ fn tee_refetch_to_storage(
                             tx = None;
                         }
                     }
-                    Some((Ok(bytes), (upstream, tx, writer)))
+                    Some((Ok(bytes), (upstream, tx, writer, complete)))
                 }
                 Some(Err(e)) => {
                     // Propagate the error to the writer so the default put_stream
@@ -4579,11 +4724,12 @@ fn tee_refetch_to_storage(
                             .await;
                     }
                     let io_err = std::io::Error::other(e.to_string());
-                    Some((Err(io_err), (upstream, None, writer)))
+                    Some((Err(io_err), (upstream, None, writer, complete)))
                 }
                 None => {
                     // EOF: closing the channel lets put_stream commit; await it so
                     // a subsequent request observes the warmed entry.
+                    complete.store(true, std::sync::atomic::Ordering::Release);
                     drop(tx);
                     if let Some(handle) = writer.take() {
                         let _ = handle.await;
@@ -6321,9 +6467,10 @@ async fn age_gate_legacy_json(
     // Applicability first (same struct-derived pre-screen as the simple
     // index), so a repository the gate does not apply to is left untouched —
     // including a fileless document, which is not this gate's to refuse.
-    if state.age_gate_service.is_none()
-        || !AgeGateService::is_applicable(&proxy_helpers::age_gate_params(repo))
-    {
+    // The Package Age Policy's held files leave the view too (#7177).
+    let gated = state.age_gate_service.is_some()
+        && AgeGateService::is_applicable(&proxy_helpers::age_gate_params(repo));
+    if !gated && pypi_listing_hold(state, repo).await.is_none() {
         return true;
     }
     // (filename, release) for every distribution the document lists.
@@ -6349,7 +6496,7 @@ async fn age_gate_legacy_json(
         }
     }
     if listed.is_empty() {
-        return false;
+        return !gated;
     }
     let time_of = |name: &str, version: &str| -> serde_json::Value {
         let files = match requested {
@@ -12996,6 +13143,262 @@ mod tests {
         );
         assert_eq!(puts[0].0, storage_key);
         assert_eq!(puts[0].1, Bytes::from_static(b"refetched-bytes"));
+    }
+
+    /// An upstream for `project` that answers its simple index with an empty
+    /// page and every file with `body` sent chunked (no `Content-Length`) in
+    /// two pieces. With `stall` it stops after the first piece and keeps the
+    /// connection open, with `sized` it sends the file with its length
+    /// (#7212).
+    async fn spawn_chunked_pypi_upstream(body: Vec<u8>, stall: bool, sized: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let body = std::sync::Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let body = std::sync::Arc::clone(&body);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&request);
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    if path.ends_with('/') {
+                        let page = "<html><body></body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                            page.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    if sized {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        let _ = socket.flush().await;
+                        return;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let (first, rest) = body.split_at(body.len() / 2);
+                    for (i, piece) in [first, rest].into_iter().enumerate() {
+                        if i == 1 && stall {
+                            let _ = socket.flush().await;
+                            let _ = socket.read(&mut buf).await;
+                            return;
+                        }
+                        let _ = socket
+                            .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                            .await;
+                        let _ = socket.write_all(piece).await;
+                        let _ = socket.write_all(b"\r\n").await;
+                    }
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// #7212 through the real PyPI file route on a real HTTP server, with
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT` off, over an upstream that
+    /// sends the file chunked:
+    /// * a complete refetch of a row whose stored object is missing is kept
+    ///   at the row's key (the PyPI write-back), and a complete refetch of an
+    ///   unvouched proxy-cache row commits its sidecar (the proxy tee). The
+    ///   response used to carry the row's `Content-Length`, so hyper stopped
+    ///   reading at that many bytes and neither tee saw the upstream end
+    /// * a refetch whose client hangs up after the first piece leaves nothing
+    ///   at the row's key. On main the prefix stayed and was served as the
+    ///   whole file
+    /// * a refetch the upstream sends with a length keeps its
+    ///   `Content-Length`, a chunked one goes out without
+    #[tokio::test]
+    async fn test_chunked_refetch_through_the_file_route_7212() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let wheel: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = std::sync::Arc::new(
+            std::sync::Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                fx.pool.clone(),
+                &storage_path,
+            ))
+            .with_upstream_settings(crate::config::ProxyUpstreamSettings {
+                finish_fill_on_disconnect: false,
+                ..Default::default()
+            }),
+        );
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage_path, proxy.clone());
+
+        // (project, row storage key, stalling upstream, upstream sends a length)
+        let local = |p: &str| format!("pypi-local/{p}/{p}-1.0.0-py3-none-any.whl");
+        let cases = [
+            ("wbkept", local("wbkept"), false, false),
+            (
+                "pckept",
+                format!(
+                    "proxy-cache/{}/simple/pckept/pckept-1.0.0-py3-none-any.whl/__content__",
+                    fx.repo_key
+                ),
+                false,
+                false,
+            ),
+            ("wbcut", local("wbcut"), true, false),
+            ("wbsized", local("wbsized"), false, true),
+        ];
+        let mut outcomes = Vec::new();
+        for (project, storage_key, stall, sized) in cases {
+            let filename = format!("{project}-1.0.0-py3-none-any.whl");
+            let upstream = spawn_chunked_pypi_upstream(wheel.clone(), stall, sized).await;
+            let mut repo_info = fx.repo_info("remote", Some(&upstream));
+            repo_info.format = "pypi".to_string();
+            sqlx::query(
+                "INSERT INTO artifacts ( \
+                     repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key, uploaded_by \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(fx.repo_id)
+            .bind(format!("simple/{project}/{filename}"))
+            .bind(project)
+            .bind("1.0.0")
+            .bind(wheel.len() as i64)
+            .bind(sha256_hex(&Bytes::from(wheel.clone())))
+            .bind("application/zip")
+            .bind(&storage_key)
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .expect("seed artifact row");
+
+            let app = {
+                let (state, repo_info, repo_key, filename) = (
+                    state.clone(),
+                    repo_info.clone(),
+                    fx.repo_key.clone(),
+                    filename.clone(),
+                );
+                axum::Router::new().route(
+                    "/f",
+                    axum::routing::get(move || async move {
+                        match super::serve_file(
+                            &state,
+                            &repo_info,
+                            &repo_key,
+                            &proj(project),
+                            &filename,
+                            None,
+                            &Default::default(),
+                        )
+                        .await
+                        {
+                            Ok(r) | Err(r) => r,
+                        }
+                    }),
+                )
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut response = reqwest::get(format!("http://{address}/f"))
+                .await
+                .expect("the file route answers");
+            let status = response.status();
+            let content_length = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .map(|v| v.to_str().unwrap_or_default().to_string());
+            let mut received = Vec::new();
+            if stall {
+                if let Ok(Some(chunk)) = response.chunk().await {
+                    received.extend_from_slice(&chunk);
+                }
+                drop(response);
+            } else {
+                received = response
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default();
+            }
+            // A cut fill leaves nothing to wait for, give its writer a moment
+            if stall {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let kept = loop {
+                let kept = if storage_key.starts_with("proxy-cache/") {
+                    let metadata_key =
+                        crate::services::proxy_service::ProxyService::cache_metadata_key(
+                            proxy.cache_scope(),
+                            &fx.repo_key,
+                            &format!("simple/{project}/{filename}"),
+                        )
+                        .expect("metadata key");
+                    proxy
+                        .load_cache_metadata_pub(&metadata_key)
+                        .await
+                        .map(|m| m.size_bytes as usize)
+                } else {
+                    state
+                        .storage_for_repo(&repo_info.storage_location())
+                        .expect("repo storage")
+                        .get(&storage_key)
+                        .await
+                        .ok()
+                        .map(|b| b.len())
+                };
+                if stall || kept == Some(wheel.len()) || tokio::time::Instant::now() > deadline {
+                    break kept;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            server.abort();
+            outcomes.push((
+                project,
+                status,
+                content_length,
+                received.len() == wheel.len(),
+                kept,
+            ));
+        }
+        fx.teardown().await;
+
+        let full = wheel.len();
+        let length = Some(full.to_string());
+        assert_eq!(
+            outcomes,
+            vec![
+                ("wbkept", StatusCode::OK, None, true, Some(full)),
+                ("pckept", StatusCode::OK, None, true, Some(full)),
+                ("wbcut", StatusCode::OK, None, false, None),
+                ("wbsized", StatusCode::OK, length, true, Some(full)),
+            ],
+            "(project, status, Content-Length, whole body received, bytes kept)"
+        );
     }
 
     /// Storage double whose `put` always fails. The handler must still
@@ -29158,5 +29561,420 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_listing_7177_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use chrono::{Duration, Utc};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const OLD_SDIST: &str = "heldpkg-1.0.0.tar.gz";
+    const OLD_WHEEL: &str = "heldpkg-1.0.0-py3-none-any.whl";
+    const YOUNG_WHEEL: &str = "heldpkg-1.1.0-py3-none-any.whl";
+
+    fn http_date(t: chrono::DateTime<Utc>) -> String {
+        t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    }
+
+    /// A pypi.org style page: no `data-upload-time`, so the times come from
+    /// the JSON API.
+    fn undated_index(uri: &str) -> String {
+        [OLD_SDIST, OLD_WHEEL, YOUNG_WHEEL]
+            .iter()
+            .map(|f| format!("<a href=\"{uri}/packages/{f}\">{f}</a><br/>\n"))
+            .collect::<String>()
+    }
+
+    async fn mount_json_api(upstream: &MockServer, expected_calls: Option<u64>) {
+        let old = (Utc::now() - Duration::days(400)).to_rfc3339();
+        let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let mock = Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "releases": {
+                    "1.0.0": [
+                        {"filename": OLD_SDIST, "upload_time_iso_8601": old},
+                        {"filename": OLD_WHEEL, "upload_time_iso_8601": old}
+                    ],
+                    "1.1.0": [{"filename": YOUNG_WHEEL, "upload_time_iso_8601": young}]
+                }
+            })));
+        match expected_calls {
+            Some(n) => mock.expect(n).mount(upstream).await,
+            None => mock.mount(upstream).await,
+        }
+    }
+
+    async fn mount_index(upstream: &MockServer, body: String, content_type: &str) {
+        Mock::given(method("GET"))
+            .and(path("/simple/heldpkg/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(body)
+                    .insert_header("content-type", content_type),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    async fn point_at(pool: &sqlx::PgPool, repo_id: uuid::Uuid, uri: &str) {
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(uri)
+            .bind(repo_id)
+            .execute(pool)
+            .await
+            .expect("point the remote at wiremock");
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> crate::api::SharedState {
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage, proxy)
+    }
+
+    async fn get(
+        state: &crate::api::SharedState,
+        uri: String,
+        accept: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder().uri(uri);
+        if let Some(accept) = accept {
+            req = req.header("accept", accept);
+        }
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state.clone()),
+            req.body(Body::empty()).unwrap(),
+        )
+        .await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn clear_hold(pool: &sqlx::PgPool, repo_id: uuid::Uuid) {
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(repo_id);
+    }
+
+    /// #7177: a Remote's simple page leaves out the version whose files the
+    /// Package Age Policy still holds, so pip picks 1.0.0 instead of stopping
+    /// at 1.1.0's 409. The page and the downloads agree: the left out wheel
+    /// is the one the hold refuses, the listed ones download.
+    #[tokio::test]
+    async fn simple_index_leaves_out_a_version_the_age_policy_holds_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let (upstream, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let uri = upstream.uri();
+        mount_index(&upstream, undated_index(&uri), "text/html").await;
+        mount_json_api(&upstream, None).await;
+        let old = http_date(Utc::now() - Duration::days(400));
+        let young = http_date(Utc::now() - Duration::hours(1));
+        for (file, released) in [(OLD_WHEEL, &old), (YOUNG_WHEEL, &young)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/packages/{file}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/zip")
+                        .insert_header("last-modified", released.as_str())
+                        .set_body_bytes(format!("PK\x03\x04 {file}").into_bytes()),
+                )
+                .mount(&upstream)
+                .await;
+        }
+        point_at(&fx.pool, fx.repo_id, &uri).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+
+        let (status, page) = get(&state, format!("/{key}/simple/heldpkg/"), None).await;
+        let (young_status, _) =
+            get(&state, format!("/{key}/simple/heldpkg/{YOUNG_WHEEL}"), None).await;
+        let (old_status, _) = get(&state, format!("/{key}/simple/heldpkg/{OLD_WHEEL}"), None).await;
+
+        clear_hold(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!page.contains(YOUNG_WHEEL), "{page}");
+        assert!(page.contains(OLD_WHEEL), "{page}");
+        assert!(page.contains(OLD_SDIST), "{page}");
+        assert_eq!(young_status, StatusCode::CONFLICT, "1.1.0 stays held");
+        assert_eq!(old_status, StatusCode::OK, "1.0.0 downloads");
+    }
+
+    /// #7177, PEP 691: the hold is per file, so a wheel uploaded an hour ago
+    /// for the old 1.0.0 drops out while its sdist stays, and 1.1.0 leaves the
+    /// `versions` list. Every file carries `upload-time`, so the JSON API is
+    /// not asked.
+    #[tokio::test]
+    async fn simple_json_index_leaves_out_the_files_the_age_policy_holds_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let old = (Utc::now() - Duration::days(400)).to_rfc3339();
+        let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let index = serde_json::json!({
+            "meta": {"api-version": "1.1"},
+            "name": "heldpkg",
+            "versions": ["1.0.0", "1.1.0"],
+            "files": [
+                {"filename": OLD_SDIST, "url": format!("{}/packages/{OLD_SDIST}", upstream.uri()),
+                 "hashes": {}, "upload-time": old},
+                {"filename": OLD_WHEEL, "url": format!("{}/packages/{OLD_WHEEL}", upstream.uri()),
+                 "hashes": {}, "upload-time": young},
+                {"filename": YOUNG_WHEEL, "url": format!("{}/packages/{YOUNG_WHEEL}", upstream.uri()),
+                 "hashes": {}, "upload-time": young}
+            ]
+        });
+        mount_index(
+            &upstream,
+            index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        )
+        .await;
+        mount_json_api(&upstream, Some(0)).await;
+        point_at(&fx.pool, fx.repo_id, &upstream.uri()).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+        let state = state_for(&fx);
+
+        let (status, body) = get(
+            &state,
+            format!("/{}/simple/heldpkg/", fx.repo_key),
+            Some("application/vnd.pypi.simple.v1+json"),
+        )
+        .await;
+
+        clear_hold(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+        upstream.verify().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let doc: serde_json::Value = serde_json::from_str(&body).expect("PEP 691 JSON");
+        let files: Vec<&str> = doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, [OLD_SDIST], "{body}");
+        assert_eq!(doc["versions"], serde_json::json!(["1.0.0"]), "{body}");
+    }
+
+    /// #7177 through a Virtual: the member's own policy hides its held files
+    /// from the union, here dated by the page's `data-upload-time` (#5151).
+    #[tokio::test]
+    async fn virtual_simple_index_leaves_out_a_members_held_version_7177() {
+        virtual_member_page_is_filtered(false, "text/html").await;
+    }
+
+    /// #7177 sibling: a member page the upstream labels as something else is
+    /// filtered by what it is, as on the direct Remote. Main served it
+    /// unfiltered, past the Age Gate too.
+    #[tokio::test]
+    async fn virtual_simple_index_filters_a_mislabeled_member_page_7177() {
+        virtual_member_page_is_filtered(false, "application/octet-stream").await;
+        virtual_member_page_is_filtered(false, "application/json").await;
+    }
+
+    /// #7177 sibling: an HTML client (no PEP 691 Accept) through a Virtual
+    /// whose member answers PEP 691 JSON anyway gets that page filtered too.
+    #[tokio::test]
+    async fn virtual_simple_index_filters_a_json_member_page_for_an_html_client_7177() {
+        virtual_member_page_is_filtered(true, "application/vnd.pypi.simple.v1+json").await;
+    }
+
+    /// The member page: PEP 691 JSON with `upload-time` when `json`, else HTML
+    /// with `data-upload-time` (#5151), served under `content_type`. The
+    /// client sends no Accept header.
+    async fn virtual_member_page_is_filtered(json: bool, content_type: &str) {
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let uri = upstream.uri();
+        let old = (Utc::now() - Duration::days(400)).to_rfc3339();
+        let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let files = [(OLD_WHEEL, &old), (YOUNG_WHEEL, &young)];
+        let page = if json {
+            serde_json::json!({
+                "meta": {"api-version": "1.1"},
+                "name": "heldpkg",
+                "versions": ["1.0.0", "1.1.0"],
+                "files": files.iter().map(|(f, t)| serde_json::json!({
+                    "filename": f, "url": format!("{uri}/packages/{f}"),
+                    "hashes": {}, "upload-time": t,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string()
+        } else {
+            files
+                .iter()
+                .map(|(f, t)| {
+                    format!(
+                        "<a href=\"{uri}/packages/{f}\" data-upload-time=\"{t}\">{f}</a><br/>\n"
+                    )
+                })
+                .collect::<String>()
+        };
+        mount_index(&upstream, page, content_type).await;
+        mount_json_api(&upstream, Some(0)).await;
+        let (member, _, member_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "pypi", &uri, 1).await;
+        tdh::enable_proxy_quarantine(&fx.pool, member, 1440).await;
+        let state = state_for(&fx);
+
+        let (status, body) = get(&state, format!("/{}/simple/heldpkg/", fx.repo_key), None).await;
+
+        clear_hold(&fx.pool, member).await;
+        for sql in [
+            "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(member)
+                .execute(&fx.pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&member_dir);
+        fx.teardown().await;
+        upstream.verify().await;
+
+        assert_eq!(status, StatusCode::OK, "{content_type}: {body}");
+        assert!(!body.contains(YOUNG_WHEEL), "{content_type}: {body}");
+        assert!(body.contains(OLD_WHEEL), "{content_type}: {body}");
+    }
+
+    /// #7177: on a page with no times of its own (pypi.org HTML), a wheel
+    /// uploaded yesterday for a two year old release is dated by its own
+    /// upload in the JSON API, not by its release's first file, so it drops
+    /// out while the release's sdist stays.
+    #[tokio::test]
+    async fn simple_index_leaves_out_a_late_wheel_of_an_old_release_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let uri = upstream.uri();
+        let page = [OLD_SDIST, OLD_WHEEL]
+            .iter()
+            .map(|f| format!("<a href=\"{uri}/packages/{f}\">{f}</a><br/>\n"))
+            .collect::<String>();
+        mount_index(&upstream, page, "text/html").await;
+        let release = (Utc::now() - Duration::days(700)).to_rfc3339();
+        let late = (Utc::now() - Duration::days(1)).to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "releases": {"1.0.0": [
+                    {"filename": OLD_SDIST, "upload_time_iso_8601": release},
+                    {"filename": OLD_WHEEL, "upload_time_iso_8601": late}
+                ]}
+            })))
+            .mount(&upstream)
+            .await;
+        point_at(&fx.pool, fx.repo_id, &uri).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440 * 7).await;
+        let state = state_for(&fx);
+
+        let (status, page) = get(&state, format!("/{}/simple/heldpkg/", fx.repo_key), None).await;
+
+        clear_hold(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(OLD_SDIST), "{page}");
+        assert!(!page.contains(OLD_WHEEL), "{page}");
+    }
+
+    /// #7177 control: with the hold off the page lists every version and the
+    /// listing asks the upstream for nothing more than the page.
+    #[tokio::test]
+    async fn simple_index_lists_every_version_with_the_hold_off_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        mount_index(&upstream, undated_index(&upstream.uri()), "text/html").await;
+        mount_json_api(&upstream, Some(0)).await;
+        point_at(&fx.pool, fx.repo_id, &upstream.uri()).await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        let state = state_for(&fx);
+
+        let (status, page) = get(&state, format!("/{}/simple/heldpkg/", fx.repo_key), None).await;
+
+        fx.teardown().await;
+        upstream.verify().await;
+
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(YOUNG_WHEEL), "{page}");
+        assert!(page.contains(OLD_WHEEL), "{page}");
+    }
+
+    /// #7177 sibling: the legacy JSON API leaves the held release out too and
+    /// describes the newest one left, and the held release's own document is
+    /// not found. The document itself is not held (main: 409 for the window).
+    #[tokio::test]
+    async fn legacy_json_leaves_out_a_release_the_age_policy_holds_7177() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let (upstream, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let uri = upstream.uri();
+        let old = (Utc::now() - Duration::days(400)).to_rfc3339();
+        let young = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let young_file = serde_json::json!({"filename": YOUNG_WHEEL,
+            "url": format!("{uri}/packages/{YOUNG_WHEEL}"), "upload_time_iso_8601": young});
+        Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/1.1.0/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "info": {"name": "heldpkg", "version": "1.1.0"},
+                "urls": [young_file.clone()]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/heldpkg/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "info": {"name": "heldpkg", "version": "1.1.0"},
+                "releases": {
+                    "1.0.0": [{"filename": OLD_WHEEL,
+                        "url": format!("{uri}/packages/{OLD_WHEEL}"), "upload_time_iso_8601": old}],
+                    "1.1.0": [young_file.clone()]
+                },
+                "urls": [young_file]
+            })))
+            .mount(&upstream)
+            .await;
+        point_at(&fx.pool, fx.repo_id, &uri).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+        let state = state_for(&fx);
+
+        let (status, body) = get(&state, format!("/{}/pypi/heldpkg/json", fx.repo_key), None).await;
+        let (release_status, release) = get(
+            &state,
+            format!("/{}/pypi/heldpkg/1.1.0/json", fx.repo_key),
+            None,
+        )
+        .await;
+
+        clear_hold(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let doc: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert!(doc["releases"].get("1.1.0").is_none(), "{body}");
+        assert!(doc["releases"].get("1.0.0").is_some(), "{body}");
+        assert_eq!(doc["info"]["version"], "1.0.0", "{body}");
+        assert_eq!(release_status, StatusCode::NOT_FOUND, "{release}");
     }
 }

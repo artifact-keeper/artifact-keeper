@@ -1045,6 +1045,7 @@ const SWEEP_PLACEHOLDERS_SQL: &str = concat!(
             AND quarantine_released_at IS NULL \
             AND cached_at < NOW() - make_interval(secs => $1) \
             AND COALESCE(last_accessed_at, cached_at) < NOW() - make_interval(secs => $1) \
+            AND ($3::uuid IS NULL OR repository_id = $3) \
           ORDER BY cached_at LIMIT $2)) \
        AND COALESCE(last_accessed_at, cached_at) < NOW() - make_interval(secs => $1) AND ",
     unfilled_placeholder_sql!()
@@ -1071,6 +1072,18 @@ pub async fn sweep_unfilled_placeholders(
     batch_size: i64,
     lost: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<u64> {
+    sweep_placeholders_in(db, older_than, batch_size, lost, None).await
+}
+
+/// [`sweep_unfilled_placeholders`] limited to one repository when `repository`
+/// is set, so tests running in parallel never sweep each other's rows
+async fn sweep_placeholders_in(
+    db: &PgPool,
+    older_than: std::time::Duration,
+    batch_size: i64,
+    lost: Option<&tokio_util::sync::CancellationToken>,
+    repository: Option<Uuid>,
+) -> Result<u64> {
     let mut deleted = 0;
     loop {
         if lost.is_some_and(|t| t.is_cancelled()) {
@@ -1079,6 +1092,7 @@ pub async fn sweep_unfilled_placeholders(
         let n = sqlx::query(SWEEP_PLACEHOLDERS_SQL)
             .bind(older_than.as_secs_f64())
             .bind(batch_size)
+            .bind(repository)
             .execute(db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?
@@ -2984,11 +2998,12 @@ mod tests {
         .await
         .expect("age the rows");
 
-        let swept = sweep_unfilled_placeholders(
+        let swept = sweep_placeholders_in(
             &pool,
             std::time::Duration::from_secs(3600),
             PLACEHOLDER_SWEEP_BATCH_SIZE,
             None,
+            Some(repo),
         )
         .await
         .expect("sweep");
@@ -3041,13 +3056,13 @@ mod tests {
         lost.cancel();
         let hour = std::time::Duration::from_secs(3600);
         assert_eq!(
-            sweep_unfilled_placeholders(&pool, hour, 1, Some(&lost))
+            sweep_placeholders_in(&pool, hour, 1, Some(&lost), Some(repo),)
                 .await
                 .expect("interrupted sweep"),
             0
         );
         assert_eq!(catalog_paths(&pool, repo).await.len(), 3);
-        sweep_unfilled_placeholders(&pool, hour, 1, None)
+        sweep_placeholders_in(&pool, hour, 1, None, Some(repo))
             .await
             .expect("sweep");
         assert!(catalog_paths(&pool, repo).await.is_empty());
@@ -3144,11 +3159,12 @@ mod tests {
         .await
         .expect("a new held fill reuses the leftover");
 
-        sweep_unfilled_placeholders(
+        sweep_placeholders_in(
             &pool,
             std::time::Duration::from_secs(660),
             PLACEHOLDER_SWEEP_BATCH_SIZE,
             None,
+            Some(repo),
         )
         .await
         .expect("sweep");

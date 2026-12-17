@@ -28898,3 +28898,47 @@ mod path_token_totp_5484 {
         assert_eq!(allowed.ok(), Some(id));
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates a channel's repodata at its last sync, so on
+    /// main it was held. The young package stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_repodata_and_holds_the_young_package_7237() {
+        let repodata = br#"{"info":{"subdir":"noarch"},"packages":{},"packages.conda":{}}"#;
+        tdh::assert_age_policy_statuses(
+            "conda",
+            super::router,
+            vec![
+                file("channeldata.json", br#"{"packages":{}}"#, true),
+                file("noarch/current_repodata.json", repodata, true),
+                file("noarch/repodata.json", repodata, true),
+                file("noarch/old-1.0-0.tar.bz2", b"old package", false),
+                file("noarch/young-2.0-0.tar.bz2", b"young package", true),
+            ],
+            &[
+                ("noarch/old-1.0-0.tar.bz2", OK),
+                ("noarch/young-2.0-0.tar.bz2", HELD),
+                ("channeldata.json", OK),
+                ("noarch/current_repodata.json", OK),
+                ("noarch/repodata.json", OK),
+            ],
+        )
+        .await;
+    }
+}
