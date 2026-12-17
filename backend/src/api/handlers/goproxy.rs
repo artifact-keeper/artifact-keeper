@@ -752,6 +752,45 @@ async fn try_proxy_go_metadata(
     Err(None)
 }
 
+/// A cached `.mod` releases the age gate only after a recorded quarantine hold
+/// expires. Entries cached with quarantine disabled still need age evaluation.
+fn cached_mod_releases_age_gate(
+    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+    negative_cached_until: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    // A negative-cache marker, even an expired one, is not a served `.mod`.
+    negative_cached_until.is_none() && quarantine_until.is_some_and(|until| until <= now)
+}
+
+/// Check the cached `.mod` hold for the same repository, module and version.
+async fn go_mod_hold_elapsed(
+    state: &SharedState,
+    repo_key: &str,
+    module: &str,
+    version: &str,
+) -> bool {
+    let Some(proxy) = state.proxy_service.as_ref() else {
+        return false;
+    };
+    let path = build_go_upstream_path(module, version, "mod");
+    let Ok(metadata_key) = crate::services::proxy_service::ProxyService::cache_metadata_key(
+        proxy.cache_scope(),
+        repo_key,
+        &path,
+    ) else {
+        return false;
+    };
+    let Some(meta) = proxy.load_cache_metadata_pub(&metadata_key).await else {
+        return false;
+    };
+    cached_mod_releases_age_gate(
+        meta.quarantine_until,
+        meta.negative_cached_until,
+        chrono::Utc::now(),
+    )
+}
+
 /// Sort a failed upstream metadata fetch into a miss (`None`) or a failure
 /// the client must see (#6214). The upstream answering 404 or 410, refusing
 /// the request (401, 403 and the other permanent 4xx) or the path being
@@ -762,14 +801,22 @@ async fn try_proxy_go_metadata(
 /// not have the module" and moves on to the next `GOPROXY` entry, so an
 /// outage must not look like one.
 ///
-/// The surfaced status is always a 5xx: `proxy_helpers::map_proxy_error`
-/// renders an unavailable failure as 502 or 503 today, and anything else
-/// marked unavailable is answered with
-/// [`proxy_helpers::member_unavailable_response`] rather than passed through.
+/// A Package Age hold is the exception among 4xx: it is a 409 from this
+/// server, not an upstream miss. Folding it into the route's 404 makes `go`
+/// treat a held module as one this proxy does not have, so the 409 is
+/// returned as-is. Other surfaced statuses are 5xx:
+/// `proxy_helpers::map_proxy_error` renders an unavailable failure as 502 or
+/// 503, and anything else marked unavailable is answered with
+/// [`proxy_helpers::member_unavailable_response`].
 ///
 /// A credentialed refusal is not decided here (it needs the repository's
 /// upstream-auth configuration); see [`go_fetch_failure`].
 fn upstream_failure(resp: Response) -> Option<Response> {
+    // A Package Age hold is 409. Folding it into the route's 404 makes `go`
+    // treat a held module as one this proxy does not have.
+    if resp.status() == StatusCode::CONFLICT {
+        return Some(resp);
+    }
     if !proxy_helpers::is_member_unavailable_response(&resp) {
         return None;
     }
@@ -1011,10 +1058,15 @@ async fn filter_go_version_list(
         .into_iter()
         .map(|version| (version, None))
         .collect();
-    let blocked = age_gate
+    let mut blocked = age_gate
         .evaluate_versions_batch(&params, module, &versions)
         .await
         .map_err(|e| e.into_response())?;
+    for version in parse_version_list(body) {
+        if go_mod_hold_elapsed(state, &params.key, module, &version).await {
+            blocked.remove(&version);
+        }
+    }
     Ok(filter_version_list(body, &blocked))
 }
 
@@ -1036,6 +1088,9 @@ async fn go_latest_version_is_blocked(
         .await
         .map_err(|e| e.into_response())?;
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
+        return Ok(false);
+    }
+    if go_mod_hold_elapsed(state, &params.key, module, version).await {
         return Ok(false);
     }
     let blocked = age_gate
@@ -1064,6 +1119,9 @@ async fn enforce_go_zip_age_gate(
         .await
         .map_err(|e| e.into_response())?;
     if !AgeGateService::gating_requested(&params) {
+        return Ok(());
+    }
+    if go_mod_hold_elapsed(state, &params.key, module, version).await {
         return Ok(());
     }
     AgeGateService::require_enforceable(&params).map_err(|e| e.into_response())?;
@@ -2988,6 +3046,44 @@ mod tests {
 
         tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
         let _ = std::fs::remove_dir_all(&fx.storage_dir);
+    }
+
+    #[test]
+    fn quarantine_conflict_is_not_reported_as_a_missing_module() {
+        let resp = (
+            StatusCode::CONFLICT,
+            "Artifact is quarantined and pending security review",
+        )
+            .into_response();
+        let surfaced = upstream_failure(resp).expect("a hold must stay a hold");
+        assert_eq!(surfaced.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn elapsed_mod_hold_releases_the_age_gate() {
+        let now = chrono::Utc::now();
+        assert!(cached_mod_releases_age_gate(
+            Some(now - chrono::Duration::days(1)),
+            None,
+            now,
+        ));
+        assert!(cached_mod_releases_age_gate(Some(now), None, now));
+        assert!(!cached_mod_releases_age_gate(None, None, now));
+        assert!(!cached_mod_releases_age_gate(
+            Some(now + chrono::Duration::days(1)),
+            None,
+            now,
+        ));
+        assert!(!cached_mod_releases_age_gate(
+            Some(now),
+            Some(now + chrono::Duration::hours(1)),
+            now,
+        ));
+        assert!(!cached_mod_releases_age_gate(
+            Some(now),
+            Some(now - chrono::Duration::hours(1)),
+            now,
+        ));
     }
 
     #[test]
