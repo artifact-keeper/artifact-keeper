@@ -1297,6 +1297,7 @@ arm api/handlers/maven.rs::download metadata-only `if let Some((base_path, check
 arm api/handlers/maven.rs::download metadata-only `if let Some((base_path, checksum_type)) = parse_checksum_path(&path) #2`
 arm api/handlers/maven.rs::download metadata-leading-to-bytes `if MavenHandler::is_metadata(&path)`
 arm api/handlers/maven.rs::download metadata-only `if MavenHandler::is_prefixes_file(&path)`
+arm api/handlers/maven.rs::upload guard `if let Some(reason) = crate::services::maven_version_policy::refusal_stored(&version_policy, &repo_key, &path)`
 arm api/handlers/maven.rs::upload write `if let Some((base_path, checksum_type)) = parse_checksum_path(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_metadata(&path)`
 arm api/handlers/maven.rs::upload write `if existing.is_some()`
