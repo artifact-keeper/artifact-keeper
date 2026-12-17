@@ -5042,7 +5042,7 @@ pub(crate) async fn journal_repository_delete_keys(
 /// delete neither duplicates work nor restarts the sweep's grace window.
 /// Returns the number of candidate rows newly recorded.
 pub(crate) async fn record_oci_gc_candidates(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repo_id: Uuid,
     location: &StorageLocation,
 ) -> Result<u64> {
