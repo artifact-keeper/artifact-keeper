@@ -283,6 +283,43 @@ pub fn escape_like_literal(s: &str) -> String {
     out
 }
 
+/// `ORDER BY` for a paginated list, so a sort covers every page and not only
+/// the one loaded (#5844). `sort_by` picks a column from `allowed` (API name,
+/// SQL column) and `sort_order` is `asc` or `desc`; anything else is a 400, so
+/// nothing from the request reaches the SQL text. `tiebreak` (the primary key)
+/// keeps pages stable when sort values repeat.
+pub fn list_order_by(
+    allowed: &[(&str, &'static str)],
+    sort_by: Option<&str>,
+    sort_order: Option<&str>,
+    tiebreak: &'static str,
+) -> crate::error::Result<String> {
+    use crate::error::AppError;
+    let column = match sort_by {
+        None => allowed[0].1,
+        Some(name) => allowed
+            .iter()
+            .find(|(api, _)| *api == name)
+            .map(|(_, column)| *column)
+            .ok_or_else(|| {
+                let names: Vec<&str> = allowed.iter().map(|(api, _)| *api).collect();
+                AppError::Validation(format!("sort_by must be one of {}", names.join(", ")))
+            })?,
+    };
+    let direction = match sort_order {
+        None | Some("asc") => "ASC",
+        Some("desc") => "DESC",
+        Some(_) => {
+            return Err(AppError::Validation(
+                "sort_order must be asc or desc".to_string(),
+            ))
+        }
+    };
+    Ok(format!(
+        "ORDER BY {column} {direction} NULLS LAST, {tiebreak} {direction}"
+    ))
+}
+
 /// Escape a user-supplied filename from a URL path segment for safe
 /// `LIKE '%/' || $n ESCAPE '\'` suffix matching. Strips a single leading
 /// slash (URL extractors often hand us one) and escapes `%`, `_`, `\`.
@@ -778,6 +815,32 @@ mod tests {
              .clippy.toml. Every `Result<_, Response>` in backend/src/api/handlers \
              is about to fail clippy::result_large_err. See #3551."
         );
+    }
+
+    #[test]
+    fn list_order_by_takes_only_allowlisted_columns_5844() {
+        const COLS: &[(&str, &str)] = &[("name", "g.name"), ("created_at", "g.created_at")];
+        assert_eq!(
+            list_order_by(COLS, None, None, "g.id").unwrap(),
+            "ORDER BY g.name ASC NULLS LAST, g.id ASC"
+        );
+        assert_eq!(
+            list_order_by(COLS, Some("created_at"), Some("desc"), "g.id").unwrap(),
+            "ORDER BY g.created_at DESC NULLS LAST, g.id DESC"
+        );
+        for (sort_by, sort_order) in [
+            (Some("g.name"), None),
+            (Some("name; DROP TABLE groups"), None),
+            (Some(""), None),
+            (Some("name"), Some("DESC")),
+            (Some("name"), Some("asc, id")),
+        ] {
+            let err = list_order_by(COLS, sort_by, sort_order, "g.id").unwrap_err();
+            assert!(
+                matches!(err, crate::error::AppError::Validation(_)),
+                "{sort_by:?} {sort_order:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
