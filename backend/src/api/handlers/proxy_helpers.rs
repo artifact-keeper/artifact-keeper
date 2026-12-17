@@ -695,7 +695,7 @@ fn redact_proxy_path_for_diagnostics(path: &str) -> String {
 ///   warrant operator attention, except an upstream refusal of an anonymous
 ///   request, which is a miss already logged at `info` (see
 ///   [`proxy_fetch_failure_level`], #4526).
-fn map_proxy_error(repo_key: &str, path: &str, e: crate::error::AppError) -> Response {
+pub(crate) fn map_proxy_error(repo_key: &str, path: &str, e: crate::error::AppError) -> Response {
     map_proxy_error_classified(repo_key, path, e, false)
 }
 
@@ -6405,7 +6405,7 @@ pub struct VirtualMetadata<T> {
 /// the members; the strict 502 naming each member and its cause when a
 /// member's document did not parse and the virtual did not opt in; or the
 /// retryable 503 when nothing `contributed` and a member was unavailable.
-async fn apply_virtual_member_failures(
+pub(crate) async fn apply_virtual_member_failures(
     db: &PgPool,
     virtual_repo_id: Uuid,
     format: &str,

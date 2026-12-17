@@ -51,6 +51,8 @@ use crate::services::age_gate_service::{AgeGateService, UpstreamVersionEvidence}
 use crate::services::upstream_metadata::metadata_http_client;
 use chrono::Utc;
 
+pub(crate) mod remote_union;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -1270,6 +1272,12 @@ async fn simple_project(
             // #6589: a member refused by its own upstream limits is what an
             // empty union answers, in place of the 503.
             let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
+            // #6748: a Virtual opted into the union lists the files of every
+            // Remote member, not only the first one's.
+            let mut union = remote_union::enabled(&state.db, repo.id).await.then(|| {
+                remote_union::RemoteUnion::new(&repo_key, normalized.as_str(), wants_json)
+            });
+            let mut union_failures: Vec<proxy_helpers::VirtualMemberFailure> = Vec::new();
             for member in &members {
                 if member.repo_type != RepositoryType::Remote {
                     continue;
@@ -1288,11 +1296,9 @@ async fn simple_project(
                     }
                     None => false,
                 };
-                // Only take the first remote response; multiple remote
-                // members in one virtual is rare, and merging two upstream
-                // /simple/<pkg>/ listings deterministically is out of scope
-                // for this fix.
-                if remote_response.is_some() {
+                // Without the union (#6748) only the first remote response is
+                // taken.
+                if remote_response.is_some() && union.is_none() {
                     continue;
                 }
                 let Some(ref upstream_url) = member.upstream_url else {
@@ -1323,15 +1329,47 @@ async fn simple_project(
                     &format!("{}/", normalized),
                     &member_index_path,
                 );
-                let result = fetch_pypi_project_index(
-                    proxy,
-                    member.id,
-                    &member.key,
-                    &effective_upstream,
-                    &upstream_path,
-                    wants_json,
-                )
-                .await;
+                let result = if union.is_some() {
+                    match remote_union::fetch_member_index(
+                        proxy,
+                        member.id,
+                        &member.key,
+                        &effective_upstream,
+                        &upstream_path,
+                        wants_json,
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(deadline) => {
+                            proxy_helpers::record_virtual_member_deadline_miss(
+                                &member.key,
+                                &upstream_path,
+                                deadline,
+                            );
+                            limit_refusals.mark_outage();
+                            union_failures.push(proxy_helpers::VirtualMemberFailure {
+                                member: member.key.clone(),
+                                kind: "timeout",
+                                reason: proxy_helpers::virtual_member_deadline_reason(
+                                    &upstream_path,
+                                    deadline,
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    fetch_pypi_project_index(
+                        proxy,
+                        member.id,
+                        &member.key,
+                        &effective_upstream,
+                        &upstream_path,
+                        wants_json,
+                    )
+                    .await
+                };
 
                 match result {
                     Ok((content, content_type, _budget_permit)) => {
@@ -1394,14 +1432,38 @@ async fn simple_project(
                         } else {
                             content
                         };
-                        remote_response = Some((content, content_type));
+                        match union.as_mut() {
+                            Some(union) => {
+                                if union.add_member_body(&content).is_err() {
+                                    union_failures.push(proxy_helpers::VirtualMemberFailure {
+                                        member: member.key.clone(),
+                                        kind: "parse",
+                                        reason: format!(
+                                            "{upstream_path}: not a PEP 503 or PEP 691 project page"
+                                        ),
+                                    });
+                                }
+                            }
+                            None => remote_response = Some((content, content_type)),
+                        }
                     }
                     Err(e) => {
                         debug!(
                             member_key = %member.key,
                             "simple index proxy fetch missed for virtual member"
                         );
-                        remote_unavailable |= limit_refusals.note(&e);
+                        let unavailable = limit_refusals.note(&e);
+                        remote_unavailable |= unavailable;
+                        if unavailable && union.is_some() {
+                            union_failures.push(proxy_helpers::VirtualMemberFailure {
+                                member: member.key.clone(),
+                                kind: "fetch",
+                                reason: format!(
+                                    "{upstream_path}: upstream answered {}",
+                                    e.status()
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -1415,6 +1477,46 @@ async fn simple_project(
                 .collect();
             let tracks =
                 pypi_project_tracks_for(&state.db, &local_member_ids, normalized.as_str()).await;
+
+            // #6748: the union, marked partial when a member could not answer
+            // so it is never cached as the complete page.
+            if let Some(union) = union {
+                let contributed = union.contributed() || !local_artifacts.is_empty();
+                let partial = proxy_helpers::apply_virtual_member_failures(
+                    &state.db,
+                    repo.id,
+                    "pypi",
+                    &format!("simple/{normalized}/"),
+                    &union_failures,
+                    contributed,
+                    &limit_refusals,
+                )
+                .await?;
+                let result = if union.contributed() {
+                    Ok(splice_locals_into_rebuilt(
+                        &headers,
+                        &union.render(),
+                        &repo_key,
+                        normalized.as_str(),
+                        &local_artifacts,
+                        &tracks,
+                    ))
+                } else if !local_artifacts.is_empty() {
+                    build_simple_project_response(
+                        &headers,
+                        &repo_key,
+                        normalized.as_str(),
+                        &local_artifacts,
+                        &tracks,
+                    )
+                } else {
+                    Err(AppError::NotFound(
+                        "Package not found in any member repository".to_string(),
+                    )
+                    .into_response())
+                };
+                return partial.apply(result);
+            }
 
             // Render the union.
             match (local_artifacts.is_empty(), remote_response) {
@@ -1450,56 +1552,14 @@ async fn simple_project(
                     // upstream's possibly-mislabeled Content-Type) and splice locals
                     // straight in.
                     if remote_case_a {
-                        return match sniff_simple_index(&content) {
-                            SniffedSimpleIndex::Json => {
-                                let merged = merge_local_into_remote_simple_json(
-                                    &content,
-                                    &repo_key,
-                                    normalized.as_str(),
-                                    &local_artifacts,
-                                    &tracks,
-                                )
-                                .unwrap_or_else(|| empty_pep691_listing(normalized.as_str()));
-                                Ok(negotiated_cacheable_response(
-                                    merged.into_bytes(),
-                                    PEP691_JSON_CONTENT_TYPE,
-                                    &headers,
-                                ))
-                            }
-                            SniffedSimpleIndex::Html => {
-                                // The rebuild is already AK-pathed; splice locals
-                                // WITHOUT rewrite_upstream_urls.
-                                let merged = merge_local_into_remote_simple_html(
-                                    &String::from_utf8_lossy(&content),
-                                    &repo_key,
-                                    normalized.as_str(),
-                                    &local_artifacts,
-                                    &tracks,
-                                );
-                                Ok(negotiated_cacheable_response(
-                                    merged.into_bytes(),
-                                    "text/html; charset=utf-8",
-                                    &headers,
-                                ))
-                            }
-                            // Fail closed: filter emitted nothing usable → empty
-                            // listing, never raw upstream bytes.
-                            SniffedSimpleIndex::Binary => {
-                                let merged = merge_local_into_remote_simple_json(
-                                    empty_pep691_listing(normalized.as_str()).as_bytes(),
-                                    &repo_key,
-                                    normalized.as_str(),
-                                    &local_artifacts,
-                                    &tracks,
-                                )
-                                .unwrap_or_else(|| empty_pep691_listing(normalized.as_str()));
-                                Ok(negotiated_cacheable_response(
-                                    merged.into_bytes(),
-                                    PEP691_JSON_CONTENT_TYPE,
-                                    &headers,
-                                ))
-                            }
-                        };
+                        return Ok(splice_locals_into_rebuilt(
+                            &headers,
+                            &content,
+                            &repo_key,
+                            normalized.as_str(),
+                            &local_artifacts,
+                            &tracks,
+                        ));
                     }
 
                     // JSON client + JSON upstream: rewrite the upstream download
@@ -1599,6 +1659,51 @@ async fn simple_project(
         &simple_artifacts,
         &tracks,
     )
+}
+
+/// Splice the local members' files and operator `tracks` into a remote page
+/// this server REBUILT on its own paths: a suppressed member's ownership-
+/// filtered body (#2967 R4) or the Remote union (#6748). Such a page never
+/// goes through `rewrite_upstream_urls`. It is classified by its own bytes,
+/// and anything that is neither PEP 691 JSON nor PEP 503 HTML fails closed to
+/// the local files alone, never raw upstream bytes.
+fn splice_locals_into_rebuilt(
+    headers: &HeaderMap,
+    content: &[u8],
+    repo_key: &str,
+    normalized: &str,
+    local_artifacts: &[SimpleProjectArtifact],
+    tracks: &[String],
+) -> Response {
+    match sniff_simple_index(content) {
+        SniffedSimpleIndex::Html => {
+            let merged = merge_local_into_remote_simple_html(
+                &String::from_utf8_lossy(content),
+                repo_key,
+                normalized,
+                local_artifacts,
+                tracks,
+            );
+            negotiated_cacheable_response(merged.into_bytes(), "text/html; charset=utf-8", headers)
+        }
+        kind => {
+            let empty = empty_pep691_listing(normalized);
+            let json = if kind == SniffedSimpleIndex::Json {
+                content
+            } else {
+                empty.as_bytes()
+            };
+            let merged = merge_local_into_remote_simple_json(
+                json,
+                repo_key,
+                normalized,
+                local_artifacts,
+                tracks,
+            )
+            .unwrap_or(empty);
+            negotiated_cacheable_response(merged.into_bytes(), PEP691_JSON_CONTENT_TYPE, headers)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
