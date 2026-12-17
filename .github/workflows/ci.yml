@@ -1244,8 +1244,6 @@ jobs:
       # #5273 drives npm through a pending scan and its eventual verdict
       # (npm.rs is in handlers-3). Pure test leg: no published artifact. No
       # package manager cache is needed for a single global npm install.
-      # zizmor: ignore[cache-poisoning] -- test-only job; nothing published or
-      # trusted downstream.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.shard == 'handlers-3'
         with:
@@ -3478,8 +3476,6 @@ jobs:
       # Pure analysis job with no published artifact. No package-manager cache:
       # jscpd is installed globally below, so a cache would only add a
       # poisoning surface (#6764).
-      # zizmor: ignore[cache-poisoning] -- advisory analysis only; no artifact
-      # is published or trusted downstream.
       - name: Setup Node.js for jscpd
         if: ${{ !cancelled() && steps.mb.outcome == 'success' }}
         continue-on-error: true
