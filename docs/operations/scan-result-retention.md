@@ -38,7 +38,7 @@ first passes. Set `SCAN_RESULT_RETENTION_DAYS=0` before upgrading to keep
 them. Disk space comes back to PostgreSQL for reuse through autovacuum; the
 table files shrink only after a `VACUUM FULL` or `pg_repack`.
 
-Migrations 485 and 486 add indexes on `scan_results.source_scan_id` and
+Migrations 484 and 485 add indexes on `scan_results.source_scan_id` and
 `cve_history.scan_result_id`, built `CONCURRENTLY`. They back the
 `ON DELETE SET NULL` foreign keys, so deleting a scan no longer scans either
 table.

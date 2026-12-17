@@ -24,7 +24,7 @@
 //!
 //! Its findings and package inventory go with it (`ON DELETE CASCADE`), and a
 //! dedup copy or `cve_history` entry that names it keeps its own data and loses
-//! only the link (`ON DELETE SET NULL`, indexed by migrations 485 and 486 so
+//! only the link (`ON DELETE SET NULL`, indexed by migrations 484 and 485 so
 //! each delete does not scan those tables).
 //!
 //! What the period costs: an artifact's CVE timeline (`first_detected_at`, and
@@ -139,7 +139,8 @@ pub async fn prune_superseded_scan_results(
 ) -> Result<u64> {
     let batch_size = batch_size.max(1);
     let mut deleted = 0u64;
-    let mut cursor: (DateTime<Utc>, Uuid) = (DateTime::<Utc>::MIN_UTC, Uuid::nil());
+    // Before any scan: chrono's MIN_UTC is outside PostgreSQL's range.
+    let mut cursor: (DateTime<Utc>, Uuid) = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
     for _ in 0..SCAN_RESULT_RETENTION_MAX_BATCHES_PER_PASS {
         if lost.is_some_and(|t| t.is_cancelled()) {
             break;
