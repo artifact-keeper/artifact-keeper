@@ -675,11 +675,78 @@ async fn delete_rows(
         }
     }
     check(lost)?;
-    match state.create_repository_service().delete(repo_id).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {}
-        Err(e) => return Err(Stop::Failed(e)),
+    let late = crate::db::retry_on_deadlock("repository delete", || {
+        delete_repository_row(&state.db, job, &scope)
+    })
+    .await?;
+    if let Some((rows, bytes)) = late {
+        if rows > 0 {
+            add_counts(&state.db, job, rows, bytes, 0, 0).await?;
+        }
+        state
+            .create_repository_service()
+            .remove_from_search_index(repo_id);
     }
     Ok(())
+}
+
+/// Delete the repository row, after journaling every row that still names
+/// one of its objects (#6968 RD4).
+///
+/// The row is locked first. An upload that already inserted a row into the
+/// repository holds a key-share lock on it through the foreign key, so the
+/// lock waits for that upload to commit, and an upload that inserts later
+/// waits for this transaction and then fails its foreign key. Every row the
+/// repository has at this point is therefore journaled here, with the OCI
+/// keys, before the delete cascades it away. Without the lock, an upload
+/// that committed after the last batch (a replica with a stale repository
+/// cache keeps accepting uploads under the old key for up to a minute) was
+/// cascaded with no journal row, and its bytes leaked.
+///
+/// `None` when the repository row is already gone (a resumed job).
+async fn delete_repository_row(
+    db: &PgPool,
+    job: &ClaimedJob,
+    scope: &StorageLocation,
+) -> Result<Option<(i64, i64)>> {
+    let repo_id = job.row.repository_id;
+    let mut tx = db.begin().await.map_err(db_err)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    crate::services::storage_gc_service::record_oci_gc_candidates(
+        &mut *tx,
+        repo_id,
+        &job.row.location(),
+    )
+    .await?;
+    let (mut rows, mut bytes) = (0, 0);
+    for table in ["artifacts", "artifact_versions"] {
+        loop {
+            let (deleted, size) =
+                delete_batch_in(&mut tx, table, repo_id, &job.row.repository_key, scope).await?;
+            if table == "artifacts" {
+                rows += deleted;
+                bytes += size;
+            }
+            if deleted == 0 {
+                break;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(Some((rows, bytes)))
 }
 
 /// One batch: journal the keys of up to [`DELETE_BATCH`] rows of `table` and
@@ -697,6 +764,19 @@ async fn delete_batch(
     scope: &StorageLocation,
 ) -> Result<(i64, i64)> {
     let mut tx = db.begin().await.map_err(db_err)?;
+    let deleted = delete_batch_in(&mut tx, table, repo_id, repository_key, scope).await?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(deleted)
+}
+
+/// [`delete_batch`] in the caller's transaction.
+async fn delete_batch_in(
+    tx: &mut sqlx::PgConnection,
+    table: &'static str,
+    repo_id: Uuid,
+    repository_key: &str,
+    scope: &StorageLocation,
+) -> Result<(i64, i64)> {
     let ids: Option<Vec<Uuid>> = if table == "artifacts" {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 ORDER BY id LIMIT $2 FOR UPDATE",
@@ -707,7 +787,7 @@ async fn delete_batch(
         .await
         .map_err(db_err)?;
         crate::services::peer_instance_service::PeerInstanceService::queue_deletes_before_removal(
-            &mut tx,
+            &mut *tx,
             repo_id,
             repository_key,
             &ids,
@@ -742,7 +822,6 @@ async fn delete_batch(
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
     Ok((rows, bytes))
 }
 
@@ -1504,6 +1583,96 @@ mod tests {
             "B's artifact must download: {downloaded:?}"
         );
         assert!(!own_left, "an object only A held is purged");
+    }
+
+    /// #6968 RD4: a row an upload commits after the job's last delete batch
+    /// is journaled before the repository row goes, so its object is purged
+    /// instead of leaking. The upload holds its uncommitted row (and with it
+    /// a key-share lock on the repository row) until the job waits on the
+    /// repository row, then commits.
+    ///
+    /// FAILS WITHOUT THE FIX: the repository delete cascaded the late row
+    /// with no journal row, and its object stayed forever.
+    #[tokio::test]
+    async fn a_row_committed_after_the_last_batch_is_journaled_6968() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let repo = fx
+            .state
+            .create_repository_service()
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let claimed = claim(&fx.pool, Some(job.id))
+            .await
+            .unwrap()
+            .expect("claimed");
+        let lost = CancellationToken::new();
+        assert!(collect(&fx.state, &claimed).await.is_ok());
+
+        let late_key = format!("bulk/late-{}", Uuid::new_v4().simple());
+        let mut upload = fx.pool.begin().await.expect("begin upload");
+        sqlx::query(
+            "INSERT INTO artifacts \
+                 (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'late.bin', 'late.bin', 3, md5($2), 'application/octet-stream', $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(&late_key)
+        .execute(&mut *upload)
+        .await
+        .expect("late upload row");
+        let pool = fx.pool.clone();
+        let (deleted, waited) = tokio::join!(delete_rows(&fx.state, &claimed, &lost), async {
+            let mut waited = false;
+            for _ in 0..500 {
+                waited = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE '%FROM repositories WHERE id = $1%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("poll job");
+                if waited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            upload.commit().await.expect("commit late upload");
+            waited
+        });
+        let journaled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates \
+             WHERE storage_key = $1 AND source_repository_id = $2)",
+        )
+        .bind(&late_key)
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let repo_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(&late_key)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job.id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert!(deleted.is_ok());
+        assert!(waited, "the job waited for the upload's row");
+        assert!(!repo_left, "the repository row is gone");
+        assert!(journaled, "the late row's key is journaled for the purge");
     }
 
     /// #4311: a job one replica holds the claim on is not claimed by another
