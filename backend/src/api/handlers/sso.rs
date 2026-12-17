@@ -36,9 +36,9 @@ use crate::models::user::AuthProvider;
 use crate::services::audit_service::{
     audit_fire_and_forget, federated_login_details, AuditAction, AuditEntry, ResourceType,
 };
-use crate::services::auth_config_service::AuthConfigService;
 use crate::services::auth_config_service::SamlConfigRow;
 use crate::services::auth_config_service::SsoProviderInfo;
+use crate::services::auth_config_service::{allowed_signing_algs, AuthConfigService};
 use crate::services::auth_service::{AuthService, FederatedCredentials};
 use crate::services::http_client::{read_json_capped, MAX_OIDC_RESPONSE_BYTES};
 use crate::services::metrics_service::AuthFailureReason;
@@ -631,7 +631,8 @@ async fn finish_silent_denied(state: &SharedState, sso_state: Option<&str>) -> R
         (status = 307, description = "Redirect to frontend with exchange code, or to /callback?silent_denied=1 when a prompt=none probe found no IdP session"),
         (status = 200, description = "A login started with client=cli: a text/plain page showing the exchange code; no session is set in the browser", content_type = "text/plain"),
         (status = 400, description = "Invalid callback parameters", body = crate::api::openapi::ErrorResponse),
-        (status = 401, description = "IdP error, invalid/expired SSO state, or a login not started in this browser (#5486)", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "IdP error, invalid/expired SSO state, a login not started in this browser (#5486), or an ID token signed with an algorithm outside the provider's allowed_signing_algs (#6810)", body = crate::api::openapi::ErrorResponse),
+        (status = 500, description = "The provider's stored allowed_signing_algs setting is invalid (#6810)", body = crate::api::openapi::ErrorResponse),
         (status = 502, description = "The IdP's token response carried no id_token (code OIDC_NO_ID_TOKEN)", body = crate::api::openapi::ErrorResponse),
     )
 )]
@@ -746,6 +747,12 @@ async fn oidc_callback_inner(
     // Re-checked here, not only at login: a login started before the
     // operator disabled the provider must not be completable (#5482).
     require_enabled_provider(row.is_enabled, "OIDC")?;
+    // A stored value that no longer parses refuses the sign-in rather than
+    // dropping the restriction.
+    let allowed_algs = allowed_signing_algs(&row.attribute_mapping).map_err(|e| {
+        tracing::error!(provider_id = %provider_id, "OIDC provider refused sign-in: {e}");
+        AppError::Internal("OIDC provider allowed_signing_algs setting is invalid".into())
+    })?;
 
     // 2. Fetch OIDC discovery for token_endpoint
     let discovery = fetch_oidc_discovery(&row.issuer_url).await?;
@@ -801,7 +808,7 @@ async fn oidc_callback_inner(
     let access_token = token_response["access_token"].as_str().map(str::to_owned);
 
     // 5. Verify ID token signature and validate standard claims
-    let claims = validate_id_token(
+    let claims = match validate_id_token(
         &http_client,
         id_token,
         &discovery,
@@ -809,9 +816,40 @@ async fn oidc_callback_inner(
         &row.issuer_url,
         session_nonce.as_deref(),
         row.allow_legacy_rsa_keys,
+        allowed_algs.as_deref(),
     )
     .await
-    .inspect_err(|e| record_sso_auth_failure(e, AuthFailureReason::InvalidToken))?;
+    {
+        Ok(claims) => claims,
+        Err(IdTokenError::SigningAlg(refusal)) => {
+            let err = AppError::Authentication(
+                "ID token signing algorithm is not allowed for this provider".into(),
+            );
+            record_sso_auth_failure(&err, AuthFailureReason::InvalidToken);
+            tracing::warn!(
+                provider_id = %provider_id,
+                alg = ?refusal.alg(),
+                reason = refusal.reason(),
+                "Refused an OIDC ID token outside the provider's allowed_signing_algs"
+            );
+            audit_federated_login(
+                &state,
+                AuditAction::LoginFailed,
+                None,
+                "oidc",
+                serde_json::json!({
+                    "reason": refusal.reason(),
+                    "provider_id": provider_id,
+                }),
+            )
+            .await;
+            return Err(err);
+        }
+        Err(IdTokenError::Invalid(e)) => {
+            record_sso_auth_failure(&e, AuthFailureReason::InvalidToken);
+            return Err(e);
+        }
+    };
 
     // 6. Extract user claims (using attribute_mapping overrides when configured)
     let attr = &row.attribute_mapping;
@@ -2740,18 +2778,29 @@ fn decoding_key_from_jwk(jwk: &serde_json::Value) -> Result<jsonwebtoken::Decodi
 /// JWK JSON value so the caller can inspect the modulus length before
 /// deciding between the strict (jsonwebtoken + aws_lc_rs) and the legacy
 /// RSA-1024 (manual `rsa` + `sha2`) verification paths.
-fn select_jwk(keys: &[serde_json::Value], kid: Option<&str>) -> Result<serde_json::Value> {
+fn select_jwk(
+    keys: &[serde_json::Value],
+    kid: Option<&str>,
+    alg: jsonwebtoken::Algorithm,
+) -> Result<serde_json::Value> {
     if let Some(kid) = kid {
-        keys.iter()
+        return keys
+            .iter()
             .find(|k| k["kid"].as_str() == Some(kid))
             .cloned()
-            .ok_or_else(|| AppError::Authentication("No matching JWK found for kid".into()))
-    } else {
-        keys.iter()
-            .find(|k| matches!(k["kty"].as_str(), Some("RSA" | "EC")))
-            .cloned()
-            .ok_or_else(|| AppError::Internal("No usable JWK found in JWKS".into()))
+            .ok_or_else(|| AppError::Authentication("No matching JWK found for kid".into()));
     }
+    // Without a kid, a key published for the header's algorithm wins over the
+    // first usable one (#6810).
+    let usable = || {
+        keys.iter()
+            .filter(|k| matches!(k["kty"].as_str(), Some("RSA" | "EC")))
+    };
+    usable()
+        .find(|k| k["alg"].as_str().and_then(|a| a.parse().ok()) == Some(alg))
+        .or_else(|| usable().next())
+        .cloned()
+        .ok_or_else(|| AppError::Internal("No usable JWK found in JWKS".into()))
 }
 
 /// Return the bit length of the RSA modulus encoded in a JWK, or `None` if
@@ -2953,6 +3002,70 @@ fn verify_id_token_strict(
         .map_err(|e| AppError::Authentication(format!("ID token validation failed: {e}")))
 }
 
+/// An ID token refused by the provider's `allowed_signing_algs` (#6810),
+/// before any signature check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigningAlgRefusal {
+    /// The token header names an algorithm outside the list.
+    NotAllowed(jsonwebtoken::Algorithm),
+    /// The JWK the header selects is published for a different algorithm
+    /// (its `alg`) than the header names.
+    KeyAlgMismatch(jsonwebtoken::Algorithm),
+}
+
+impl SigningAlgRefusal {
+    fn alg(self) -> jsonwebtoken::Algorithm {
+        match self {
+            Self::NotAllowed(alg) | Self::KeyAlgMismatch(alg) => alg,
+        }
+    }
+
+    /// `details.reason` of the `LOGIN_FAILED` audit row.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotAllowed(_) => "signing_alg_not_allowed",
+            Self::KeyAlgMismatch(_) => "signing_key_alg_mismatch",
+        }
+    }
+}
+
+enum IdTokenError {
+    SigningAlg(SigningAlgRefusal),
+    Invalid(AppError),
+}
+
+impl From<AppError> for IdTokenError {
+    fn from(e: AppError) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+/// Apply `allowed_signing_algs` to the algorithm the token header names and,
+/// once it is selected, to the JWK. `None` accepts every supported algorithm.
+/// Verification always uses the header algorithm, so a JWK `alg` can only
+/// refuse a token here, never widen the list.
+fn enforce_signing_alg(
+    token_alg: jsonwebtoken::Algorithm,
+    jwk: Option<&serde_json::Value>,
+    allowed: Option<&[jsonwebtoken::Algorithm]>,
+) -> std::result::Result<(), SigningAlgRefusal> {
+    let Some(allowed) = allowed else {
+        return Ok(());
+    };
+    if !allowed.contains(&token_alg) {
+        return Err(SigningAlgRefusal::NotAllowed(token_alg));
+    }
+    if let Some(key_alg) = jwk.and_then(|k| k.get("alg")) {
+        let key_alg = key_alg
+            .as_str()
+            .and_then(|name| name.parse::<jsonwebtoken::Algorithm>().ok());
+        if key_alg != Some(token_alg) {
+            return Err(SigningAlgRefusal::KeyAlgMismatch(token_alg));
+        }
+    }
+    Ok(())
+}
+
 /// Validate an OIDC ID token by verifying its signature against the provider's
 /// JWKS and checking the `iss`, `aud`, `exp`, and `nonce` claims.
 ///
@@ -2960,6 +3073,10 @@ fn verify_id_token_strict(
 /// toggles whether an RSA key whose modulus is shorter than 2048 bits is
 /// accepted via the manual `rsa` + `sha2` PKCS#1 v1.5 fallback. Strict path
 /// otherwise (jsonwebtoken + aws_lc_rs, which enforces RFC 7518 + OWASP).
+///
+/// `allowed_algs` is the provider's `allowed_signing_algs` (#6810), checked
+/// before the JWKS fetch and again against the selected key.
+#[allow(clippy::too_many_arguments)]
 async fn validate_id_token(
     http_client: &reqwest::Client,
     id_token: &str,
@@ -2968,8 +3085,13 @@ async fn validate_id_token(
     issuer_url: &str,
     session_nonce: Option<&str>,
     allow_legacy_rsa_keys: bool,
-) -> Result<serde_json::Value> {
+    allowed_algs: Option<&[jsonwebtoken::Algorithm]>,
+) -> std::result::Result<serde_json::Value, IdTokenError> {
     use jsonwebtoken::{decode_header, Algorithm};
+
+    let header = decode_header(id_token)
+        .map_err(|e| AppError::Authentication(format!("Invalid ID token header: {e}")))?;
+    enforce_signing_alg(header.alg, None, allowed_algs).map_err(IdTokenError::SigningAlg)?;
 
     let jwks_uri = discovery["jwks_uri"]
         .as_str()
@@ -2989,14 +3111,12 @@ async fn validate_id_token(
         .await
         .map_err(|e| AppError::Internal(format!("Failed to parse JWKS: {e}")))?;
 
-    let header = decode_header(id_token)
-        .map_err(|e| AppError::Authentication(format!("Invalid ID token header: {e}")))?;
-
     let keys = jwks["keys"]
         .as_array()
         .ok_or_else(|| AppError::Internal("JWKS missing keys array".into()))?;
 
-    let jwk = select_jwk(keys, header.kid.as_deref())?;
+    let jwk = select_jwk(keys, header.kid.as_deref(), header.alg)?;
+    enforce_signing_alg(header.alg, Some(&jwk), allowed_algs).map_err(IdTokenError::SigningAlg)?;
 
     let alg = match header.alg {
         jsonwebtoken::Algorithm::RS256 => Algorithm::RS256,
@@ -3010,7 +3130,8 @@ async fn validate_id_token(
         other => {
             return Err(AppError::Authentication(format!(
                 "Unsupported ID token algorithm: {other:?}"
-            )))
+            ))
+            .into())
         }
     };
 
@@ -3024,7 +3145,8 @@ async fn validate_id_token(
                     "ID token RSA key is {n_bits} bits, below the 2048-bit baseline. \
                      Enable `allow_legacy_rsa_keys` on this OIDC provider only if you \
                      intend to accept IdPs that publish sub-2048-bit RSA keys."
-                )));
+                ))
+                .into());
             }
             verify_id_token_with_legacy_rsa(id_token, &jwk, alg, client_id, issuer_url)?
         } else {
@@ -3041,7 +3163,8 @@ async fn validate_id_token(
         if token_nonce != expected_nonce {
             return Err(AppError::Authentication(
                 "ID token nonce does not match session nonce".into(),
-            ));
+            )
+            .into());
         }
     }
 
@@ -4383,6 +4506,75 @@ mod tests {
         let oversized = "a".repeat(3801);
         for token in ["", "a.b;c", "a b", "a\nb", oversized.as_str()] {
             assert!(oidc_logout_hint_cookie(token, true).is_none(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_signing_algs_parses_only_supported_names_6810() {
+        use crate::services::auth_config_service::allowed_signing_algs;
+        use jsonwebtoken::Algorithm;
+        use serde_json::json;
+        assert_eq!(allowed_signing_algs(&json!({})).unwrap(), None);
+        assert_eq!(
+            allowed_signing_algs(&json!({ "allowed_signing_algs": null })).unwrap(),
+            None
+        );
+        assert_eq!(
+            allowed_signing_algs(&json!({ "allowed_signing_algs": ["RS384", "ES384"] })).unwrap(),
+            Some(vec![Algorithm::RS384, Algorithm::ES384])
+        );
+        for bad in [
+            json!([]),
+            json!("RS256"),
+            json!(["rs256"]),
+            json!([" RS256"]),
+            json!(["HS256"]),
+            json!(["none"]),
+            json!(["EdDSA"]),
+            json!(["RS256", "RS256"]),
+            json!([null]),
+        ] {
+            let err = allowed_signing_algs(&json!({ "allowed_signing_algs": bad })).unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn enforce_signing_alg_6810() {
+        use jsonwebtoken::Algorithm::{ES256, RS256, RS384};
+        use serde_json::json;
+        let only_rs384: &[jsonwebtoken::Algorithm] = &[RS384];
+        let key = |alg: serde_json::Value| json!({ "kty": "RSA", "alg": alg });
+        let no_alg = json!({ "kty": "RSA" });
+
+        assert_eq!(enforce_signing_alg(ES256, None, None), Ok(()));
+        assert_eq!(
+            enforce_signing_alg(RS384, Some(&key(json!("RS256"))), None),
+            Ok(())
+        );
+        assert_eq!(enforce_signing_alg(RS384, None, Some(only_rs384)), Ok(()));
+        assert_eq!(
+            enforce_signing_alg(RS384, Some(&no_alg), Some(only_rs384)),
+            Ok(())
+        );
+        assert_eq!(
+            enforce_signing_alg(RS384, Some(&key(json!("RS384"))), Some(only_rs384)),
+            Ok(())
+        );
+        assert_eq!(
+            enforce_signing_alg(RS256, None, Some(only_rs384)),
+            Err(SigningAlgRefusal::NotAllowed(RS256))
+        );
+        assert_eq!(
+            enforce_signing_alg(RS256, Some(&key(json!("RS256"))), Some(only_rs384)),
+            Err(SigningAlgRefusal::NotAllowed(RS256))
+        );
+        for key_alg in [json!("RS256"), json!("rs384"), json!(384), json!(null)] {
+            assert_eq!(
+                enforce_signing_alg(RS384, Some(&key(key_alg.clone())), Some(only_rs384)),
+                Err(SigningAlgRefusal::KeyAlgMismatch(RS384)),
+                "{key_alg}"
+            );
         }
     }
 
@@ -6678,14 +6870,16 @@ mod tests {
                 json!({"kty": "RSA", "kid": "A", "n": "x", "e": "y"}),
                 json!({"kty": "RSA", "kid": "B", "n": "x", "e": "y"}),
             ];
-            let jwk = super::super::select_jwk(&keys, Some("B")).unwrap();
+            let jwk =
+                super::super::select_jwk(&keys, Some("B"), jsonwebtoken::Algorithm::RS256).unwrap();
             assert_eq!(jwk["kid"].as_str(), Some("B"));
         }
 
         #[test]
         fn test_select_jwk_kid_no_match_returns_auth_error() {
             let keys = vec![json!({"kty": "RSA", "kid": "A", "n": "x", "e": "y"})];
-            let err = super::super::select_jwk(&keys, Some("Z")).unwrap_err();
+            let err = super::super::select_jwk(&keys, Some("Z"), jsonwebtoken::Algorithm::RS256)
+                .unwrap_err();
             assert!(matches!(err, AppError::Authentication(_)));
         }
 
@@ -6695,14 +6889,28 @@ mod tests {
                 json!({"kty": "oct", "k": "secret"}),
                 json!({"kty": "RSA", "n": "x", "e": "y"}),
             ];
-            let jwk = super::super::select_jwk(&keys, None).unwrap();
+            let jwk =
+                super::super::select_jwk(&keys, None, jsonwebtoken::Algorithm::RS256).unwrap();
             assert_eq!(jwk["kty"].as_str(), Some("RSA"));
+        }
+
+        #[test]
+        fn test_select_jwk_no_kid_prefers_the_header_alg_6810() {
+            let keys = vec![
+                json!({"kty": "RSA", "alg": "RS256", "n": "a", "e": "y"}),
+                json!({"kty": "RSA", "alg": "PS384", "n": "b", "e": "y"}),
+                json!({"kty": "RSA", "n": "c", "e": "y"}),
+            ];
+            let pick = |alg| super::super::select_jwk(&keys, None, alg).unwrap()["n"].clone();
+            assert_eq!(pick(jsonwebtoken::Algorithm::PS384), json!("b"));
+            assert_eq!(pick(jsonwebtoken::Algorithm::RS256), json!("a"));
+            assert_eq!(pick(jsonwebtoken::Algorithm::ES384), json!("a"));
         }
 
         #[test]
         fn test_select_jwk_no_usable_returns_error() {
             let keys = vec![json!({"kty": "oct", "k": "secret"})];
-            assert!(super::super::select_jwk(&keys, None).is_err());
+            assert!(super::super::select_jwk(&keys, None, jsonwebtoken::Algorithm::RS256).is_err());
         }
 
         // ------------------------------------------------------------------
@@ -6956,6 +7164,338 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(err, AppError::Authentication(_)));
+        }
+    }
+
+    /// #6810: `validate_id_token` and the OIDC callback against a stubbed
+    /// IdP, refusing tokens outside the provider's `allowed_signing_algs`.
+    mod signing_algs_6810 {
+        use super::super::{
+            oidc_callback_inner, validate_id_token, FederatedHandoff, IdTokenError, OidcBaseUrl,
+            SigningAlgRefusal,
+        };
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        use crate::services::auth_config_service::{AuthConfigService, CreateOidcConfigRequest};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use jsonwebtoken::Algorithm::{RS256, RS384};
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        use serde_json::{json, Value};
+        use std::sync::OnceLock;
+        use uuid::Uuid;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CLIENT_ID: &str = "client-6810";
+        const KID: &str = "kid-6810";
+
+        fn key() -> &'static rsa::RsaPrivateKey {
+            static KEY: OnceLock<rsa::RsaPrivateKey> = OnceLock::new();
+            KEY.get_or_init(|| {
+                rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("rsa keygen")
+            })
+        }
+
+        /// The JWKS publishing [`key`] under [`KID`], with this `alg`.
+        fn jwks(alg: &str) -> Value {
+            let public = key().to_public_key();
+            json!({ "keys": [{
+                "kty": "RSA",
+                "use": "sig",
+                "kid": KID,
+                "alg": alg,
+                "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
+                "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+            }]})
+        }
+
+        fn sign(alg: jsonwebtoken::Algorithm, issuer: &str, nonce: &str) -> String {
+            let pem = key()
+                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+                .expect("pkcs8 pem");
+            let encoding = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+            let mut header = jsonwebtoken::Header::new(alg);
+            header.kid = Some(KID.into());
+            let now = chrono::Utc::now().timestamp();
+            let claims = json!({
+                "iss": issuer,
+                "aud": CLIENT_ID,
+                "sub": "sub-6810",
+                "exp": now + 3600,
+                "iat": now,
+                "nonce": nonce,
+            });
+            jsonwebtoken::encode(&header, &claims, &encoding).expect("sign id token")
+        }
+
+        async fn mount_jwks(server: &MockServer, at: &str, alg: &str, calls: u64) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(jwks(alg)))
+                .expect(calls)
+                .mount(server)
+                .await;
+        }
+
+        /// The stub IdP and the base URL the code under test reaches it at.
+        async fn idp() -> (MockServer, tdh::SsrfTestAllowlistGuard, String) {
+            let (server, guard) = tdh::non_loopback_mock_server().await;
+            let uri = server.uri();
+            (server, guard, uri)
+        }
+
+        async fn validate(
+            uri: &str,
+            jwks_path: &str,
+            token: &str,
+            allowed: Option<&[jsonwebtoken::Algorithm]>,
+        ) -> Result<Value, IdTokenError> {
+            let discovery = json!({ "jwks_uri": format!("{uri}{jwks_path}") });
+            validate_id_token(
+                &crate::services::http_client::sso_client(),
+                token,
+                &discovery,
+                CLIENT_ID,
+                uri,
+                Some("nonce-6810"),
+                false,
+                allowed,
+            )
+            .await
+        }
+
+        fn refusal(result: Result<Value, IdTokenError>) -> SigningAlgRefusal {
+            match result {
+                Err(IdTokenError::SigningAlg(r)) => r,
+                Err(IdTokenError::Invalid(e)) => panic!("expected a signing alg refusal, got {e}"),
+                Ok(claims) => panic!("expected a signing alg refusal, got claims {claims}"),
+            }
+        }
+
+        /// A header alg outside the list is refused before the JWKS is
+        /// fetched, one inside it verifies.
+        #[tokio::test]
+        async fn validate_id_token_refuses_a_header_alg_outside_the_list() {
+            let (server, _guard, uri) = idp().await;
+            mount_jwks(&server, "/never", "RS256", 0).await;
+            mount_jwks(&server, "/jwks", "RS384", 1).await;
+            let only_rs384: &[_] = &[RS384];
+
+            let token = sign(RS256, &uri, "nonce-6810");
+            let r = refusal(validate(&uri, "/never", &token, Some(only_rs384)).await);
+            assert_eq!(r, SigningAlgRefusal::NotAllowed(RS256));
+            assert_eq!(r.alg(), RS256);
+            assert_eq!(r.reason(), "signing_alg_not_allowed");
+
+            let token = sign(RS384, &uri, "nonce-6810");
+            let claims = validate(&uri, "/jwks", &token, Some(only_rs384))
+                .await
+                .unwrap_or_else(|_| panic!("RS384 inside [RS384] must verify"));
+            assert_eq!(claims["sub"], "sub-6810");
+            server.verify().await;
+        }
+
+        /// The key the header selects is published for RS256: an RS384 token
+        /// on it is refused when a list is set, and verifies without one.
+        #[tokio::test]
+        async fn validate_id_token_refuses_a_key_published_for_another_alg() {
+            let (server, _guard, uri) = idp().await;
+            mount_jwks(&server, "/jwks", "RS256", 2).await;
+            let token = sign(RS384, &uri, "nonce-6810");
+
+            let r = refusal(validate(&uri, "/jwks", &token, Some(&[RS384])).await);
+            assert_eq!(r, SigningAlgRefusal::KeyAlgMismatch(RS384));
+            assert_eq!(r.alg(), RS384);
+            assert_eq!(r.reason(), "signing_key_alg_mismatch");
+
+            let claims = validate(&uri, "/jwks", &token, None)
+                .await
+                .unwrap_or_else(|_| panic!("no list keeps the previous behaviour"));
+            assert_eq!(claims["sub"], "sub-6810");
+            server.verify().await;
+        }
+
+        /// Any other failure stays an ordinary error, not a refusal.
+        #[tokio::test]
+        async fn validate_id_token_keeps_other_failures_invalid() {
+            let token = sign(RS256, "https://idp.example.com", "nonce-6810");
+            let result = validate_id_token(
+                &crate::services::http_client::sso_client(),
+                &token,
+                &json!({}),
+                CLIENT_ID,
+                "https://idp.example.com",
+                None,
+                false,
+                Some(&[RS256]),
+            )
+            .await;
+            match result {
+                Err(IdTokenError::Invalid(AppError::Internal(msg))) => {
+                    assert!(msg.contains("jwks_uri"), "{msg}")
+                }
+                Err(IdTokenError::Invalid(e)) => panic!("unexpected error {e}"),
+                Err(IdTokenError::SigningAlg(r)) => panic!("unexpected refusal {r:?}"),
+                Ok(_) => panic!("a discovery without jwks_uri must fail"),
+            }
+        }
+
+        fn has_sso_key() -> bool {
+            std::env::var("SSO_ENCRYPTION_KEY").is_ok() || std::env::var("JWT_SECRET").is_ok()
+        }
+
+        async fn create_provider(pool: &sqlx::PgPool, issuer: &str, attr: Value) -> Uuid {
+            AuthConfigService::create_oidc(
+                pool,
+                CreateOidcConfigRequest {
+                    name: format!("oidc-6810-{}", Uuid::new_v4().simple()),
+                    issuer_url: issuer.into(),
+                    client_id: CLIENT_ID.into(),
+                    client_secret: "secret-6810".into(),
+                    scopes: None,
+                    attribute_mapping: Some(attr),
+                    is_enabled: Some(true),
+                    auto_create_users: Some(true),
+                    pkce_enabled: Some(false),
+                    map_groups_to_groups: None,
+                    admin_group: None,
+                    allow_legacy_rsa_keys: None,
+                },
+            )
+            .await
+            .expect("create oidc provider")
+            .id
+        }
+
+        async fn callback(state: &crate::api::SharedState, provider_id: Uuid) -> AppError {
+            oidc_callback_inner(
+                state.clone(),
+                provider_id,
+                "code-6810".into(),
+                Some("nonce-6810".into()),
+                None,
+                OidcBaseUrl("https://ak.example.test".into()),
+                "binding-6810".into(),
+                FederatedHandoff::Callback {
+                    client_is_https: true,
+                },
+            )
+            .await
+            .expect_err("the callback must refuse")
+        }
+
+        async fn mount_token_once(server: &MockServer, id_token: String) {
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "at-6810",
+                    "token_type": "Bearer",
+                    "id_token": id_token,
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+
+        async fn refusal_audit_reason(pool: &sqlx::PgPool, provider_id: Uuid) -> Option<String> {
+            for _ in 0..50 {
+                let reason: Option<String> = sqlx::query_scalar(
+                    "SELECT details->>'reason' FROM audit_log \
+                     WHERE action = 'LOGIN_FAILED' AND details->>'provider_id' = $1 \
+                     AND details->>'provider' = 'oidc'",
+                )
+                .bind(provider_id.to_string())
+                .fetch_optional(pool)
+                .await
+                .expect("query audit_log");
+                if reason.is_some() {
+                    return reason;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            None
+        }
+
+        /// The callback refuses an RS256 token from a provider limited to
+        /// RS384 with a 401 and a LOGIN_FAILED row naming the provider. A
+        /// failure that is not about the algorithm (a nonce mismatch on an
+        /// RS384 token) is a 401 without that row.
+        #[tokio::test]
+        async fn oidc_callback_refuses_and_audits_an_alg_outside_the_list() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            if !has_sso_key() {
+                return;
+            }
+            let (server, _guard, issuer) = idp().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "jwks_uri": format!("{issuer}/jwks"),
+                })))
+                .mount(&server)
+                .await;
+            mount_jwks(&server, "/jwks", "RS384", 1).await;
+            let provider_id =
+                create_provider(&pool, &issuer, json!({ "allowed_signing_algs": ["RS384"] })).await;
+            let dir = std::env::temp_dir().join(format!("sso-6810-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+            mount_token_once(&server, sign(RS256, &issuer, "nonce-6810")).await;
+            let refused = callback(&state, provider_id).await;
+            let reason = refusal_audit_reason(&pool, provider_id).await;
+
+            mount_token_once(&server, sign(RS384, &issuer, "another-nonce")).await;
+            let invalid = callback(&state, provider_id).await;
+
+            let _ = AuthConfigService::delete_oidc(&pool, provider_id).await;
+            assert!(
+                matches!(&refused, AppError::Authentication(m) if m.contains("signing algorithm")),
+                "{refused}"
+            );
+            assert_eq!(reason.as_deref(), Some("signing_alg_not_allowed"));
+            assert!(
+                matches!(&invalid, AppError::Authentication(m) if m.contains("nonce")),
+                "{invalid}"
+            );
+            server.verify().await;
+        }
+
+        /// A stored `allowed_signing_algs` that no longer parses refuses the
+        /// sign-in before anything is fetched from the IdP, instead of
+        /// dropping the restriction.
+        #[tokio::test]
+        async fn oidc_callback_refuses_an_unparsable_stored_setting() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            if !has_sso_key() {
+                return;
+            }
+            let provider_id =
+                create_provider(&pool, "https://issuer.test.invalid", json!({})).await;
+            sqlx::query("UPDATE oidc_configs SET attribute_mapping = $2 WHERE id = $1")
+                .bind(provider_id)
+                .bind(json!({ "allowed_signing_algs": ["HS256"] }))
+                .execute(&pool)
+                .await
+                .expect("store an unparsable setting");
+            let dir = std::env::temp_dir().join(format!("sso-6810-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+            let err = callback(&state, provider_id).await;
+            let _ = AuthConfigService::delete_oidc(&pool, provider_id).await;
+            assert!(
+                matches!(&err, AppError::Internal(m) if m.contains("allowed_signing_algs")),
+                "{err}"
+            );
         }
     }
 }

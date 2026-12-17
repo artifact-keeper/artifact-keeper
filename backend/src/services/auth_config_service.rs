@@ -86,6 +86,62 @@ pub fn validate_oidc_logout_settings(attribute_mapping: &serde_json::Value) -> R
     }
 }
 
+/// The `attribute_mapping` key restricting the ID token signing algorithms an
+/// OIDC provider accepts (#6810).
+pub const ALLOWED_SIGNING_ALGS_KEY: &str = "allowed_signing_algs";
+
+/// The ID token signing algorithms the OIDC callback can verify, the only
+/// values `allowed_signing_algs` takes.
+pub const SUPPORTED_ID_TOKEN_ALGS: [jsonwebtoken::Algorithm; 8] = [
+    jsonwebtoken::Algorithm::RS256,
+    jsonwebtoken::Algorithm::RS384,
+    jsonwebtoken::Algorithm::RS512,
+    jsonwebtoken::Algorithm::PS256,
+    jsonwebtoken::Algorithm::PS384,
+    jsonwebtoken::Algorithm::PS512,
+    jsonwebtoken::Algorithm::ES256,
+    jsonwebtoken::Algorithm::ES384,
+];
+
+/// Read `attribute_mapping.allowed_signing_algs` (#6810). `None` when absent
+/// or `null`: every supported algorithm is accepted, as before. Otherwise a
+/// non-empty list of distinct JOSE names from [`SUPPORTED_ID_TOKEN_ALGS`],
+/// matched exactly.
+pub fn allowed_signing_algs(
+    attribute_mapping: &serde_json::Value,
+) -> Result<Option<Vec<jsonwebtoken::Algorithm>>> {
+    let invalid = |why: String| {
+        Err(AppError::Validation(format!(
+            "attribute_mapping.{ALLOWED_SIGNING_ALGS_KEY} (OIDC_ALLOWED_SIGNING_ALGS for the \
+             env provider) {why}, supported: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384"
+        )))
+    };
+    let entries = match attribute_mapping.get(ALLOWED_SIGNING_ALGS_KEY) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(_) => return invalid("must be a list of algorithm names".into()),
+    };
+    if entries.is_empty() {
+        return invalid("must name at least one algorithm".into());
+    }
+    let mut algs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let alg = entry
+            .as_str()
+            .and_then(|name| name.parse::<jsonwebtoken::Algorithm>().ok())
+            .filter(|alg| SUPPORTED_ID_TOKEN_ALGS.contains(alg));
+        let Some(alg) = alg else {
+            let shown: String = entry.to_string().chars().take(32).collect();
+            return invalid(format!("has an unsupported entry {shown}"));
+        };
+        if algs.contains(&alg) {
+            return invalid(format!("lists {alg:?} twice"));
+        }
+        algs.push(alg);
+    }
+    Ok(Some(algs))
+}
+
 /// Maximum length of a SAML `slug`, matching `VARCHAR(64)` in migration 218.
 const SAML_SLUG_MAX_LEN: usize = 64;
 
@@ -437,6 +493,8 @@ pub struct CreateOidcConfigRequest {
     pub client_id: String,
     pub client_secret: String,
     pub scopes: Option<Vec<String>>,
+    /// Claim names and provider settings. `allowed_signing_algs` limits the
+    /// ID token signing algorithms accepted, e.g. `["PS384", "ES384"]`.
     #[schema(value_type = Option<Object>)]
     pub attribute_mapping: Option<serde_json::Value>,
     pub is_enabled: Option<bool>,
@@ -470,7 +528,8 @@ pub struct UpdateOidcConfigRequest {
     /// overwrite the matching keys in the stored mapping. Keys not present
     /// are preserved. To remove a key, set it to `null`. To replace the
     /// whole mapping atomically, set `attribute_mapping_replace = true`.
-    /// (See issue #1191.)
+    /// (See issue #1191.) `allowed_signing_algs` limits the ID token signing
+    /// algorithms accepted, e.g. `["PS384", "ES384"]`.
     #[schema(value_type = Option<Object>)]
     pub attribute_mapping: Option<serde_json::Value>,
     /// When `true`, treat `attribute_mapping` as a wholesale replacement
@@ -812,6 +871,7 @@ impl AuthConfigService {
         validate_oidc_issuer(&req.issuer_url)?;
         if let Some(mapping) = &req.attribute_mapping {
             validate_oidc_logout_settings(mapping)?;
+            allowed_signing_algs(mapping)?;
         }
         let id = Uuid::new_v4();
         let encrypted = encrypt_credentials(&req.client_secret, &encryption_key());
@@ -905,6 +965,7 @@ impl AuthConfigService {
             }
         }
         validate_oidc_logout_settings(&attribute_mapping)?;
+        allowed_signing_algs(&attribute_mapping)?;
         let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
         let auto_create_users = req.auto_create_users.unwrap_or(existing.auto_create_users);
         let pkce_enabled = req.pkce_enabled.unwrap_or(existing.pkce_enabled);

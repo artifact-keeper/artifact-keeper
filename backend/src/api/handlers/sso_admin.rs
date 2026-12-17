@@ -219,6 +219,7 @@ pub async fn get_oidc(
     request_body = CreateOidcConfigRequest,
     responses(
         (status = 200, description = "OIDC configuration created", body = OidcConfigResponse),
+        (status = 400, description = "Invalid issuer URL or attribute_mapping setting", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -248,6 +249,7 @@ pub async fn create_oidc(
     request_body = UpdateOidcConfigRequest,
     responses(
         (status = 200, description = "OIDC configuration updated", body = OidcConfigResponse),
+        (status = 400, description = "Invalid issuer URL or attribute_mapping setting", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Configuration not found", body = crate::api::openapi::ErrorResponse),
     ),
