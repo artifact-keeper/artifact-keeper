@@ -2189,8 +2189,12 @@ impl RepositoryService {
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound("Repository not found".to_string()));
         }
+        self.remove_from_search_index(id);
+        Ok(())
+    }
 
-        // Remove repository from search index (non-blocking)
+    /// Remove a deleted repository from the search index (non-blocking).
+    pub fn remove_from_search_index(&self, id: Uuid) {
         if let Some(ref search) = self.search_service {
             let search = search.clone();
             let repo_id_str = id.to_string();
@@ -2204,8 +2208,6 @@ impl RepositoryService {
                 }
             });
         }
-
-        Ok(())
     }
 
     /// Add a member repository to a virtual repository.
