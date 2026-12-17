@@ -848,6 +848,50 @@ impl ScheduledJob for MetricsSnapshotRetentionJob {
     }
 }
 
+/// Scan result retention (#7233): deletes scan results that a newer complete
+/// scan of the same artifact and scan type replaced, once they are older than
+/// `SCAN_RESULT_RETENTION_DAYS` (opt-in on this line), with their findings. Without it
+/// `scan_results` and `scan_findings` grow with every scan for as long as the
+/// instance runs. One replica at a time; the lease is renewed for the whole
+/// pass and a lost lease stops it between batches (#3502).
+struct ScanResultRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    days: i32,
+}
+
+impl ScheduledJob for ScanResultRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::scan_result_retention as retention;
+        let (db, days) = (&self.db, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            retention::SCAN_RESULT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the scan result retention lease",
+            |lost| async move {
+                match retention::prune_superseded_scan_results(
+                    db,
+                    days,
+                    retention::SCAN_RESULT_RETENTION_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        scan_results_deleted = n,
+                        "Scan result retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Scan result retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Lifecycle policy execution.
 ///
 /// Singleton lease (cluster_work): every replica evaluates the same due
@@ -1809,6 +1853,23 @@ pub fn spawn_all(
                 db: db.clone(),
                 lease_name: analytics::METRICS_SNAPSHOT_RETENTION_LEASE_NAME,
                 service: AnalyticsService::new(db.clone()),
+                days,
+            },
+        ));
+    }
+    // `SCAN_RESULT_RETENTION_DAYS` (opt-in on this line: unset or zero keeps
+    // every scan result).
+    if let Some(days) =
+        crate::services::scan_result_retention::scan_result_retention_days_from_env()
+    {
+        use crate::services::scan_result_retention as retention;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(900),
+            retention::SCAN_RESULT_RETENTION_INTERVAL,
+            Delay,
+            ScanResultRetentionJob {
+                db: db.clone(),
+                lease_name: retention::SCAN_RESULT_RETENTION_LEASE_NAME,
                 days,
             },
         ));
@@ -7578,6 +7639,48 @@ mod tests {
             .await;
         delete_lease(&pool, lease).await;
         assert_eq!(left, 1, "only the recent row is kept");
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
+    /// The scan result retention job is opt-in on this release line: it runs
+    /// only when a period is set (#7233).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_scan_result_retention_job_only_when_set() {
+        use crate::services::scan_result_retention::SCAN_RESULT_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, Some("30"))]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        assert_eq!(on, off + 1, "set: one more job ({on} vs {off})");
+    }
+
+    /// A pass on an unreachable database skips without panicking, and a pass
+    /// as lease holder releases the lease afterwards.
+    #[tokio::test]
+    async fn scan_result_retention_job_runs_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        ScanResultRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-scan-result-retention-unused",
+            days: 3650,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let lease = unique_lease("scan-result-retention");
+        ScanResultRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            days: 36500,
+        }
+        .tick()
+        .await;
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        delete_lease(&pool, lease).await;
         assert_eq!(
             lease_live,
             Some(false),
