@@ -3938,6 +3938,7 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       openscap: ${{ steps.filter.outputs.openscap }}
       docker: ${{ steps.filter.outputs.docker }}
+      edge_tls: ${{ steps.filter.outputs.edge_tls }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
@@ -3968,6 +3969,21 @@ jobs:
               - 'docker/**'
               # The image smoke the build job runs (#6752).
               - 'scripts/ci/tls-pq-smoke.sh'
+            edge_tls:
+              - 'docker-compose.yml'
+              - 'docker/Caddyfile'
+              - 'scripts/ci/tls-pq-edge-smoke.sh'
+              - '.github/workflows/ci.yml'
+
+  edge-tls-smoke:
+    name: Compose edge TLS smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: detect-changes
+    if: needs.detect-changes.outputs.edge_tls == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/ci/tls-pq-edge-smoke.sh
 
   build-backend-image:
     name: 🐳 Build Backend Image
