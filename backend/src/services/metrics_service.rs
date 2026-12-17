@@ -10,7 +10,7 @@
 //! [`install_otel_recorder`]). The handle returned by [`init_metrics`] keeps
 //! rendering the Prometheus half.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use metrics::{counter, gauge, histogram};
@@ -1064,36 +1064,181 @@ pub fn set_user_gauge(total_users: i64) {
     gauge!("ak_users_total").set(total_users as f64);
 }
 
-/// Peer ids with a published consecutive-failure gauge (#6565). Remembering
-/// them lets a refresh zero the gauge of a peer that was unregistered, so its
-/// last value is not mistaken for a current failure count. The exporter keeps
-/// that zeroed series until the process restarts.
-static PEER_FAILURE_GAUGE_PEERS: OnceLock<Mutex<HashSet<uuid::Uuid>>> = OnceLock::new();
+/// Labels of one gauge series, in exposition order.
+type GaugeLabels = Vec<(&'static str, String)>;
 
-fn set_peer_consecutive_failures_gauge(peer_id: uuid::Uuid, failures: i32) {
-    gauge!(
-        "ak_peer_consecutive_failures",
-        "peer_id" => peer_id.to_string()
-    )
-    .set(failures.max(0) as f64);
+/// Label sets published per gauge name by [`sync_labeled_gauges`]. Remembering
+/// them lets a refresh zero a series whose subject is gone (an unregistered
+/// peer, a drained queue), so its last value is not mistaken for a current
+/// one (#6565). The exporter keeps a zeroed series until the process restarts.
+static SYNCED_GAUGE_SERIES: OnceLock<Mutex<HashMap<&'static str, HashSet<GaugeLabels>>>> =
+    OnceLock::new();
+
+/// Publish `values` as the whole current set of `name`'s series and zero the
+/// series the previous refresh published that are not in it.
+fn sync_labeled_gauges(name: &'static str, values: Vec<(GaugeLabels, f64)>) {
+    let mut series = SYNCED_GAUGE_SERIES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = series.entry(name).or_default();
+    let current: HashSet<GaugeLabels> = values.iter().map(|(l, _)| l.clone()).collect();
+    for labels in known.difference(&current) {
+        gauge!(name, labels.as_slice()).set(0.0);
+    }
+    for (labels, value) in &values {
+        gauge!(name, labels.as_slice()).set(*value);
+    }
+    *known = current;
+}
+
+fn peer_labels(peer_id: uuid::Uuid) -> GaugeLabels {
+    vec![("peer_id", peer_id.to_string())]
 }
 
 /// Refresh the per-peer consecutive-failure gauges from current peer rows. The
 /// label keeps the signal per peer so operators can choose their own threshold
 /// without a new status value (#6565).
 pub fn sync_peer_consecutive_failures_gauges(values: &[(uuid::Uuid, i32)]) {
-    let mut known = PEER_FAILURE_GAUGE_PEERS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let current: HashSet<uuid::Uuid> = values.iter().map(|(id, _)| *id).collect();
-    for id in known.difference(&current) {
-        set_peer_consecutive_failures_gauge(*id, 0);
+    sync_labeled_gauges(
+        "ak_peer_consecutive_failures",
+        values
+            .iter()
+            .map(|(id, failures)| (peer_labels(*id), (*failures).max(0) as f64))
+            .collect(),
+    );
+}
+
+/// One `peer_instances` row as the replication gauges read it (#6550).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PeerGaugeRow {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub consecutive_failures: i32,
+    /// Status `online` or `syncing`.
+    pub up: bool,
+    pub last_heartbeat_seconds: Option<f64>,
+}
+
+/// Refresh the per-peer gauges (#6550): `ak_peer_info` (to read a peer's name
+/// next to its id), `ak_peer_up`, `ak_peer_last_heartbeat_timestamp_seconds`
+/// and `ak_peer_consecutive_failures`.
+pub fn sync_peer_gauges(peers: &[PeerGaugeRow]) {
+    sync_labeled_gauges(
+        "ak_peer_info",
+        peers
+            .iter()
+            .map(|p| {
+                (
+                    vec![("peer_id", p.id.to_string()), ("peer", p.name.clone())],
+                    1.0,
+                )
+            })
+            .collect(),
+    );
+    sync_labeled_gauges(
+        "ak_peer_up",
+        peers
+            .iter()
+            .map(|p| (peer_labels(p.id), if p.up { 1.0 } else { 0.0 }))
+            .collect(),
+    );
+    sync_labeled_gauges(
+        "ak_peer_last_heartbeat_timestamp_seconds",
+        peers
+            .iter()
+            .filter_map(|p| Some((peer_labels(p.id), p.last_heartbeat_seconds?)))
+            .collect(),
+    );
+    let failures: Vec<(uuid::Uuid, i32)> = peers
+        .iter()
+        .map(|p| (p.id, p.consecutive_failures))
+        .collect();
+    sync_peer_consecutive_failures_gauges(&failures);
+}
+
+/// Sync tasks of one peer in one status, as the replication gauges read them
+/// (#6550). `oldest_age_seconds` is the age of the oldest task in the group.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReplicationTaskGaugeRow {
+    pub peer_id: uuid::Uuid,
+    pub status: String,
+    pub tasks: i64,
+    pub oldest_age_seconds: f64,
+}
+
+/// Refresh `ak_replication_tasks{peer_id, status}` and
+/// `ak_replication_oldest_pending_task_age_seconds{peer_id}` (#6550). A peer
+/// whose queue drained goes back to 0.
+pub fn sync_replication_task_gauges(rows: &[ReplicationTaskGaugeRow]) {
+    sync_labeled_gauges(
+        "ak_replication_tasks",
+        rows.iter()
+            .map(|r| {
+                (
+                    vec![
+                        ("peer_id", r.peer_id.to_string()),
+                        ("status", r.status.clone()),
+                    ],
+                    r.tasks as f64,
+                )
+            })
+            .collect(),
+    );
+    sync_labeled_gauges(
+        "ak_replication_oldest_pending_task_age_seconds",
+        rows.iter()
+            .filter(|r| r.status == "pending")
+            .map(|r| (peer_labels(r.peer_id), r.oldest_age_seconds.max(0.0)))
+            .collect(),
+    );
+}
+
+/// One subscription's last completed replication, a transfer or a scheduled
+/// mirror pass (#6550).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReplicationSuccessGaugeRow {
+    pub peer_id: uuid::Uuid,
+    pub repository: String,
+    pub last_success_seconds: f64,
+}
+
+/// Refresh `ak_replication_last_success_timestamp_seconds{peer_id, repository}`
+/// (#6550).
+pub fn sync_replication_last_success_gauges(rows: &[ReplicationSuccessGaugeRow]) {
+    sync_labeled_gauges(
+        "ak_replication_last_success_timestamp_seconds",
+        rows.iter()
+            .map(|r| {
+                (
+                    vec![
+                        ("peer_id", r.peer_id.to_string()),
+                        ("repository", r.repository.clone()),
+                    ],
+                    r.last_success_seconds,
+                )
+            })
+            .collect(),
+    );
+}
+
+/// Count one finished replication transfer to a peer (#6550), and on success
+/// the bytes it sent.
+pub fn record_replication_transfer(peer_id: uuid::Uuid, success: bool, bytes: i64) {
+    let result = if success { "success" } else { "failure" };
+    counter!(
+        "ak_replication_transfers_total",
+        "peer_id" => peer_id.to_string(),
+        "result" => result
+    )
+    .increment(1);
+    if success && bytes > 0 {
+        counter!(
+            "ak_replication_transferred_bytes_total",
+            "peer_id" => peer_id.to_string()
+        )
+        .increment(bytes as u64);
     }
-    for (id, failures) in values {
-        set_peer_consecutive_failures_gauge(*id, *failures);
-    }
-    *known = current;
 }
 
 /// Update database connection pool gauge metrics.
@@ -1853,8 +1998,15 @@ mod tests {
         set_user_gauge(25);
     }
 
+    /// The synced gauge families share one process-wide record of published
+    /// series, so the tests that zero a removed series run one at a time.
+    static SYNCED_GAUGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_peer_consecutive_failures_gauges_report_current_and_removed_peers() {
+        let _serial = SYNCED_GAUGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active_peer = uuid::Uuid::new_v4();
         let removed_peer = uuid::Uuid::new_v4();
         sync_peer_consecutive_failures_gauges(&[(removed_peer, 3)]);
@@ -1876,6 +2028,48 @@ mod tests {
             )),
             "unexpected exposition: {rendered}"
         );
+    }
+
+    /// #6550: a peer that was removed and a queue that drained go back to 0
+    /// instead of keeping their last value.
+    #[test]
+    fn test_replication_gauges_zero_removed_peers_and_drained_queues_6550() {
+        let _serial = SYNCED_GAUGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = uuid::Uuid::new_v4();
+        let removed = uuid::Uuid::new_v4();
+        let peer = |id: uuid::Uuid, name: &str| PeerGaugeRow {
+            id,
+            name: name.to_string(),
+            consecutive_failures: 0,
+            up: true,
+            last_heartbeat_seconds: Some(1_767_225_600.0),
+        };
+        let pending = |id: uuid::Uuid, tasks: i64| ReplicationTaskGaugeRow {
+            peer_id: id,
+            status: "pending".to_string(),
+            tasks,
+            oldest_age_seconds: 42.0,
+        };
+        sync_peer_gauges(&[peer(kept, "kept"), peer(removed, "removed")]);
+        sync_replication_task_gauges(&[pending(kept, 5), pending(removed, 2)]);
+        let out = render_with_production_recorder(|| {
+            sync_peer_gauges(&[peer(kept, "kept")]);
+            sync_replication_task_gauges(&[pending(removed, 2)]);
+        });
+        for line in [
+            format!("ak_peer_up{{peer_id=\"{kept}\"}} 1"),
+            format!("ak_peer_up{{peer_id=\"{removed}\"}} 0"),
+            format!("ak_peer_info{{peer_id=\"{removed}\",peer=\"removed\"}} 0"),
+            format!("ak_peer_last_heartbeat_timestamp_seconds{{peer_id=\"{removed}\"}} 0"),
+            format!("ak_replication_tasks{{peer_id=\"{kept}\",status=\"pending\"}} 0"),
+            format!("ak_replication_tasks{{peer_id=\"{removed}\",status=\"pending\"}} 2"),
+            format!("ak_replication_oldest_pending_task_age_seconds{{peer_id=\"{kept}\"}} 0"),
+            format!("ak_replication_oldest_pending_task_age_seconds{{peer_id=\"{removed}\"}} 42"),
+        ] {
+            assert!(out.contains(&line), "missing {line} in: {out}");
+        }
     }
 
     #[test]

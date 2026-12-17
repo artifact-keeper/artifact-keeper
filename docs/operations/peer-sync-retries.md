@@ -67,6 +67,8 @@ re-queues its task.
 A steadily rising `retrying` count with peers shown `online` means this
 instance cannot connect to a peer that is otherwise healthy.
 
+Per-peer state, queue depth and lag are in [replication metrics](replication-metrics.md).
+
 ## Settings
 
 | Variable | Default | Effect |
