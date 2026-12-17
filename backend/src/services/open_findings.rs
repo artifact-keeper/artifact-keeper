@@ -57,6 +57,24 @@ impl FindingScope {
         }
     }
 
+    /// The restriction that lets a scoped count read only its own findings
+    /// (#7233). The only link from `scan_findings` to the scope was the join
+    /// to `latest_scans`, and for a large repository the planner read the
+    /// whole of `scan_findings` to make it: every repository score
+    /// recalculation read the full table. An `= ANY` over the
+    /// scope's latest scan ids is a restriction on `scan_findings` itself, so
+    /// the scan is driven by `idx_scan_findings_scan` and costs what the
+    /// repository holds. The dashboards (`All`) read every latest scan anyway
+    /// and keep the plain join.
+    fn findings_filter(self) -> &'static str {
+        match self {
+            FindingScope::All => "",
+            FindingScope::Repository(_) | FindingScope::Artifact(_) => {
+                "WHERE sf.scan_result_id = ANY (ARRAY(SELECT id FROM latest_scans))"
+            }
+        }
+    }
+
     fn bind(self) -> Option<Uuid> {
         match self {
             FindingScope::All => None,
@@ -97,9 +115,11 @@ vulnerabilities AS (
            BOOL_AND(sf.is_acknowledged) AS acknowledged
     FROM scan_findings sf
     JOIN latest_scans ls ON ls.id = sf.scan_result_id
+    {findings_filter}
     GROUP BY sf.artifact_id, {key}
 )"#,
         filter = scope.filter(),
+        findings_filter = scope.findings_filter(),
         key = ADVISORY_KEY_SQL,
         rank = SEVERITY_RANK_SQL,
     )
@@ -216,11 +236,81 @@ mod tests {
         assert!(repo.contains("AND a.repository_id = $1"));
         let artifact = severity_counts_sql(FindingScope::Artifact(Uuid::nil()));
         assert!(artifact.contains("AND a.id = $1"));
+        // Scoped counts read only their own findings (#7233); the dashboards
+        // read every latest scan and keep the plain join.
+        let restrict = "WHERE sf.scan_result_id = ANY (ARRAY(SELECT id FROM latest_scans))";
+        assert!(repo.contains(restrict));
+        assert!(artifact.contains(restrict));
+        assert!(!all.contains(restrict));
         assert_eq!(FindingScope::All.bind(), None);
         assert_eq!(
             FindingScope::Repository(Uuid::nil()).bind(),
             Some(Uuid::nil())
         );
+    }
+
+    /// A scoped count restricts `scan_findings` itself to the scope's latest
+    /// scans, and PostgreSQL applies that restriction at the scan of
+    /// `scan_findings`, so the scan is bounded by the repository and
+    /// can use `idx_scan_findings_scan` (#7233). Before, the only link to the
+    /// scope was the join to `latest_scans`, and a recalculation for a large
+    /// repository read the whole table.
+    #[tokio::test]
+    async fn scoped_counts_restrict_the_scan_of_scan_findings() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        for scope in [
+            FindingScope::Repository(Uuid::new_v4()),
+            FindingScope::Artifact(Uuid::new_v4()),
+        ] {
+            let sql = format!("EXPLAIN (FORMAT JSON) {}", severity_counts_sql(scope));
+            let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(scope.bind())
+                .fetch_one(&pool)
+                .await
+                .expect("explain");
+            let mut conditions = Vec::new();
+            findings_scan_conditions(&plan, &mut conditions);
+            assert!(
+                !conditions.is_empty(),
+                "{scope:?}: no scan of scan_findings in {plan}"
+            );
+            for scan in &conditions {
+                assert!(
+                    scan.iter().any(|c| c.contains("scan_result_id = ANY")),
+                    "{scope:?}: a scan of scan_findings is not restricted to the \
+                     scope's latest scans: {scan:?}"
+                );
+            }
+        }
+    }
+
+    /// The conditions on each scan of `scan_findings` in a JSON plan.
+    fn findings_scan_conditions(node: &serde_json::Value, out: &mut Vec<Vec<String>>) {
+        match node {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    findings_scan_conditions(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.get("Relation Name").and_then(|v| v.as_str()) == Some("scan_findings") {
+                    out.push(
+                        ["Index Cond", "Recheck Cond", "Filter"]
+                            .iter()
+                            .filter_map(|k| map.get(*k).and_then(|v| v.as_str()))
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
+                for value in map.values() {
+                    findings_scan_conditions(value, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[test]
