@@ -531,14 +531,31 @@ fn rewrite_v3_registration(
     repo_key: &str,
 ) -> String {
     let (ak_reg, ak_flat) = ak_v3_bases(ak_base, repo_key);
-    let mut out = body.to_string();
-    if let Some(pkg) = &resources.package_base {
-        out = out.replace(pkg, &ak_flat);
+    match (
+        resources.registration_base.as_deref(),
+        resources.package_base.as_deref(),
+    ) {
+        (Some(reg), Some(pkg)) => {
+            // Some feeds nest one base under the other. Split on the more
+            // specific base first so a package-base match cannot consume the
+            // prefix of a registration link. Only rewrite the original text.
+            let (specific, specific_proxy, other, other_proxy) = if reg.len() > pkg.len() {
+                (reg, &ak_reg, pkg, &ak_flat)
+            } else {
+                (pkg, &ak_flat, reg, &ak_reg)
+            };
+            let mut parts = body.split(specific);
+            let mut out = parts.next().unwrap_or_default().replace(other, other_proxy);
+            for part in parts {
+                out.push_str(specific_proxy);
+                out.push_str(&part.replace(other, other_proxy));
+            }
+            out
+        }
+        (Some(reg), None) => body.replace(reg, &ak_reg),
+        (None, Some(pkg)) => body.replace(pkg, &ak_flat),
+        (None, None) => body.to_string(),
     }
-    if let Some(reg) = &resources.registration_base {
-        out = out.replace(reg, &ak_reg);
-    }
-    out
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -8600,6 +8617,35 @@ mod read_db_tests {
         assert!(
             !out.contains("api.nuget.org"),
             "no upstream host may remain in the rewritten document: {out}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_v3_registration_keeps_links_distinct_with_overlapping_bases_7041() {
+        let resources = NugetUpstreamResources {
+            registration_base: Some("https://feed.example/v3/registration".into()),
+            package_base: Some("https://feed.example/v3".into()),
+            search_base: None,
+            autocomplete_base: None,
+        };
+        let doc = r#"{
+            "items": [{"@id": "https://feed.example/v3/registration/probe/page/1.0/2.0.json"}],
+            "packageContent": "https://feed.example/v3/probe/1.0/probe.1.0.nupkg"
+        }"#;
+        let out: serde_json::Value = serde_json::from_str(&rewrite_v3_registration(
+            doc,
+            &resources,
+            "https://ak.example",
+            "myfeed",
+        ))
+        .unwrap();
+        assert_eq!(
+            out["items"][0]["@id"],
+            "https://ak.example/nuget/myfeed/v3/registration/probe/page/1.0/2.0.json",
+        );
+        assert_eq!(
+            out["packageContent"],
+            "https://ak.example/nuget/myfeed/v3/flatcontainer/probe/1.0/probe.1.0.nupkg",
         );
     }
 
