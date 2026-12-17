@@ -177,10 +177,10 @@ mod tests {
         assert_eq!(main(&args(&["artifact-keeper", "db-migrate"])), 0);
         let installed = crate::tls_provider::installed().expect("a provider was installed");
         assert_eq!(installed.kind, crate::tls_provider::ProviderKind::AwsLcRs);
-        assert!(installed.pq);
+        assert_eq!(installed.pq, crate::tls_provider::PqMode::On);
         assert_eq!(
             installed.kx_groups_label(),
-            "X25519MLKEM768,X25519,secp256r1,secp384r1"
+            "X25519MLKEM768,secp384r1,X25519,secp256r1"
         );
     }
 }

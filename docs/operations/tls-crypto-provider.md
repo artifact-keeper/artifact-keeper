@@ -7,10 +7,12 @@ combined with X25519) first. Two startup settings turn it down or off.
 | Variable | Values | Default |
 |---|---|---|
 | `AK_TLS_PROVIDER` | `aws-lc-rs`, `ring` | `aws-lc-rs` |
-| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`) | `on`; ignored, with a warning, under `ring` |
+| `AK_TLS_PQ` | `on`, `off` (also `true`/`false`, `1`/`0`, `yes`/`no`), `required` | `on`; ignored under `ring`, with a warning, except `required`, which refuses to start there |
 
-Values are trimmed and case-insensitive. An unknown value of either variable
-logs an error naming it and uses `ring`.
+Values are trimmed and case-insensitive. An unknown `AK_TLS_PROVIDER` logs an
+error naming it and uses `ring`. An unknown `AK_TLS_PQ` (a typo such as
+`require`) stops the process at startup with an error naming it, so a typo
+never lands on classical groups.
 
 They are read once at startup, by every entry point:
 
@@ -24,13 +26,39 @@ They are read once at startup, by every entry point:
 
 | Setting | Provider | Key-exchange groups offered, in order |
 |---|---|---|
-| neither set (default) | aws-lc-rs | X25519MLKEM768, X25519, secp256r1, secp384r1 |
-| `AK_TLS_PQ=off` | aws-lc-rs | X25519, secp256r1, secp384r1 (no ML-KEM group) |
-| `AK_TLS_PROVIDER=ring` | ring | X25519, secp256r1, secp384r1 (the 1.12 behaviour) |
+| neither set (default) | aws-lc-rs | X25519MLKEM768, secp384r1, X25519, secp256r1 |
+| `AK_TLS_PQ=off` | aws-lc-rs | secp384r1, X25519, secp256r1 (no ML-KEM group) |
+| `AK_TLS_PQ=required` | aws-lc-rs | X25519MLKEM768 only |
+| `AK_TLS_PROVIDER=ring` | ring | secp384r1, X25519, secp256r1 (the 1.12 provider) |
 
 A server that supports the hybrid negotiates it. A server that does not
-negotiates X25519 or one of the NIST curves, so classical-only servers keep
-working, and TLS 1.2-only servers too.
+negotiates a classical group, so classical-only servers keep working, and TLS
+1.2-only servers too. The classical groups put P-384 first (#6806), the only
+one of the three the NSA PQC advisory keeps. Which one a server picks is its
+own choice:
+
+- The ClientHello carries one key share, for the first group: the hybrid, or
+  P-384 with `AK_TLS_PQ=off` and `ring`. It leaves out the X25519 share that
+  usually rides along with the hybrid, which a server that takes any share it
+  supports (OpenSSL with a plain group list) would pick over P-384.
+- A classical server that follows the client's order, or takes the share it
+  is given, settles on P-384. Under the default that costs one
+  HelloRetryRequest round trip on each new connection.
+- A server that ranks its own groups (OpenSSL 3.5's default list puts X25519
+  ahead of P-384) keeps its choice.
+
+`AK_TLS_PQ=required` offers the hybrid and nothing else, on the connections
+that follow these settings: the rustls process-default provider, which today
+means Redis. Postgres (sqlx's own ring config) and the native-tls
+connections ignore it. A Redis server without X25519MLKEM768, or one that
+only speaks TLS 1.2, fails the handshake instead of settling on a classical
+group. The npm packument cache then serves from its in-process layer and
+logs a warning naming the Redis `host:port`, the error, and the groups
+`required` offered. Turn it on once every rustls peer negotiates the hybrid;
+managed Redis endpoints often do not yet. It needs aws-lc-rs: with
+`AK_TLS_PROVIDER=ring`, or a provider value that would fall back to ring,
+the server, `db-migrate` and `ak-mcp-introspector` refuse to start and name
+both variables, rather than run classical groups only.
 
 ## What the setting reaches
 
@@ -51,13 +79,13 @@ key exchange on those paths is tracked in #6752.
 At startup the backend logs one line:
 
 ```text
-INFO rustls crypto provider installed (...) tls_provider="aws-lc-rs" tls_pq=true tls_kx_groups=X25519MLKEM768,X25519,secp256r1,secp384r1
+INFO rustls crypto provider installed (...) tls_provider="aws-lc-rs" tls_pq="on" tls_kx_groups=X25519MLKEM768,secp384r1,X25519,secp256r1
 ```
 
 and exports a metric:
 
 ```text
-ak_tls_crypto_provider_info{provider="aws-lc-rs",pq="on",kx_groups="X25519MLKEM768,X25519,secp256r1,secp384r1"} 1
+ak_tls_crypto_provider_info{provider="aws-lc-rs",pq="on",kx_groups="X25519MLKEM768,secp384r1,X25519,secp256r1"} 1
 ```
 
 ## Rolling back
@@ -77,7 +105,7 @@ If a TLS connection from Redis fails after the upgrade:
 1. Set `AK_TLS_PQ=off` and restart. This removes every ML-KEM group and keeps
    aws-lc-rs.
 2. If that does not clear it, set `AK_TLS_PROVIDER=ring` and restart. This is
-   the 1.12 provider and group list.
+   the 1.12 provider, with P-384 first.
 
 ## Verifying a deployment
 
@@ -89,7 +117,7 @@ after the soak (RELEASING.md, step 9):
 ```bash
 ADMIN_USER=admin ADMIN_PASS=... \
   scripts/ci/assert-tls-crypto-provider.sh https://ak.example aws-lc-rs on \
-  X25519MLKEM768,X25519,secp256r1,secp384r1
+  X25519MLKEM768,secp384r1,X25519,secp256r1
 ```
 
 Two advisory checks exercise the modes end to end (#6754); neither gates a
