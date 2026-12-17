@@ -71,6 +71,12 @@
 #   anchored at `sha-<sha>` exactly as before. The adapter's emitted digest is
 #   the anchored one -- the digest that ships.
 #
+#   THE BACKEND'S -scanner VARIANT (#5971) lives in the backend repository
+#   under `sha-<sha>-scanner`. It is certified by the same run when the commit
+#   publishes it: the predicate names it as `digests.backend_scanner`. The
+#   registry and the predicate must agree on whether it exists, so a variant
+#   cannot ship ungated and a certification cannot name one that is gone.
+#
 #   Each clause is load-bearing:
 #     * "resolve now" -- the registry is read at verification time, so an
 #       image re-pushed under the same sha tag since certification is refused
@@ -89,7 +95,8 @@
 #
 # Exit codes (mirrors assert-preflight-evidence.sh):
 #   0  certified; the digests and run ids are printed as key=value lines and
-#      appended to $GITHUB_OUTPUT when set (with the scanner adapter:
+#      appended to $GITHUB_OUTPUT when set (backend_scanner_digest is empty
+#      when the commit has no -scanner variant; with the scanner adapter:
 #      scanner_adapter_decision = new|stays|<empty for a legacy predicate>,
 #      scanner_adapter_owner_rev)
 #   1  BLOCKED -- no certification for this commit, or it no longer matches
@@ -438,6 +445,38 @@ for key in "${keys[@]}"; do
   fi
 done
 
+# ---------------------------------------------------------------------------
+# 5. the backend's -scanner variant, when this commit publishes one
+# ---------------------------------------------------------------------------
+SCANNER_KEY=backend_scanner
+scanner_digest=""
+backend_ref=""
+for pair in $IMAGES; do [[ "${pair%%=*}" == backend ]] && backend_ref="${pair#*=}"; done
+if [[ -n "$backend_ref" ]]; then
+  scanner_tag="sha-${SHORT}-scanner"
+  named="$(jq -r '.digests.backend_scanner // empty' <<<"${predicate_of[backend]}")"
+  answer="$("$DIGEST_CMD" "${backend_ref%%/*}" "${backend_ref#*/}" "$scanner_tag" 2>/dev/null)" || true
+  case "$answer" in
+    sha256:*) echo "  ${SCANNER_KEY}: ${backend_ref}:${scanner_tag} -> ${answer}" ;;
+    absent)   answer="" ;;
+    *)        infra "could not read ${backend_ref}:${scanner_tag} from the registry (probe said '${answer:-<no answer>}')." ;;
+  esac
+  if [[ -z "$named" && -n "$answer" ]]; then
+    blocked "${backend_ref}:${scanner_tag} exists, but the certification names no ${SCANNER_KEY} digest. The -scanner variant would ship without the gate; certify again."
+  elif [[ -n "$named" && -z "$answer" ]]; then
+    blocked "the certification names ${SCANNER_KEY} as ${named}, but ${backend_ref}:${scanner_tag} does not exist."
+  elif [[ -n "$named" && "$named" != "$answer" ]]; then
+    blocked "the certification names ${SCANNER_KEY} as '${named}' but the registry now serves ${answer} for ${scanner_tag}. The bytes changed since the gate ran; certify again."
+  elif [[ -n "$named" ]]; then
+    certs_for "$SCANNER_KEY" "$backend_ref" "$answer" "$scanner_tag" hard
+    if ! jq -e --arg r "$cert_run" 'any(.[]; (.candidate_run_id // "" | tostring) == $r)' <<<"$CERTS" >/dev/null; then
+      blocked "${SCANNER_KEY} at ${answer} carries no certification from candidate run ${cert_run}, the run that certified the other images for ${SHA}."
+    fi
+    scanner_digest="$answer"
+    echo "  ${SCANNER_KEY}: certification verified (candidate run ${cert_run})"
+  fi
+fi
+
 printf '%sCERTIFIED%s: %s at %s passed the Release Gate (candidate run %s, gate run %s).\n' \
   "$GRN" "$RST" "${cert_version:-<unversioned>}" "$SHA" "$cert_run" "$gate_run"
 
@@ -451,6 +490,7 @@ emit version "$cert_version"
 emit candidate_run_id "$cert_run"
 emit gate_run_id "$gate_run"
 for key in "${keys[@]}"; do emit "${key}_digest" "${digest_of[$key]}"; done
+[[ -z "$backend_ref" ]] || emit "${SCANNER_KEY}_digest" "$scanner_digest"
 if [[ " ${keys[*]} " == *" ${ADAPTER_KEY} "* ]]; then
   emit "${ADAPTER_KEY}_decision" "$adapter_decision"
   emit "${ADAPTER_KEY}_owner_rev" "$adapter_owner"
@@ -467,6 +507,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "| candidate run | ${cert_run} |"
     echo "| gate run | ${gate_run} |"
     for key in "${keys[@]}"; do echo "| ${key} | \`${digest_of[$key]}\` |"; done
+    [[ -z "$scanner_digest" ]] || echo "| ${SCANNER_KEY} | \`${scanner_digest}\` |"
     [[ -n "$adapter_decision" ]] && echo "| scanner-adapter decision | ${adapter_decision}${adapter_owner:+ (published from \`${adapter_owner:0:7}\`)} |"
   } >> "$GITHUB_STEP_SUMMARY"
 fi
