@@ -648,7 +648,9 @@ fn archive_disk_refusal(archive: &StorageService) -> Option<crate::services::quo
 }
 
 async fn restore_to(
+    db: &PgPool,
     backend: Arc<dyn crate::storage::StorageBackend>,
+    location: &crate::storage::StorageLocation,
     key: &str,
     body: Option<BoxStream<'static, Result<Bytes>>>,
     copy_from: Option<&Arc<dyn crate::storage::StorageBackend>>,
@@ -662,8 +664,45 @@ async fn restore_to(
             ))
         }
     };
-    backend.put_stream(key, source).await?;
-    Ok(backend)
+    // #6969 RS2: hold the GC upload guard while writing so a GC delete cannot
+    // land between the put and the later row restore, which would leave a live
+    // row with no bytes. Both Clear and Missing are safe to write: Missing only
+    // means the object is absent now, which is expected during restore.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut backoff = std::time::Duration::from_millis(50);
+    loop {
+        let mut tx = db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        match crate::services::artifact_service::guard_cas_key_for_commit(
+            &mut tx,
+            backend.as_ref(),
+            location,
+            key,
+        )
+        .await?
+        {
+            crate::services::artifact_service::CasKeyGuard::Collecting => {
+                drop(tx);
+                if std::time::Instant::now() >= deadline {
+                    return Err(AppError::ServiceUnavailable(
+                        "Storage garbage collection is deleting this key; retry the restore"
+                            .to_string(),
+                    ));
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(500));
+            }
+            _ => {
+                backend.put_stream(key, source).await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                return Ok(backend);
+            }
+        }
+    }
 }
 
 /// What the verify pass keeps of an archive
@@ -3254,7 +3293,15 @@ impl BackupService {
                 for location in locations {
                     let write = match registry.backend_for(location) {
                         Ok(backend) => {
-                            restore_to(backend, &storage_key, body.take(), copy_from.as_ref()).await
+                            restore_to(
+                                &self.db,
+                                backend,
+                                location,
+                                &storage_key,
+                                body.take(),
+                                copy_from.as_ref(),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
