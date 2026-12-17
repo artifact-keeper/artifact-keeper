@@ -1876,7 +1876,18 @@ mod tests {
         let doomed = create("repository", fx.repo_id).await;
         let other = create("repository", other_repo).await;
         let on_project = create("project", project_id).await;
-        let same_id_project = create("project", fx.repo_id).await;
+        // No project has the repository's id, so the API refuses this rule
+        // (#7228). Seeded, it stands for one restored from an older backup.
+        let same_id_project = tdh::grant_permission(
+            &fx.pool,
+            "group",
+            group_id,
+            "project",
+            fx.repo_id,
+            &["read"],
+        )
+        .await
+        .to_string();
         let listed = || async {
             let (status, body) = tdh::send(
                 permissions(),
