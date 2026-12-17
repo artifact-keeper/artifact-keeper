@@ -23,6 +23,7 @@ use crate::api::handlers::repositories::{
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::models::artifact::Artifact;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };
@@ -953,28 +954,12 @@ pub async fn approve_promotion(
     )
     .await?;
 
-    #[derive(sqlx::FromRow)]
-    #[allow(dead_code)]
-    struct ArtifactRow {
-        id: Uuid,
-        path: String,
-        name: String,
-        version: Option<String>,
-        size_bytes: i64,
-        checksum_sha256: String,
-        checksum_md5: Option<String>,
-        checksum_sha1: Option<String>,
-        content_type: String,
-        storage_key: String,
-        quarantine_status: Option<String>,
-        quarantine_until: Option<DateTime<Utc>>,
-    }
-
-    let artifact: ArtifactRow = sqlx::query_as(
+    let artifact: Artifact = sqlx::query_as(
         r#"
-        SELECT id, path, name, version, size_bytes,
+        SELECT id, repository_id, path, name, version, size_bytes,
                checksum_sha256, checksum_md5, checksum_sha1,
-               content_type, storage_key, quarantine_status, quarantine_until
+               content_type, storage_key, is_deleted, uploaded_by,
+               quarantine_status, quarantine_until, created_at, updated_at
         FROM artifacts
         WHERE id = $1 AND repository_id = $2 AND is_deleted = false
         "#,
