@@ -19,6 +19,7 @@ mod route_inventory;
 
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
+use crate::services::auth_service::AuthService;
 use crate::services::dependency_track_service::DependencyTrackService;
 use crate::services::event_bus::EventBus;
 use crate::services::npm_attestation_cache::NpmAttestationCache;
@@ -194,6 +195,10 @@ pub const BUILTIN_ADMIN_USERNAME: &str = "admin";
 pub struct AppState {
     pub config: Config,
     pub db: PgPool,
+    /// Shared auth service for request authentication/validation. Long-lived so
+    /// API-token verification reuses the in-process token cache and singleflight
+    /// coalescing (see #7248 / #6215). Registered for global token-cache flush.
+    pub auth_service: Arc<AuthService>,
     /// The separate pool `/health` and `/readyz` read the database through
     /// (#4182), so a request pool saturated by a burst does not fail the
     /// probes of a replica that is busy, not broken. `None` (tests, or
@@ -334,6 +339,11 @@ impl AppState {
                  the API (#991, #1088). Production deployments should leave this unset."
             );
         }
+        let auth_service = Arc::new(AuthService::new(db.clone(), Arc::new(config.clone())));
+        // Register for global token-cache flush on user deactivation/admin
+        // invalidation (#931, #7248): every long-lived auth consumer must share
+        // this cache so raw API token verification is cached and coalesced.
+        auth_service.register_for_global_flush();
         let npm_packument_cache = NpmPackumentCache::from_config(&config);
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
@@ -341,6 +351,7 @@ impl AppState {
         Self {
             config,
             db,
+            auth_service,
             probe_pool: None,
             storage,
             storage_registry,
