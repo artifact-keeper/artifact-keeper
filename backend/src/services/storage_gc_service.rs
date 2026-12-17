@@ -1788,7 +1788,7 @@ impl StorageGcService {
         // `oci_manifest_refs` parent re-tag, or a new live artifact
         // sharing the key), this returns `false` and the GC pass
         // skips the key to revisit on the next run.
-        match is_still_orphan(
+        let locked_ids = match is_still_orphan(
             &mut tx,
             &storage_key,
             &storage_backend,
@@ -1797,8 +1797,8 @@ impl StorageGcService {
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(ids)) => ids,
+            Ok(None) => {
                 let _ = tx.rollback().await;
                 tracing::debug!(
                     storage_key = storage_key.as_str(),
@@ -1813,7 +1813,7 @@ impl StorageGcService {
                 result.errors.push(msg);
                 return None;
             }
-        }
+        };
 
         // Proxy-cache content is NOT this sweep's to reclaim (#3368). A
         // soft-deleted `artifacts` row can carry a `proxy-cache/` key: legacy
@@ -1845,12 +1845,14 @@ impl StorageGcService {
                 WHERE a.storage_key = $1 AND a.is_deleted = true
                   AND r.storage_backend = $2
                   AND (r.storage_backend <> 'filesystem' OR r.storage_path = $3)
+                  AND a.id = ANY($4)
             )
             "#,
         )
         .bind(&storage_key)
         .bind(&storage_backend)
         .bind(&storage_path)
+        .bind(&locked_ids)
         .execute(&mut *tx)
         .await
         {
@@ -1873,17 +1875,21 @@ impl StorageGcService {
         // that was never locked or re-checked here: a trashed row still
         // inside its retention window, or one whose own object lives under a
         // different filesystem root. Deleting it would empty that scope's
-        // trash entry and strand its object with no row (#2072).
+        // trash entry and strand its object with no row (#2072). Only the rows
+        // `is_still_orphan` locked and checked go (#6968 G4): one committed
+        // and trashed since is still inside its retention window.
         let purged: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
             "DELETE FROM artifacts a USING repositories r \
              WHERE r.id = a.repository_id AND a.storage_key = $1 AND a.is_deleted = true \
                AND r.storage_backend = $2 \
                AND (r.storage_backend <> 'filesystem' OR r.storage_path = $3) \
+               AND a.id = ANY($4) \
              RETURNING a.repository_id, a.checksum_sha256",
         )
         .bind(&storage_key)
         .bind(&storage_backend)
         .bind(&storage_path)
+        .bind(&locked_ids)
         .fetch_all(&mut *tx)
         .await
         {
@@ -5220,9 +5226,11 @@ async fn is_still_orphan(
     storage_backend: &str,
     storage_path: &str,
     trash_retention_days: u32,
-) -> sqlx::Result<bool> {
-    // Step 1: acquire row locks. We do not care about the returned
-    // rows; we just need them locked for the rest of the transaction.
+) -> sqlx::Result<Option<Vec<Uuid>>> {
+    // Step 1: acquire row locks, and keep the ids: the caller deletes only
+    // these rows (#6968 G4). A row committed after this lock was never
+    // checked against the retention window, and if it is trashed before the
+    // caller's delete it must stay in the trash.
     // `FOR UPDATE OF a` restricts the lock to the artifacts table so
     // we do not inadvertently lock the joined repositories row.
     //
@@ -5230,7 +5238,7 @@ async fn is_still_orphan(
     // filesystem root); cloud backends span every repo on the same
     // backend type because they all share one bucket and the same
     // storage_key resolves to the same object.
-    sqlx::query(
+    let locked: Vec<Uuid> = sqlx::query_scalar(
         r#"
         SELECT a.id
         FROM artifacts a
@@ -5274,7 +5282,10 @@ async fn is_still_orphan(
         .fetch_one(&mut **tx)
         .await?;
 
-    Ok(row.try_get::<bool, _>("still_orphan").unwrap_or(false))
+    Ok(row
+        .try_get::<bool, _>("still_orphan")
+        .unwrap_or(false)
+        .then_some(locked))
 }
 
 /// Re-verify the blob-orphan predicate for a single (repo, digest) inside
@@ -14640,6 +14651,101 @@ mod tests {
         assert!(held, "the object a new live row serves must survive");
         assert_eq!(result.storage_keys_deleted, 0);
         assert_eq!(journal, 0, "the live key's journal row is dropped");
+    }
+
+    /// #6968 G4: the orphan-key claim hard-deletes only the trashed rows it
+    /// locked and checked against the trash retention window. A row of the
+    /// same key committed after that check and trashed before the delete is
+    /// still inside its retention window and must stay restorable. The claim
+    /// is held between its check and its delete by a lock on
+    /// `promotion_approvals`, the statement in between.
+    ///
+    /// FAILS WITHOUT THE FIX: the delete picked trashed rows by `is_deleted`
+    /// alone and took the new row too.
+    #[tokio::test]
+    async fn claim_keeps_a_row_trashed_after_its_retention_check_6968() {
+        let _gc_guard = storage_gc_test_guard().await;
+        let _blob_gc_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("generic").await else {
+            return;
+        };
+        let keys = rig.seed_orphans(1).await;
+        let gc = rig.service().with_trash_retention_days(1);
+        let page = gc
+            .select_orphans_page(Some(rig.fx.repo_id), &OrphanKeyCursor::default())
+            .await
+            .unwrap();
+        let row = page
+            .iter()
+            .find(|r| r.try_get::<String, _>("storage_key").ok().as_deref() == Some(&keys[0]))
+            .expect("the expired trashed row makes the key a candidate");
+
+        let mut gate = rig.fx.pool.begin().await.expect("begin gate");
+        sqlx::query("LOCK TABLE promotion_approvals IN EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await
+            .expect("lock promotion_approvals");
+        let mut result = empty_gc_result(false);
+        let pool = rig.fx.pool.clone();
+        let repo_id = rig.fx.repo_id;
+        let key = keys[0].clone();
+        let (claimed, (held, fresh)) = tokio::join!(gc.claim_orphan_key(row, &mut result), async {
+            let mut held = false;
+            for _ in 0..500 {
+                held = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE '%DELETE FROM promotion_approvals%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("poll claim");
+                if held {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // The same bytes are uploaded at another path and trashed now.
+            let fresh: Uuid = sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key, is_deleted, deleted_at) \
+                 VALUES ($1, $2, 'payload.bin', 7, $3, 'application/octet-stream', $4, \
+                         true, NOW()) RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(format!("dir/{}/payload.bin", Uuid::new_v4().simple()))
+            .bind("0".repeat(64))
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("fresh trashed row");
+            gate.rollback().await.expect("release gate");
+            (held, fresh)
+        });
+        let fresh_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
+                .bind(fresh)
+                .fetch_one(&rig.fx.pool)
+                .await
+                .unwrap();
+        // Let the re-check run: the fresh trashed row keeps the object.
+        if let Some(claimed) = claimed {
+            gc.finish_claimed_deletes(claimed, &mut result).await;
+        }
+        let object_held = rig.storage.holds(&keys[0]);
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            .bind(fresh)
+            .execute(&rig.fx.pool)
+            .await;
+        rig.teardown().await;
+
+        assert!(held, "the claim reached the gate");
+        assert!(
+            fresh_left,
+            "a row inside its retention window stays in the trash"
+        );
+        assert!(object_held, "and keeps its bytes");
+        assert_eq!(result.artifacts_removed, 1, "the expired row is reclaimed");
     }
 
     #[test]
