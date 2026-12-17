@@ -1338,9 +1338,9 @@ pub async fn approve_promotion(
     super::promotion::announce_promoted_copy(
         &state,
         new_artifact_id,
-        target_repo.id,
-        &artifact.path,
-        artifact.size_bytes,
+        &target_repo,
+        &artifact,
+        oci_image.as_ref(),
         auth.user_id,
     )
     .await;
