@@ -1316,6 +1316,7 @@ arm api/handlers/npm.rs::npm_meta_local_stub metadata-only `match endpoint => "w
 arm api/handlers/npm.rs::npm_meta_local_stub guard `match endpoint => _`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Virtual`
+arm api/handlers/nuget.rs::v2_odata guard `if has_dot_segment(&odata)`
 arm api/handlers/nuget.rs::v2_odata metadata-only `if odata.eq_ignore_ascii_case("$metadata")`
 arm api/handlers/nuget.rs::v2_odata serves-bytes probe=/nuget/{repo}/v2/package/demo/1.0.0 `if let Some(rest) = odata.strip_prefix("package/")`
 arm api/handlers/nuget.rs::v2_odata metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
