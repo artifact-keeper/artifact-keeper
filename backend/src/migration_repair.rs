@@ -607,6 +607,8 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (428, "idx_artifacts_index_pending"),
     (447, "idx_builds_name_owner_created"),
     (457, "idx_sso_sessions_expires_at"),
+    (484, "idx_scan_results_source_scan_id"),
+    (485, "idx_cve_history_scan_result_id"),
 ];
 
 /// The index names from `table` whose migration version is not in
