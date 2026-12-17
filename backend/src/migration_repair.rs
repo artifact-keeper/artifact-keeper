@@ -594,6 +594,8 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (274, "idx_scan_results_dedup_local"),
     (281, "idx_proxy_dl_stats_repo_path"),
     (283, "idx_proxy_dl_stats_ip"),
+    (484, "idx_scan_results_source_scan_id"),
+    (485, "idx_cve_history_scan_result_id"),
 ];
 
 /// The index names from `table` whose migration version is not in
