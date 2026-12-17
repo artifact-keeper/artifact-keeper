@@ -1062,6 +1062,59 @@ pub fn spawn_all(
         });
     }
 
+    // Scan result retention (#7233): opt-in on 1.11.x via
+    // `SCAN_RESULT_RETENTION_DAYS` (unset / 0 keeps every scan result).
+    // Deletes scan results that a newer complete scan of the same artifact and
+    // scan type replaced, once older than that many days, with their findings.
+    // Hourly, one replica at a time; the lease is renewed for the whole pass
+    // and a lost lease stops it between batches (#3502).
+    if let Some(days) =
+        crate::services::scan_result_retention::scan_result_retention_days_from_env()
+    {
+        use crate::services::scan_result_retention as retention;
+        let db = db.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(jittered_startup_delay(900)).await;
+            let mut ticker = interval(retention::SCAN_RESULT_RETENTION_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
+                    &db,
+                    retention::SCAN_RESULT_RETENTION_LEASE_NAME,
+                    retention::SCAN_RESULT_RETENTION_LEASE_TTL_SECS,
+                )
+                .await
+                else {
+                    tracing::debug!("Another replica owns the scan result retention lease");
+                    continue;
+                };
+                let (renewal, lost) = lease.spawn_renewal_with_cancellation(
+                    db.clone(),
+                    retention::SCAN_RESULT_RETENTION_LEASE_TTL_SECS,
+                );
+                match retention::prune_superseded_scan_results(
+                    &db,
+                    days,
+                    retention::SCAN_RESULT_RETENTION_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        scan_results_deleted = n,
+                        "Scan result retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Scan result retention pass failed: {}", e),
+                }
+                drop(renewal);
+                lease.release(&db).await;
+            }
+        });
+    }
+
     // audit_log retention (#4718): hourly, applies the `audit_retention_days`
     // system setting (read on every pass; absent, zero or negative turns it
     // off). One replica at a time; the lease is renewed for the whole pass and
