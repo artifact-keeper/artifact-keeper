@@ -12183,3 +12183,63 @@ mod signing_key_capability_tests {
         f.teardown().await;
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates a suite's indexes at its last sync, so on main
+    /// every one but `InRelease` and `Release` was held, in the suite and the
+    /// flat layout. The young packages stay held.
+    #[tokio::test]
+    async fn age_policy_serves_the_indexes_and_holds_the_young_package_7237() {
+        const BY_HASH: &str = "dists/stable/main/binary-amd64/by-hash/SHA256/7f643282818e5fbc29ccf3983e92605f8adaeca9a93e1d5f99498b4c0b10afba";
+        let packages = b"Package: other\n";
+        let gz = {
+            use std::io::Write;
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(packages).unwrap();
+            enc.finish().unwrap()
+        };
+        tdh::assert_age_policy_statuses(
+            "debian",
+            super::router,
+            vec![
+                file("pool/main/o/old/old_1.0_amd64.deb", b"old deb", false),
+                file("pool/main/y/young/young_2.0_amd64.deb", b"young deb", true),
+                file("amd64/flat_2.0_amd64.deb", b"young flat deb", true),
+                file("dists/stable/InRelease", b"Suite: stable\n", true),
+                file("dists/stable/Release.gpg", b"signature", true),
+                file("dists/stable/main/binary-amd64/Packages.gz", &gz, true),
+                file(BY_HASH, packages, true),
+                file("dists/stable/main/source/Sources.xz", b"sources", true),
+                file("Packages.gz", &gz, true),
+            ],
+            &[
+                ("pool/main/o/old/old_1.0_amd64.deb", OK),
+                ("pool/main/y/young/young_2.0_amd64.deb", HELD),
+                ("amd64/flat_2.0_amd64.deb", HELD),
+                ("dists/stable/InRelease", OK),
+                ("dists/stable/Release.gpg", OK),
+                ("dists/stable/main/binary-amd64/Packages.gz", OK),
+                (BY_HASH, OK),
+                ("dists/stable/main/source/Sources.xz", OK),
+                ("Packages.gz", OK),
+            ],
+        )
+        .await;
+    }
+}
