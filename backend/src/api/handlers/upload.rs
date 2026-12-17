@@ -2031,16 +2031,13 @@ async fn retire_for_overwrite(
         },
     )
     .await?;
-    let identical_live = sqlx::query_scalar::<_, bool>(
-        "SELECT NOT is_deleted FROM artifacts \
-         WHERE repository_id = $1 AND path = $2 FOR UPDATE",
+    let identical_live = crate::services::artifact_service::live_row_has_checksum(
+        tx,
+        session.repository_id,
+        &session.artifact_path,
+        &session.checksum_sha256,
     )
-    .bind(session.repository_id)
-    .bind(&session.artifact_path)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?
-    .unwrap_or(false);
+    .await?;
     Ok((retired, identical_live))
 }
 

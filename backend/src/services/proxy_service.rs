@@ -2198,6 +2198,16 @@ pub(crate) fn upstream_requires_revalidation(headers: &reqwest::header::HeaderMa
         .any(|d| matches!(d.as_str(), "no-cache" | "no-store" | "max-age=0"))
 }
 
+/// Whether a Remote of `format` keeps an upstream's revalidation request
+/// ([`upstream_requires_revalidation`]) on its cache entry. Only the formats a
+/// repository can be `mutable` in (#5188) serve replaced files at a path; an
+/// npm, Maven or Cargo upstream that sends `no-cache` on content addressed by
+/// its coordinate (some proxies and CDNs do) keeps being cached as before,
+/// instead of costing an upstream round trip per read.
+fn honours_upstream_revalidation(format: &RepositoryFormat) -> bool {
+    crate::services::artifact_service::overwrite_supported(format, &RepositoryType::Local)
+}
+
 /// Extract the forwardable headers from an upstream response. Extracted from
 /// [`ProxyService::read_upstream_response_streaming`] so the header-
 /// parsing rules (in particular the `Content-Length` parse-and-coerce
@@ -8897,7 +8907,7 @@ impl ProxyService {
                         content_encoding: upstream_encoding.clone(),
                         commit_sha: resp.commit_sha.clone(),
                         ttl_secs: cache_ttl,
-                        revalidate: resp.revalidate,
+                        revalidate: resp.revalidate && honours_upstream_revalidation(&repo.format),
                         repository_id: repo.id,
                         cache_path: cache_path.to_string(),
                         quarantine_until,
@@ -8914,7 +8924,7 @@ impl ProxyService {
                         upstream_encoding.clone(),
                         resp.commit_sha,
                         cache_ttl,
-                        resp.revalidate,
+                        resp.revalidate && honours_upstream_revalidation(&repo.format),
                         repo.id,
                         cache_path,
                         quarantine_until,
@@ -10236,7 +10246,7 @@ impl ProxyService {
                 last_modified: upstream.last_modified,
                 quarantine_until,
                 ttl_secs: cache_ttl,
-                revalidate: upstream.revalidate,
+                revalidate: upstream.revalidate && honours_upstream_revalidation(&repo.format),
                 expected_checksum,
                 // #2218/#2270: identity for the persisted catalog row, written
                 // by the streaming Commit arm with the true byte count/checksum.
@@ -30640,7 +30650,8 @@ mod tests {
     /// upstream (a mutable repository) serves it with `Cache-Control:
     /// no-cache` and an `ETag`, on the buffered and the streaming path: once
     /// upstream replaces the file, the Remote serves the replacement. Without
-    /// an `ETag` the directive is not honoured and the entry stays cached.
+    /// an `ETag`, or on a format no repository can be mutable in (Maven), the
+    /// directive is not honoured and the entry stays cached.
     #[tokio::test]
     async fn test_upstream_no_cache_revalidates_an_immutable_path_5188() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -30650,8 +30661,19 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let jar = "com/example/app/1.0.0/app-1.0.0.jar";
-        for (streaming, with_etag) in [(false, true), (true, true), (false, false), (true, false)] {
+        let cases = [
+            (
+                RepositoryFormat::Pypi,
+                "packages/ab/demo-1.0.0-py3-none-any.whl",
+            ),
+            (
+                RepositoryFormat::Maven,
+                "com/example/app/1.0.0/app-1.0.0.jar",
+            ),
+        ];
+        for ((format, jar), (streaming, with_etag)) in cases.into_iter().flat_map(|c| {
+            [(false, true), (true, true), (false, false), (true, false)].map(|f| (c.clone(), f))
+        }) {
             let server = MockServer::start().await;
             let build = |body: &'static [u8], etag: &str| {
                 let t = ResponseTemplate::new(200)
@@ -30673,7 +30695,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let key = format!("s5188-{streaming}-{with_etag}");
+            let key = format!("s5188-{format:?}-{streaming}-{with_etag}").to_lowercase();
             let tmp = std::env::temp_dir().join(format!("{key}-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&tmp).expect("tmp");
             let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
@@ -30681,7 +30703,7 @@ mod tests {
                 &key,
                 &server.uri(),
                 tmp.to_str().unwrap(),
-                RepositoryFormat::Maven,
+                format.clone(),
             );
             let mut bodies = Vec::new();
             for _ in 0..2 {
@@ -30706,12 +30728,33 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&tmp);
             assert_eq!(bodies[0], b"build-1", "streaming={streaming}");
-            let expected: &[u8] = if with_etag { b"build-2" } else { b"build-1" };
+            let revalidates = with_etag && format == RepositoryFormat::Pypi;
+            let expected: &[u8] = if revalidates { b"build-2" } else { b"build-1" };
             assert_eq!(
                 bodies[1], expected,
-                "streaming={streaming} etag={with_etag}: no-cache with an ETag revalidates, \
-                 without one the immutable entry stays cached"
+                "{format:?} streaming={streaming} etag={with_etag}: no-cache with an ETag \
+                 revalidates a PyPI file; without one, or on Maven, the entry stays cached"
             );
+        }
+    }
+
+    /// #5188: only a Remote of a format a repository can be mutable in keeps
+    /// an upstream's `no-cache`; npm, Maven or Cargo content stays cached.
+    #[test]
+    fn test_honours_upstream_revalidation_only_for_mutable_formats_5188() {
+        for format in [
+            RepositoryFormat::Pypi,
+            RepositoryFormat::Debian,
+            RepositoryFormat::Generic,
+        ] {
+            assert!(honours_upstream_revalidation(&format), "{format:?}");
+        }
+        for format in [
+            RepositoryFormat::Npm,
+            RepositoryFormat::Maven,
+            RepositoryFormat::Cargo,
+        ] {
+            assert!(!honours_upstream_revalidation(&format), "{format:?}");
         }
     }
 

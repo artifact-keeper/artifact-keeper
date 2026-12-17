@@ -435,6 +435,30 @@ pub struct RetiredArtifact {
     pub audit: Option<crate::services::audit_export::AuditEventRecord>,
 }
 
+/// Lock the row at `path` and report whether it is live with `checksum_sha256`
+/// (#5188). Called after [`retire_overwritten_artifact`]: a live row with other
+/// bytes was committed by a concurrent writer after the retire's DELETE, so the
+/// caller must answer `false` (expect the path absent), have its upsert refused
+/// and retire that row on its second pass, never refresh it in place.
+pub(crate) async fn live_row_has_checksum(
+    tx: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    path: &str,
+    checksum_sha256: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT is_deleted AND LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($3)) \
+           FROM artifacts WHERE repository_id = $1 AND path = $2 FOR UPDATE",
+    )
+    .bind(repository_id)
+    .bind(path)
+    .bind(checksum_sha256)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .unwrap_or(false))
+}
+
 /// Retire the row at `(repository_id, path)` that a mutable-repository
 /// overwrite (#5188) replaces, inside the publishing transaction `tx`.
 ///
@@ -450,6 +474,10 @@ pub struct RetiredArtifact {
 /// `keep_checksum`: a row whose SHA-256 equals it is left alone (identical
 /// bytes are not a replacement; the caller's upsert keeps its id and its
 /// approvals). `None` retires any row at the path.
+///
+/// Every push/mirror peer gets an addressed delete of the retired row, queued
+/// in `tx` (#5624), so a write-once peer frees the path before the
+/// replacement's push arrives instead of refusing it.
 ///
 /// When the retired row named a different object than `replacement`'s key,
 /// that object is journalled for storage GC in the same transaction; the
@@ -467,15 +495,37 @@ pub(crate) async fn retire_overwritten_artifact(
     replacement: OverwriteReplacement<'_>,
 ) -> Result<Option<RetiredArtifact>> {
     let new_storage_key = replacement.storage_key;
-    let retired = sqlx::query_as::<_, (Uuid, String, String, Option<String>, bool)>(
-        "DELETE FROM artifacts \
-          WHERE repository_id = $1 AND path = $2 \
-            AND ($3::text IS NULL OR LOWER(TRIM(checksum_sha256)) <> LOWER(TRIM($3))) \
-         RETURNING id, storage_key, checksum_sha256, quarantine_status, is_deleted",
+    let doomed = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT a.id, r.key FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+          WHERE a.repository_id = $1 AND a.path = $2 \
+            AND ($3::text IS NULL OR LOWER(TRIM(a.checksum_sha256)) <> LOWER(TRIM($3))) \
+            FOR UPDATE OF a",
     )
     .bind(repository_id)
     .bind(path)
     .bind(keep_checksum)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((doomed_id, repository_key)) = doomed else {
+        return Ok(None);
+    };
+    // Push/mirror peers hold the old bytes at this path and a write-once peer
+    // refuses the replacement's push with 409: queue their delete while the
+    // row still exists. The sync worker holds a push back until a delete at
+    // its path is delivered (#5699), so each peer ends with the new bytes.
+    crate::services::peer_instance_service::PeerInstanceService::queue_deletes_before_removal(
+        &mut *tx,
+        repository_id,
+        &repository_key,
+        &[doomed_id],
+    )
+    .await?;
+    let retired = sqlx::query_as::<_, (Uuid, String, String, Option<String>, bool)>(
+        "DELETE FROM artifacts WHERE id = $1 \
+         RETURNING id, storage_key, checksum_sha256, quarantine_status, is_deleted",
+    )
+    .bind(doomed_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2168,16 +2218,8 @@ impl ArtifactService {
                 {
                     retired = Some(r);
                 }
-                let identical_live = sqlx::query_scalar::<_, bool>(
-                    "SELECT NOT is_deleted FROM artifacts \
-                     WHERE repository_id = $1 AND path = $2 FOR UPDATE",
-                )
-                .bind(repository_id)
-                .bind(path)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .unwrap_or(false);
+                let identical_live =
+                    live_row_has_checksum(&mut tx, repository_id, path, checksum_sha256).await?;
                 replaces_current = identical_live;
                 expect_absent = !identical_live;
                 replaced_key = None;
@@ -7711,6 +7753,116 @@ mod tests {
             repo.repo_type = repo_type;
             assert!(!overwrite_applies(&repo, DEV));
         }
+    }
+
+    /// #5188: retiring a replaced row queues an addressed delete for each
+    /// push peer while the row still exists, so a write-once peer frees the
+    /// path before the replacement's push arrives instead of answering 409.
+    #[tokio::test]
+    async fn retire_queues_peer_delete_for_the_replaced_row_5188() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "pypi").await;
+        let peer_id = tdh::register_test_peer(&pool, "retire-5188", "push").await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions \
+                 (peer_instance_id, repository_id, sync_enabled, replication_mode) \
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("subscribe");
+        let path = "demo/1.0.0.dev1/demo-1.0.0.dev1-py3-none-any.whl";
+        let old_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'demo', 1, 'aa', 'application/zip', 'old-key') RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .fetch_one(&pool)
+        .await
+        .expect("insert");
+
+        let mut tx = pool.begin().await.expect("begin");
+        let retired = retire_overwritten_artifact(
+            &mut tx,
+            repo_id,
+            &crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: dir.to_string_lossy().into_owned(),
+            },
+            path,
+            Some("bb"),
+            OverwriteReplacement {
+                storage_key: "new-key",
+                checksum_sha256: "bb",
+                uploaded_by: None,
+            },
+        )
+        .await
+        .expect("retire");
+        tx.commit().await.expect("commit");
+        assert_eq!(retired.map(|r| r.id), Some(old_id));
+
+        let (task_type, key, target): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT task_type, target_repository_key, target_path FROM sync_tasks \
+              WHERE peer_instance_id = $1",
+        )
+        .bind(peer_id)
+        .fetch_one(&pool)
+        .await
+        .expect("one delete task queued for the peer");
+        assert_eq!(task_type, "delete");
+        assert_eq!(key.as_deref(), Some(repo_key.as_str()));
+        assert_eq!(target.as_deref(), Some(path));
+    }
+
+    /// #5188: the probe after the retire treats a live row with other bytes
+    /// as a concurrent writer's (expect the path absent, retire it on the
+    /// second pass), never as these bytes to refresh in place.
+    #[tokio::test]
+    async fn live_row_has_checksum_compares_the_bytes_5188() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "pypi").await;
+        let path = "demo/1.0.0.dev1/demo-1.0.0.dev1-py3-none-any.whl";
+        let probe = |checksum: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await.expect("begin");
+                live_row_has_checksum(&mut tx, repo_id, path, checksum)
+                    .await
+                    .expect("probe")
+            }
+        };
+        assert!(!probe("aa").await, "no row");
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'demo', 1, ' AA ', 'application/zip', 'k')",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .execute(&pool)
+        .await
+        .expect("insert");
+        assert!(probe("aa").await, "same bytes, case and padding ignored");
+        assert!(!probe("bb").await, "a concurrent writer's bytes");
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("tombstone");
+        assert!(!probe("aa").await, "a tombstone is not live");
     }
 
     /// #5188: on a mutable repository, a different-bytes

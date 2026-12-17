@@ -2160,11 +2160,12 @@ async fn store_apk(
     let size_bytes = content.len() as i64;
 
     // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
+    let mut tx = super::proxy_helpers::begin_guarded_publish(
+        state,
+        repo,
         &artifact_path,
-        size_bytes,
+        &storage_key,
+        &content,
     )
     .await?;
     let retired = if replacing {

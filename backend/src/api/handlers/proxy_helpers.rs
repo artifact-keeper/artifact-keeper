@@ -10376,6 +10376,56 @@ pub async fn put_artifact_bytes(
     Ok(())
 }
 
+/// [`super::publish_quota::begin_admitted_publish`] for a publish whose bytes
+/// [`put_artifact_bytes`] wrote at `storage_key`, opened behind storage GC's
+/// commit guard (#4980). A mutable-repository replacement (#5188) hands the
+/// old row's key to GC, so a later publish can write a key GC has queued: the
+/// guard makes GC see this row before it deletes, and writes `body` again if
+/// GC already took it.
+pub async fn begin_guarded_publish(
+    state: &crate::api::SharedState,
+    repo: &RepoInfo,
+    path: &str,
+    storage_key: &str,
+    body: &Bytes,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Response> {
+    use crate::services::artifact_service::{begin_guarded_cas_commit, GuardedCasCommit};
+    let location = repo.storage_location();
+    let storage = state
+        .storage_for_repo(&location)
+        .map_err(|e| e.into_response())?;
+    for rewrite in 0..=3 {
+        match begin_guarded_cas_commit(&state.db, storage.as_ref(), &location, storage_key)
+            .await
+            .map_err(IntoResponse::into_response)?
+        {
+            GuardedCasCommit::Ready(mut tx) => {
+                super::publish_quota::admit_publish_in_tx(
+                    &mut tx,
+                    &state.db,
+                    repo.id,
+                    path,
+                    body.len() as i64,
+                )
+                .await?;
+                return Ok(tx);
+            }
+            GuardedCasCommit::Missing if rewrite < 3 => {
+                tracing::warn!(
+                    storage_key,
+                    "Publish's object was removed by storage GC before its row committed; writing it again"
+                );
+                storage.put(storage_key, body.clone()).await.map_err(|e| {
+                    super::upload_body::storage_failure_response(&e)
+                        .unwrap_or_else(|| internal_error("Storage", e))
+                })?;
+            }
+            GuardedCasCommit::Missing => break,
+        }
+    }
+    Err(crate::services::artifact_service::cas_key_busy_error().into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Streaming artifact uploads (#1608 Phase 2)
 // ---------------------------------------------------------------------------
@@ -25535,6 +25585,61 @@ mod tests {
         assert_eq!(err.status(), StatusCode::CONFLICT);
 
         db_helpers::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    // #5188 / #4980: a file-drop publish commits behind storage GC's guard. A
+    // key a replacement queued for GC is refused (retryably) while a GC delete
+    // holds it, and bytes GC already removed are written again before the row
+    // commits, so the live row never points at a missing object.
+    #[tokio::test]
+    async fn test_begin_guarded_publish_respects_storage_gc() {
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "alpine").await
+        else {
+            return;
+        };
+        let repo = crate::api::handlers::test_db_helpers::make_repo_info(
+            fx.repo_id,
+            &fx.repo_key,
+            &fx.storage_dir,
+            "local",
+            None,
+        );
+        let location = repo.storage_location();
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        let (path, key) = ("main/x86_64/a-1.0-r0.apk", "alpine/a.apk.sha256-bb");
+        let body = Bytes::from_static(b"apk-bytes");
+        storage.put(key, body.clone()).await.expect("put");
+
+        // A GC delete holds the key: no publish transaction opens.
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, leased_at) \
+             VALUES ($1, $2, $3, NOW())",
+        )
+        .bind(key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("lease");
+        let err = begin_guarded_publish(&fx.state, &repo, path, key, &body)
+            .await
+            .expect_err("a leased key must not commit");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // The delete ran and released its lease: the bytes are written again.
+        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(key)
+            .execute(&fx.pool)
+            .await
+            .expect("release");
+        storage.delete(key).await.expect("gc delete");
+        let tx = begin_guarded_publish(&fx.state, &repo, path, key, &body)
+            .await
+            .expect("guarded publish");
+        drop(tx);
+        assert_eq!(storage.get(key).await.expect("rewritten"), body);
     }
 
     // #5188: a mutable file-drop repo must NOT 409 on a

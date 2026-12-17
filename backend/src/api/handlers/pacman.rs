@@ -663,7 +663,8 @@ fn check_upload_filename(filename: &str, info: &PkgInfo) -> Result<(), Response>
 }
 
 /// Insert the artifact row, its `pacman` metadata and its file list (when the
-/// walk produced one) in one transaction. The metadata row is what the
+/// walk produced one) in `tx`, the admitted, GC-guarded publish transaction
+/// ([`proxy_helpers::begin_guarded_publish`]). The metadata row is what the
 /// databases are rendered from, so a package whose
 /// metadata could not be written must not be published at all (it would be
 /// invisible to pacman yet block re-upload with a 409).
@@ -673,6 +674,7 @@ fn check_upload_filename(filename: &str, info: &PkgInfo) -> Result<(), Response>
 /// same transaction, so a failed publish leaves it in place.
 async fn insert_package_rows(
     db: &PgPool,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     artifact: proxy_helpers::NewArtifact<'_>,
     metadata: &PacmanMetadata,
     files: Option<&[String]>,
@@ -691,13 +693,6 @@ async fn insert_package_rows(
             super::internal_err_message("Failed to encode package metadata", &e),
         )
     })?;
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        db,
-        repository_id,
-        artifact.path,
-        artifact.size_bytes,
-    )
-    .await?;
     let retired = match replace {
         Some(location) => crate::services::artifact_service::retire_overwritten_artifact(
             &mut tx,
@@ -796,7 +791,8 @@ async fn store_package(
         key => key,
     };
     let location = repo.storage_location();
-    proxy_helpers::put_artifact_bytes(state, repo, &key, body).await?;
+    proxy_helpers::put_artifact_bytes(state, repo, &key, body.clone()).await?;
+    let tx = proxy_helpers::begin_guarded_publish(state, repo, &artifact_path, &key, &body).await?;
 
     let files_indexed = contents.files.is_some();
     let metadata = PacmanMetadata {
@@ -807,6 +803,7 @@ async fn store_package(
     };
     let (artifact_id, retired) = insert_package_rows(
         &state.db,
+        tx,
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,

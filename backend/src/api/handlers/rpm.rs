@@ -3644,11 +3644,12 @@ async fn store_rpm(
         };
         let location = repo.storage_location();
         proxy_helpers::put_artifact_bytes(state, repo, &storage_key, content.clone()).await?;
-        let mut tx = super::publish_quota::begin_admitted_publish(
-            &state.db,
-            repo.id,
+        let mut tx = proxy_helpers::begin_guarded_publish(
+            state,
+            repo,
             &artifact_path,
-            size_bytes,
+            &storage_key,
+            &content,
         )
         .await?;
         let retired = if replacing {
