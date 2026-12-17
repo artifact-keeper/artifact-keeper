@@ -1131,6 +1131,74 @@ pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
         RepositoryFormat::Cargo => {
             is_cargo_sparse_index_path(lower.strip_prefix("index/").unwrap_or(&lower))
         }
+        RepositoryFormat::Go
+        | RepositoryFormat::Composer
+        | RepositoryFormat::Rubygems
+        | RepositoryFormat::Hex
+        | RepositoryFormat::Pub
+        | RepositoryFormat::Conan
+        | RepositoryFormat::Cran => is_metadata_listing_path(format, &lower),
+        _ => false,
+    }
+}
+
+/// The per-package and registry-wide listings the Go, Composer, RubyGems,
+/// Hex, Pub, Conan and CRAN Remotes fetch, by the exact upstream path each
+/// handler builds (#7237). Positive on purpose (#5933): a package file, a
+/// per-version document or any other shape stays under the hold.
+fn is_metadata_listing_path(format: &RepositoryFormat, lower: &str) -> bool {
+    let segments: Vec<&str> = lower.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return false;
+    }
+    let json_stem = |leaf: &str| leaf.strip_suffix(".json").is_some_and(|s| !s.is_empty());
+    match format {
+        // `<module>/@v/list` and `<module>/@latest`, never `@v/<version>.zip`
+        RepositoryFormat::Go => {
+            let module = match segments.as_slice() {
+                [module @ .., "@v", "list"] | [module @ .., "@latest"] => module,
+                _ => return false,
+            };
+            !module.is_empty() && module.iter().all(|s| !s.contains('@'))
+        }
+        // The root index and the v2 and v1 metadata documents, never `dist/`
+        RepositoryFormat::Composer => match segments.as_slice() {
+            ["packages.json"] => true,
+            ["p2", _, leaf] | ["p", _, leaf] | ["p", leaf] => json_stem(leaf),
+            _ => false,
+        },
+        RepositoryFormat::Rubygems => match segments.as_slice() {
+            ["specs.4.8.gz" | "latest_specs.4.8.gz" | "prerelease_specs.4.8.gz" | "versions"] => {
+                true
+            }
+            ["info", _] => true,
+            ["api", "v1", "gems", leaf] => json_stem(leaf),
+            _ => false,
+        },
+        RepositoryFormat::Hex => matches!(
+            segments.as_slice(),
+            ["names"] | ["versions"] | ["packages", _]
+        ),
+        RepositoryFormat::Pub => matches!(segments.as_slice(), ["api", "packages", _]),
+        // Recipe and package `latest` and `revisions`, and a revision's
+        // package search, never a `files` entry
+        RepositoryFormat::Conan => match segments.as_slice() {
+            ["v2", "conans", _, _, _, _, rest @ ..] => matches!(
+                rest,
+                ["latest"]
+                    | ["revisions"]
+                    | ["revisions", _, "search"]
+                    | ["revisions", _, "packages", _, "latest" | "revisions"]
+            ),
+            _ => false,
+        },
+        RepositoryFormat::Cran => matches!(
+            segments.as_slice(),
+            ["src", "contrib", "packages" | "packages.gz"]
+        ),
         _ => false,
     }
 }
@@ -1498,6 +1566,44 @@ mod tests {
             (RepositoryFormat::Cargo, "3/s/syn"),
             (RepositoryFormat::Cargo, "se/rd/serde"),
             (RepositoryFormat::Cargo, "index/to/ki/tokio"),
+            (RepositoryFormat::Go, "github.com/!azure/go-sdk/@v/list"),
+            (RepositoryFormat::Go, "golang.org/x/text/@latest"),
+            (RepositoryFormat::Go, "/example.com/m/@v/list"),
+            (RepositoryFormat::Composer, "packages.json"),
+            (RepositoryFormat::Composer, "p2/monolog/monolog.json"),
+            (RepositoryFormat::Composer, "p2/monolog/monolog~dev.json"),
+            (RepositoryFormat::Composer, "p/monolog/monolog.json"),
+            (
+                RepositoryFormat::Composer,
+                "p/monolog/monolog$0123456789abcdef.json",
+            ),
+            (RepositoryFormat::Composer, "p/provider-2013$0123abcd.json"),
+            (RepositoryFormat::Rubygems, "specs.4.8.gz"),
+            (RepositoryFormat::Rubygems, "latest_specs.4.8.gz"),
+            (RepositoryFormat::Rubygems, "prerelease_specs.4.8.gz"),
+            (RepositoryFormat::Rubygems, "versions"),
+            (RepositoryFormat::Rubygems, "info/rails"),
+            (RepositoryFormat::Rubygems, "api/v1/gems/rails.json"),
+            (RepositoryFormat::Hex, "names"),
+            (RepositoryFormat::Hex, "versions"),
+            (RepositoryFormat::Hex, "packages/jason"),
+            (RepositoryFormat::Pub, "api/packages/http"),
+            (RepositoryFormat::Conan, "v2/conans/zlib/1.3/_/_/latest"),
+            (RepositoryFormat::Conan, "v2/conans/zlib/1.3/_/_/revisions"),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/search",
+            ),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/packages/def/latest",
+            ),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/packages/def/revisions",
+            ),
+            (RepositoryFormat::Cran, "src/contrib/PACKAGES"),
+            (RepositoryFormat::Cran, "src/contrib/PACKAGES.gz"),
         ];
         for (format, path) in listing {
             assert!(is_version_listing(&format, path), "{format:?} {path}");
@@ -1604,6 +1710,65 @@ mod tests {
                 RepositoryFormat::Docker,
                 "v2/library/alpine/manifests/latest",
             ),
+            // #7237: package files and per-version documents stay held
+            (RepositoryFormat::Go, "github.com/user/repo/@v/v1.0.0.zip"),
+            (RepositoryFormat::Go, "github.com/user/repo/@v/v1.0.0.mod"),
+            (RepositoryFormat::Go, "github.com/user/repo/@v/v1.0.0.info"),
+            (RepositoryFormat::Go, "github.com/user/repo/@v/list.zip"),
+            (RepositoryFormat::Go, "@v/list"),
+            (RepositoryFormat::Go, "@latest"),
+            (RepositoryFormat::Go, "a/@v/list/@v/list"),
+            (RepositoryFormat::Go, "a/../@v/list"),
+            (RepositoryFormat::Go, "a//@v/list"),
+            (RepositoryFormat::Go, "sumdb/sum.golang.org/latest"),
+            (
+                RepositoryFormat::Composer,
+                "dist/monolog/monolog/2.0.0/abc123.zip",
+            ),
+            (RepositoryFormat::Composer, "dist/monolog/monolog/abc123.zip"),
+            (RepositoryFormat::Composer, "p2/monolog/monolog.zip"),
+            (RepositoryFormat::Composer, "p2/monolog/.json"),
+            (RepositoryFormat::Composer, "p2/monolog/monolog/x.json"),
+            (RepositoryFormat::Composer, "p2/../dist/x.json"),
+            (RepositoryFormat::Composer, "dist/packages.json"),
+            (RepositoryFormat::Rubygems, "gems/rails-7.1.0.gem"),
+            (
+                RepositoryFormat::Rubygems,
+                "quick/Marshal.4.8/rails-7.1.0.gemspec.rz",
+            ),
+            (RepositoryFormat::Rubygems, "info/rails/x"),
+            (RepositoryFormat::Rubygems, "api/v1/gems/rails.gem"),
+            (RepositoryFormat::Rubygems, "gems/specs.4.8.gz"),
+            (RepositoryFormat::Hex, "tarballs/jason-1.4.0.tar"),
+            (RepositoryFormat::Hex, "packages/jason/1.4.0"),
+            (RepositoryFormat::Hex, "packages/"),
+            (RepositoryFormat::Pub, "packages/http/versions/1.2.0.tar.gz"),
+            (RepositoryFormat::Pub, "api/packages/http/versions/1.2.0"),
+            (RepositoryFormat::Pub, "api/archives/http-1.2.0.tar.gz"),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/files/conan_sources.tgz",
+            ),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/files/latest",
+            ),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/files",
+            ),
+            (
+                RepositoryFormat::Conan,
+                "v2/conans/zlib/1.3/_/_/revisions/abc/packages/def/revisions/ghi/files/conan_package.tgz",
+            ),
+            (RepositoryFormat::Conan, "v2/conans/zlib/1.3/_/latest"),
+            (RepositoryFormat::Cran, "src/contrib/Rcpp_1.0.12.tar.gz"),
+            (RepositoryFormat::Cran, "src/contrib/Archive/Rcpp/PACKAGES"),
+            (
+                RepositoryFormat::Cran,
+                "bin/windows/contrib/4.3/Rcpp_1.0.12.zip",
+            ),
+            (RepositoryFormat::Generic, "packages.json"),
         ];
         for (format, path) in payload {
             assert!(!is_version_listing(&format, path), "{format:?} {path}");
