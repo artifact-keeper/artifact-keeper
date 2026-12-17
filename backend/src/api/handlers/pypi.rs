@@ -6980,6 +6980,7 @@ fn legacy_json_walk_miss(
     responses(
         (status = 200, description = "Legacy PyPI JSON document: `info` for the latest release, `releases` keyed by version, `urls` for the latest release. Download URLs point at this repository.", body = Object, content_type = "application/json"),
         (status = 403, description = "Project blocked by a curation rule"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository or project not found"),
     )
 )]
@@ -7015,6 +7016,7 @@ async fn legacy_project_json(
     responses(
         (status = 200, description = "Legacy PyPI JSON document for one release: `info` and `urls`. Download URLs point at this repository.", body = Object, content_type = "application/json"),
         (status = 403, description = "Project or version blocked by a curation rule"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository, project or release not found"),
     )
 )]
@@ -7675,6 +7677,7 @@ async fn pypi_xmlrpc_repo_ids(
     ),
     responses(
         (status = 200, description = "XML-RPC `methodResponse` (opaque). `browse` answers `[[name, version], ...]` from stored metadata (hosted repositories, and the hosted members of a virtual); an unknown method, a malformed request, or either method on a remote repository or a virtual without hosted members (fault -32001: the call is never forwarded upstream; JupyterLab surfaces it as a generic error, the reason is in the response) answers an XML-RPC fault, not an HTTP error.", body = String, content_type = "text/xml"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository not found"),
         (status = 413, description = "Request body larger than 64 KiB"),
     )
@@ -27582,7 +27585,8 @@ mod legacy_json_xmlrpc_route_tests {
             "union, deduped, sorted: {browsed}"
         );
         assert!(!browsed.contains("ak-hidden"), "{browsed}");
-        assert_eq!(status6, StatusCode::NOT_FOUND);
+        // #6494: anonymous with no readable member is challenged
+        assert_eq!(status6, StatusCode::UNAUTHORIZED);
     }
 
     /// P1: a Remote repository answers `browse` / `list_packages` with a
