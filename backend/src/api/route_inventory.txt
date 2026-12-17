@@ -225,6 +225,11 @@ route POST /api/v1/admin/repositories/:key/backfill-debian admin
 route POST /api/v1/admin/repositories/:key/reindex-storage admin
 route POST /api/v1/admin/rescan-for-inventory admin
 route POST /api/v1/admin/search/reindex admin
+route GET /api/v1/admin/security-reviewers admin
+route PUT /api/v1/admin/security-reviewers/groups/:id admin
+route DELETE /api/v1/admin/security-reviewers/groups/:id admin
+route PUT /api/v1/admin/security-reviewers/users/:id admin
+route DELETE /api/v1/admin/security-reviewers/users/:id admin
 route GET /api/v1/admin/security/artifact/:artifact_id/accessible-users admin
 route GET /api/v1/admin/security/artifact/:artifact_id/blast-radius admin
 route GET /api/v1/admin/security/conda-alias-map admin
@@ -375,6 +380,14 @@ route GET /api/v1/dependency-track/status admin
 route GET /api/v1/environments/advisory-transitions metadata-only
 route GET /api/v1/environments/lookup metadata-only
 route GET /api/v1/events/stream metadata-only
+route GET /api/v1/exceptions/requests metadata-only
+route POST /api/v1/exceptions/requests write
+route GET /api/v1/exceptions/requests/:id metadata-only
+route GET /api/v1/exceptions/reviews metadata-only
+route GET /api/v1/exceptions/reviews/:id metadata-only
+route POST /api/v1/exceptions/reviews/:id/approve write
+route POST /api/v1/exceptions/reviews/:id/reject write
+route POST /api/v1/exceptions/reviews/:id/reopen write
 route GET /api/v1/formats metadata-only
 route GET /api/v1/formats/:format_key metadata-only
 route POST /api/v1/formats/:format_key/disable admin
