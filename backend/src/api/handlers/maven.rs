@@ -2418,7 +2418,7 @@ async fn cached_maven_sha1(
         return None;
     }
     let cached = proxy
-        .get_cached_artifact_by_path(repo_key, &format!("{path}.sha1"))
+        .get_auxiliary_cached_artifact_by_path(repo_key, &format!("{path}.sha1"))
         .await
         .ok()
         .flatten()?;
