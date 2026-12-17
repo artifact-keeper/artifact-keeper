@@ -2272,6 +2272,8 @@ mod tests {
 
     fn make_auth(username: &str, is_service_account: bool) -> AuthExtension {
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: uuid::Uuid::new_v4(),
             username: username.to_string(),
             email: format!("{}@test.com", username),
@@ -2915,6 +2917,8 @@ mod tests {
             bytes[i] = b;
         }
         AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: uuid::Uuid::from_bytes(bytes),
             username: format!("user-{seed}"),
             email: format!("user-{seed}@test"),
@@ -3622,6 +3626,8 @@ mod tests {
             .layer(axum::middleware::from_fn(
                 |mut request: Request, next: Next| async move {
                     request.extensions_mut().insert(AuthExtension {
+                        replication_peer_id: None,
+                        replication_marked: false,
                         user_id: uuid::Uuid::new_v4(),
                         username: "ci-bot".to_string(),
                         email: "ci-bot@test".to_string(),

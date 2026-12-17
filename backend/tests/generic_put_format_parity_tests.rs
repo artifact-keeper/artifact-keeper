@@ -118,6 +118,8 @@ impl Ctx {
         std::fs::create_dir_all(&root).expect("create storage root");
         let state = build_state(pool.clone(), root.to_str().unwrap());
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id,
             username: username.clone(),
             email: format!("{username}@test.local"),

@@ -870,6 +870,8 @@ mod tests {
     #[test]
     fn test_require_admin_passes_for_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin".to_string(),
             email: "admin@example.com".to_string(),
@@ -886,6 +888,8 @@ mod tests {
     #[test]
     fn test_require_admin_fails_for_non_admin() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "user".to_string(),
             email: "user@example.com".to_string(),
@@ -907,6 +911,8 @@ mod tests {
     #[test]
     fn test_require_admin_fails_even_with_api_token() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "api-user".to_string(),
             email: "api@example.com".to_string(),
@@ -923,6 +929,8 @@ mod tests {
     #[test]
     fn test_require_admin_passes_for_admin_api_token() {
         let auth = AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: Uuid::new_v4(),
             username: "admin-api".to_string(),
             email: "admin-api@example.com".to_string(),
@@ -1566,6 +1574,8 @@ mod tests {
 
         fn admin_auth() -> AuthExtension {
             AuthExtension {
+                replication_peer_id: None,
+                replication_marked: false,
                 user_id: Uuid::new_v4(),
                 username: "admin".to_string(),
                 email: "admin@example.com".to_string(),
