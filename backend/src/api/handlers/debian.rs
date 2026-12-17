@@ -2787,6 +2787,11 @@ fn map_proxy_err(e: crate::error::AppError) -> Response {
 fn proxy_err_status_and_message(e: &crate::error::AppError) -> (StatusCode, String) {
     match e {
         crate::error::AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+        // A Package Age Policy hold or a rejected artifact is a policy answer,
+        // not an upstream failure, so it keeps its status as on the pool path
+        // (#7252)
+        crate::error::AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+        crate::error::AppError::Authorization(msg) => (StatusCode::FORBIDDEN, msg.clone()),
         other => (
             StatusCode::BAD_GATEWAY,
             format!("Upstream fetch failed: {}", other),
@@ -6238,6 +6243,20 @@ mod tests {
         let (status, msg) = proxy_err_status_and_message(&err);
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(msg, "missing");
+    }
+
+    #[test]
+    fn test_proxy_err_status_policy_hold_keeps_409_and_403() {
+        let err = crate::error::AppError::Conflict("held".to_string());
+        assert_eq!(
+            proxy_err_status_and_message(&err),
+            (StatusCode::CONFLICT, "held".to_string())
+        );
+        let err = crate::error::AppError::Authorization("rejected".to_string());
+        assert_eq!(
+            proxy_err_status_and_message(&err),
+            (StatusCode::FORBIDDEN, "rejected".to_string())
+        );
     }
 
     #[test]
@@ -12374,6 +12393,20 @@ mod age_policy_index_7237_tests {
                 ("dists/stable/main/source/Sources.xz", OK),
                 ("Packages.gz", OK),
             ],
+        )
+        .await;
+    }
+
+    /// #7252: a held file under `dists/` that is not an index answered 502,
+    /// so apt and the operator saw an upstream outage instead of the hold
+    #[tokio::test]
+    async fn age_policy_hold_under_dists_answers_409_7252() {
+        const MANIFEST: &str = "dists/stable/main/installer-amd64/current/images/MANIFEST";
+        tdh::assert_age_policy_statuses(
+            "debian",
+            super::router,
+            vec![file(MANIFEST, b"netboot/mini.iso", true)],
+            &[(MANIFEST, HELD)],
         )
         .await;
     }
