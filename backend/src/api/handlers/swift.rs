@@ -1533,29 +1533,14 @@ async fn lookup_identifiers(
         ));
     }
 
-    // Look up packages that have a matching repository URL in their metadata
-    let artifacts = sqlx::query!(
-        r#"
-        SELECT DISTINCT a.name
-        FROM artifacts a
-        JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND am.metadata->>'repository_url' = $2
-        "#,
-        repo.id,
-        package_url
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| {
-        swift_error_response(
-            crate::api::handlers::db_status(&e),
-            crate::api::handlers::db_err_message(&e),
-        )
-    })?;
-
-    let identifiers: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+    let identifiers = query_identifiers_for_url(&state.db, repo.id, package_url)
+        .await
+        .map_err(|e| {
+            swift_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
 
     let body = serde_json::json!({
         "identifiers": identifiers,
@@ -1564,10 +1549,230 @@ async fn lookup_identifiers(
     Ok(swift_json_response(StatusCode::OK, body))
 }
 
+/// Find the package identifiers (`scope.name`) in one repository whose
+/// release metadata names `package_url` as a source repository.
+///
+/// A publish stores the SE-0292 `metadata` part under the `swift_metadata`
+/// key, so its `repositoryURLs` sit at `swift_metadata.repositoryURLs`. The
+/// lookup used to read a top-level `repository_url` that no publish path
+/// writes, so it never found anything and SwiftPM's
+/// `--replace-scm-with-registry` could not map a URL dependency onto a
+/// hosted package. The top-level key is still honoured for rows written by
+/// other tools.
+pub async fn query_identifiers_for_url(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+    package_url: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        r#"
+        SELECT a.name, am.metadata
+        FROM artifacts a
+        JOIN artifact_metadata am ON am.artifact_id = a.id
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (am.metadata ? 'repository_url'
+               OR am.metadata->'swift_metadata' ? 'repositoryURLs')
+        "#,
+    )
+    .bind(repository_id)
+    .fetch_all(db)
+    .await?;
+
+    Ok(identifiers_matching_url(rows, package_url))
+}
+
+/// Names whose metadata lists `package_url`, sorted and without duplicates
+/// (one row exists per released version).
+fn identifiers_matching_url(
+    rows: Vec<(String, Option<serde_json::Value>)>,
+    package_url: &str,
+) -> Vec<String> {
+    let Some(wanted) = normalize_package_url(package_url) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, metadata)| {
+            metadata.as_ref().is_some_and(|m| {
+                metadata_repository_urls(m)
+                    .any(|u| normalize_package_url(u).as_deref() == Some(wanted.as_str()))
+            })
+        })
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The source repository URLs a release's stored metadata declares.
+fn metadata_repository_urls(metadata: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let declared = metadata
+        .get("swift_metadata")
+        .and_then(|m| m.get("repositoryURLs"))
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str());
+    let legacy = metadata.get("repository_url").and_then(|v| v.as_str());
+    declared.chain(legacy)
+}
+
+/// Reduce a source-control URL to `host/path` so the spellings SwiftPM and
+/// package authors use for one repository compare equal: scheme, user info,
+/// letter case, a trailing slash and a `.git` suffix are ignored, and the
+/// scp-like `git@host:owner/repo` form matches its `https://` form.
+fn normalize_package_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest.to_string(),
+        // scp-like syntax: `[user@]host:path`
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => format!("{host}/{path}"),
+            _ => url.to_string(),
+        },
+    };
+    let rest = match rest.split_once('/') {
+        Some((authority, path)) => {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{host}/{path}")
+        }
+        None => rest.rsplit('@').next().unwrap_or(&rest).to_string(),
+    };
+    let mut normalized = rest.to_lowercase();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if let Some(stripped) = normalized.strip_suffix(".git") {
+        normalized = stripped.to_string();
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // identifiers lookup: URL matching against stored release metadata
+    // -----------------------------------------------------------------------
+
+    /// The metadata row exactly as `publish_release` writes it when the
+    /// client sends an SE-0292 `metadata` part.
+    fn published_metadata(urls: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "scope": "alamofire",
+            "name": "alamofire",
+            "version": "5.12.2",
+            "package_id": "alamofire.alamofire",
+            "manifest": "// swift-tools-version:5.9",
+            "swift_metadata": { "repositoryURLs": urls },
+        })
+    }
+
+    #[test]
+    fn test_identifiers_match_repository_urls_stored_by_publish() {
+        // Regression (#7317): the lookup read a top-level `repository_url` that no
+        // publish writes, so a published package was never found by URL.
+        let rows = vec![(
+            "alamofire.alamofire".to_string(),
+            Some(published_metadata(&[
+                "https://github.com/Alamofire/Alamofire.git",
+                "git@github.com:Alamofire/Alamofire.git",
+            ])),
+        )];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/Alamofire/Alamofire.git"),
+            vec!["alamofire.alamofire".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_match_legacy_top_level_repository_url() {
+        let rows = vec![(
+            "foo.bar".to_string(),
+            Some(serde_json::json!({ "repository_url": "https://github.com/foo/bar" })),
+        )];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/foo/bar"),
+            vec!["foo.bar".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_dedup_versions_and_skip_non_matching_rows() {
+        let rows = vec![
+            (
+                "b.pkg".to_string(),
+                Some(published_metadata(&["https://github.com/a/pkg"])),
+            ),
+            (
+                "b.pkg".to_string(),
+                Some(published_metadata(&["https://github.com/a/pkg.git"])),
+            ),
+            (
+                "a.pkg".to_string(),
+                Some(published_metadata(&["https://github.com/a/pkg/"])),
+            ),
+            (
+                "c.other".to_string(),
+                Some(published_metadata(&["https://github.com/a/other"])),
+            ),
+            ("d.none".to_string(), None),
+            (
+                "e.raw".to_string(),
+                Some(serde_json::json!({ "scope": "e" })),
+            ),
+        ];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/a/pkg.git"),
+            vec!["a.pkg".to_string(), "b.pkg".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_unparseable_query_url_matches_nothing() {
+        let rows = vec![("a.pkg".to_string(), Some(published_metadata(&["/"])))];
+        assert!(identifiers_matching_url(rows, "/").is_empty());
+    }
+
+    #[test]
+    fn test_normalize_package_url_equates_common_spellings() {
+        let canonical = Some("github.com/apple/swift-nio".to_string());
+        for url in [
+            "https://github.com/apple/swift-nio",
+            "https://github.com/apple/swift-nio.git",
+            "https://github.com/apple/swift-nio/",
+            "HTTPS://GitHub.com/Apple/Swift-NIO.git",
+            "http://github.com/apple/swift-nio",
+            "ssh://git@github.com/apple/swift-nio.git",
+            "git@github.com:apple/swift-nio.git",
+            "https://user@github.com/apple/swift-nio",
+            "  https://github.com/apple/swift-nio  ",
+        ] {
+            assert_eq!(normalize_package_url(url), canonical, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_package_url_keeps_distinct_repositories_distinct() {
+        assert_ne!(
+            normalize_package_url("https://github.com/apple/swift-nio"),
+            normalize_package_url("https://gitlab.com/apple/swift-nio")
+        );
+        assert_ne!(
+            normalize_package_url("https://github.com/apple/swift-nio"),
+            normalize_package_url("https://github.com/apple/swift-nio-ssl")
+        );
+        assert_eq!(normalize_package_url(""), None);
+        assert_eq!(normalize_package_url("/"), None);
+        assert_eq!(
+            normalize_package_url("example.test"),
+            Some("example.test".to_string())
+        );
+    }
 
     // -----------------------------------------------------------------------
     // extract_credentials
