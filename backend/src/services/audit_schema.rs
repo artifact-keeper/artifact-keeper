@@ -234,6 +234,7 @@ mod tests {
             "TokenDetails",
             "AuthDetails",
             "ArtifactDetails",
+            "ArtifactOverwriteDetails",
             "SettingDetails",
         ] {
             assert!(s["$defs"][def].is_object(), "missing $def {def}");
@@ -297,6 +298,7 @@ mod tests {
                     upstream_auth_change: None,
                     age_gate_change: None,
                     upstream_mode_change: None,
+                    immutability_change: None,
                     upstream_limits_change: None,
                 }),
         ];
@@ -394,6 +396,11 @@ mod tests {
                     previous_upstream_mode: "online".into(),
                     upstream_mode: "cache_only".into(),
                 }),
+                immutability_change: Some(details::ImmutabilityChangeAudit {
+                    previous_immutability:
+                        crate::models::repository::RepositoryImmutability::WriteOnce,
+                    immutability: crate::models::repository::RepositoryImmutability::Mutable,
+                }),
                 upstream_limits_change: Some(details::UpstreamLimitsChangeAudit {
                     previous_max_object_bytes: None,
                     max_object_bytes: Some(1_048_576),
@@ -445,6 +452,18 @@ mod tests {
                 size_bytes: Some(4096),
                 digest: Some("sha256:abcd".into()),
                 uploaded_by: Some(Uuid::new_v4()),
+            })
+            .unwrap(),
+        );
+        assert_valid_against(
+            "ArtifactOverwriteDetails",
+            &serde_json::to_value(details::ArtifactOverwriteDetails {
+                repository_id: Uuid::new_v4(),
+                path: "pool/main/a/a_1.0_amd64.deb".into(),
+                retired_artifact_id: Uuid::new_v4(),
+                previous_digest: "sha256:aa".into(),
+                digest: "sha256:bb".into(),
+                previous_scan_verdict: Some("clean".into()),
             })
             .unwrap(),
         );
