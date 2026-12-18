@@ -6447,13 +6447,21 @@ async fn try_upstream_fetch_streaming_blob_with_range(
     // shared between images and skipped entirely when the client already has
     // them, so counting blob GETs would both over-report a cold pull and
     // under-report a warm one. Recording here would double-count every pull.
-    let result = proxy_helpers::proxy_fetch_streaming_with_cache_key(
+    //
+    // #7320: the cache commit is gated on the digest the request names, as
+    // through a Virtual (#2274): a layer whose bytes do not hash to it is
+    // served, so the client refuses it, but not kept, and the next pull
+    // fetches it again. A content-coded layer is checked on its stored, coded
+    // bytes: one whose digest names the decoded bytes (#3149) is served and
+    // left uncached without counting a mismatch.
+    let result = proxy_helpers::proxy_fetch_streaming_with_cache_key_verified(
         proxy,
         repo.id,
         &repo.key,
         upstream_url,
         &upstream_path,
         &upstream_path,
+        digest.strip_prefix("sha256:").map(str::to_ascii_lowercase),
         RepositoryFormat::Docker,
         is_head,
     )
@@ -13725,16 +13733,29 @@ async fn stage_proxy_image_blobs(
         // `try_upstream_fetch_streaming_blob_with_range` use it: every OCI
         // format dispatches to `classify_oci`, and the `/v2` surface is gated
         // to OCI-backed repositories by `validate_oci_repository_format`.
-        let (bytes, _ct) = proxy_helpers::proxy_fetch_capped_with_format(
+        // #7320: the cache key is content-addressed and immutable, so a body
+        // that does not hash to the digest is never committed (#4829), and an
+        // entry an earlier release committed is evicted on its next read: one
+        // bad upstream answer no longer pins this 502.
+        let want = blob.digest.to_ascii_lowercase();
+        let check: Box<crate::services::proxy_service::CachedBodyCheck> =
+            Box::new(move |bytes: Bytes, _encoding: Option<String>| {
+                let matches = compute_sha256(&bytes) == want;
+                Box::pin(async move { matches })
+            });
+        let bytes = proxy_helpers::proxy_fetch_capped_with_cache_key_encoded_format(
             proxy,
             ctx.repo_id,
             &ctx.repo_key,
             upstream_url,
             &upstream_path,
+            &upstream_path,
             remaining,
             RepositoryFormat::Docker,
+            &*check,
         )
         .await
+        .map(|body| body.content)
         .map_err(|_| {
             AppError::BadGateway(format!(
                 "OCI inline scan: failed to stage blob {} (upstream fetch failed or scan byte limit exceeded)",
@@ -23786,8 +23807,9 @@ mod remote_blob_repair_tests {
     }
 
     /// A proxy-cache copy that does not hash to the digest would otherwise pin
-    /// the `502` for its effectively infinite lifetime: the plain Remote
-    /// pull-through commits to the cache without a digest gate.
+    /// the `502` for its effectively infinite lifetime. The Remote pull-through
+    /// gates its commit on the digest since #7320, so the copy here is one an
+    /// earlier release committed: an ungated fill of the same cache key.
     ///
     /// FAILS ON MAIN (502).
     #[tokio::test]
@@ -23797,8 +23819,26 @@ mod remote_blob_repair_tests {
         };
         let wrong = vec![b'x'; GOOD.len()];
         t.upstream(body_of(&wrong), 1).await;
-        let (status, body, _) = tdh::collect_response(t.pull(None).await).await;
-        assert_eq!(status, StatusCode::OK, "no row: plain pull-through");
+        let remote = crate::api::handlers::proxy_helpers::build_remote_repo_with_format(
+            t.fx.repo_id,
+            &t.fx.repo_key,
+            &t.server.uri(),
+            RepositoryFormat::Docker,
+        );
+        let cache_path = t.upstream_path().trim_start_matches('/').to_string();
+        let fetched = t
+            .state
+            .proxy_service
+            .as_ref()
+            .expect("proxy")
+            .fetch_artifact_streaming(&remote, &cache_path)
+            .await
+            .expect("ungated fill");
+        let body: Vec<u8> = fetched
+            .body
+            .map(|chunk| chunk.expect("chunk").to_vec())
+            .concat()
+            .await;
         assert_eq!(&body[..], &wrong[..]);
         tdh::wait_for_cache_commit(t.cache_dir.path(), wrong.len() as u64).await;
 
@@ -24304,9 +24344,13 @@ mod remote_blob_streaming_fallback_tests {
             return;
         };
         let server = MockServer::start().await;
-        let digest = format!("sha256:{}", "d".repeat(64));
         // 9 MiB > 8 MiB DEFAULT_METADATA_MAX_BYTES: 502s on the buffered path.
         let layer = vec![0x5au8; 9 * 1024 * 1024];
+        // The layer's own digest: a Remote caches only bytes that match it (#7320).
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&bytes::Bytes::from(layer.clone()))
+        );
 
         Mock::given(method("GET"))
             .and(path(format!("/v2/myorg/app/blobs/{digest}")))
@@ -44811,6 +44855,59 @@ mod proxy_scan_block_tests {
         );
     }
 
+    /// #7320: a blob staged for the inline scan fills the Remote's proxy cache
+    /// under its content-addressed (immutable) key. One corrupt upstream
+    /// answer fails that scan, and is not kept, so once the upstream is
+    /// repaired the next scan stages the image.
+    #[tokio::test]
+    async fn test_stage_proxy_image_blobs_recovers_after_a_corrupt_upstream_answer_7320() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let config_bytes = b"repaired config";
+        let layer_bytes = b"repaired layer";
+        let (manifest, config_digest, layer_digest) = image_manifest(config_bytes, layer_bytes);
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v2/app/blobs/{config_digest}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(b"corrupt config".to_vec()),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
+        mount_upstream_blob(&upstream, "app", &config_digest, config_bytes).await;
+        mount_upstream_blob(&upstream, "app", &layer_digest, layer_bytes).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let ctx = crate::api::handlers::proxy_helpers::OciImageScanCtx {
+            repo_id: fx.repo_id,
+            repo_key: fx.repo_key.clone(),
+            repo_type: "remote".to_string(),
+            location: crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            },
+            image: "app".to_string(),
+            upstream_url: Some(upstream.uri()),
+        };
+        let digest = compute_sha256(&manifest);
+
+        let first = stage_proxy_image_blobs(&state, &ctx, &digest, &manifest).await;
+        let second = stage_proxy_image_blobs(&state, &ctx, &digest, &manifest).await;
+        fx.teardown().await;
+
+        assert!(first.is_err(), "the corrupt answer fails the scan");
+        assert!(
+            second.is_ok(),
+            "the repaired upstream stages the image, got {second:?}"
+        );
+    }
+
     /// Staging must be IDEMPOTENT: re-scanning an image whose blobs are
     /// already local must SKIP them and succeed, not hard-error.
     ///
@@ -50947,6 +51044,179 @@ mod content_encoding_forwarding_tests {
             axum::http::HeaderValue::from_static("Bearer anonymous"),
         );
         h
+    }
+
+    /// A blob GET on a Remote OCI repository through the real handler, with
+    /// the fill's tee writer settled afterwards.
+    async fn remote_blob_get(
+        state: &SharedState,
+        image: &str,
+        digest: &str,
+    ) -> (StatusCode, bytes::Bytes, HeaderMap) {
+        let resp =
+            super::handle_get_blob(state, &anon_headers(), "http://ak.test", image, digest).await;
+        let got = tdh::collect_response(resp).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        got
+    }
+
+    /// #7320: a Remote's layer whose bytes do not hash to the digest the
+    /// request names is served, so the client refuses it, but not kept: after
+    /// the upstream is repaired the next pull gets the digest's bytes, with no
+    /// invalidation. A Virtual over the same member already behaved so.
+    #[tokio::test]
+    async fn test_remote_blob_failing_its_digest_is_not_cached_7320() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let good = b"the layer the digest names".to_vec();
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&bytes::Bytes::from(good.clone()))
+        );
+        let server = MockServer::start().await;
+        for (body, times) in [(b"a mirror's broken copy".to_vec(), 1), (good.clone(), 1)] {
+            Mock::given(method("GET"))
+                .and(wm_path(format!("/v2/vmdimage/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let tmp = std::env::temp_dir().join(format!("oci-vmd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (remote_id, remote_key) = insert_repo(&pool, "remote", Some(&server.uri())).await;
+        let image = format!("{remote_key}/vmdimage");
+
+        let first = remote_blob_get(&state, &image, &digest).await;
+        let second = remote_blob_get(&state, &image, &digest).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(remote_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(&first.1[..], b"a mirror's broken copy");
+        assert_eq!(second.0, StatusCode::OK);
+        assert_eq!(
+            &second.1[..],
+            &good[..],
+            "the broken layer must not be kept in the Remote's cache"
+        );
+    }
+
+    /// #7320: a content-coded layer whose stored bytes are what the digest
+    /// names is still served with its coding, and kept: the second pull is
+    /// answered from the cache.
+    #[tokio::test]
+    async fn test_remote_coded_blob_is_served_and_cached_under_the_gate_7320() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (_plain, coded) = tdh::gzip_fixture(b"remote oci layer payload. ");
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&bytes::Bytes::from(coded.clone()))
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/vmdcoded/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(coded.clone()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("oci-vmd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (remote_id, remote_key) = insert_repo(&pool, "remote", Some(&server.uri())).await;
+        let image = format!("{remote_key}/vmdcoded");
+
+        let first = remote_blob_get(&state, &image, &digest).await;
+        let second = remote_blob_get(&state, &image, &digest).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(remote_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        for (pull, got) in [("first", &first), ("second", &second)] {
+            assert_eq!(got.0, StatusCode::OK, "{pull}");
+            assert_eq!(&got.1[..], &coded[..], "{pull}");
+            assert_eq!(
+                tdh::header_str(&got.2, CONTENT_ENCODING).as_deref(),
+                Some("gzip"),
+                "{pull}"
+            );
+        }
+    }
+
+    /// #7320, #3149: a layer sent with HTTP compression whose digest names
+    /// the decoded bytes is served with its coding (the client decodes and
+    /// checks it) and left uncached, without counting a checksum mismatch:
+    /// the stored bytes are the coded ones.
+    #[tokio::test]
+    async fn test_remote_coded_blob_naming_its_decoded_bytes_is_served_uncached_7320() {
+        use metrics_util::debugging::DebuggingRecorder;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (plain, coded) = tdh::gzip_fixture(b"remote oci layer, decoded digest. ");
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&bytes::Bytes::from(plain.clone()))
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/vmddecoded/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(coded.clone()),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("oci-vmd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+        let (remote_id, remote_key) = insert_repo(&pool, "remote", Some(&server.uri())).await;
+        let image = format!("{remote_key}/vmddecoded");
+
+        let first = remote_blob_get(&state, &image, &digest).await;
+        let second = remote_blob_get(&state, &image, &digest).await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(remote_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        for (pull, got) in [("first", &first), ("second", &second)] {
+            assert_eq!(got.0, StatusCode::OK, "{pull}");
+            assert_eq!(&got.1[..], &coded[..], "{pull}");
+            assert_eq!(
+                tdh::header_str(&got.2, CONTENT_ENCODING).as_deref(),
+                Some("gzip"),
+                "{pull}"
+            );
+        }
+        let counted = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .any(|(key, ..)| key.key().name() == "ak_proxy_cache_checksum_mismatch_total");
+        assert!(!counted, "a coded layer is not a checksum mismatch");
     }
 
     /// End-to-end over the REAL virtual blob handlers, asserting GET and HEAD
