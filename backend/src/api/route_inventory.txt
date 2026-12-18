@@ -893,6 +893,15 @@ route GET /hex/:repo_key/tarballs/*tarball_file serves-bytes probe=/hex/{repo}/t
 route GET /hex/:repo_key/versions metadata-leading-to-bytes
 route GET /huggingface/:repo_key/:model_id/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/demo-model/resolve/main/model.safetensors
 route GET /huggingface/:repo_key/:namespace/:name/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/acme/demo/resolve/main/model.safetensors
+route GET /huggingface/:repo_key/api/datasets metadata-leading-to-bytes
+route GET /huggingface/:repo_key/api/datasets/:dataset_id metadata-leading-to-bytes
+route GET /huggingface/:repo_key/api/datasets/:dataset_id/revision/:revision metadata-leading-to-bytes
+route GET /huggingface/:repo_key/api/datasets/:dataset_id/tree/:revision metadata-leading-to-bytes
+route POST /huggingface/:repo_key/api/datasets/:dataset_id/upload/:revision write
+route GET /huggingface/:repo_key/api/datasets/:namespace/:name metadata-leading-to-bytes
+route GET /huggingface/:repo_key/api/datasets/:namespace/:name/revision/:revision metadata-leading-to-bytes
+route GET /huggingface/:repo_key/api/datasets/:namespace/:name/tree/:revision metadata-leading-to-bytes
+route POST /huggingface/:repo_key/api/datasets/:namespace/:name/upload/:revision write
 route GET /huggingface/:repo_key/api/models metadata-leading-to-bytes
 route GET /huggingface/:repo_key/api/models/:model_id metadata-leading-to-bytes
 route GET /huggingface/:repo_key/api/models/:model_id/revision/:revision metadata-leading-to-bytes
@@ -902,6 +911,8 @@ route GET /huggingface/:repo_key/api/models/:namespace/:name metadata-leading-to
 route GET /huggingface/:repo_key/api/models/:namespace/:name/revision/:revision metadata-leading-to-bytes
 route GET /huggingface/:repo_key/api/models/:namespace/:name/tree/:revision metadata-leading-to-bytes
 route POST /huggingface/:repo_key/api/models/:namespace/:name/upload/:revision write
+route GET /huggingface/:repo_key/datasets/:dataset_id/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/datasets/demo-data/resolve/main/train.parquet
+route GET /huggingface/:repo_key/datasets/:namespace/:name/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/datasets/acme/demo/resolve/main/train.parquet
 route DELETE /incus/:repo_key/images/:product/:version/:filename write
 route GET /incus/:repo_key/images/:product/:version/:filename serves-bytes probe=/incus/{repo}/images/alpine-3.20/1.0.0/rootfs.squashfs
 route PUT /incus/:repo_key/images/:product/:version/:filename write
@@ -1198,6 +1209,8 @@ dispatch PUT /go/:repo_key/*path api/handlers/goproxy.rs::handle_put
 dispatch GET /hex/:repo_key/tarballs/*tarball_file api/handlers/hex.rs::download_tarball
 dispatch GET /huggingface/:repo_key/:model_id/resolve/:revision/*filename api/handlers/huggingface.rs::download_file api/handlers/huggingface.rs::download_file_impl
 dispatch GET /huggingface/:repo_key/:namespace/:name/resolve/:revision/*filename api/handlers/huggingface.rs::download_file_namespaced api/handlers/huggingface.rs::download_file_impl
+dispatch GET /huggingface/:repo_key/datasets/:dataset_id/resolve/:revision/*filename api/handlers/huggingface.rs::download_dataset_file api/handlers/huggingface.rs::download_file_impl
+dispatch GET /huggingface/:repo_key/datasets/:namespace/:name/resolve/:revision/*filename api/handlers/huggingface.rs::download_dataset_file_namespaced api/handlers/huggingface.rs::download_file_impl
 dispatch GET /ivy/:repo_key/*path api/handlers/sbt.rs::download_by_path
 dispatch HEAD /ivy/:repo_key/*path api/handlers/sbt.rs::check_exists
 dispatch PUT /ivy/:repo_key/*path api/handlers/sbt.rs::upload_artifact

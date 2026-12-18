@@ -47,7 +47,7 @@ string if there is one. That is often not the path the client asked for:
 | Maven, Debian, RPM, Go and similar | The repository layout path: `com/acme/lib/1.0/lib-1.0.jar` |
 | OCI | `v2/<name>/manifests/<ref>`, `v2/<name>/blobs/<digest>` |
 | npm | Metadata is requested as `@scope%2Fname`, tarballs as `@scope/name/-/name-1.0.0.tgz`. Match both: `^@acme(/|%2F)` |
-| Hugging Face | Model info is `api/models/<org>/<name>...`, files are `<org>/<name>/resolve/...`. Match both: `^(api/models/)?acme/[^/]+(/|$)`. See [Hugging Face](huggingface.md#restricting-which-models-a-remote-can-fetch) |
+| Hugging Face | Model info is `api/models/<org>/<name>...`, files are `<org>/<name>/resolve/...`. Match both: `^(api/models/)?acme/[^/]+(/|$)`. Datasets have their own prefix: `^(api/)?datasets/acme/[^/]+(/|$)`. See [Hugging Face](huggingface.md#restricting-which-models-a-remote-can-fetch) |
 | PyPI files, cargo `dl` hosts, NuGet service URLs | The full absolute URL (`https://files.pythonhosted.org/...`), unless it lies under `upstream_url` |
 
 npm and Hugging Face are the two formats where one package is fetched under
