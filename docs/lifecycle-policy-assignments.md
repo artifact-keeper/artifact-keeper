@@ -17,11 +17,26 @@ protection remains per policy; it does not protect artifacts from other policies
 
 Every policy type accepts these optional `config` keys:
 
-- `exclude`: `{"versions": [...], "version_patterns": [...]}` names versions
-  the policy never deletes. `versions` are exact matches; `version_patterns`
-  are regexes (see below).
+- `exclude`: `{"versions": [...], "version_patterns": [...], "labels": {...}}`
+  names artifacts the policy never deletes. `versions` are exact matches;
+  `version_patterns` are regexes (see below). `labels` is an object of label
+  key to value, `{"retain": "true"}`: an artifact that carries every listed
+  label is kept. An empty value (`{"retain": ""}`) matches the key with any
+  value. Keys are 1 to 128 characters, values at most 256, at most 64
+  entries.
+  Labels are set through `/api/v1/artifacts/{id}/labels`, which needs only
+  `write` on the repository, while deleting an artifact needs `delete`. So a
+  user who may write but not delete can keep an artifact from every policy
+  that excludes its label, `size_quota_bytes` included (an excluded artifact
+  still counts toward the quota). The same user can also add a label a
+  `match.labels` policy selects, or remove a label an `exclude.labels` policy
+  protects, and the next run soft-deletes an artifact they could not delete
+  themselves.
 - `match.path_prefix` limits the policy to artifacts whose repository-relative
   path starts with that literal string.
+- `match.labels` limits the policy to artifacts that carry every listed label,
+  with the same object shape and rules as `exclude.labels`, see there for who
+  can change what it selects. An empty object is rejected with 400.
 - `match.version_pattern` limits the policy to artifacts whose version (the tag,
   for container images) matches a regex. It is a **PostgreSQL** regular
   expression, checked by PostgreSQL when the policy is created or updated. It is
@@ -118,8 +133,9 @@ last push.
   versions of each package or image whether or not they meet the conditions.
 - Day windows are between 1 and 36500.
 
-A composite policy, like a policy with `exclude`, `min_keep` or
-`match.version_pattern`, never evicts a Remote repository's proxy cache. Assigning
+A composite policy, like a policy with `exclude`, `min_keep`,
+`match.version_pattern` or `match.labels`, never evicts a Remote repository's
+proxy cache. Assigning
 one to a non-OCI Remote repository returns 422.
 
 ## Safe rollout and compatibility
