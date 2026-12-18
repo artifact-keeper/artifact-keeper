@@ -869,7 +869,7 @@ impl WaitLine {
     fn join(line: &Arc<WaitLine>, max: usize) -> Option<WaitTicket> {
         use std::sync::atomic::Ordering;
         line.waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
             .ok()?;

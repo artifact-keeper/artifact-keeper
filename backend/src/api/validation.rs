@@ -694,11 +694,7 @@ fn is_hard_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
     if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
         return true;
     }
-    let octets = v4.octets();
-    if CLOUD_METADATA_IPS.contains(&octets) {
-        return true;
-    }
-    false
+    CLOUD_METADATA_IPS.contains(&v4.octets())
 }
 
 fn is_blocked_ipv4(v4: std::net::Ipv4Addr, ctx: OutboundUrlContext) -> bool {

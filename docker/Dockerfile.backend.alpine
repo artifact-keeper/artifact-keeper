@@ -9,7 +9,7 @@
 # either ARG:
 #   docker manifest inspect rust:${RUST_VERSION}-alpine${ALPINE_VERSION}
 ARG ALPINE_VERSION=3.24
-ARG RUST_VERSION=1.98
+ARG RUST_VERSION=1.100
 
 # ---------- Base: Rust toolchain on Alpine ----------
 FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS rust-alpine-base
@@ -19,9 +19,9 @@ RUN apk add --no-cache \
     bzip2-dev bzip2-static protobuf-dev curl xz
 # Same cargo-chef and cargo-auditable pins as Dockerfile.backend (#6180).
 ARG CARGO_CHEF_VERSION=0.1.78
-ARG CARGO_AUDITABLE_VERSION=0.7.7
-ARG CARGO_AUDITABLE_SHA256_X86_64=7676443367c5e33d9fb22acef63cccb5e9202de12dae1b0579995eb3e2bc7a18
-ARG CARGO_AUDITABLE_SHA256_AARCH64=c324af56990601354bbf40080f582ba46f8ec8b807a1388e25bb7e429d285c18
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+ARG CARGO_AUDITABLE_SHA256_X86_64=6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033
+ARG CARGO_AUDITABLE_SHA256_AARCH64=3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5
 RUN cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}" && \
     ARCH=$(uname -m) && \
     case "$ARCH" in \

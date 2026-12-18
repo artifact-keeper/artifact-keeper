@@ -179,7 +179,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
 
       - name: Check for outdated Rust dependencies
         run: |
@@ -205,7 +205,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked --version 0.23.0 || true
@@ -250,7 +250,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-gnu
 
       # Bounded (#6272): each download attempt is capped and retried on

@@ -1179,15 +1179,12 @@ impl AgeGateService {
                 return Ok(false);
             }
         }
-        if repo.age_gate_mode == AgeGateMode::FirstSeen
+        let seen_before = repo.age_gate_mode == AgeGateMode::FirstSeen
             && self
                 .lookup_first_seen(repo, package_name, version)
                 .await?
-                .is_some()
-        {
-            return Ok(false);
-        }
-        Ok(true)
+                .is_some();
+        Ok(!seen_before)
     }
 
     /// Resolve the age basis of every version in a metadata listing according

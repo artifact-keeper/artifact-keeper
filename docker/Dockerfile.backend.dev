@@ -1,7 +1,7 @@
 # Development Dockerfile for backend with cargo-watch hot-reload
 
 # Must match rust-toolchain.toml's `channel` (#3551) - see Dockerfile.backend.
-ARG RUST_VERSION=1.98
+ARG RUST_VERSION=1.100
 
 FROM rust:${RUST_VERSION}-trixie
 

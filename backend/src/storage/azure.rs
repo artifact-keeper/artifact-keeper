@@ -437,10 +437,7 @@ pub(crate) fn is_redirect_compatible(
     access_key: &Option<String>,
     redirect_downloads: bool,
 ) -> bool {
-    if redirect_downloads && access_key.is_none() {
-        return false;
-    }
-    true
+    !redirect_downloads || access_key.is_some()
 }
 
 /// Storage error for a failed Azure HTTP request.

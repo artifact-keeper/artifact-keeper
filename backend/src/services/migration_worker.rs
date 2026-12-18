@@ -2467,7 +2467,6 @@ impl MigrationWorker {
     /// detection happened in `finalize_transfer` AFTER the bytes were
     /// committed, leaving corrupt blobs in storage on failure (#1512
     /// review).
-    #[allow(clippy::too_many_arguments)]
     ///
     /// `item_id` is the `migration_items` row being transferred, when there is
     /// one; it scopes the #3533 F2 check to sibling items of the same job.
@@ -4933,16 +4932,11 @@ fn should_skip_cache_only_artifact(
         || path_lower.ends_with("contents.gz")
         || path_lower.ends_with("contents");
 
-    if is_deb_metadata
+    is_deb_metadata
         && (repo_lower.contains("debian")
             || repo_lower.contains("apt")
             || repo_lower.contains("ubuntu")
             || repo_lower.contains("bazel"))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Decide whether a failed transfer should be marked as skipped (versus

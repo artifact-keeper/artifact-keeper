@@ -635,7 +635,7 @@ jobs:
       # that version, with the clippy and rustfmt components the file lists.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       # The compiler is an input to this job and it used to be an untracked one
@@ -1057,7 +1057,7 @@ jobs:
       # well keeps the job self-describing, as release.yml's leg does.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-gnu
 
       - name: Assert the pinned Rust toolchain is in force
@@ -1235,7 +1235,7 @@ jobs:
       # version plus llvm-tools (llvm-profdata / llvm-cov for cargo-llvm-cov).
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
 
       - name: Assert the pinned Rust toolchain is in force
@@ -1259,9 +1259,9 @@ jobs:
       # the other install-action steps; check-action-pins.sh refuses an
       # unversioned entry.
       - name: Install cargo-llvm-cov, cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152,sqlx-cli@0.9.1
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154,sqlx-cli@0.9.1
 
       # The self-hosted runner image ships protoc; ubuntu-24.04 does not,
       # and build scripts in the dependency tree need it. services-1 also
@@ -1660,15 +1660,15 @@ jobs:
       # that version, and the next step proves it is the one in force.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
 
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
       - name: Install cargo-nextest and sqlx-cli
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+          tool: cargo-nextest@0.9.154,sqlx-cli@0.9.1
 
       # The self-hosted image shipped protoc; ubuntu-24.04 does not, and
       # build scripts in the dependency tree need it.
@@ -2187,7 +2187,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
 
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
@@ -2196,9 +2196,9 @@ jobs:
         run: python3 scripts/ci/test-shards.py check
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
 
       # Bounded (#6272): scripts/ci/apt-install-bounded.sh caps each download
       # attempt at 3 minutes and retries on azure.archive.ubuntu.com, so a
@@ -4249,10 +4249,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Exact version (#6180), the one release.yml pins (#6178).
           tool: cargo-audit@0.23.0
