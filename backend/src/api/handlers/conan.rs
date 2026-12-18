@@ -528,9 +528,11 @@ struct SearchQuery {
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
 ///
-/// The pattern matches the name, `name/version` or the full reference, as on
-/// a Remote and on conan_server, so `conan list "name/*"` and
-/// `conan list name/version` find a hosted recipe (#6501)
+/// The pattern matches the name, `name/version`, `name/version@user` or the
+/// full reference, as on a Remote and on conan_server (which tries every
+/// prefix of the reference), so `conan list "name/*"`, `conan list
+/// name/version` (#6501) and `conan list "name/*@user"` (#7279) find a hosted
+/// recipe
 async fn search_recipes_for_repo(
     db: &PgPool,
     repository_id: uuid::Uuid,
@@ -562,6 +564,8 @@ async fn search_recipes_for_repo(
           AND (
             a.name LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0') LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
+               || '@' || COALESCE(am.metadata->>'user', '_') LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
                || '@' || COALESCE(am.metadata->>'user', '_')
                || '/' || COALESCE(am.metadata->>'channel', '_') LIKE $2
@@ -3893,12 +3897,14 @@ impl RemoveTarget<'_> {
 
 /// Soft-delete every artifact `target` covers in one statement, returning how
 /// many were removed. The rows go the way every other delete path sends them
-/// (`is_deleted = true`), so storage GC reclaims their bytes.
+/// (`is_deleted = true`), so storage GC reclaims their bytes, and get the
+/// per-artifact delete's peer, audit, event and search steps (#6489).
 async fn soft_delete_conan_artifacts(
-    db: &PgPool,
+    state: &SharedState,
     repository_id: uuid::Uuid,
     target: &RemoveTarget<'_>,
 ) -> Result<u64, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
@@ -3929,8 +3935,16 @@ async fn soft_delete_conan_artifacts(
     .bind(target.packages_only || target.package_id.is_some())
     .bind(target.package_id)
     .bind(target.pkg_revision)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let deleted_at =
+        crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repository_id).await?;
+    tx.commit().await?;
+    crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at).await;
     Ok(result.rows_affected())
 }
 
@@ -3978,7 +3992,7 @@ async fn conan_remove(
             .into_response());
     }
 
-    let removed = soft_delete_conan_artifacts(&state.db, repo.id, &target)
+    let removed = soft_delete_conan_artifacts(state, repo.id, &target)
         .await
         .map_err(map_db_err)?;
     if removed == 0 {
@@ -4114,9 +4128,22 @@ async fn remove_package_revision(
 // the tests — #2657)
 // ---------------------------------------------------------------------------
 
-/// Convert a Conan glob pattern to a SQL LIKE pattern.
+/// Convert a Conan glob pattern to a SQL LIKE pattern. Only `*` is a
+/// wildcard: a `%` or `_` in the pattern matches itself (#7279), so the
+/// `_` placeholder of `name/1.0@_/_` does not match any one character
 fn conan_glob_to_like(pattern: &str) -> String {
-    pattern.replace('*', "%")
+    let mut like = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        match c {
+            '*' => like.push('%'),
+            '%' | '_' | '\\' => {
+                like.push('\\');
+                like.push(c);
+            }
+            _ => like.push(c),
+        }
+    }
+    like
 }
 
 /// Conan's display form of a recipe reference (`conans/model/recipe_ref.py`
@@ -5149,6 +5176,14 @@ mod tests {
         assert_eq!(conan_glob_to_like(""), "");
     }
 
+    /// #7279: only `*` is a wildcard, `_` and `%` match themselves
+    #[test]
+    fn test_conan_glob_to_like_escapes_like_wildcards() {
+        assert_eq!(conan_glob_to_like("zlib/*@_/_"), r"zlib/%@\_/\_");
+        assert_eq!(conan_glob_to_like("a%b"), r"a\%b");
+        assert_eq!(conan_glob_to_like(r"a\b"), r"a\\b");
+    }
+
     // -----------------------------------------------------------------------
     // build_conan_reference
     // -----------------------------------------------------------------------
@@ -5478,6 +5513,8 @@ mod tests {
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
                 rate_limit_api_per_window: 5000,
+                rate_limit_registry_per_window: 100000,
+                rate_limit_registry_per_ip_per_window: 50000,
                 rate_limit_search_per_window: 300,
                 rate_limit_presign_per_window: 30,
 
@@ -5512,6 +5549,7 @@ mod tests {
                 presigned_downloads_enabled: false,
                 presigned_download_expiry_secs: 300,
                 download_verify_checksums: true,
+                oci_presign_repair_check_interval_secs: 24 * 60 * 60,
                 storage_scrub_interval_secs: 0,
                 storage_scrub_max_objects: 500,
                 storage_scrub_max_bytes: 2 << 30,
@@ -6999,6 +7037,72 @@ mod tests {
                 assert_eq!(results, &hit, "q={q} must find the hosted recipe");
             }
             assert!(found[4].1.is_empty(), "control: another name finds nothing");
+        }
+
+        /// #7279: `conan list "name/*@user"` and `"name/*@user/channel"`, and
+        /// the version range lookup for `name/[>=1.0]@user/channel`, found
+        /// nothing on a hosted repo. conan_server matches the pattern against
+        /// every prefix of the reference, so `@user` alone finds the channels
+        /// of that user
+        #[tokio::test]
+        async fn search_matches_user_and_channel_7279() {
+            let Some(f) = TestFixture::setup("local").await else {
+                return;
+            };
+
+            for (version, user, channel) in [
+                ("1.0", "acme", "stable"),
+                ("1.1", "acme", "testing"),
+                ("2.0", "other", "stable"),
+                ("3.0", "_", "_"),
+            ] {
+                let _ = seed_recipe_row(
+                    &f.pool,
+                    f.repo_id,
+                    "t79lib",
+                    version,
+                    user,
+                    channel,
+                    "rev1",
+                    "conanfile.py",
+                )
+                .await;
+            }
+
+            let mut found = Vec::new();
+            for q in [
+                "t79lib/*@acme",
+                "t79lib/*@acme/stable",
+                "t79lib/*@acme/*",
+                "t79lib/1.0@acme/stable",
+                "t79lib/*@nobody",
+                "t79lib/*",
+            ] {
+                let (status, body) = f
+                    .get(format!(
+                        "/{}/v2/conans/search?q={}",
+                        f.repo_key,
+                        urlencoding::encode(q)
+                    ))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "q={q}");
+                let mut results = parse_search_results(&body).await;
+                results.sort();
+                found.push((q, results));
+            }
+            f.teardown().await;
+
+            let acme = vec![
+                "t79lib/1.0@acme/stable".to_string(),
+                "t79lib/1.1@acme/testing".to_string(),
+            ];
+            let stable = vec!["t79lib/1.0@acme/stable".to_string()];
+            assert_eq!(found[0].1, acme, "q={}", found[0].0);
+            assert_eq!(found[1].1, stable, "q={}", found[1].0);
+            assert_eq!(found[2].1, acme, "q={}", found[2].0);
+            assert_eq!(found[3].1, stable, "q={}", found[3].0);
+            assert!(found[4].1.is_empty(), "control: another user finds nothing");
+            assert_eq!(found[5].1.len(), 4, "control: name/* finds every reference");
         }
     }
 
@@ -11900,6 +12004,70 @@ mod remove_4333 {
         .unwrap()
     }
 
+    /// #6489: a `conan remove` runs the per-artifact delete's remaining
+    /// steps, one `ARTIFACT_DELETED` audit row per removed row, and leaves no
+    /// pending fan-out behind
+    #[tokio::test]
+    async fn remove_recipe_revision_audits_each_removed_row_6489() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let app = router_with_auth(state.clone(), auth.clone());
+        let (status, body) = send(
+            app,
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        // A second remove matches nothing and must owe no fan-out
+        let (again, _) = send(
+            router_with_auth(state, auth),
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let live = live_rows(&pool, repo_id).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(live, 0, "the recipe revision and its binaries are removed");
+        assert_eq!(again, StatusCode::NOT_FOUND);
+        assert!(!ids.is_empty());
+        assert_eq!(
+            audited,
+            ids.len() as i64,
+            "one ARTIFACT_DELETED row per removed row"
+        );
+        assert_eq!(pending, 0, "the fan-out finished");
+    }
+
     #[tokio::test]
     async fn remove_package_revision_then_recipe_revision() {
         let Some(pool) = try_pool().await else {
@@ -12037,6 +12205,38 @@ mod remove_4333 {
         assert_eq!(rm_all, StatusCode::OK);
         assert_eq!(revs, StatusCode::NOT_FOUND);
         assert_eq!(rows, 0);
+    }
+
+    /// #5244: removing a scanned recipe takes its findings out of the
+    /// repository's security score
+    #[tokio::test]
+    async fn remove_recipe_refreshes_security_score_5244() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let artifact_id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
+             ORDER BY path LIMIT 1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("recipe row");
+        tdh::score_one_high_finding(&pool, repo_id, artifact_id).await;
+
+        let app = router_with_auth(state, auth);
+        let (status, _) = send(app, delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_"))).await;
+        let score = tdh::score_findings_settled(&pool, repo_id, (0, 0)).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(score, (0, 0));
     }
 
     /// Removal needs the `delete:artifacts` scope, and is refused on a remote.
@@ -12965,6 +13165,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

@@ -49,8 +49,13 @@ Cached content keeps serving under both limits, and a stale cached copy within
 the stale-if-error grace is served instead of the refusal. In a virtual
 repository a refused member counts as unavailable, so the walk tries the next
 member; when no member serves, the virtual answers with the member's refusal
-(`429` with `Retry-After`, or the `502`), not the generic `503`. A refusal does
-not count against the member's download breaker.
+(`429` with `Retry-After`, or the `502`), not the generic `503`. That holds
+for downloads, for OCI blob and manifest pulls (on a Remote too), and for the
+npm packument, PyPI simple index and JSON API, the first-match metadata walk,
+the merged indexes (Helm, CRAN, Hex, Bazel) and the Cargo, Conda and VS Code
+walks. On `/v2` the size refusal is in the OCI error envelope with the code
+`UPSTREAM_OBJECT_TOO_LARGE`. A refusal does not count against the member's
+download breaker.
 
 The budget is shared by all replicas: each adds what it reads to one
 `remote_upstream_usage` row per Remote (about every MiB, and when a read

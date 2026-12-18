@@ -74,6 +74,14 @@ pub struct HealthResponse {
     /// unavailable, so a repository on one of them does not look routable.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_storage_backends: Vec<SkippedStorageBackend>,
+    /// The TLS key exchange each outbound TLS path offers, and whether that
+    /// includes hybrid post-quantum key exchange (#6733). One entry per
+    /// stack: `rustls` (the process-default provider), `native_tls` (the
+    /// linked OpenSSL on Linux) and `postgres`. Library versions are only
+    /// included with `EXPOSE_DETAILED_HEALTH`. Informational: it never
+    /// changes `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<crate::services::crypto_report::CryptoReport>,
 }
 
 /// One storage backend that was configured but skipped at startup (#4530).
@@ -570,6 +578,9 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         commit,
         dirty,
         skipped_storage_backends,
+        crypto: Some(
+            crate::services::crypto_report::report(state.config.expose_detailed_health).await,
+        ),
     };
 
     let status_code = if overall_status == STATUS_HEALTHY {
@@ -1586,7 +1597,9 @@ pub async fn memory_stats() -> impl IntoResponse {
         ReadyzChecks,
         ReadyzDependencies,
         DependencyStatus,
-        SkippedStorageBackend
+        SkippedStorageBackend,
+        crate::services::crypto_report::CryptoReport,
+        crate::services::crypto_report::TlsPath
     ))
 )]
 pub struct HealthApiDoc;
@@ -1934,6 +1947,7 @@ mod tests {
             commit,
             dirty,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"status\":\"healthy\""));
@@ -1964,6 +1978,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1997,6 +2012,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2020,6 +2036,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2063,6 +2080,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2621,6 +2639,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: entries,
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(
@@ -2663,6 +2682,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: entries,
+            crypto: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"skipped_storage_backends\""));
@@ -2697,6 +2717,7 @@ mod tests {
             commit: Some("abc1234def5678".to_string()),
             dirty: Some(true),
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2721,6 +2742,7 @@ mod tests {
             commit: None,
             dirty: None,
             skipped_storage_backends: Vec::new(),
+            crypto: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -3378,6 +3400,60 @@ mod tests {
         );
 
         reset_health_caches().await;
+    }
+
+    /// #6733: `/health` carries a `crypto` block with one entry per TLS
+    /// path, Postgres reported classical, and the linked library's version
+    /// only with `EXPOSE_DETAILED_HEALTH`. It never changes `status`.
+    #[tokio::test]
+    async fn test_health_reports_crypto_per_tls_path_6733() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let public = crate::api::handlers::test_db_helpers::build_state(pool.clone(), &path);
+        let detailed = crate::api::handlers::test_db_helpers::build_state_with(pool, &path, |c| {
+            c.expose_detailed_health = true
+        });
+
+        let (status, body) = call_health_json(&public).await;
+        // Informational only: the crypto block never changes the verdict.
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
+        let crypto = &body["crypto"];
+        for key in ["rustls", "native_tls", "postgres"] {
+            assert!(crypto[key].is_object(), "crypto.{key} missing: {crypto}");
+            assert!(crypto[key]["used_by"].is_array(), "{key}: {crypto}");
+        }
+        assert_eq!(crypto["postgres"]["library"], "ring");
+        assert_eq!(crypto["postgres"]["post_quantum"], false);
+        assert!(
+            crypto["native_tls"]["kx_groups"].is_array(),
+            "the native-tls groups are measured: {crypto}"
+        );
+        assert!(
+            crypto["native_tls"].get("version").is_none(),
+            "the library version is detailed-only: {crypto}"
+        );
+
+        let (status, body) = call_health_json(&detailed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], STATUS_HEALTHY);
+        assert!(
+            body["crypto"]["native_tls"].get("error").is_none(),
+            "{}",
+            body["crypto"]
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                body["crypto"]["native_tls"]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("OpenSSL")),
+                "{}",
+                body["crypto"]
+            );
+        }
     }
 
     /// Positive control (ii): the cache must not pin a stale `healthy`

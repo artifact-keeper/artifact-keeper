@@ -28,7 +28,7 @@ Bearer header. The one `/api/v1` route that shares this contract is the reposito
 accepts the API token as the Basic password and answers an anonymous request on a non-public repository \
 with `401` and a `WWW-Authenticate` challenge, like they do. Every other `/api/v1/*` route refuses the \
 Basic-with-token fallback.",
-        version = "1.12.4",
+        version = "1.13.0",
         license(name = "MIT", url = "https://opensource.org/licenses/MIT"),
         contact(name = "Artifact Keeper", url = "https://artifactkeeper.com")
     ),
@@ -746,6 +746,35 @@ mod tests {
                 "{schema}.virtual_member_fallback must reference the enum: {field}"
             );
         }
+    }
+
+    /// #6943: the personal-token listings document each token's restriction.
+    /// `repo_selector` is required and nullable (present as `null` for an
+    /// unrestricted token, which the web reads as "All repos"), and
+    /// `repository_ids` is listed as on a service-account token.
+    #[test]
+    fn test_6943_api_token_response_documents_the_restriction() {
+        let spec = serde_json::to_value(build_openapi()).expect("serialize spec");
+        let schema = &spec["components"]["schemas"]["ApiTokenResponse"];
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        for field in ["repo_selector", "repository_ids"] {
+            assert!(
+                schema["properties"][field].is_object(),
+                "ApiTokenResponse.{field} missing from the spec: {schema}"
+            );
+            assert!(
+                required.contains(&field),
+                "ApiTokenResponse.{field} must be required, required = {required:?}"
+            );
+        }
+        let selector = serde_json::to_string(&schema["properties"]["repo_selector"]).unwrap();
+        assert!(
+            selector.contains("null"),
+            "ApiTokenResponse.repo_selector must be nullable: {selector}"
+        );
     }
 
     /// #4330: `UpdateRepositoryRequest.curation_default_action` is an

@@ -1457,7 +1457,12 @@ mod tests {
 
         let (token, _token_id) = state
             .auth_service
-            .generate_api_token(user_id, "chan-test-2655", vec![], None)
+            .generate_api_token(
+                user_id,
+                "chan-test-2655",
+                vec!["read:artifacts".to_string()],
+                None,
+            )
             .await
             .expect("mint api token");
 

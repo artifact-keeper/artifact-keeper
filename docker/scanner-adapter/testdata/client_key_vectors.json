@@ -1,0 +1,29 @@
+{
+  "about": "clientKey(url) in sched.go, read by sched_test.go and by the backend's scanner_adapter_client.rs tests (#6635). header is the X-Scan-Client value the backend sends on filesystem uploads for that registry URL, null when it sends none",
+  "vectors": [
+    {"url": "http://ak.example:8080/", "key": "ak.example:8080", "header": "ak.example:8080"},
+    {"url": "https://AK.Example:8443", "key": "ak.example:8443", "header": "ak.example:8443"},
+    {"url": "http://ak-backend:8080", "key": "ak-backend:8080", "header": "ak-backend:8080"},
+    {"url": "ak.example", "key": "ak.example", "header": "ak.example"},
+    {"url": "https://user:secret@Registry.Example:5000/", "key": "registry.example:5000", "header": "registry.example:5000"},
+    {"url": "  http://ak.example:8080//  ", "key": "ak.example:8080", "header": "ak.example:8080"},
+    {"url": "\thttps://ak.example\n", "key": "ak.example", "header": "ak.example"},
+    {"url": " https://ak.example ", "key": "ak.example", "header": "ak.example"},
+    {"url": "http://10.0.0.9:8080", "key": "10.0.0.9:8080", "header": "10.0.0.9:8080"},
+    {"url": "http://[FD00::A]:8080/", "key": "[fd00::a]:8080", "header": "[fd00::a]:8080"},
+    {"url": "https://ak.example/v2", "key": "ak.example/v2", "header": "ak.example/v2"},
+    {"url": "https://ak.example:8080/path@other.example", "key": "other.example", "header": "other.example"},
+    {"url": "http://https://ak.example", "key": "ak.example", "header": "ak.example"},
+    {"url": "https://http://ak.example", "key": "http://ak.example", "header": null},
+    {"url": "HTTPS://AK.Example", "key": "https://ak.example", "header": null},
+    {"url": "ak.example /", "key": "ak.example ", "header": null},
+    {"url": "http://ak exa mple", "key": "ak exa mple", "header": null},
+    {"url": "http://ak.example\u0001", "key": "ak.example\u0001", "header": null},
+    {"url": "https://bücher.example", "key": "bücher.example", "header": null},
+    {"url": "", "key": "", "header": null},
+    {"url": "   ", "key": "", "header": null},
+    {"url": "/", "key": "", "header": null},
+    {"url": "http://", "key": "", "header": null},
+    {"url": "user@", "key": "", "header": null}
+  ]
+}

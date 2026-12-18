@@ -101,8 +101,19 @@ impl Audience {
 
     /// The event as this subscriber may see it, or `None`. Fails closed: an
     /// event whose repository or artifact cannot be resolved is dropped.
+    ///
+    /// Only an admin whose credential has no repository restriction receives
+    /// every event. A repository-restricted admin token is filtered like any
+    /// other subscriber, so it sees only repositories its scope allows
+    /// (`require_visible` checks the scope before the admin arm): token scope
+    /// binds ahead of admin (#3901).
     pub(crate) async fn admit(&mut self, mut event: DomainEvent) -> Option<DomainEvent> {
-        if self.auth.is_admin {
+        if self.auth.is_admin
+            && matches!(
+                self.auth.access_scope(),
+                crate::models::access_scope::AccessScope::Admin
+            )
+        {
             return Some(event);
         }
         let artifact = if event.event_type.starts_with("artifact.") {
@@ -377,6 +388,44 @@ mod tests {
                 Some((t, v["actor"].clone()))
             })
             .collect()
+    }
+
+    /// A repository-restricted admin token receives only the events of
+    /// repositories inside its scope, not every event as an unrestricted
+    /// admin does: token scope binds ahead of admin (#3901).
+    #[tokio::test]
+    async fn scoped_admin_token_sees_only_events_in_scope() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (hidden_id, _hidden_key, hidden_dir) =
+            tdh::create_repo(&fx.pool, "local", "generic").await;
+        let scoped_admin = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["admin".to_string()]),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                fx.repo_id,
+            ]),
+            ..admin()
+        };
+        let events = vec![
+            DomainEvent::now_for_repo("repository.updated", fx.repo_id, fx.repo_id, None),
+            DomainEvent::now_for_repo("artifact.uploaded", Uuid::new_v4(), hidden_id, None),
+            DomainEvent::now_for_repo("repository.deleted", hidden_id, hidden_id, None),
+            DomainEvent::now("group.updated", Uuid::new_v4(), None),
+        ];
+        let seen = received_as(fx.state.clone(), scoped_admin, events).await;
+
+        tdh::cleanup_member_repo(&fx.pool, hidden_id, &hidden_dir).await;
+        fx.teardown().await;
+
+        let types: Vec<&str> = seen.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec!["repository.updated"],
+            "a scoped admin token sees its in-scope repository only"
+        );
     }
 
     /// A signed-in non-admin receives only the events of repositories it may

@@ -799,4 +799,48 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         assert_eq!(body.as_ref(), &[0x1f, 0x8b, 0x08, 0x00]);
     }
+
+    /// A plugin's headers reach the browser through the global security
+    /// headers layer. A policy whose first `sandbox` grants script stays
+    /// permissive even with a strict `sandbox` after it (the browser ignores
+    /// the second), so the layer must still add a strict policy of its own.
+    #[tokio::test]
+    async fn test_plugin_csp_with_a_late_strict_sandbox_is_still_confined() {
+        use tower::ServiceExt;
+        let own = "sandbox allow-scripts allow-same-origin; sandbox";
+        let app = axum::Router::new()
+            .route(
+                "/ext/p/r/index.html",
+                axum::routing::get(move || async move {
+                    wasm_response_to_http(crate::services::wasm_bindings::WasmHttpResponse {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".to_string(), "text/html".to_string()),
+                            ("content-security-policy".to_string(), own.to_string()),
+                        ],
+                        body: b"<script>1</script>".to_vec(),
+                    })
+                    .unwrap()
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                crate::api::middleware::security_headers::security_headers_middleware,
+            ));
+        let req = axum::http::Request::builder()
+            .uri("/ext/p/r/index.html")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let csps: Vec<_> = resp
+            .headers()
+            .get_all("content-security-policy")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(csps, vec![own, "sandbox"]);
+        assert_eq!(
+            resp.headers().get("content-disposition").unwrap(),
+            "attachment"
+        );
+    }
 }

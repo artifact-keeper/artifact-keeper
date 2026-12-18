@@ -788,7 +788,7 @@ pub fn forget_decision_memos(repository_id: Uuid, virtual_ids: Option<&[Uuid]>) 
 /// nested Virtuals (#3840), the reverse of the walk in
 /// `proxy_helpers::virtual_has_age_gated_member`. `None` when the lookup
 /// fails, which callers read as "every Virtual".
-async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
+pub(crate) async fn virtuals_reaching(db: &PgPool, repository_id: Uuid) -> Option<Vec<Uuid>> {
     sqlx::query_scalar::<_, Uuid>(
         "WITH RECURSIVE up(repo_id) AS ( \
             SELECT vrm.virtual_repo_id FROM virtual_repo_members vrm \
@@ -1369,6 +1369,29 @@ impl AgeGateService {
         package_name: &str,
         versions: &[(String, Option<DateTime<Utc>>)],
     ) -> Result<std::collections::HashSet<String>> {
+        self.evaluate_versions_batch_except(
+            repo,
+            package_name,
+            versions,
+            &std::collections::HashSet::new(),
+        )
+        .await
+    }
+
+    /// [`Self::evaluate_versions_batch`] that records no review request for
+    /// the versions in `unreviewed` (#6786). They are classified (and withheld)
+    /// exactly as before; only the pending review is left out. For a listing
+    /// that left versions undated only because it did not try to read their
+    /// dates (past the Maven POM probe budget, or a checksum request): such a
+    /// review would say nothing an admin could act on, and a download of the
+    /// version still dates it and records its own review when it is too young.
+    pub(crate) async fn evaluate_versions_batch_except(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        versions: &[(String, Option<DateTime<Utc>>)],
+        unreviewed: &std::collections::HashSet<String>,
+    ) -> Result<std::collections::HashSet<String>> {
         let blocked = std::collections::HashSet::new();
         if !Self::gating_requested(repo) || versions.is_empty() {
             return Ok(blocked);
@@ -1382,7 +1405,7 @@ impl AgeGateService {
             .listing_basis_times(repo, package_name, versions)
             .await?;
 
-        let classification = classify_versions_for_metadata_listing(
+        let mut classification = classify_versions_for_metadata_listing(
             &versions,
             &existing,
             repo.age_gate_min_age_days,
@@ -1390,6 +1413,16 @@ impl AgeGateService {
             &current_fingerprint,
             now,
         );
+        if !unreviewed.is_empty() {
+            let (request_versions, request_times) = classification
+                .request_versions
+                .into_iter()
+                .zip(classification.request_times)
+                .filter(|(version, _)| !unreviewed.contains(version))
+                .unzip();
+            classification.request_versions = request_versions;
+            classification.request_times = request_times;
+        }
 
         if !classification.request_versions.is_empty() {
             self.request_reviews_batch(
@@ -2452,15 +2485,23 @@ pub(crate) fn rebuild_pypi_simple_index_html(
     spans: &[PypiAnchorSpan],
     blocked: &std::collections::HashSet<String>,
 ) -> String {
+    rebuild_pypi_simple_index_html_where(html, spans, |span| match &span.version {
+        None => true,
+        Some(ver) => !blocked.contains(ver),
+    })
+}
+
+/// Rebuild HTML keeping only the anchors `keep` accepts.
+pub(crate) fn rebuild_pypi_simple_index_html_where(
+    html: &str,
+    spans: &[PypiAnchorSpan],
+    keep: impl Fn(&PypiAnchorSpan) -> bool,
+) -> String {
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
     for span in spans {
         out.push_str(&html[cursor..span.start]);
-        let keep = match &span.version {
-            None => true,
-            Some(ver) => !blocked.contains(ver),
-        };
-        if keep {
+        if keep(span) {
             out.push_str(&html[span.start..span.end]);
         }
         cursor = span.end;
@@ -2482,7 +2523,7 @@ pub(crate) fn select_newest_approved_artifact(
         })
 }
 
-fn extract_href_filename(anchor: &str) -> Option<String> {
+pub(crate) fn extract_href_filename(anchor: &str) -> Option<String> {
     let href_start = anchor.find("href=\"")? + 6;
     let rest = &anchor[href_start..];
     let href_end = rest.find('"')?;
@@ -2506,8 +2547,16 @@ fn extract_href_filename(anchor: &str) -> Option<String> {
     }
 }
 
+/// A PEP 691 file entry's PEP 700 `upload-time`
+pub(crate) fn pypi_json_file_upload_time(file: &serde_json::Value) -> Option<DateTime<Utc>> {
+    file.get("upload-time")
+        .and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
 /// An anchor's `data-upload-time`, the HTML form of PEP 700 `upload-time`.
-fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
     let start_tag = &anchor[..anchor.find('>').unwrap_or(anchor.len())];
     let rest = &start_tag[start_tag.find("data-upload-time=\"")? + 18..];
     let value = &rest[..rest.find('"')?];
@@ -2524,7 +2573,7 @@ fn pypi_anchor_version(anchor: &str) -> Option<String> {
 /// Extract the package version encoded in a PyPI distribution filename, if
 /// any. Shared by the HTML anchor parser and the PEP 691 JSON `files` walker
 /// so both representations classify a filename identically.
-fn pypi_filename_version(filename: &str) -> Option<String> {
+pub(crate) fn pypi_filename_version(filename: &str) -> Option<String> {
     crate::formats::pypi::PypiHandler::parse_filename(filename)
         .ok()
         .and_then(|info| info.version)
@@ -2556,12 +2605,7 @@ pub(crate) fn collect_pypi_simple_json_versions(
         else {
             continue;
         };
-        if let Some(ts) = file
-            .get("upload-time")
-            .and_then(|t| t.as_str())
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            let ts = ts.with_timezone(&Utc);
+        if let Some(ts) = pypi_json_file_upload_time(file) {
             times
                 .entry(version.clone())
                 .and_modify(|earliest| {

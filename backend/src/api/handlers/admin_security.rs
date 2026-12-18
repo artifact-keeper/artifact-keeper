@@ -30,7 +30,7 @@
 
 use axum::{
     extract::{Extension, Path, Query, State},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,9 @@ pub fn router() -> Router<SharedState> {
         .route("/scan-queue", get(get_scan_queue))
         // Each scanner's vulnerability-database age (#5177).
         .route("/vuln-db", get(get_vuln_db_status))
+        // Conda -> PyPI alias map coverage and in-place reload (#5178).
+        .route("/conda-alias-map", get(get_conda_alias_map_status))
+        .route("/conda-alias-map/reload", post(reload_conda_alias_map))
 }
 
 /// Each scanner engine's vulnerability database: version, build time, age and
@@ -92,6 +95,51 @@ pub async fn get_vuln_db_status(
     auth.require_admin()?;
     let report = crate::services::vuln_db_status::status(&state).await;
     Ok(Json((*report).clone()))
+}
+
+/// Is a conda -> PyPI mapping loaded, how large and how old is it, and did
+/// the last load fail (#5178)? Instance-wide, so repository-scoped tokens
+/// are refused like the other admin security reports.
+#[utoipa::path(
+    get,
+    path = "/conda-alias-map",
+    context_path = "/api/v1/admin/security",
+    tag = "admin",
+    responses(
+        (status = 200, description = "Conda -> PyPI alias map state", body = crate::services::conda_identity::AliasMapStatus),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin privileges required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_conda_alias_map_status(
+    Extension(auth): Extension<AuthExtension>,
+) -> Result<Json<crate::services::conda_identity::AliasMapStatus>> {
+    auth.require_unscoped_admin("conda alias map status")?;
+    Ok(Json(crate::services::conda_identity::status()))
+}
+
+/// Reload the configured mapping in place, without a restart. With
+/// `AK_CONDA_PYPI_ALIAS_MAP_URL` set this fetches the URL, otherwise it
+/// re-reads `AK_CONDA_PYPI_ALIAS_MAP`; a failed attempt keeps the last good
+/// map and is reported by [`get_conda_alias_map_status`].
+#[utoipa::path(
+    post,
+    path = "/conda-alias-map/reload",
+    context_path = "/api/v1/admin/security",
+    tag = "admin",
+    responses(
+        (status = 200, description = "Conda -> PyPI alias map state after the reload", body = crate::services::conda_identity::AliasMapStatus),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin privileges required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn reload_conda_alias_map(
+    Extension(auth): Extension<AuthExtension>,
+) -> Result<Json<crate::services::conda_identity::AliasMapStatus>> {
+    auth.require_unscoped_admin("conda alias map reload")?;
+    Ok(Json(crate::services::conda_identity::refresh().await))
 }
 
 /// Outstanding scan jobs plus the queue depth behind them.
@@ -343,7 +391,7 @@ const PROXY_COVERAGE_NOT_APPLICABLE: &str = "not_applicable";
 /// `summary` above is computed over `scan_findings` joined to `artifacts` and
 /// `download_statistics` — all three artifact-keyed. Proxy-cached bytes have no
 /// `artifacts` row by design, and their downloads land in
-/// `proxy_download_statistics` keyed by `proxy_cache_id`, so the hosted numbers
+/// `proxy_download_statistics` keyed by `(repository_id, path)`, so the hosted numbers
 /// were not merely incomplete for proxy content: they were structurally
 /// incapable of being non-zero for it. A confident zero to a security question
 /// is worse than an error, so this block exists even when it is all zeros — an
@@ -420,14 +468,14 @@ pub struct BlastRadiusResponse {
 
 fn require_admin(auth: &AuthExtension) -> Result<()> {
     // Defense-in-depth: the `/admin` nest already enforces admin_middleware,
-    // but never rely on a single gate for sensitive download attribution.
-    if auth.is_admin {
-        Ok(())
-    } else {
-        Err(AppError::Authorization(
+    // but never rely on a single gate for sensitive download attribution. A
+    // repository-restricted credential is refused too (#3901).
+    if !auth.is_admin {
+        return Err(AppError::Authorization(
             "Admin privileges required".to_string(),
-        ))
+        ));
     }
+    auth.require_unscoped_admin("instance-wide security reports")
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
@@ -465,7 +513,9 @@ async fn proxy_blast_radius(
     // row, so they survive the eviction or purge of the cache entry they were
     // served from (a remediation purge is exactly when this report is read).
     // Rows recorded before that column existed carry no digest and are still
-    // reached through their live catalog row, as before.
+    // reached through the live catalog row of the path they were served at
+    // (#6648: not through `proxy_cache_id`, whose row may have been a
+    // placeholder since removed).
     //
     // Exposure (digests, repositories) is everything that holds or held an
     // affected digest: still cached, or pulled at some point. It is computed
@@ -478,7 +528,7 @@ async fn proxy_blast_radius(
     builder.push_bind(cve_id.as_str());
     builder.push(
         "), cached AS ( \
-             SELECT pca.id, pca.repository_id, pca.checksum_sha256 \
+             SELECT pca.repository_id, pca.path, pca.checksum_sha256 \
                FROM proxy_cache_artifacts pca \
                JOIN pf ON pca.checksum_sha256 = pf.checksum_sha256 \
          ), pulls AS ( \
@@ -489,7 +539,7 @@ async fn proxy_blast_radius(
              UNION ALL \
              SELECT pd.id, pd.user_id, pd.repository_id, c.checksum_sha256, pd.downloaded_at \
                FROM proxy_download_statistics pd \
-               JOIN cached c ON pd.proxy_cache_id = c.id \
+               JOIN cached c ON c.repository_id = pd.repository_id AND c.path = pd.path \
               WHERE pd.checksum_sha256 IS NULL \
          ), windowed AS (SELECT * FROM pulls WHERE TRUE",
     );
@@ -594,7 +644,9 @@ async fn blast_radius_core(
     );
     push_download_window(&mut page_builder, from, to);
     page_builder
-        .push(" GROUP BY d.user_id, u.username ORDER BY MAX(d.downloaded_at) DESC LIMIT ")
+        .push(
+            " GROUP BY d.user_id, u.username ORDER BY MAX(d.downloaded_at) DESC, d.user_id LIMIT ",
+        )
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
@@ -1401,6 +1453,8 @@ pub async fn list_cve_findings(
         artifact_accessible_users,
         get_scan_queue,
         get_vuln_db_status,
+        get_conda_alias_map_status,
+        reload_conda_alias_map,
         list_cve_findings,
     ),
     components(schemas(
@@ -1423,6 +1477,8 @@ pub async fn list_cve_findings(
         crate::services::vuln_db_status::VulnDbEngineStatus,
         crate::services::vuln_db_status::VulnDbSource,
         crate::services::vuln_db_status::VulnDbState,
+        crate::services::conda_identity::AliasMapStatus,
+        crate::services::conda_identity::AliasMapState,
     ))
 )]
 pub struct AdminSecurityApiDoc;
@@ -1435,6 +1491,38 @@ mod tests {
     // -----------------------------------------------------------------------
     // Pure helpers — no DB required.
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn conda_alias_map_handlers_report_to_unscoped_admins() {
+        let _guard = crate::services::conda_identity::runtime_test_lock()
+            .lock()
+            .await;
+        let admin = AuthExtension {
+            is_admin: true,
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+            ..AuthExtension::default()
+        };
+        let report = get_conda_alias_map_status(Extension(admin.clone()))
+            .await
+            .expect("admin reads map state")
+            .0;
+        assert!(report.checked_at <= chrono::Utc::now());
+
+        let reloaded = reload_conda_alias_map(Extension(admin.clone()))
+            .await
+            .expect("admin reloads map")
+            .0;
+        assert!(reloaded.checked_at >= report.checked_at);
+
+        let scoped = AuthExtension {
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![]),
+            ..admin
+        };
+        assert!(get_conda_alias_map_status(Extension(scoped.clone()))
+            .await
+            .is_err());
+        assert!(reload_conda_alias_map(Extension(scoped)).await.is_err());
+    }
 
     /// The severity words the API accepts must map onto the ranks the shared
     /// counts CTE assigns, or a tile and its list disagree silently.
@@ -1809,6 +1897,62 @@ mod tests {
         );
     }
 
+    /// #6648: a pull recorded with no digest of its own, linked to the
+    /// placeholder of a fill that never committed (removed since), is
+    /// attributed through the catalog row of the path it was served at once
+    /// a later fill cached the affected digest there. On main the report
+    /// joined `proxy_cache_id` and lost it.
+    #[tokio::test]
+    async fn test_blast_radius_attributes_a_pull_whose_placeholder_was_removed_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-6648-{}", &Uuid::new_v4().to_string()[..8]);
+        let digest = format!("{:0>64}", Uuid::new_v4().simple());
+        let (repo, _key, dir) = tdh::create_repo(&pool, "remote", "pypi").await;
+        let cache_id = seed_proxy_cache_row(&pool, repo, &digest).await;
+        crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+            .record_findings(
+                &digest,
+                "grype",
+                &[crate::models::security::ProxyFinding {
+                    cve_id: cve.clone(),
+                    severity: "high".to_string(),
+                    package_name: Some("werkzeug".to_string()),
+                    package_version: Some("0.15.0".to_string()),
+                    fixed_version: None,
+                    title: None,
+                }],
+            )
+            .await
+            .expect("record proxy finding");
+        sqlx::query(
+            "INSERT INTO proxy_download_statistics (proxy_cache_id, repository_id, path) \
+             SELECT $1, repository_id, path FROM proxy_cache_artifacts WHERE id = $2",
+        )
+        .bind(Uuid::new_v4())
+        .bind(cache_id)
+        .execute(&pool)
+        .await
+        .expect("seed a pull of the removed placeholder");
+
+        let resp = blast_radius_core(
+            &pool,
+            BlastRadiusTarget::Cve(cve.clone()),
+            &BlastRadiusQuery::default(),
+        )
+        .await
+        .expect("cve blast radius");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(resp.proxy_exposure.download_count, 1);
+        assert!(resp.proxy_exposure.anonymous_download_present);
+    }
+
     /// The bug #3397 names, reproduced and then fixed.
     ///
     /// A CVE that exists ONLY in proxy-cached content produces an all-zero
@@ -2067,6 +2211,72 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user1).await;
         tdh::cleanup_user(&pool, user2).await;
+    }
+
+    /// #6794: downloads written by one INSERT share `downloaded_at`, so the
+    /// downloader pages need a unique last sort key not to overlap.
+    #[tokio::test]
+    async fn test_blast_radius_downloader_pages_are_disjoint_6794_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-2364-{}", &Uuid::new_v4().to_string()[..8]);
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let art = seed_artifact_version(&pool, repo_id, "1.0.0").await;
+        seed_cve_finding(&pool, repo_id, art, &cve).await;
+        let mut users = Vec::new();
+        for _ in 0..30 {
+            users.push(tdh::create_user(&pool).await.0);
+        }
+        sqlx::query(
+            "INSERT INTO download_statistics (artifact_id, user_id, ip_address, \
+             user_agent, downloaded_at) \
+             SELECT $1, u, '203.0.113.30', 'blast-test/1.0', NOW() FROM UNNEST($2::uuid[]) AS u",
+        )
+        .bind(art)
+        .bind(&users)
+        .execute(&pool)
+        .await
+        .expect("seed 30 downloads");
+
+        let mut pages = Vec::new();
+        for page in 1..=5 {
+            pages.push(
+                blast_radius_core(
+                    &pool,
+                    BlastRadiusTarget::Cve(cve.clone()),
+                    &BlastRadiusQuery {
+                        page: Some(page),
+                        per_page: Some(7),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+        }
+
+        let _ = sqlx::query("DELETE FROM download_statistics WHERE artifact_id = $1")
+            .bind(art)
+            .execute(&pool)
+            .await;
+        for user in &users[1..] {
+            tdh::cleanup_user(&pool, *user).await;
+        }
+        tdh::cleanup(&pool, repo_id, users[0]).await;
+
+        let mut seen = std::collections::HashSet::new();
+        for page in pages {
+            let page = page.expect("paged blast radius");
+            assert_eq!(page.total_downloaders, 30);
+            for d in page.downloaders {
+                assert!(
+                    seen.insert(d.user_id),
+                    "downloader {:?} on two pages",
+                    d.user_id
+                );
+            }
+        }
+        assert_eq!(seen.len(), 30, "every downloader comes back exactly once");
     }
 
     #[tokio::test]
@@ -2598,6 +2808,19 @@ mod router_tests {
         tdh::assert_admin_routes_refuse_repo_scoped_tokens(
             &fx,
             &["/api/v1/admin/security/findings"],
+        )
+        .await;
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn conda_alias_map_status_refuses_anonymous_non_admin_and_repo_scoped_admin_tokens() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::assert_admin_routes_refuse_repo_scoped_tokens(
+            &fx,
+            &["/api/v1/admin/security/conda-alias-map"],
         )
         .await;
         fx.teardown().await;

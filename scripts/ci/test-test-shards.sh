@@ -19,6 +19,14 @@
 # Everything runs on throwaway trees; no cargo, ~1s.
 set -euo pipefail
 
+# bash 4 (associative arrays, mapfile) and GNU sed (`sed -i` without a
+# suffix). macOS ships bash 3.2 and BSD sed, where this used to stop after 3
+# of 50 cases and still exit 0. Fail loudly instead.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || ! sed --version >/dev/null 2>&1; then
+  echo "test-test-shards.sh needs bash 4+ and GNU sed (on macOS: brew install bash gnu-sed, then run it with that bash and \$(brew --prefix)/opt/gnu-sed/libexec/gnubin first on PATH)" >&2
+  exit 2
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARDS_PY="$HERE/test-shards.py"
 MERGE_PY="$HERE/merge-lcov.py"
@@ -47,7 +55,7 @@ open(f"{d}/backend/build.rs", "w").write(f"const TEST_SHARDS: &[&str] = &[{names
 main_shard = ts.shard_for("main.rs", "")
 open(f"{d}/.github/workflows/ci.yml", "w").write(
     "jobs:\n  u:\n    strategy:\n      matrix:\n"
-    f"        shard: [{', '.join(ts.SHARDS)}]\n    env:\n      BIN_SHARD: {main_shard}\n")
+    f"        shard: [{', '.join(ts.LEGS)}]\n    env:\n      BIN_SHARD: {main_shard}\n")
 PY
   cat >"$d/backend/src/api/handlers/alpha.rs" <<'EOF'
 pub fn alpha() {}
@@ -121,14 +129,19 @@ run_filter() { # <repo> <shard> -> stdout
 }
 
 r="$tmp/r1"; mkrepo "$r"
+# zulu.rs's module builds the router with no gate, so every leg would compile
+# the whole router: that one is an error (#6336); the rest are warnings.
 if run_check "$r"; then
-  grep -q '^::warning file=backend/src/api/handlers/alpha.rs,line=3,title=Test module has no shard gate::api/handlers/alpha.rs:3 (mod tests): 2 tests but no #\[cfg(ak_test_shard = "handlers-1")\].*test-shards.py apply' "$tmp/out" \
-    && ok "ungated module (nested tests counted) passes with an annotated warning and the fix" \
-    || { bad "ungated module warning"; cat "$tmp/out"; }
-  grep -q "5 warning(s)" "$tmp/out" && ok "every ungated test module is warned about" \
-    || { bad "ungated warning count"; cat "$tmp/out"; }
+  bad "an ungated module that builds the router must fail check"; cat "$tmp/out"
 else
-  bad "ungated tree must pass check (with warnings)"; cat "$tmp/out"
+  grep -q 'api/handlers/zulu.rs:[0-9]* (mod tests): 1 tests that build the whole router (create_router) but no shard gate' "$tmp/out" \
+    && ok "ungated module that builds the router fails check (every leg would compile it)" \
+    || { bad "ungated router module error"; cat "$tmp/out"; }
+  grep -q '^::warning file=backend/src/api/handlers/alpha.rs,line=3,title=Test module has no shard gate::api/handlers/alpha.rs:3 (mod tests): 2 tests but no #\[cfg(ak_test_shard = "handlers-1")\].*test-shards.py apply' "$tmp/out" \
+    && ok "ungated module (nested tests counted) is an annotated warning with the fix" \
+    || { bad "ungated module warning"; cat "$tmp/out"; }
+  [ "$(grep -c '^::warning' "$tmp/out")" = 4 ] && ok "every other ungated test module is warned about" \
+    || { bad "ungated warning count"; cat "$tmp/out"; }
 fi
 
 # Each ungated module must run in EXACTLY one leg -- the one apply will gate
@@ -188,6 +201,37 @@ grep -q '^#\[cfg(ak_test_shard = "services-1")\]$' "$r/backend/src/services/beta
 [ "$(grep -c 'ak_test_shard' "$r/backend/src/api/handlers/alpha.rs")" = 1 ] \
   && ok "nested test module inherits, no second gate" || bad "nested module gated twice"
 
+# A test module that builds the router only through a shared helper (a
+# `#[cfg(test)]` module without tests) goes to `router` as well (#6336).
+rh="$tmp/r-helper"; mkrepo "$rh"
+cat >"$rh/backend/src/api/handlers/kilo.rs" <<'EOF'
+#[cfg(test)]
+pub(crate) mod kilo_helpers {
+    pub(crate) async fn assert_through_the_router() {
+        let _app = crate::api::routes::create_router(todo!());
+    }
+
+    pub(crate) async fn wraps_the_helper() {
+        assert_through_the_router().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn k() {
+        super::kilo_helpers::wraps_the_helper().await;
+    }
+}
+EOF
+python3 "$SHARDS_PY" apply --src "$rh/backend/src" >/dev/null
+if grep -B1 '^#\[cfg(test)\]$' "$rh/backend/src/api/handlers/kilo.rs" | grep -q '^#\[cfg(ak_test_shard = "router")\]$' \
+    && [ "$(grep -c 'ak_test_shard' "$rh/backend/src/api/handlers/kilo.rs")" = 1 ]; then
+  ok "module that builds the router through a helper (and a helper's helper) -> router"
+else
+  bad "router through a helper"; cat "$rh/backend/src/api/handlers/kilo.rs"
+fi
+
 before="$(cat "$r"/backend/src/api/handlers/*.rs | md5sum)"
 python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
 [ "$before" = "$(cat "$r"/backend/src/api/handlers/*.rs | md5sum)" ] \
@@ -241,6 +285,17 @@ run_check "$r" && bad "wrong BIN_SHARD must fail" || {
   grep -q "BIN_SHARD is 'services-2'" "$tmp/out" && ok "BIN_SHARD not matching main.rs's shard is refused" \
     || { bad "BIN_SHARD message"; cat "$tmp/out"; }
 }
+
+# The bin-target tests have a leg of their own (#6737). A matrix without it
+# builds `--bins` nowhere, so main.rs's tests never run.
+r="$tmp/r2b"; mkrepo "$r"; python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
+sed -i 's/, bins\]/]/' "$r/.github/workflows/ci.yml"
+run_check "$r" && bad "matrix without the bins leg must fail" || {
+  grep -q "unit-test matrix .* != SHARDS + \[BIN_LEG\]" "$tmp/out" && ok "matrix without the bins leg is refused" \
+    || { bad "bins leg message"; cat "$tmp/out"; }
+}
+[ "$(python3 "$SHARDS_PY" legs | tail -1)" = bins ] && [ "$(python3 "$SHARDS_PY" legs | head -n -1)" = "$(python3 "$SHARDS_PY" shards)" ] \
+  && ok "legs is every shard, then the bins leg" || bad "legs output"
 
 r="$tmp/r3"; mkrepo "$r"; python3 "$SHARDS_PY" apply --src "$r/backend/src" >/dev/null
 sed -i 's/test-shard-router = \[\]//' "$r/backend/Cargo.toml"

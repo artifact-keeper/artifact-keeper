@@ -68,6 +68,29 @@ const _: () = {
     assert!(PRIORITY_REGRADE <= PRIORITY_RESCAN);
 };
 
+/// The `priority_band` label values of the queue metrics (#6634), one per
+/// claim band, see [`priority_band`].
+pub const PRIORITY_BANDS: [&str; 5] = ["client_waiting", "hosted", "backfill", "legacy", "rescan"];
+
+/// The claim band a job of `kind` at `priority` is taken in, as the
+/// `priority_band` label (#6634). `legacy` is a non-rescan job below the
+/// backfill (1.12.0 hosted scans), claimed as hosted but kept apart so the
+/// leftovers of an upgrade stay visible. `rescan` takes the proxy re-grades
+/// too, as the claim does.
+pub fn priority_band(kind: &str, priority: i16) -> &'static str {
+    if kind == ScanJobKind::Rescan.as_str() || priority <= PRIORITY_RESCAN {
+        "rescan"
+    } else if priority >= PRIORITY_CLIENT_WAITING {
+        "client_waiting"
+    } else if priority >= PRIORITY_HOSTED {
+        "hosted"
+    } else if priority >= PRIORITY_BACKFILL {
+        "backfill"
+    } else {
+        "legacy"
+    }
+}
+
 /// Default backfill aging window (#6032): how long a fail-open proxy scan
 /// waits before it competes with hosted scans on age alone.
 pub const DEFAULT_BACKFILL_AGING: std::time::Duration = std::time::Duration::from_secs(600);
@@ -462,6 +485,17 @@ pub struct ScanQueueDepth {
     pub oldest_pending_secs: Option<f64>,
 }
 
+/// Depth for one `(kind, state, priority)`, folded into
+/// [`priority_band`]s for the queue metrics (#6634).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScanQueuePriorityDepth {
+    pub kind: String,
+    pub state: String,
+    pub priority: i16,
+    pub jobs: i64,
+    pub oldest_pending_secs: Option<f64>,
+}
+
 /// One live queue row, for the operator-facing queue view.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct ScanQueueJobRow {
@@ -489,6 +523,9 @@ pub struct ScanQueue {
     db: PgPool,
     backfill_aging: std::time::Duration,
 }
+
+/// Artifacts per statement when a repository rescan is queued.
+const HOSTED_RESCAN_CHUNK: usize = 5_000;
 
 impl ScanQueue {
     pub fn new(db: PgPool) -> Self {
@@ -684,6 +721,53 @@ impl ScanQueue {
             enqueue_signal().notify_one();
         }
         Ok(inserted)
+    }
+
+    /// Queue rescans of hosted artifacts, a `hosted_artifact` job each with no
+    /// placeholders, so the worker inserts its rows as an in-process repository
+    /// scan does. A pending job keeps the placeholders another trigger committed.
+    /// A running one is left alone, so a rescan asked for while that artifact's
+    /// scan runs is dropped (`bypass_dedup` included) and the running scan's
+    /// result stands. Returns the jobs added or merged.
+    pub async fn enqueue_hosted_rescans(
+        &self,
+        artifact_ids: &[Uuid],
+        bypass_dedup: bool,
+        priority: i16,
+    ) -> Result<u64> {
+        let mut ids = artifact_ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut queued = 0;
+        // One statement per chunk, so a large repository never binds one
+        // array of every artifact id.
+        for chunk in ids.chunks(HOSTED_RESCAN_CHUNK) {
+            queued += sqlx::query(
+                r#"
+            INSERT INTO scan_queue (kind, priority, artifact_id, prepared, bypass_dedup)
+            SELECT 'hosted_artifact', $1, id, '{}'::jsonb, $2
+            FROM unnest($3::uuid[]) AS id
+            ON CONFLICT (kind, artifact_id)
+                WHERE state IN ('pending', 'running') AND artifact_id IS NOT NULL
+            DO UPDATE SET
+                bypass_dedup = scan_queue.bypass_dedup OR EXCLUDED.bypass_dedup,
+                priority = GREATEST(scan_queue.priority, EXCLUDED.priority),
+                updated_at = NOW()
+            WHERE scan_queue.state = 'pending'
+            "#,
+            )
+            .bind(priority)
+            .bind(bypass_dedup)
+            .bind(chunk)
+            .execute(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .rows_affected();
+        }
+        if queued > 0 {
+            enqueue_signal().notify_one();
+        }
+        Ok(queued)
     }
 
     /// Claim up to `limit` due jobs. Select and flip in one statement, so replicas
@@ -1155,7 +1239,8 @@ impl ScanQueue {
                 -- the order an operator triaging a backlog wants.
                 CASE state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
                 priority DESC,
-                created_at
+                created_at,
+                id
             LIMIT $3 OFFSET $4
             "#,
         )
@@ -1241,6 +1326,30 @@ impl ScanQueue {
                 END)::DOUBLE PRECISION AS oldest_pending_secs
             FROM scan_queue
             GROUP BY kind, state
+            "#,
+        )
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// [`Self::depth`] split by priority too, for the per-band queue metrics
+    /// (#6634). Priorities are a handful of constants, so this stays a few
+    /// rows.
+    pub async fn depth_by_priority(&self) -> Result<Vec<ScanQueuePriorityDepth>> {
+        sqlx::query_as::<_, ScanQueuePriorityDepth>(
+            r#"
+            SELECT
+                kind,
+                state,
+                priority,
+                COUNT(*)::BIGINT AS jobs,
+                MAX(CASE
+                    WHEN state = 'pending' AND next_attempt_at <= NOW()
+                    THEN EXTRACT(EPOCH FROM (NOW() - created_at))
+                END)::DOUBLE PRECISION AS oldest_pending_secs
+            FROM scan_queue
+            GROUP BY kind, state, priority
             "#,
         )
         .fetch_all(&self.db)
@@ -1529,6 +1638,35 @@ mod tests {
             .expect("filtered, past end");
         assert_eq!((items.len(), total), (0, 0));
         drop_repo(&pool, repo).await;
+    }
+
+    /// #6794: jobs queued by one statement tie on state, priority and
+    /// `created_at`, so the pages need a unique last sort key not to overlap.
+    #[tokio::test]
+    async fn list_jobs_pages_are_disjoint_6794() {
+        let Some(pool) = try_pool().await else { return };
+        let repo = fresh_queue(&pool).await;
+        let q = ScanQueue::new(pool.clone());
+        sqlx::query(
+            "INSERT INTO scan_queue (kind, repository_id, cache_path, digest) \
+             SELECT 'proxy_file', $1, 'c/page' || n || '.crate', 'page6794-' || n \
+             FROM generate_series(1, 30) AS n",
+        )
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("queue 30 jobs");
+
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..5 {
+            let (items, total) = q.list_jobs(None, None, 7, page * 7).await.expect("page");
+            assert_eq!(total, 30);
+            for job in items {
+                assert!(seen.insert(job.id), "job {} on two pages", job.id);
+            }
+        }
+        drop_repo(&pool, repo).await;
+        assert_eq!(seen.len(), 30, "every job comes back exactly once");
     }
 
     /// The burst that started all of this: repeat pulls of one crate must
@@ -2935,6 +3073,82 @@ mod tests {
         .await
         .expect("waiting");
         assert_eq!(claim_one(&q).await.digest.as_deref(), Some("wait6032"));
+
+        drop_repo(&pool, repo).await;
+    }
+
+    /// A repository rescan queues one job per artifact. It must not wipe the
+    /// placeholders a pending `POST /security/scan` job carries, nor touch a
+    /// job a worker is running.
+    #[tokio::test]
+    async fn hosted_rescans_keep_pending_placeholders_and_skip_running_jobs() {
+        let Some(pool) = try_pool().await else { return };
+        let repo = fresh_queue(&pool).await;
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, $3, $3, 1, 'abc', 'application/java-archive', 'k')",
+            )
+            .bind(id)
+            .bind(repo)
+            .bind(format!("p/r{n}.jar"))
+            .execute(&pool)
+            .await
+            .expect("seed artifact");
+            ids.push(id);
+        }
+        let q = ScanQueue::new(pool.clone());
+        let placeholder = Uuid::new_v4();
+        q.enqueue_hosted_artifact(
+            ids[0],
+            &serde_json::json!({ "grype": placeholder }),
+            false,
+            PRIORITY_HOSTED,
+        )
+        .await
+        .expect("enqueue placeholders");
+        q.enqueue_hosted_artifact(ids[1], &serde_json::json!({}), false, PRIORITY_HOSTED)
+            .await
+            .expect("enqueue");
+        let running = q.claim(1, "w", CLAIM_TTL_SECS).await.expect("claim");
+        assert_eq!(running.len(), 1);
+        let running_id = running[0].artifact_id.expect("artifact");
+
+        let queued = q
+            .enqueue_hosted_rescans(&[ids[0], ids[1], ids[2], ids[2]], true, PRIORITY_HOSTED)
+            .await
+            .expect("enqueue rescans");
+        assert_eq!(
+            queued, 2,
+            "the pending job and the new one, not the running one"
+        );
+
+        let rows: Vec<(Uuid, String, serde_json::Value, bool)> = sqlx::query_as(
+            "SELECT artifact_id, state, prepared, bypass_dedup FROM scan_queue \
+             WHERE artifact_id = ANY($1) ORDER BY artifact_id",
+        )
+        .bind(&ids)
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+        assert_eq!(rows.len(), 3, "one job per artifact: {rows:?}");
+        for (artifact_id, state, prepared, bypass) in rows {
+            if artifact_id == running_id {
+                assert_eq!(state, "running");
+                assert!(!bypass, "a running job is left as it is");
+            } else {
+                assert_eq!(state, "pending");
+                assert!(bypass, "the rescan asked for a forced scan");
+            }
+            if artifact_id == ids[0] {
+                assert_eq!(prepared, serde_json::json!({ "grype": placeholder }));
+            } else if artifact_id == ids[2] {
+                assert_eq!(prepared, serde_json::json!({}));
+            }
+        }
 
         drop_repo(&pool, repo).await;
     }

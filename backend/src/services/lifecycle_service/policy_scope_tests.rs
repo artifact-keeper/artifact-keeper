@@ -146,7 +146,7 @@ async fn match_validation_2024() {
 #[test]
 fn every_statement_pair_carries_the_shared_filters_2024() {
     let mut pairs = vec![
-        (NO_DOWNLOADS_SELECT_SQL, NO_DOWNLOADS_UPDATE_SQL, "$5"),
+        (NO_DOWNLOADS_SELECT_SQL, NO_DOWNLOADS_SELECT_SQL, "$5"),
         (
             concat!(max_versions_ranked_cte!(), "SELECT"),
             concat!(max_versions_ranked_cte!(), "UPDATE"),
@@ -155,12 +155,13 @@ fn every_statement_pair_carries_the_shared_filters_2024() {
     ];
     for scoped in [true, false] {
         for min_keep in [true, false] {
-            let (select, update) = max_age_sql(scoped, min_keep);
+            let (select, update) = (max_age_sql(scoped, min_keep), max_age_sql(scoped, min_keep));
             pairs.push((select, update, if scoped { "$5" } else { "$4" }));
         }
     }
     for min_keep in [true, false] {
-        let (select, update) = super::conditions::composite_sql(min_keep);
+        let select = super::conditions::composite_sql(min_keep);
+        let update = select;
         pairs.push((select, update, "$6"));
     }
     for (select, update, prefix) in pairs {
@@ -191,7 +192,7 @@ fn every_statement_pair_carries_the_shared_filters_2024() {
 #[test]
 fn min_keep_sql_ranks_like_max_versions_and_ages_like_max_age_2024() {
     for (scoped, keep_param) in [(true, "$7"), (false, "$6")] {
-        let (select, update) = max_age_sql(scoped, true);
+        let (select, update) = (max_age_sql(scoped, true), max_age_sql(scoped, true));
         for sql in [select, update] {
             assert!(sql.contains(retention_rank!()), "{sql}");
             assert!(sql.contains(oci_tag_join!()), "{sql}");
@@ -218,7 +219,7 @@ fn min_keep_sql_ranks_like_max_versions_and_ages_like_max_age_2024() {
     }
     // Without min_keep the plain filter query runs: no window function.
     for scoped in [true, false] {
-        let (select, update) = max_age_sql(scoped, false);
+        let (select, update) = (max_age_sql(scoped, false), max_age_sql(scoped, false));
         assert!(!select.contains("row_number()") && !update.contains("row_number()"));
     }
     assert!(max_versions_ranked_cte!().contains(retention_rank!()));

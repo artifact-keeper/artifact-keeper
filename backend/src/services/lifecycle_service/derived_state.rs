@@ -147,7 +147,6 @@ struct SweptRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct RepoRow {
-    key: String,
     format: String,
     storage_backend: String,
     storage_path: String,
@@ -369,7 +368,7 @@ async fn run_fanout(
         None
     } else {
         sqlx::query_as(
-            "SELECT key, format::text AS format, storage_backend, storage_path \
+            "SELECT format::text AS format, storage_backend, storage_path \
              FROM repositories WHERE id = $1",
         )
         .bind(repository_id)
@@ -438,6 +437,16 @@ async fn run_fanout(
             e
         ),
     }
+    // #5244: each swept artifact published `artifact.deleted` above, which the
+    // score refresher acts on, but the broadcast bus drops events for a slow
+    // subscriber on a big sweep. Recalculate once here, also for a resumed
+    // one, in the background: a Helm or Conan delete runs this fan-out inside
+    // its request
+    let refresh_db = db.clone();
+    tokio::spawn(async move {
+        crate::services::scan_result_service::refresh_existing_score(&refresh_db, repository_id)
+            .await;
+    });
     tracing::info!(
         repository_id = %repository_id,
         artifacts = out.artifacts,
@@ -626,7 +635,9 @@ async fn clear_package_caches(
     rows: &[SweptRow],
 ) -> (usize, usize) {
     match repo.format.as_str() {
-        "maven" => {
+        // A Gradle repository is served by the Maven handler and stores the
+        // same `maven-metadata.xml` documents (#6333).
+        "maven" | "gradle" => {
             let mut gas: BTreeSet<(String, String)> = BTreeSet::new();
             let mut snapshot_dirs: BTreeMap<String, String> = BTreeMap::new();
             for row in rows {
@@ -645,7 +656,7 @@ async fn clear_package_caches(
                 return (0, 0);
             }
             (
-                clear_maven(derived, repository_id, repo, &gas, &snapshot_dirs).await,
+                clear_maven(db, derived, repository_id, repo, &gas, &snapshot_dirs).await,
                 0,
             )
         }
@@ -663,7 +674,6 @@ async fn clear_package_caches(
                 db,
                 cache,
                 repository_id,
-                &repo.key,
                 &crates,
             )
             .await;
@@ -741,6 +751,7 @@ fn audit_entries(
 /// Drop the stored Maven metadata documents of every swept GA and SNAPSHOT
 /// directory. Returns how many documents were cleared (attempted).
 async fn clear_maven(
+    db: &PgPool,
     derived: &SweepDerivedState,
     repository_id: Uuid,
     repo: &RepoRow,
@@ -773,6 +784,11 @@ async fn clear_maven(
         )
         .await;
     }
+    // The sweep runs on the replica holding the scheduler lease: drop the
+    // caches, the Virtual merges included, on every replica (#6606).
+    let gas: Vec<(String, String)> = gas.iter().cloned().collect();
+    crate::api::handlers::maven::invalidate_maven_caches_after_delete(db, repository_id, &gas)
+        .await;
     if let Some(storage) = storage.as_deref() {
         for artifact_path in snapshot_dirs.values() {
             crate::api::handlers::maven::clear_stored_snapshot_version_metadata_in(
@@ -1015,6 +1031,51 @@ mod tests {
         assert_eq!(audit_after_rerun, 2);
     }
 
+    /// #6333: a Gradle repository is served by the Maven handler, so a sweep
+    /// drops its stored `maven-metadata.xml` too; before, only `maven` did,
+    /// and the stored document kept listing the swept version.
+    #[tokio::test]
+    async fn test_sweep_drops_stored_metadata_of_a_gradle_repository_6333() {
+        let Some(fx) = tdh::Fixture::setup("local", "gradle").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let repo = fx.repo_id;
+        insert_artifact(
+            &pool,
+            repo,
+            "com/example/demo/1.0.0/demo-1.0.0.jar",
+            "demo",
+            "1.0.0",
+            30,
+        )
+        .await;
+        let storage = fx
+            .state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".into(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage");
+        let ga_doc = "maven/com/example/demo/maven-metadata.xml";
+        storage
+            .put(ga_doc, bytes::Bytes::from_static(b"<metadata/>"))
+            .await
+            .expect("seed stored metadata");
+        let service = LifecycleService::new(pool.clone())
+            .with_derived_state(SweepDerivedState::from_state(&fx.state));
+        let policy = max_age_policy(&service, repo).await;
+        let run = service.execute_policy(policy, false).await.expect("run");
+        let ga_left = storage.exists(ga_doc).await.unwrap();
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&pool)
+            .await;
+        fx.teardown().await;
+        assert_eq!(run.artifacts_removed, 1);
+        assert!(!ga_left, "the stored GA maven-metadata.xml is dropped");
+    }
+
     /// #6469: a Cargo sweep drops the swept crate's cached sparse-index file
     /// (and leaves another crate's), and removes the swept documents from the
     /// search index in one `_bulk` request.
@@ -1048,7 +1109,7 @@ mod tests {
         let cache = fx.state.index_cache.clone();
         for name in ["democrate", "othercrate"] {
             cache.write().await.insert(
-                format!("{}:{}", fx.repo_key, name),
+                format!("{}:{}", fx.repo_id, name),
                 (bytes::Bytes::from_static(b"{}"), std::time::Instant::now()),
             );
         }
@@ -1065,11 +1126,11 @@ mod tests {
         let swept_cached = cache
             .read()
             .await
-            .contains_key(&format!("{}:democrate", fx.repo_key));
+            .contains_key(&format!("{}:democrate", fx.repo_id));
         let other_cached = cache
             .read()
             .await
-            .contains_key(&format!("{}:othercrate", fx.repo_key));
+            .contains_key(&format!("{}:othercrate", fx.repo_id));
         let requests = server.received_requests().await.unwrap_or_default();
 
         let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
@@ -1487,5 +1548,68 @@ mod tests {
             matches!(restore, Ok(Ok(_))),
             "the artifact row is not left locked"
         );
+    }
+
+    /// #6606: a Maven sweep (the lifecycle path, `clear_maven`) tells the
+    /// other replicas to drop their caches of the swept GA, on the channel
+    /// older replicas do not listen on.
+    #[tokio::test]
+    async fn test_maven_sweep_publishes_the_cache_invalidation_6606() {
+        use crate::services::cache_invalidation::{
+            parse_invalidation_payload, InvalidationEvent, FORMAT_INDEX_INVALIDATION_CHANNEL,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let pool = fx.pool.clone();
+        let repo = fx.repo_id;
+        let group = format!("com.example.sw{}", Uuid::new_v4().simple());
+        let group_path = group.replace('.', "/");
+        for (version, days) in [("1.0.0", 30), ("2.0.0", 1)] {
+            insert_artifact(
+                &pool,
+                repo,
+                &format!("{group_path}/demo/{version}/demo-{version}.jar"),
+                "demo",
+                version,
+                days,
+            )
+            .await;
+        }
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        let service = LifecycleService::new(pool.clone())
+            .with_derived_state(SweepDerivedState::new(None, None, None, None));
+        let policy = max_age_policy(&service, repo).await;
+        let run = service.execute_policy(policy, false).await.expect("run");
+
+        let published = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated { repo_id, gas, .. }) =
+                    parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == repo {
+                        return gas;
+                    }
+                }
+            }
+        })
+        .await;
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(run.artifacts_removed, 1);
+        let gas = published.expect("the sweep published no Maven cache invalidation");
+        assert_eq!(gas, [(group, "demo".to_string())]);
     }
 }

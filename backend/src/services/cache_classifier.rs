@@ -298,6 +298,16 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // packages are version-pinned — both immutable.
         RepositoryFormat::Rpm => classify_rpm(&lower),
 
+        // -- NuGet family ---------------------------------------------------
+        // nuget.org never accepts a second push of an id + version, even
+        // after a delete, so the files of one version (the flat-container `.nupkg`
+        // and `.nuspec`, the V2 package download) are immutable. The service
+        // index, version lists, registrations, search and OData queries
+        // change with every publish.
+        RepositoryFormat::Nuget | RepositoryFormat::Chocolatey | RepositoryFormat::Powershell => {
+            classify_nuget(&lower)
+        }
+
         // The VS Code gateway owns this version- and target-platform-qualified
         // cache layout. It is the only Vscode cache path safe to retain
         // forever; hosted and future metadata paths stay mutable by default.
@@ -336,11 +346,13 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // documents and `{name}/index.json` gain versions over time.
         RepositoryFormat::AgentPlugins => classify_agent_plugins(&lower),
 
-        // Hugging Face Hub (#5283): a file or metadata document addressed by
-        // a 40-hex commit sha (`{id}/resolve/<sha>/...`, the shape
-        // `snapshot_download` fetches every file with) can never change;
-        // branch, tag and `refs/pr/N` paths and plain model info are
-        // pointers the Hub moves.
+        // Hugging Face Hub (#5283): a file addressed by a 40-hex commit sha
+        // (`{id}/resolve/<sha>/...`, the shape `snapshot_download` fetches
+        // every file with) can never change; branch, tag and `refs/pr/N`
+        // paths and model info are pointers the Hub moves. A listing or model
+        // info at a sha is revalidated too (#6652): a hosted Artifact Keeper
+        // upstream keeps its synthetic sha when a file is added, so a listing
+        // cached forever would hide the file from `snapshot_download`.
         RepositoryFormat::Huggingface => match classify_huggingface(&lower) {
             HfPath::CommitPinned => Mutability::Immutable,
             HfPath::Pointer | HfPath::Unknown => Mutability::mutable_default(),
@@ -845,6 +857,50 @@ fn classify_rpm(lower: &str) -> Mutability {
     Mutability::mutable_default()
 }
 
+/// NuGet: only the proxy-cache keys of one exact package version are
+/// immutable.
+///
+/// - `v3/flatcontainer/{id}/{version}/{id}.{version}.nupkg` and
+///   `v3/flatcontainer/{id}/{version}/{id}.nuspec`, the PackageBaseAddress
+///   files, whose segments the protocol defines as lowercase. The `.nuspec`
+///   is the manifest inside that `.nupkg`. A private feed that lets a
+///   version be overwritten breaks that rule; `cache/invalidate` evicts such
+///   an entry.
+/// - `v2/package/{id}/{version}/package.nupkg`, the key a V2 upstream's
+///   `package/{id}/{version}` download is cached under.
+///
+/// Everything else stays mutable: `v3/index.json`,
+/// `v3/flatcontainer/{id}/index.json` (the version list),
+/// `v3/registration/...`, search, autocomplete and the V2 OData queries. So
+/// does any other file under a version directory, such as a symbols package.
+/// The hosted artifact path (`{id}/{version}/{file}`) does not match either
+/// shape: `classify` also drives the hosted delete guard, which this leaves
+/// unchanged.
+fn classify_nuget(lower: &str) -> Mutability {
+    let package_file = if let Some(rest) = lower.strip_prefix("v3/flatcontainer/") {
+        match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [id, version, file] => {
+                !id.is_empty()
+                    && !version.is_empty()
+                    && (*file == format!("{id}.{version}.nupkg") || *file == format!("{id}.nuspec"))
+            }
+            _ => false,
+        }
+    } else if let Some(rest) = lower.strip_prefix("v2/package/") {
+        matches!(
+            rest.split('/').collect::<Vec<_>>().as_slice(),
+            [id, version, "package.nupkg"] if !id.is_empty() && !version.is_empty()
+        )
+    } else {
+        false
+    };
+    if package_file {
+        Mutability::Immutable
+    } else {
+        Mutability::mutable_default()
+    }
+}
+
 /// Open VSX gallery assets are immutable only for the two exact AK-owned
 /// cache-key shapes. Every other VS Code path remains mutable conservatively.
 fn classify_vscode_gallery_asset(lower: &str) -> Mutability {
@@ -969,10 +1025,11 @@ fn classify_agent_plugins(lower: &str) -> Mutability {
 /// What a Hugging Face Hub path addresses (#5283).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HfPath {
-    /// Content pinned by a 40-hex commit sha.
+    /// A file pinned by a 40-hex commit sha.
     CommitPinned,
-    /// A recognised Hub path the Hub rewrites in place: a branch, tag or
-    /// `refs/pr/N` revision, or model info without a revision.
+    /// A recognised Hub path that can change in place: a branch, tag or
+    /// `refs/pr/N` revision, model info, or a listing or model info at a
+    /// commit sha (#6652).
     Pointer,
     /// Not a Hub API path shape.
     Unknown,
@@ -998,11 +1055,16 @@ fn is_hf_commit_sha(segment: &str) -> bool {
 /// considered and the path is commit-pinned only when all of them are: the
 /// safe direction, since a mutable path cached as immutable would be served
 /// stale forever.
+///
+/// Only a file at a sha is commit-pinned. Model info and tree listings are
+/// pointers even at a sha (#6652): a hosted Artifact Keeper repository, the
+/// upstream of a Remote in a hub-and-edge setup, derives its `sha` from the
+/// model and revision alone, so adding a file to the revision lists it under
+/// the same `sha`. Revalidating those small documents after the TTL lets the
+/// Remote see the new file; the file bytes at a sha stay immutable.
 fn classify_huggingface(lower: &str) -> HfPath {
     // A tree listing carries its query (`?recursive=true&cursor=...`, #5321).
-    // The listing at a commit is as fixed as the commit, page by page, so the
-    // query does not change the verdict; it only must not be read as part of
-    // the revision segment.
+    // It must not be read as part of the revision segment.
     let lower = lower.split_once('?').map_or(lower, |(path, _)| path);
     let segments: Vec<&str> = lower.split('/').collect();
     if segments.iter().any(|s| s.is_empty()) {
@@ -1016,8 +1078,7 @@ fn classify_huggingface(lower: &str) -> HfPath {
             }
             match &rest[id_len..] {
                 [] => verdicts.push(HfPath::Pointer),
-                ["revision", rev] => verdicts.push(hf_revision_verdict(rev)),
-                ["tree", rev, ..] => verdicts.push(hf_revision_verdict(rev)),
+                ["revision", _] | ["tree", _, ..] => verdicts.push(HfPath::Pointer),
                 _ => {}
             }
         }
@@ -1053,6 +1114,9 @@ fn hf_revision_verdict(rev: &str) -> HfPath {
 /// Narrower than "not immutable": a mutable payload (a SNAPSHOT jar, a Cargo
 /// `download` redirect) is still held.
 pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
+    if let Some(index) = is_repository_index_path(format, path.trim_matches('/')) {
+        return index;
+    }
     let lower = path.trim_start_matches('/').to_ascii_lowercase();
     match format {
         RepositoryFormat::Npm | RepositoryFormat::Yarn | RepositoryFormat::Pnpm => {
@@ -1085,9 +1149,10 @@ fn is_npm_packument_path(lower: &str) -> bool {
 
 /// A PEP 503 simple page or its PEP 691 JSON sibling: `simple`, `simple/`,
 /// `simple/<project>`, `simple/<project>/`, and `simple/index.v1+json` or
-/// `simple/<project>/index.v1+json`. Positive on purpose (#5933): any other
-/// file under `simple/<project>/`, whatever its extension, stays under the
-/// hold.
+/// `simple/<project>/index.v1+json`, plus the legacy JSON API's
+/// `pypi/<project>/json` and `pypi/<project>/<version>/json` (#7177).
+/// Positive on purpose (#5933): any other file under `simple/<project>/`,
+/// whatever its extension, stays under the hold.
 fn is_pypi_simple_page_path(lower: &str) -> bool {
     const JSON: &str = "index.v1+json";
     let project = |p: &str| !p.is_empty() && p != JSON && !is_pypi_package_file(p, true);
@@ -1095,8 +1160,20 @@ fn is_pypi_simple_page_path(lower: &str) -> bool {
         ["simple"] | ["simple", ""] | ["simple", "index.v1+json"] => true,
         ["simple", p] | ["simple", p, ""] => project(p),
         ["simple", p, leaf] => project(p) && *leaf == JSON,
+        ["pypi", p, "json"] => project(p),
+        ["pypi", p, v, "json"] => project(p) && is_pep440_segment(v),
         _ => false,
     }
+}
+
+/// The legacy JSON API's version segment, held to the charset the route
+/// accepts (`parse_version_segment`).
+fn is_pep440_segment(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.bytes().any(|b| b.is_ascii_digit())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'!' | b'-'))
 }
 
 /// `config.json` or `1/<n>`, `2/<n>`, `3/<n0>/<n>`, `<n0n1>/<n2n3>/<n>`.
@@ -1120,6 +1197,139 @@ fn is_cargo_sparse_index_path(lower: &str) -> bool {
 /// The final path segment (after the last `/`), or the whole string.
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A repository index of a format whose upstream regenerates and re-dates its
+/// indexes on every sync (#7237): a Debian suite, an RPM `repodata/`, an
+/// Alpine `APKINDEX`, a Conda subdir or channel document, a Helm `index.yaml`.
+/// `None` for the other formats. Matched case-sensitively, as the clients ask,
+/// on the path trimmed of `/` like the cache key it is stored under.
+/// Positive on purpose: a package file and any other shape stay under the
+/// hold.
+fn is_repository_index_path(format: &RepositoryFormat, path: &str) -> Option<bool> {
+    let matches: fn(&[&str]) -> bool = match format {
+        RepositoryFormat::Debian => is_debian_index_path,
+        RepositoryFormat::Rpm => is_rpm_repodata_path,
+        RepositoryFormat::Alpine => |s| matches!(s, [_, _, _, "APKINDEX.tar.gz"]),
+        RepositoryFormat::Conda | RepositoryFormat::CondaNative => is_conda_index_path,
+        RepositoryFormat::Helm => |s| s == ["index.yaml"],
+        _ => return None,
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |s: &&str| !s.is_empty() && *s != "." && *s != "..";
+    Some(segments.iter().all(plain) && matches(&segments))
+}
+
+/// A suite's release documents and indexes, under `dists/` or in a flat
+/// repository, with their pdiffs and `by-hash/` copies. A `by-hash/` name is
+/// new on every sync and upstream dates it then, so it is the index itself,
+/// not a pinned package. Nothing under `pool/`.
+fn is_debian_index_path(segments: &[&str]) -> bool {
+    let [dirs @ .., leaf] = segments else {
+        return false;
+    };
+    if dirs.first() == Some(&"pool") {
+        return false;
+    }
+    if let [.., "by-hash", algo, _] = segments {
+        let len = match *algo {
+            "MD5Sum" => 32,
+            "SHA1" => 40,
+            "SHA256" => 64,
+            "SHA512" => 128,
+            _ => return false,
+        };
+        return leaf.len() == len && leaf.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if matches!(*leaf, "InRelease" | "Release" | "Release.gpg") {
+        return true;
+    }
+    if let [.., parent] = dirs {
+        if *parent == "dep11" && is_dep11_name(leaf) {
+            return true;
+        }
+        if let Some(index) = parent.strip_suffix(".diff") {
+            return is_debian_index_name(index)
+                && (*leaf == "Index" || leaf.strip_suffix(".gz").is_some_and(|p| !p.is_empty()));
+        }
+    }
+    let base = [".gz", ".xz", ".bz2", ".lzma", ".zst", ".lz4"]
+        .iter()
+        .find_map(|ext| leaf.strip_suffix(ext))
+        .unwrap_or(leaf);
+    is_debian_index_name(base)
+}
+
+/// The AppStream files beside `Components-<arch>.yml` that apt fetches by
+/// name when the suite has no `by-hash/`: `icons-<size>.tar.gz` and
+/// `CID-Index-<arch>.json.gz`.
+fn is_dep11_name(leaf: &str) -> bool {
+    let plain = |rest: &str| !rest.is_empty() && !rest.contains('.');
+    leaf.strip_prefix("icons-")
+        .and_then(|rest| rest.strip_suffix(".tar.gz"))
+        .is_some_and(plain)
+        || leaf
+            .strip_prefix("CID-Index-")
+            .and_then(|rest| rest.strip_suffix(".json.gz"))
+            .is_some_and(plain)
+}
+
+fn is_debian_index_name(base: &str) -> bool {
+    let named = |prefix: &str| {
+        base.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'))
+    };
+    matches!(base, "Packages" | "Sources" | "Index")
+        || named("Translation-")
+        || named("Contents-")
+        || named("Commands-")
+        || base
+            .strip_prefix("Components-")
+            .and_then(|rest| rest.strip_suffix(".yml"))
+            .is_some_and(|arch| !arch.is_empty() && !arch.contains('.'))
+}
+
+/// `repomd.xml`, its signature and key, and the metadata files it lists
+/// (`<checksum>-primary.xml.gz`, `filelists.sqlite.bz2`, `modules.yaml.zst`),
+/// directly under a `repodata/` directory. Those are rewritten with the
+/// repository on every sync, so the content-addressed ones carry a new name
+/// and a fresh date each time.
+fn is_rpm_repodata_path(segments: &[&str]) -> bool {
+    let [.., "repodata", leaf] = segments else {
+        return false;
+    };
+    if matches!(*leaf, "repomd.xml" | "repomd.xml.asc" | "repomd.xml.key") {
+        return true;
+    }
+    let stem = [".gz", ".bz2", ".xz", ".zst", ".zck"]
+        .iter()
+        .find_map(|ext| leaf.strip_suffix(ext))
+        .unwrap_or(leaf);
+    [".xml", ".sqlite", ".yaml"]
+        .iter()
+        .any(|ext| stem.strip_suffix(ext).is_some_and(|name| !name.is_empty()))
+}
+
+/// A subdir's repodata in any encoding and the documents served beside it,
+/// a CEP-16 shard index and shard (one package's records), and the channel's
+/// `channeldata.json`.
+fn is_conda_index_path(segments: &[&str]) -> bool {
+    match segments {
+        ["channeldata.json"] => true,
+        [_, leaf] => matches!(
+            *leaf,
+            "repodata.json"
+                | "repodata.json.bz2"
+                | "repodata.json.zst"
+                | "repodata.json.sig"
+                | "current_repodata.json"
+                | "run_exports.json"
+                | "patch_instructions.json"
+                | "repodata_shards.msgpack.zst"
+        ),
+        [_, "shards", leaf] => is_conda_shard_file(leaf),
+        _ => false,
+    }
 }
 
 /// If `path` is a createrepo unique-filename (`repodata/<sha256>-<name>`),
@@ -1215,6 +1425,51 @@ mod tests {
     #[test]
     fn version_listings_are_the_metadata_files_only() {
         let listing = [
+            (RepositoryFormat::Debian, "dists/bookworm/InRelease"),
+            (RepositoryFormat::Debian, "dists/bookworm/Release.gpg"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages.xz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Release"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/source/Sources.gz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/i18n/Translation-en.bz2"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/i18n/Index"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/Contents-amd64.gz"),
+            (RepositoryFormat::Debian, "dists/noble/main/dep11/Components-amd64.yml.gz"),
+            (RepositoryFormat::Debian, "dists/noble/main/cnf/Commands-amd64.xz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages.diff/Index"),
+            (
+                RepositoryFormat::Debian,
+                "dists/bookworm/main/binary-amd64/Packages.diff/T-2026-12-16-0809.31-F-2026-12-15-2016.42.gz",
+            ),
+            (
+                RepositoryFormat::Debian,
+                "dists/noble/main/binary-amd64/by-hash/SHA256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            (RepositoryFormat::Debian, "Packages.gz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages.gz/"),
+            (RepositoryFormat::Debian, "dists/noble/main/dep11/icons-64x64@2.tar.gz"),
+            (RepositoryFormat::Debian, "dists/noble/main/dep11/CID-Index-amd64.json.gz"),
+            (RepositoryFormat::Debian, "InRelease"),
+            (RepositoryFormat::Debian, "stable/Release.gpg"),
+            (RepositoryFormat::Debian, "by-hash/SHA256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            (RepositoryFormat::Rpm, "repodata/repomd.xml"),
+            (RepositoryFormat::Rpm, "repodata/repomd.xml.asc"),
+            (RepositoryFormat::Rpm, "el9/x86_64/repodata/repomd.xml"),
+            (RepositoryFormat::Rpm, "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-primary.xml.gz"),
+            (RepositoryFormat::Rpm, "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-filelists.sqlite.bz2"),
+            (RepositoryFormat::Rpm, "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-comps-BaseOS.x86_64.xml"),
+            (RepositoryFormat::Rpm, "BaseOS/x86_64/os/repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-modules.yaml.zst"),
+            (RepositoryFormat::Rpm, "repodata/other.xml.zck"),
+            (RepositoryFormat::Alpine, "v3.21/main/x86_64/APKINDEX.tar.gz"),
+            (RepositoryFormat::Conda, "linux-64/repodata.json"),
+            (RepositoryFormat::Conda, "noarch/repodata.json.zst"),
+            (RepositoryFormat::Conda, "noarch/repodata.json.bz2"),
+            (RepositoryFormat::Conda, "noarch/current_repodata.json"),
+            (RepositoryFormat::Conda, "noarch/repodata_shards.msgpack.zst"),
+            (RepositoryFormat::Conda, "noarch/shards/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.msgpack.zst"),
+            (RepositoryFormat::CondaNative, "channeldata.json"),
+            (RepositoryFormat::Helm, "index.yaml"),
+            (RepositoryFormat::Helm, "/index.yaml"),
             (RepositoryFormat::Npm, "@babel%2fcore"),
             (RepositoryFormat::Npm, "@babel/core"),
             (RepositoryFormat::Npm, "lodash"),
@@ -1226,6 +1481,8 @@ mod tests {
             (RepositoryFormat::Pypi, "simple/requests"),
             (RepositoryFormat::Pypi, "simple/index.v1+json"),
             (RepositoryFormat::Pypi, "simple/requests/index.v1+json"),
+            (RepositoryFormat::Pypi, "pypi/requests/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/2.32.0/json"),
             (RepositoryFormat::Npm, "@types/node"),
             (
                 RepositoryFormat::Maven,
@@ -1246,6 +1503,53 @@ mod tests {
             assert!(is_version_listing(&format, path), "{format:?} {path}");
         }
         let payload = [
+            (RepositoryFormat::Debian, "pool/main/c/curl/curl_8.5.0-2_amd64.deb"),
+            (RepositoryFormat::Debian, "pool/main/p/Packages"),
+            (RepositoryFormat::Debian, "pool/main/p/by-hash/SHA256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/curl_8.5.0-2_amd64.deb"),
+            (RepositoryFormat::Debian, "amd64/kubectl_1.34.0-1.1_amd64.deb"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/installer-amd64/current/images/netboot/netboot.tar.gz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages.deb"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/packages.gz"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/binary-amd64/Packages.diff/x.deb"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/i18n/Translation-"),
+            (RepositoryFormat::Debian, "dists/bookworm/main/i18n/Translation-en.deb"),
+            (RepositoryFormat::Debian, "dists/noble/main/dep11/icons-64x64.tar.gz.deb"),
+            (RepositoryFormat::Debian, "dists/noble/main/icons-64x64.tar.gz"),
+            (RepositoryFormat::Debian, "dists/noble/main/dep11/CID-Index-amd64.deb"),
+            (RepositoryFormat::Debian, "dists/noble/main/binary-amd64/by-hash/SHA256/abc"),
+            (RepositoryFormat::Debian, "dists/noble/main/binary-amd64/by-hash/SHA256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.deb"),
+            (RepositoryFormat::Debian, "dists/noble/main/binary-amd64/by-hash/MD5/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            (RepositoryFormat::Debian, "dists//main/binary-amd64/Packages"),
+            (RepositoryFormat::Debian, "dists/x/../../pool/main/Packages"),
+            (RepositoryFormat::Debian, "dists/bookworm/main//Packages"),
+            (RepositoryFormat::Rpm, "Packages/c/curl-8.5.0-1.el9.x86_64.rpm"),
+            (RepositoryFormat::Rpm, "repodata/curl-8.5.0-1.el9.x86_64.rpm"),
+            (RepositoryFormat::Rpm, "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-primary.xml.gz.rpm"),
+            (RepositoryFormat::Rpm, "repodata/.xml"),
+            (RepositoryFormat::Rpm, "repodata/sub/primary.xml.gz"),
+            (RepositoryFormat::Rpm, "repomd.xml"),
+            (RepositoryFormat::Rpm, "REPODATA/repomd.xml"),
+            (RepositoryFormat::Rpm, "repodata/REPOMD.XML"),
+            (RepositoryFormat::Rpm, "Packages/../repodata/../evil.rpm"),
+            (RepositoryFormat::Alpine, "v3.21/main/x86_64/curl-8.5.0-r0.apk"),
+            (RepositoryFormat::Alpine, "v3.21/main/APKINDEX.tar.gz"),
+            (RepositoryFormat::Alpine, "v3.21/main/x86_64/apkindex.tar.gz"),
+            (RepositoryFormat::Alpine, "v3.21/../x86_64/APKINDEX.tar.gz"),
+            (RepositoryFormat::Conda, "linux-64/numpy-2.0.0-py312_0.conda"),
+            (RepositoryFormat::Conda, "linux-64/numpy-2.0.0-py312_0.tar.bz2"),
+            (RepositoryFormat::Conda, "repodata.json"),
+            (RepositoryFormat::Conda, "a/b/repodata.json"),
+            (RepositoryFormat::Conda, "noarch/shards/abc.msgpack.zst"),
+            (RepositoryFormat::Conda, "noarch/shards/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.conda"),
+            (RepositoryFormat::Conda, "noarch/channeldata.json"),
+            (RepositoryFormat::Helm, "charts/nginx-1.0.0.tgz"),
+            (RepositoryFormat::Helm, "charts/index.yaml"),
+            (RepositoryFormat::Helm, "Index.yaml"),
+            (RepositoryFormat::HelmOci, "index.yaml"),
+            (RepositoryFormat::Generic, "index.yaml"),
+            (RepositoryFormat::Generic, "repodata/repomd.xml"),
+            (RepositoryFormat::Maven, "dists/bookworm/InRelease"),
             (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tgz"),
             (RepositoryFormat::Npm, "@babel/core/-/core-8.0.0.tgz"),
             (RepositoryFormat::Npm, ""),
@@ -1262,6 +1566,12 @@ mod tests {
             (RepositoryFormat::Pypi, "simple/foo/foo-1.0-1.noarch.rpm"),
             (RepositoryFormat::Pypi, "simple/foo/sub/foo-1.0.tar.gz"),
             (RepositoryFormat::Pypi, "simple//"),
+            (RepositoryFormat::Pypi, "pypi/requests/json/extra"),
+            (RepositoryFormat::Pypi, "pypi//json"),
+            (RepositoryFormat::Pypi, "pypi/requests//json"),
+            (RepositoryFormat::Pypi, "pypi/requests-2.32.0.tar.gz/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/latest/json"),
+            (RepositoryFormat::Pypi, "pypi/requests/2.0%2f1/json"),
             (RepositoryFormat::Poetry, "simple/foo/foo-1.0.tar.xz"),
             (
                 RepositoryFormat::Pypi,
@@ -1697,6 +2007,71 @@ mod tests {
             (Debian, "amd64/kubectl_1.34.0-1.1_amd64.deb", true),
             (Debian, "foo_1.0_all.deb", true),
             (Debian, "by-hash/SHA256/abc123def456", true),
+            // NuGet: the files of one package version are immutable; the
+            // service index, version lists, registrations and queries are not.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.nuspec",
+                true,
+            ),
+            (
+                Nuget,
+                "/v3/flatcontainer/Newtonsoft.Json/13.0.3/Newtonsoft.Json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/serilog/4.0.0-dev-02108/serilog.4.0.0-dev-02108.nupkg",
+                true,
+            ),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3/package.nupkg", true),
+            (Chocolatey, "v2/package/chocolatey/2.2.2/package.nupkg", true),
+            (
+                Powershell,
+                "v3/flatcontainer/pester/5.6.1/pester.5.6.1.nupkg",
+                true,
+            ),
+            (Nuget, "v3/index.json", false),
+            (Nuget, "v3/flatcontainer/newtonsoft.json/index.json", false),
+            (Nuget, "v3/registration/newtonsoft.json/index.json", false),
+            (
+                Nuget,
+                "v3/registration/newtonsoft.json/page/13.0.1/13.0.3.json",
+                false,
+            ),
+            (Nuget, "v3/search/0f1e2d3c", false),
+            (Nuget, "v3/autocomplete/0f1e2d3c", false),
+            (Nuget, "v2/FindPackagesById__id_newtonsoft.json_", false),
+            (Nuget, "v2/continuation/0f1e2d3c", false),
+            // Not the file of that version, or not a flat-container shape.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.2.nupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.snupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/extra/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
+            (Nuget, "v3/flatcontainer//13.0.3/.13.0.3.nupkg", false),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3", false),
+            // The hosted artifact path keeps its current (mutable) class.
+            (
+                Nuget,
+                "newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
             // GitHub-shaped paths must not change generic write permissions.
             (
                 Generic,
@@ -1978,13 +2353,15 @@ mod tests {
             let pinned = [
                 format!("{id}/resolve/{HF_SHA}/model.safetensors"),
                 format!("{id}/resolve/{HF_SHA}/onnx/model.onnx"),
+            ];
+            let pointers = [
+                // #6652: model info and listings at a sha are revalidated, a
+                // hosted upstream lists added files under the same sha.
                 format!("api/models/{id}/revision/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}"),
                 format!("api/models/{id}/tree/{HF_SHA}/onnx"),
                 format!("api/models/{id}/tree/{HF_SHA}?recursive=true&expand=false"),
                 format!("api/models/{id}/tree/{HF_SHA}?cursor=abc%2Fdef%3D%3D&recursive=true"),
-            ];
-            let pointers = [
                 format!("{id}/resolve/main/config.json"),
                 format!("{id}/resolve/v1.0/config.json"),
                 format!("{id}/resolve/refs%2Fpr%2F1/config.json"),

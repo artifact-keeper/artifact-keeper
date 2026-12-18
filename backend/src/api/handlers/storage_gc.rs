@@ -85,7 +85,11 @@ pub async fn run_storage_gc(
     Extension(auth): Extension<AuthExtension>,
     Json(payload): Json<StorageGcRequest>,
 ) -> Result<Json<StorageGcResult>> {
-    require_admin(auth.is_admin)?;
+    // Unrestricted admins only: token scope binds ahead of admin (#3901).
+    require_admin(
+        auth.require_unscoped_admin("storage garbage collection")
+            .is_ok(),
+    )?;
 
     let service = StorageGcService::new(state.db.clone(), state.storage_registry.clone())
         .with_trash_retention_days(state.config.gc_trash_retention_days)
@@ -186,7 +190,11 @@ pub async fn run_repository_storage_gc(
     let auth = require_auth(auth)?;
     // Admin gate BEFORE the repository lookup so a non-admin cannot probe
     // repository existence through the 404-vs-401 distinction.
-    require_admin(auth.is_admin)?;
+    // Unrestricted admins only: token scope binds ahead of admin (#3901).
+    require_admin(
+        auth.require_unscoped_admin("storage garbage collection")
+            .is_ok(),
+    )?;
 
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
@@ -254,7 +262,11 @@ pub async fn oci_blob_report(
     Extension(auth): Extension<AuthExtension>,
     Query(query): Query<OciBlobReportQuery>,
 ) -> Result<Json<OciBlobFootprintReport>> {
-    require_admin(auth.is_admin)?;
+    // Unrestricted admins only: token scope binds ahead of admin (#3901).
+    require_admin(
+        auth.require_unscoped_admin("storage garbage collection")
+            .is_ok(),
+    )?;
 
     let service = StorageGcService::new(state.db.clone(), state.storage_registry.clone());
     let report = service
@@ -405,10 +417,13 @@ mod tests {
         .await
         .expect("insert soft-deleted probe row");
 
+        // An unrestricted admin: `Default` is the deny-by-default
+        // `Restricted([])` scope, which storage GC refuses (#3901).
         let admin = AuthExtension {
             user_id: fixture.user_id,
             username: fixture.username.clone(),
             is_admin: true,
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             ..Default::default()
         };
         let app = router()

@@ -97,7 +97,40 @@ case "$1" in
           echo "gh: Could not resolve to a PullRequest with the number of ${FAKE_ISSUE_NUMBER}." >&2
           exit 1
         fi
-        [ -n "${FAKE_CLOSES_MAP-}" ] && printf '%s\n' "$FAKE_CLOSES_MAP"
+        # $FAKE_GRAPHQL_RAW replays a response body verbatim, with gh's exit
+        # code $FAKE_GRAPHQL_RC (default 1, as gh exits on any `errors`).
+        if [ -n "${FAKE_GRAPHQL_RAW-}" ]; then
+          printf '%s\n' "$FAKE_GRAPHQL_RAW"; exit "${FAKE_GRAPHQL_RC-1}"
+        fi
+        # Otherwise answer as the API does: a `data.repository` object keyed
+        # by the query's own `pN:` aliases. A number in $FAKE_CLOSES_MAP is a
+        # PR; any other number resolves to `{}` (an issue). A number in
+        # $FAKE_UNRESOLVABLE_PRS (space separated) is a PR GitHub no longer
+        # resolves (a deleted author, #6407): its alias is null and `errors`
+        # carries a NOT_FOUND for it -- or $FAKE_GRAPHQL_ERROR_TYPE, to prove
+        # that other error types still fail closed. gh then exits 1 and
+        # prints the body unfiltered, which is what the real one does.
+        q=""; prev=""
+        for a in "$@"; do [ "$prev" = "-f" ] && q="${a#query=}"; prev="$a"; done
+        pairs="$(printf '%s' "$q" | grep -oE 'p[0-9]+: issueOrPullRequest\(number:[0-9]+\)' \
+                 | sed -E 's/: issueOrPullRequest\(number:/ /; s/\)$//')"
+        body="$(jq -nc --arg pairs "$pairs" --arg map "${FAKE_CLOSES_MAP-}" \
+                  --arg gone " ${FAKE_UNRESOLVABLE_PRS-} " --arg et "${FAKE_GRAPHQL_ERROR_TYPE:-NOT_FOUND}" '
+          ($map | split("\n") | map(select(length > 0) | split(":")
+                | {key: .[0], value: (.[1] // "" | split(",") | map(select(length > 0) | tonumber))})
+                | from_entries) as $m
+          | ($pairs | split("\n") | map(select(length > 0) | split(" "))) as $ps
+          | {data: {repository: ($ps | map(.[0] as $a | .[1] as $n
+                | {key: $a, value: (if ($gone | contains(" " + $n + " ")) then null
+                                    elif $m[$n] then {number: ($n | tonumber),
+                                         closingIssuesReferences: {nodes: ($m[$n] | map({number: .}))}}
+                                    else {} end)}) | from_entries)},
+             errors: [$ps[] | .[0] as $a | .[1] as $n | select($gone | contains(" " + $n + " "))
+                      | {type: $et, path: ["repository", $a],
+                         message: "Could not resolve to an issue or pull request with the number of \($n)."}]}
+          | if (.errors | length) == 0 then del(.errors) else . end')"
+        printf '%s\n' "$body"
+        printf '%s' "$body" | grep -q '"errors"' && exit 1
         exit 0
         ;;
       *milestones*)
@@ -1247,6 +1280,76 @@ else
   fail "range subject ending in an issue number: expected exit 0, got $rc"
   sed 's/^/        /' "$WORK/out.txt" >&2
 fi
+
+# 11b. A merged PR GitHub can no longer resolve (its author's account was
+#     deleted: #6407 since 2026-11-21). GraphQL answers its alias with null
+#     plus a NOT_FOUND error next to the data for every other PR, and that one
+#     error used to fail the whole query and leave check 5 INFRA on main. Now
+#     the partial data is read, the PR is named in the output, and it is still
+#     reconciled by its own number: never silently dropped. Any other error,
+#     or a NOT_FOUND that is not on a PR alias, still fails closed.
+run5c() { # <changelog>; FAKE_* from the caller's environment
+  printf '%s\n' "$1" > "$REPO5C/CHANGELOG.md"
+  ( cd "$REPO5C" && PATH="$STUB4:$PATH" PREFLIGHT_REPO=artifact-keeper/artifact-keeper \
+      PREFLIGHT_SKIP_DOCKER_HEALTH=1 PREFLIGHT_SKIP_VERSION_PIN=1 \
+      FAKE_CLOSES_MAP="$CLOSES_MAP" FAKE_ISSUE_NUMBER=203 \
+      bash scripts/ci/release-preflight.sh >"$WORK/out.txt" 2>&1 )
+}
+expect5c() { # <label> <want exit> <changelog> <needle>...
+  local label="$1" want="$2" cl="$3" rc n missing=""
+  shift 3
+  run5c "$cl"; rc=$?
+  for n in "$@"; do grep -qF -- "$n" "$WORK/out.txt" || missing+=" '$n'"; done
+  if [ "$rc" != "$want" ] || [ -n "$missing" ]; then
+    fail "$label: expected exit $want, got $rc; missing:${missing:- none}"
+    sed 's/^/        /' "$WORK/out.txt" >&2
+  else
+    pass "$label (exit $rc)"
+  fi
+}
+CL5C_BY_PR='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#102). cites the PR: its closing issue cannot be looked up.
+- **gamma is fixed** (#203). prose about gamma.'
+CL5C_BY_ISSUE='# Changelog
+
+## [Unreleased]
+
+### Fixed
+- **alpha is fixed** (#201). prose about alpha.
+- **beta is fixed** (#202). prose about beta.
+- **gamma is fixed** (#203). prose about gamma.'
+
+FAKE_UNRESOLVABLE_PRS=102 \
+  expect5c "unresolvable PR cited by number -> READY, and named" 0 "$CL5C_BY_PR" \
+  "unresolvable PRs (deleted or inaccessible): #102" "pending sections reconcile" "1 unresolvable"
+FAKE_UNRESOLVABLE_PRS="101 102" \
+  expect5c "several unresolvable PRs are all named" 1 "$CL5C_BY_PR" \
+  "unresolvable PRs (deleted or inaccessible): #101, #102"
+# Its closing issue is unknown, so an entry citing only the issue does not
+# account for it: both directions still flag it rather than dropping it.
+FAKE_UNRESOLVABLE_PRS=102 \
+  expect5c "unresolvable PR cited only by its issue -> NOT READY" 1 "$CL5C_BY_ISSUE" \
+  "unresolvable PRs (deleted or inaccessible): #102" "reference work that is NOT in" "  - #102"
+FAKE_UNRESOLVABLE_PRS=102 FAKE_GRAPHQL_ERROR_TYPE=FORBIDDEN \
+  expect5c "a non-NOT_FOUND error on a PR alias -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "FORBIDDEN"
+FAKE_GRAPHQL_RAW='{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository"}]}' \
+  expect5c "NOT_FOUND on the repository, not a PR alias -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "no data.repository"
+FAKE_GRAPHQL_RAW='{"data":{"repository":{"p0":null}},"errors":[{"type":"NOT_FOUND","path":["repository","p0"]},{"type":"RATE_LIMITED","message":"slow down"}]}' \
+  expect5c "a tolerable NOT_FOUND next to another error -> INFRA" 2 "$CL5C_BY_PR" \
+  "INFRA: could not resolve the PR->closing-issue map" "RATE_LIMITED"
+FAKE_GRAPHQL_RAW='502 Bad Gateway' \
+  expect5c "a non-JSON response -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "not valid JSON"
+FAKE_GRAPHQL_RAW=' ' FAKE_GRAPHQL_RC=0 \
+  expect5c "an empty response with exit 0 -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "empty response"
+FAKE_GRAPHQL_RAW='{"data":{"repository":{}}}' FAKE_GRAPHQL_RC=1 \
+  expect5c "gh fails with no GraphQL errors -> INFRA" 2 "$CL5C_BY_PR" "INFRA" "no GraphQL errors"
 
 # 12. BACKED-OUT PRS (#6363). A PR and its full revert, both in range, cancel
 #     out: neither ships, so neither can carry an entry, and before this every

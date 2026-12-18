@@ -1,0 +1,52 @@
+name: Weekly Triage Report
+
+# One issue per week, "Triage report: week of YYYY-MM-DD", labelled
+# `triage-report` (#6948). It gives the numbers a weekly triage sweep starts
+# from: issues opened and closed in the last 7 days, total open, open issues
+# without a priority, outside-user issues no org member has answered (listed
+# after 3 days), the p0 count against the cap of 3 (D1 in #6183), and open
+# issues per open milestone. A rerun in the same week edits that week's
+# issue; a new week's issue closes the previous one.
+#
+# The logic is scripts/ci/triage-report.sh; its self-test,
+# scripts/ci/test-triage-report.sh, runs in ci.yml's shell-tests job.
+#
+# GITHUB_TOKEN cannot list private org members, so the script treats an
+# OWNER, MEMBER or COLLABORATOR author_association as the team. Logins the
+# token cannot see that way can be added to the TRIAGE_TEAM repository
+# variable (comma separated).
+
+on:
+  schedule:
+    # Monday 13:00 UTC: after scheduled-container-scan.yml (Monday 06:00), so
+    # the two reports never land in the same hour.
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: triage-report
+  cancel-in-progress: false
+
+jobs:
+  triage-report:
+    name: Weekly triage report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create or update this week's triage report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_TEAM: ${{ vars.TRIAGE_TEAM }}
+        run: bash scripts/ci/triage-report.sh publish

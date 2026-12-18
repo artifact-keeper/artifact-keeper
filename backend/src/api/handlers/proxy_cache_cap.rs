@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::api::handlers::repositories::{
-    require_repo_admin, require_repo_write_access, require_visible,
+    require_config_visible, require_repo_admin, require_repo_write_access,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -79,7 +79,7 @@ async fn cap_repo(
     // unknown-key 404 before the token-scope 403, the wrong-type 400 or the
     // admin 403 below, any of which would confirm that the key exists and
     // whether it is a Remote.
-    require_visible(&repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &service).await?;
     if !auth.can_access_repo(repo.id) {
         return Err(AppError::Authorization(
             "Token does not have access to this repository".to_string(),

@@ -7,6 +7,8 @@ pub mod gcs;
 pub mod keys;
 pub mod path_format;
 pub(crate) mod public_endpoint;
+#[cfg(test)]
+pub(crate) mod recording;
 pub mod registry;
 pub mod s3;
 pub mod verify;

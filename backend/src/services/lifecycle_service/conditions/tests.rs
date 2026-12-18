@@ -181,8 +181,8 @@ async fn match_version_pattern_validation_2024() {
 #[test]
 fn composite_sql_ands_the_single_condition_predicates_2024() {
     for min_keep in [false, true] {
-        let (select, update) = composite_sql(min_keep);
-        for sql in [select, update] {
+        {
+            let sql = composite_sql(min_keep);
             // The exact predicates the single-condition policies run.
             assert!(sql.contains(max_age_expired!("$2")), "{sql}");
             assert!(sql.contains(no_downloads_idle!("a.", "$3")), "{sql}");
@@ -199,7 +199,6 @@ fn composite_sql_ands_the_single_condition_predicates_2024() {
         }
     }
     assert!(NO_DOWNLOADS_SELECT_SQL.contains(no_downloads_idle!("a.", "$2")));
-    assert!(NO_DOWNLOADS_UPDATE_SQL.contains(no_downloads_idle!("artifacts.", "$2")));
 }
 
 // ── behaviour against Postgres ────────────────────────────────────────────

@@ -619,6 +619,13 @@ pub async fn update_user(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
+    // The pre-mark above cannot reject an API-token validation that read the
+    // user between it and this UPDATE: that entry is dated after the mark.
+    // Marking again now that the change is committed does.
+    if privilege_changed || matches!(payload.is_active, Some(false)) {
+        invalidate_user_token_cache_entries(id);
+    }
+
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
     // admin is no longer pending a password change, and is never re-evaluated
     // on its own. Reactivating that account while it is still flagged
@@ -1068,6 +1075,82 @@ pub struct ApiTokenResponse {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The repository selector the token is restricted to (#6943), as stored
+    /// at mint (`repo_selector` on the create request, or the restriction a
+    /// repository-restricted credential passed on). Always present: `null`
+    /// for a token with no selector, as on a service-account token listing.
+    #[schema(value_type = Option<Object>, required = true)]
+    pub repo_selector: Option<serde_json::Value>,
+    /// Explicit repository IDs the token is restricted to (from the
+    /// `api_token_repositories` join table), as on a service-account token
+    /// listing. Empty when it has none.
+    pub repository_ids: Vec<Uuid>,
+}
+
+/// The caller-visible tokens of `user_id`, newest first, with each token's
+/// repository restriction (#6943). Shared by `GET /api/v1/users/{id}/tokens`,
+/// `GET /api/v1/users/me/tokens` and `GET /api/v1/profile/access-tokens`;
+/// authorization is the caller's.
+pub(crate) async fn list_api_token_responses(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+) -> Result<Vec<ApiTokenResponse>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        Vec<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+        Option<serde_json::Value>,
+        Vec<Uuid>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT t.id, t.name, t.token_prefix, t.scopes, t.expires_at, t.last_used_at,
+               t.created_at, t.repo_selector,
+               ARRAY(
+                   SELECT r.repo_id FROM api_token_repositories r
+                   WHERE r.token_id = t.id
+                   ORDER BY r.repo_id
+               ) AS repository_ids
+        FROM api_tokens t
+        WHERE t.user_id = $1 AND t.revoked_at IS NULL
+        ORDER BY t.created_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            )| ApiTokenResponse {
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            },
+        )
+        .collect())
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1120,32 +1203,7 @@ async fn list_user_tokens_inner(
     state: &SharedState,
     id: Uuid,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
-        r#"
-        SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
-        FROM api_tokens
-        WHERE user_id = $1 AND revoked_at IS NULL
-        ORDER BY created_at DESC
-        "#,
-        id
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let items = tokens
-        .into_iter()
-        .map(|t| ApiTokenResponse {
-            id: t.id,
-            name: t.name,
-            token_prefix: t.token_prefix,
-            scopes: t.scopes,
-            expires_at: t.expires_at,
-            last_used_at: t.last_used_at,
-            created_at: t.created_at,
-        })
-        .collect();
-
+    let items = list_api_token_responses(&state.db, id).await?;
     Ok(Json(ApiTokenListResponse { items }))
 }
 
@@ -1345,7 +1403,8 @@ pub async fn change_password(
 
 /// Shared password-change for both `POST /users/:id/password` (self-or-admin)
 /// and `POST /users/me/password` (self only). Ownership is enforced by the
-/// caller; the current-password check (`auth.user_id == id && !auth.is_admin`)
+/// caller; the current-password check (own password, unless an admin in an
+/// interactive session)
 /// and the configurable password policy are enforced HERE so both routes keep
 /// the #1315/#1026 invariants. Both routes ride the password-change rate-limit
 /// layer (they are registered in `self_password_router`).
@@ -1373,8 +1432,17 @@ async fn change_password_inner(
         .0
         .ok_or_else(|| AppError::Validation("Cannot change password for SSO users".to_string()))?;
 
-    // For non-admins changing their own password, verify current password
-    if auth.user_id == id && !auth.is_admin {
+    // Changing one's own password needs the current one, except for an admin
+    // in an interactive session. A credential minted from a token (an API
+    // token, or a JWT exchanged from one: `scopes` is `Some`) or restricted to
+    // repositories always needs it, admin or not, so a leaked token cannot
+    // take over its owner's account (GHSA-8jr5-m466-gr96).
+    let token_credential = auth.scopes.is_some()
+        || matches!(
+            auth.access_scope(),
+            crate::models::access_scope::AccessScope::Restricted(_)
+        );
+    if auth.user_id == id && (!auth.is_admin || token_credential) {
         let current_password = payload
             .current_password
             .ok_or_else(|| AppError::Validation("Current password required".to_string()))?;
@@ -2673,11 +2741,18 @@ mod tests {
             expires_at: Some(now),
             last_used_at: None,
             created_at: now,
+            repo_selector: None,
+            repository_ids: vec![],
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["name"], "test_token");
         assert_eq!(json["token_prefix"], "ak_");
         assert!(json["last_used_at"].is_null());
+        // #6943: an unrestricted token reports `repo_selector: null`, present,
+        // not absent (the web reads an absent field as "not reported").
+        assert!(json.as_object().unwrap().contains_key("repo_selector"));
+        assert!(json["repo_selector"].is_null());
+        assert_eq!(json["repository_ids"], serde_json::json!([]));
     }
 
     #[test]
@@ -4529,5 +4604,360 @@ mod password_audit_tests {
             changed, 0,
             "force_password_change must NOT emit PASSWORD_CHANGED (no password changed)"
         );
+    }
+
+    /// #6730: a self password change verifies a current password stored as
+    /// PBKDF2, and the password-history check matches PBKDF2 rows (current
+    /// hash and history table) the same way it matches bcrypt ones.
+    #[tokio::test]
+    async fn pbkdf2_current_and_history_hashes_are_verified_6730() {
+        use crate::services::password_pbkdf2::{phc_for_tests, Digest, MIN_ITERATIONS};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let current = "OldPass!2026";
+        let older = "OlderPass!2025";
+        let current_hash = phc_for_tests(Digest::Sha512, MIN_ITERATIONS, &[8u8; 16], current);
+        let older_hash = phc_for_tests(Digest::Sha256, MIN_ITERATIONS, &[9u8; 16], older);
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&current_hash)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("seed password hash");
+        sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(&older_hash)
+            .execute(&pool)
+            .await
+            .expect("seed password history");
+
+        let reuse_history =
+            check_password_history(&pool, user_id, older, 5, Some(&current_hash)).await;
+        let reuse_current =
+            check_password_history(&pool, user_id, current, 5, Some(&current_hash)).await;
+        let fresh =
+            check_password_history(&pool, user_id, "FreshPass!2027", 5, Some(&current_hash)).await;
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let change = |current_password: &str| {
+            change_password(
+                State(state.clone()),
+                Extension(tdh::make_auth(user_id, &username)),
+                Path(user_id),
+                Json(ChangePasswordRequest {
+                    current_password: Some(current_password.to_string()),
+                    new_password: "NewPass!2027x".to_string(),
+                }),
+            )
+        };
+        let wrong_current = change("NotMyPass!2026").await;
+        let changed = change(current).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        for (label, res) in [
+            ("history row", reuse_history),
+            ("current hash", reuse_current),
+        ] {
+            assert!(
+                matches!(&res, Err(AppError::Validation(m)) if m.contains("used recently")),
+                "{label}: PBKDF2 reuse not detected: {res:?}"
+            );
+        }
+        assert!(fresh.is_ok(), "a fresh password was refused: {fresh:?}");
+        assert!(
+            wrong_current.is_err(),
+            "a wrong current password was accepted"
+        );
+        assert!(
+            changed.is_ok(),
+            "change_password with a PBKDF2 current hash failed: {:?}",
+            changed.err()
+        );
+    }
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod scoped_admin_token_escalation_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: String,
+        bearer: &str,
+        body: serde_json::Value,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::from(Bytes::from(body.to_string())))
+            .expect("request");
+        tdh::send(crate::api::routes::create_router(state.clone()), req)
+            .await
+            .0
+    }
+
+    /// GHSA-8jr5-m466-gr96, through the real router and auth middleware. An
+    /// admin's API token carrying the `admin` scope but restricted to one
+    /// repository is not an administrator: it cannot create an admin user,
+    /// promote a user, or change its owner's password without the current
+    /// one. An unrestricted admin token can still create users, and also needs
+    /// the current password to change its own.
+    #[tokio::test]
+    async fn repo_restricted_admin_token_cannot_escalate() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .expect("promote admin");
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let (open_token, _) = auth_service
+            .generate_api_token(admin_id, "esc-open", vec!["admin".into()], None)
+            .await
+            .expect("mint unrestricted admin token");
+        let (pinned_token, pinned_id) = auth_service
+            .generate_api_token(admin_id, "esc-pinned", vec!["admin".into()], None)
+            .await
+            .expect("mint restricted admin token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(pinned_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token to the fixture repository");
+
+        let new_user = |tag: &str| {
+            let name = format!("esc-{tag}-{}", uuid::Uuid::new_v4().simple());
+            serde_json::json!({
+                "username": name,
+                "email": format!("{name}@test.local"),
+                "password": "Escalation-Test-Passw0rd!",
+                "is_admin": true,
+            })
+        };
+        let pinned_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &pinned_token,
+            new_user("pinned"),
+        )
+        .await;
+        let pinned_promote = call(
+            &fx.state,
+            "PATCH",
+            format!("/api/v1/users/{}", fx.user_id),
+            &pinned_token,
+            serde_json::json!({"is_admin": true}),
+        )
+        .await;
+        let pinned_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &pinned_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &open_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &open_token,
+            new_user("open"),
+        )
+        .await;
+        let promoted: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+            .bind(fx.user_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read fixture user");
+
+        let _ = sqlx::query(
+            "DELETE FROM users WHERE username LIKE 'esc-%' AND email LIKE '%@test.local'",
+        )
+        .execute(&fx.pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            pinned_create,
+            StatusCode::FORBIDDEN,
+            "restricted token creates an admin user"
+        );
+        assert_eq!(
+            pinned_promote,
+            StatusCode::FORBIDDEN,
+            "restricted token promotes a user"
+        );
+        assert!(!promoted, "the fixture user stayed a non-admin");
+        assert!(
+            pinned_password.is_client_error(),
+            "restricted token changes the password without the current one: {pinned_password}"
+        );
+        assert!(
+            open_password.is_client_error(),
+            "an API token changes its owner's password without the current one: {open_password}"
+        );
+        assert!(
+            open_create.is_success(),
+            "unrestricted admin token creates a user: {open_create}"
+        );
+    }
+}
+
+/// #6943: every personal-token listing reports each token's repository
+/// restriction, through the real router and auth middleware.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod token_list_restriction_tests_6943 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(match body {
+                Some(b) => Body::from(Bytes::from(b.to_string())),
+                None => Body::empty(),
+            })
+            .expect("request");
+        let (status, bytes) =
+            tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn item<'a>(list: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        list["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap_or_else(|| panic!("token {id} missing from {list}"))
+    }
+
+    #[tokio::test]
+    async fn token_listings_report_the_repository_restriction() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(fx.user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("fetch user");
+        let session = auth_service
+            .generate_tokens(&user)
+            .expect("mint session")
+            .access_token;
+
+        // Minted through the API: one unrestricted, one with a selector.
+        let selector = serde_json::json!({ "match_repos": [fx.repo_id] });
+        let (status, open) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({"name": "open-6943", "scopes": ["read:artifacts"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{open}");
+        let (status, pinned) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({
+                "name": "pinned-6943",
+                "scopes": ["read:artifacts"],
+                "repo_selector": selector,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        // And one restricted by explicit join-table rows, the form a
+        // service-account `repository_ids` mint stores.
+        let (_, rows_id) = auth_service
+            .generate_api_token(fx.user_id, "rows-6943", vec!["read:artifacts".into()], None)
+            .await
+            .expect("mint rows token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(rows_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token by row");
+
+        let open_id = open["id"].as_str().expect("open id").to_string();
+        let pinned_id = pinned["id"].as_str().expect("pinned id").to_string();
+        let rows_id = rows_id.to_string();
+        let repo = serde_json::json!([fx.repo_id]);
+        for uri in [
+            format!("/api/v1/users/{}/tokens", fx.user_id),
+            "/api/v1/users/me/tokens".to_string(),
+            "/api/v1/profile/access-tokens".to_string(),
+        ] {
+            let (status, list) = call(&fx.state, "GET", &uri, &session, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {list}");
+
+            let t = item(&list, &open_id);
+            assert!(
+                t.as_object().unwrap().contains_key("repo_selector"),
+                "{uri}: an unrestricted token must report repo_selector: null, not omit it: {t}"
+            );
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &pinned_id);
+            assert_eq!(t["repo_selector"], selector, "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &rows_id);
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], repo, "{uri}: {t}");
+        }
     }
 }

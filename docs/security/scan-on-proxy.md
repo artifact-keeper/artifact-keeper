@@ -97,8 +97,36 @@ way.
 (after `./` and empty path components are dropped), in the archive itself or,
 for a conda `.conda`, across its payload tars, is inconclusive before any of
 the checks above run. The metadata check reads one copy of a manifest and the
-scan workspace unpacks the other, so neither can be vouched for. Published
-packages do not carry repeated paths.
+scan workspace unpacks the other, so neither can be vouched for. The one
+exception is a tar (npm, crates, gems, sdists, conda `.tar.bz2`, ...) whose
+copies of a path are all regular files with the same mode and the same bytes:
+every reader gets the same file, whichever copy it takes. pnpm publishes the
+`main` file twice this way, once under a `./` prefix (#6918). Copies that
+differ in any way, links, and copies named by a pax or GNU long-name record
+are still inconclusive, and so is any repeat in a zip or across a `.conda`'s
+payload tars.
+
+**Tar data past the end.** A tar that goes on after its first zero block, or
+after a header that does not read, is inconclusive the same way. The metadata
+check and the scan workspace stop there, while npm only stops at two zero
+blocks in a row and skips a bad header, so it installs entries nothing
+scanned. Published packages end in zero padding.
+
+**Gzip members.** A gzip stream can hold several members one after the other,
+and npm and pip decode all of them. The duplicate check, the metadata readers
+and the scan workspace read every member too, under the same decompression
+budget as a single one, so a file in a later member is scanned and a repeat
+across members is caught. Zero bytes after the last member (up to 1 MiB) are
+padding, which Python's gzip and Node's zlib skip; any other byte there, or a
+longer run of zeros, is inconclusive like tar data past the end.
+
+**Global pax headers.** A tar whose global pax header carries `path`,
+`linkpath`, `size` or a `GNU.sparse.` record is inconclusive the same way.
+pip's tarfile applies a global `path`, `linkpath` and `size` to every later
+member (a global `path` puts them all on one name, and the last one wins), and
+npm applies a global `linkpath`, while the metadata check and the scan
+workspace ignore the header, so the client installs files nothing scanned. A
+global `comment`, as `git archive` writes, is accepted.
 
 **Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
 built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM
@@ -559,7 +587,12 @@ once a backlog is older than the window, uploads queue behind the part of it
 queued more than the window before them, so a backlog that keeps growing still
 needs more worker slots. Rescans come after everything else. Each kind's
 `ak_scan_queue_oldest_pending_seconds` shows how long its oldest due job has
-waited.
+waited, per `priority_band`: `client_waiting`, `hosted`, `backfill`, `legacy`
+(a hosted scan 1.12.0 queued below the backfill, claimed as hosted) and
+`rescan` (rescans and proxy re-grades).
+`POST /api/v1/security/scan` with a `repository_id` and
+`POST /api/v1/admin/rescan-for-inventory` queue one job per artifact, so
+with the queue on no hosted scan runs in the process that took the request.
 
 **Running the worker separately.** With the queue on, `SCAN_WORKER_ENABLED`
 (default `true`) has each instance drain it. In a multi-replica deployment set
@@ -632,18 +665,49 @@ adapter for its background band: `"priority": "background"` in an image scan
 request and `X-Scan-Priority: background` on a filesystem upload. Other scans
 send neither, and an adapter without that band ignores both and scans as usual.
 
-The worker publishes `ak_scan_queue_depth`,
-`ak_scan_queue_oldest_pending_seconds`, `ak_scan_queue_wait_seconds`,
-`ak_scan_queue_consumers`, `ak_scan_worker_slots_in_flight`,
-`ak_scan_worker_slots_capacity`, `ak_scan_jobs_total` and
-`ak_scan_job_duration_seconds`. Depth with no consumers means nothing drains the
-queue, depth with the slots at capacity means add workers. Every worker reads
-the same table, so take `max()` of the depth, oldest-pending and consumers
-gauges across pods, never `sum()`. The slots are per pod and do add up, and the
-wait and duration histograms export buckets, so `histogram_quantile()` works
-across workers. The in-flight
-table's `ak_proxy_scan_queue_refused_total` and `ak_proxy_scan_abandoned_total`
-still count the pulls that take that path.
+**API pods without grype.** A backend without `grype` on its `PATH` never
+starts it: a scan that needs grype fails (never clean). Stored verdicts are
+compared against the CVE scanner versions of the live scan workers: each
+worker records its own on every sweep (`scan_worker_scanner_versions`), a
+verdict graded by any live worker is reused, and a version no worker reported
+for two minutes stops counting (with every worker down, the TTL alone decides,
+as for an unknown version). Run the API pods without grype and
+`SCAN_WORKER_ENABLED=false`, and the workers with it. The proxy scans the queue
+cannot carry (listed above) still run in the API process and fail closed there,
+and a `fail_open` OCI pull is served `pending` and never scanned, so keep grype
+on the API pods while repositories need those. At startup the backend logs an
+error when grype is missing and the queue is off, or when it is missing on a
+worker.
+
+Every instance with the queue on, worker or not, publishes
+`ak_scan_queue_depth{kind,priority_band,state}`,
+`ak_scan_queue_oldest_pending_seconds{kind,priority_band}` and
+`ak_scan_queue_consumers`, so they keep reporting with the workers scaled to
+zero. The worker publishes `ak_scan_queue_wait_seconds{kind,priority_band}`,
+`ak_scan_worker_slots_in_flight`, `ak_scan_worker_slots_capacity`,
+`ak_scan_jobs_total` and `ak_scan_job_duration_seconds`. Depth with no
+consumers means nothing drains the queue, depth with the slots at capacity
+means add workers. Every instance reads the same table, so take `max()` of the
+depth, oldest-pending and consumers gauges across pods, never `sum()`, then
+add up the bands: `sum by (kind) (max by (kind, priority_band) (ak_scan_queue_depth{state="pending"}))`.
+The slots are per pod and do add up, and the wait and duration histograms
+export buckets, so `histogram_quantile()` works across workers.
+
+`ak_scans_in_flight{scanner}` counts the scanner runs in progress on each
+instance, on every scan path (queued, in-process, proxy pulls, repository and
+admin rescans), labelled by scan type (`grype`, `dependency`, `image`,
+`filesystem`, `incus`, `openscap` and so on). It is per pod, so `sum()` it. A
+scan waiting for the Trivy scanner adapter to become ready counts while it
+waits. To wake a scanner adapter scaled to zero, use pending depth above zero
+or `increase(ak_scanner_health_check_failures_total{scanner="trivy"}[1m]) > 0`,
+which counts every failed readiness attempt on image and filesystem scans.
+`sum(ak_scans_in_flight{scanner=~"image|filesystem|incus"}) > 0` works for
+this only when `SCANNER_ADAPTER_READY_TIMEOUT_SECS` is longer than the scrape
+interval: the default gate gives up after three attempts, at most about 16 s,
+often between two scrapes.
+A scan type that never ran on an instance has no series, so a `sum()` over it
+returns nothing rather than 0; add `or vector(0)` where an autoscaler (KEDA,
+for one) needs a number.
 
 ## Verdicts and freshness
 

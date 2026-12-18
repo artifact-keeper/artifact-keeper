@@ -33,7 +33,6 @@
 //! resolve to `None` — callers must treat `None` as "unknown", never as a
 //! sentinel address.
 
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -57,82 +56,13 @@ pub struct ClientIpConfig {
     pub xff_trusted_for_authz: bool,
 }
 
-/// The two trust grades of resolved client address; see the module docs.
-#[derive(Debug, Clone, Copy)]
-struct ClientIpContext {
-    /// Best-effort address ([`current_client_ip`]): rate-limit keying,
-    /// upload guard, telemetry.
-    best: Option<IpAddr>,
-    /// Authorization-grade address ([`current_verified_client_ip`]):
-    /// `allowed_cidrs` (#1849) and auth-audit attribution only.
-    verified: Option<IpAddr>,
-}
-
-tokio::task_local! {
-    /// The resolved client-IP context of the request currently being
-    /// handled.
-    ///
-    /// [`client_ip_context_middleware`] scopes this around the downstream
-    /// request future; the scope wraps the future, not the OS task, so it
-    /// is correct under HTTP/2 multiplexing. A future detached with
-    /// `tokio::spawn` does NOT inherit the value, which fails closed for
-    /// IP-conditioned authorization (#1849): code that needs an address in
-    /// a detached task must capture it first with [`current_client_ip`] /
-    /// [`current_verified_client_ip`].
-    static CURRENT_CLIENT_IP: ClientIpContext;
-}
-
-/// The best-effort client IP of the in-flight request, or `None` when
-/// called outside a request scope (background jobs, startup, detached
-/// tasks) or when the address could not be resolved. Mirrors
-/// [`crate::api::middleware::tracing::current_correlation_id`].
-///
-/// This grade is for availability/attribution consumers (rate-limit
-/// keying, upload guard, telemetry). Authorization and auth-audit IP
-/// attribution MUST use [`current_verified_client_ip`] instead: behind a
-/// non-appending proxy this address can be attacker-controlled.
-pub fn current_client_ip() -> Option<IpAddr> {
-    CURRENT_CLIENT_IP.try_with(|ctx| ctx.best).ok().flatten()
-}
-
-/// The authorization-grade client IP of the in-flight request
-/// ([`resolve_verified_client_ip`]), or `None` outside a request scope or
-/// when the address is not verified. ONLY permission `allowed_cidrs`
-/// authorization (#1849) and auth-audit IP attribution may consume this
-/// grade; `None` means "client unknown" and those consumers fail closed on
-/// it, never treating it as a sentinel address.
-pub fn current_verified_client_ip() -> Option<IpAddr> {
-    CURRENT_CLIENT_IP
-        .try_with(|ctx| ctx.verified)
-        .ok()
-        .flatten()
-}
-
-/// Runs `fut` with BOTH grades resolving to `ip` — an explicitly scoped
-/// address asserts a verified fact (the caller established its caller's
-/// address out of band), so it is authorization-grade by construction.
-/// Signature and semantics are unchanged for existing callers; the
-/// middleware uses [`with_client_ip_context`] to scope the two grades
-/// independently.
-pub async fn with_client_ip_scope<F: Future>(ip: Option<IpAddr>, fut: F) -> F::Output {
-    with_client_ip_context(ip, ip, fut).await
-}
-
-/// Runs `fut` with [`current_client_ip`] resolving to `best` and
-/// [`current_verified_client_ip`] resolving to `verified` — the scoping
-/// [`client_ip_context_middleware`] applies to each request. Public so
-/// tests (and any future non-HTTP entry point that can vouch for one grade
-/// but not the other) can exercise the fail-closed paths — best-effort
-/// address present, verified `None` — without standing up a router.
-pub async fn with_client_ip_context<F: Future>(
-    best: Option<IpAddr>,
-    verified: Option<IpAddr>,
-    fut: F,
-) -> F::Output {
-    CURRENT_CLIENT_IP
-        .scope(ClientIpContext { best, verified }, fut)
-        .await
-}
+// The request-scoped client-IP task-local and its accessors live in
+// crate::util::request_context (#6740), below the web layer, so services
+// read the address without depending on api. Re-exported here so every
+// existing path keeps working.
+pub use crate::util::request_context::{
+    current_client_ip, current_verified_client_ip, with_client_ip_context, with_client_ip_scope,
+};
 
 /// Authorization-grade client-IP resolution: the ONLY resolution
 /// authorization (#1849 `allowed_cidrs`) and auth-audit IP attribution may

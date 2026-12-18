@@ -103,9 +103,23 @@ inline proxy scan), and it has an upstream to replace a corrupt copy from
 - The new bytes are spooled in the upload staging directory
   (`AK_UPLOAD_STAGING_DIR`, default `<STORAGE_PATH>/.incoming`) while they are
   checked, so a repair needs free space there for one copy of the blob.
-- A `HEAD`, a range for part of the object and a presigned redirect
-  (`PRESIGNED_DOWNLOADS_ENABLED`) read no whole object here, so they do not
-  detect corruption and do not start a repair.
+- A `HEAD` and a range for part of the object read no whole object here, so
+  they do not detect corruption and do not start a repair.
+- A presigned redirect (`PRESIGNED_DOWNLOADS_ENABLED`) also reads no bytes in
+  the request. For a blob the Remote holds as a stored copy (an `oci_blobs`
+  row), the redirect starts a background check about once per
+  `OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS` (default 86400, 24 hours; clamped
+  to 1 second..365 days) per blob per replica (#5217). The redirect is not
+  delayed. The check hashes the stored object, at most a few at a time; an
+  intact blob records the check time. On a mismatch it runs the same upstream
+  repair. The pull that started the check has already been redirected to the
+  bad bytes, and the client's digest check rejects them. Until a repair
+  succeeds, later pulls of that blob on the same replica are not redirected:
+  they take the verified serve above, which refuses or repairs the object. A
+  failed read or repair is retried after a few minutes, not on every pull.
+- Pull-through blobs that live only in the proxy cache are still redirected
+  without this check; the follow-up issue linked from #5217 tracks that path.
+  Hosted repositories have no upstream and are not checked.
 
 Hosted (local and staging) repositories have no upstream and keep the `502`.
 

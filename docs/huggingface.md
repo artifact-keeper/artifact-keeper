@@ -44,10 +44,16 @@ outlive the upstream, for example on an instance that will be disconnected.
 Model info at a branch (`main`) and other mutable paths are revalidated after
 the TTL (5 minutes by default), and a raised TTL only applies to an entry
 from its next revalidation, so raising it after seeding leaves the entries
-already cached on the old lifetime. Paths at a 40-character commit sha
+already cached on the old lifetime. Files at a 40-character commit sha
 (`<model>/resolve/<sha>/...`, which is how `snapshot_download` fetches its
-files, and model info and tree listings at a sha) are immutable cache entries
-and are never revalidated, whatever the TTL (#5283):
+files) are immutable cache entries and are never revalidated, whatever the
+TTL (#5283). Model info and tree listings at a sha are revalidated after the
+TTL like model info at a branch (#6652): when the upstream is another
+Artifact Keeper's hosted repository, a file added to a revision is listed
+under the same `sha`, and a listing cached forever would hide it. For a
+Remote that must keep serving after the upstream goes away, raise the TTL as
+below or switch the repository to `cache_only` (see
+[Proxy cache freshness](proxy-cache-freshness.md)):
 
 ```bash
 curl -X PUT https://registry.example.com/api/v1/repositories/hf-remote/cache-ttl \

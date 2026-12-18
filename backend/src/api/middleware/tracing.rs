@@ -8,7 +8,6 @@
 use crate::api::middleware::rate_limit::CidrRange;
 use axum::{extract::Request, http::header::HeaderValue, middleware::Next, response::Response};
 use std::net::IpAddr;
-use uuid::Uuid;
 
 /// The header name for correlation IDs.
 pub const CORRELATION_ID_HEADER: &str = "X-Correlation-ID";
@@ -85,106 +84,14 @@ pub fn resolve_correlation_id(
     (correlation_id, request_id)
 }
 
-/// Hard cap on a correlation ID, in bytes (#2414).
-///
-/// The header is caller-controlled and unauthenticated, and audited public
-/// paths (e.g. login failures) persist the value per event — an unbounded
-/// value would let an attacker write hundreds of KB into the audit table,
-/// tracing spans, and response headers on every request. 256 bytes is far
-/// beyond any real correlation scheme (UUIDs are 36, W3C trace IDs 32).
-/// Values over the cap are truncated, and the TRUNCATED value is the
-/// canonical ID everywhere: request extension, task-local, trace span,
-/// response-header echo, and audit row. Prefix truncation permits deliberate
-/// collisions, but callers can already reuse arbitrary IDs — correlation
-/// grouping is never authenticated evidence.
-pub const CORRELATION_ID_MAX_BYTES: usize = 256;
-
-/// Clamp a correlation value to [`CORRELATION_ID_MAX_BYTES`], cutting at a
-/// UTF-8 character boundary. Header-derived values are ASCII (hyper rejects
-/// non-visible-ASCII in `to_str`), but programmatic callers of
-/// `AuditEntry::correlation` may pass arbitrary UTF-8. Borrows rather than
-/// owns so callers copy only the bounded prefix — truncating an owned
-/// String would keep the oversized allocation's full capacity alive for as
-/// long as the value lives (a whole request scope, per request).
-pub(crate) fn clamp_correlation_value(value: &str) -> &str {
-    if value.len() > CORRELATION_ID_MAX_BYTES {
-        let mut cut = CORRELATION_ID_MAX_BYTES;
-        while !value.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &value[..cut]
-    } else {
-        value
-    }
-}
-
-/// Extension that holds the correlation ID for the current request.
-///
-/// The inner value is private (#2414): every construction path goes through
-/// [`CorrelationId::new`]'s clamp, so no caller can smuggle an over-cap
-/// value past it with a tuple literal.
-#[derive(Debug, Clone)]
-pub struct CorrelationId(String);
-
-impl CorrelationId {
-    /// Build a correlation ID from a caller-supplied value, clamping it to
-    /// [`CORRELATION_ID_MAX_BYTES`] so one canonical (possibly truncated)
-    /// value flows to the span, response header, task-local, and audit rows.
-    /// Copies only the bounded prefix, never the caller's full buffer.
-    pub fn new(id: impl AsRef<str>) -> Self {
-        Self(clamp_correlation_value(id.as_ref()).to_owned())
-    }
-
-    pub fn generate() -> Self {
-        Self(Uuid::new_v4().to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl std::fmt::Display for CorrelationId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-tokio::task_local! {
-    /// The correlation ID of the request currently being handled (#2414).
-    ///
-    /// `correlation_id_middleware` scopes this around the downstream request
-    /// future, so anything `.await`ed while handling the request — handlers,
-    /// service calls, audit emitters — observes the request's correlation ID
-    /// without threading it through every signature. The scope wraps the
-    /// future, not the OS task, so it is correct under HTTP/2 multiplexing.
-    /// A future detached with `tokio::spawn` does NOT inherit the value;
-    /// code that emits audit entries from a detached task must capture the
-    /// ID first (no current emitter does).
-    static CURRENT_CORRELATION: CorrelationId;
-}
-
-/// The correlation ID of the in-flight request, when called from within a
-/// request future wrapped by [`correlation_id_middleware`]; `None` from
-/// background jobs, startup code, and detached tasks (#2414).
-pub fn current_correlation_id() -> Option<CorrelationId> {
-    CURRENT_CORRELATION.try_with(Clone::clone).ok()
-}
-
-/// Runs `fut` with [`current_correlation_id`] resolving to `id` — the same
-/// scoping the middleware applies to each request. Public so tests (and any
-/// future non-HTTP entry point that has its own correlation handle, e.g. a
-/// job runner) can establish a scope without standing up a router.
-pub async fn with_correlation_scope<F: std::future::Future>(
-    id: CorrelationId,
-    fut: F,
-) -> F::Output {
-    CURRENT_CORRELATION.scope(id, fut).await
-}
+// The correlation ID, its cap and its request-scoped task-local live in
+// crate::util::request_context (#6740), below the web layer, so services
+// and audit code read them without depending on api. Re-exported here so
+// every existing path keeps working.
+pub(crate) use crate::util::request_context::clamp_correlation_value;
+pub use crate::util::request_context::{
+    current_correlation_id, with_correlation_scope, CorrelationId, CORRELATION_ID_MAX_BYTES,
+};
 
 /// Whether a present `traceparent` carries W3C-conformant field widths.
 ///
@@ -752,6 +659,7 @@ fn parse_log_probe_requests(value: Option<&str>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn test_correlation_id_generate() {
@@ -966,7 +874,7 @@ mod tests {
         // The point of the borrow-based clamp: only the bounded prefix is
         // copied. Truncating an owned String instead would retain the full
         // oversized capacity for the life of the request scope.
-        assert!(id.0.capacity() <= CORRELATION_ID_MAX_BYTES);
+        assert!(id.capacity() <= CORRELATION_ID_MAX_BYTES);
     }
 
     // #4677: a trusted gateway's `x-request-id` becomes the correlation ID.
@@ -1132,7 +1040,7 @@ mod tests {
     #[tokio::test]
     async fn test_with_correlation_scope_bounds_the_value() {
         let seen = with_correlation_scope(CorrelationId::new("scoped-id"), async {
-            current_correlation_id().map(|c| c.0)
+            current_correlation_id().map(CorrelationId::into_string)
         })
         .await;
         assert_eq!(seen.as_deref(), Some("scoped-id"));

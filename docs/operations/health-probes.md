@@ -112,6 +112,16 @@ OpenSearch that `READYZ_REQUIRE_SEARCH=true` makes required appears under
 }
 ```
 
+## TLS key exchange (`crypto`)
+
+`/health` also carries a `crypto` block: for each outbound TLS path (the
+rustls provider, native-tls/OpenSSL, and Postgres), the key exchange groups it
+offers and whether they include hybrid post-quantum key exchange
+(X25519MLKEM768). It is informational and never changes `status`. The linked
+library's version is only included with `EXPOSE_DETAILED_HEALTH=true`. See
+[Post-quantum readiness](../security/post-quantum-readiness.md) for the fields
+and what each path covers.
+
 ## Storage outages and full storage
 
 Storage never gates readiness: every replica shares the same object store, so

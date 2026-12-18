@@ -719,7 +719,7 @@ pub fn router() -> Router<SharedState> {
         // Package download, upload, and withdrawal
         .route(
             "/:repo_key/:subdir/:filename",
-            get(download_package)
+            get(download_package_ranged)
                 .put(upload_package_put)
                 .delete(withdraw_package),
         )
@@ -1034,14 +1034,20 @@ async fn download_package_with_token(
     headers: HeaderMap,
     ctx: crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
-    download_package(
+    // The gated serve is called by name here, like the plain route's, so the
+    // #4099 source invariant sees this route reach the scan-on-proxy gate;
+    // the range is applied to its response, as `download_package_ranged`
+    // does (#4183).
+    let is_head = ctx.is_head;
+    let response = download_package(
         state,
         auth,
         Path((repo_key, subdir, filename)),
-        headers,
+        headers.clone(),
         ctx,
     )
-    .await
+    .await?;
+    proxy_helpers::apply_range_to_streamed_serve(response, &headers, is_head)
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,7 +1392,7 @@ fn is_conda_v2(filename: &str) -> bool {
     filename.ends_with(".conda")
 }
 
-fn is_conda_package(filename: &str) -> bool {
+pub(crate) fn is_conda_package(filename: &str) -> bool {
     filename.ends_with(".conda") || filename.ends_with(".tar.bz2")
 }
 
@@ -6990,6 +6996,49 @@ async fn virtual_package_validator(
     None
 }
 
+/// The package route: [`download_package`], with the client's `Range` applied to
+/// a whole-file `200` (#4183). An installer that loses a connection midway
+/// through a large package resumes it with `Range` instead of fetching it
+/// again, and every package response advertises `Accept-Ranges: bytes`.
+/// Hosted, Remote and Virtual serves are ranged the same way, by the helper
+/// the Alpine, Hugging Face and generic download routes share: `206` with
+/// `Content-Range`, `416 bytes */N` past the end, `If-Range` against the
+/// package's sha256 ETag, and a HEAD reports the whole file.
+///
+/// The range is applied only to the response [`download_package`] returns,
+/// so every serve, ranged or not, passes that function's quarantine and
+/// scan-on-proxy gates first (#4099 invariant).
+async fn download_package_ranged(
+    state: State<SharedState>,
+    auth: Extension<Option<AuthExtension>>,
+    path: Path<(String, String, String)>,
+    request_headers: HeaderMap,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let is_head = ctx.is_head;
+    let response = download_package(state, auth, path, request_headers.clone(), ctx).await?;
+    proxy_helpers::apply_range_to_streamed_serve(response, &request_headers, is_head)
+}
+
+/// Whether a package request counts as a download (#4183): a whole-file
+/// request, or a range that starts at byte 0. An installer resuming an
+/// interrupted package already counted the first attempt.
+fn range_counts_as_download(headers: &HeaderMap, is_head: bool) -> bool {
+    if is_head {
+        return true;
+    }
+    match headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(range) => {
+            let spec = range.trim().strip_prefix("bytes=").unwrap_or("");
+            spec.starts_with("0-") || !spec.contains('-')
+        }
+    }
+}
+
 async fn download_package(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -7152,14 +7201,17 @@ async fn download_package(
                     // reported as invisible included -- while a 404/502 still counts nothing.
                     // Keyed on the proxy-cache path this fetch commits under, so the count
                     // lines up with the catalog row the artifact listing renders.
-                    proxy_helpers::record_proxy_download(
-                        &state,
-                        repo.id,
-                        &repo_key,
-                        &upstream_path,
-                        &ctx,
-                    )
-                    .await;
+                    // A resume (a window past byte 0) is not a download.
+                    if range_counts_as_download(&request_headers, ctx.is_head) {
+                        proxy_helpers::record_proxy_download(
+                            &state,
+                            repo.id,
+                            &repo_key,
+                            &upstream_path,
+                            &ctx,
+                        )
+                        .await;
+                    }
                     return Ok(response);
                 }
             }
@@ -7338,6 +7390,46 @@ async fn download_package(
         return Ok(probe);
     }
 
+    // #4183: a proper sub-range is read with the backend's ranged read, so
+    // a resume of the last megabyte of a large package does not read the
+    // rest of it. A whole-object request takes the stream below.
+    let etag = validator.etag();
+    let range = proxy_helpers::effective_range(&request_headers, Some(&etag), ctx.is_head);
+    let ranged = crate::api::handlers::repositories::ranged_storage_response(
+        storage.clone(),
+        &artifact.storage_key,
+        range,
+        artifact.size_bytes.max(0) as u64,
+        vec![
+            (
+                CONTENT_TYPE,
+                conda_package_content_type(&filename).to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", filename),
+            ),
+            (ETAG, etag.clone()),
+            (
+                axum::http::header::LAST_MODIFIED,
+                http_date(artifact.updated_at),
+            ),
+            (
+                axum::http::HeaderName::from_static("x-checksum-sha256"),
+                artifact.checksum_sha256.clone(),
+            ),
+        ],
+    )
+    .map_err(|e| e.into_response())?;
+    if let Some((response, start)) = ranged {
+        // A resume (a window past byte 0) and a refused range are not
+        // downloads; a ranged fetch from byte 0 is.
+        if response.status() == StatusCode::PARTIAL_CONTENT && start == 0 {
+            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+        }
+        return Ok(response);
+    }
+
     let stream = storage
         .get_stream(&artifact.storage_key)
         .await
@@ -7428,6 +7520,7 @@ async fn serve_scanned_conda_package(
     let file = CondaScannedPackage {
         proxy,
         upstream_url,
+        streaming_fill_mode: crate::services::proxy_service::StreamingFillMode::DetachOnDrop,
     };
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await
 }
@@ -7516,11 +7609,13 @@ pub(crate) async fn warm_remote_package(
                 let file = CondaScannedPackage {
                     proxy,
                     upstream_url,
+                    streaming_fill_mode:
+                        crate::services::proxy_service::StreamingFillMode::StopOnDrop,
                 };
                 return proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await;
             }
         }
-        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format(
+        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format_with_mode(
             proxy,
             remote.id,
             &remote.key,
@@ -7530,6 +7625,7 @@ pub(crate) async fn warm_remote_package(
             Some(filename),
             crate::models::repository::RepositoryFormat::Conda,
             false,
+            crate::services::proxy_service::StreamingFillMode::StopOnDrop,
         )
         .await
     }
@@ -7581,6 +7677,9 @@ pub(crate) async fn warm_scan_policy(
 struct CondaScannedPackage<'a> {
     proxy: &'a crate::services::proxy_service::ProxyService,
     upstream_url: &'a str,
+    /// A warm enforces its own item deadline, so its over-cap fill must stop
+    /// with the body (#6488). A client download keeps the detached drain.
+    streaming_fill_mode: crate::services::proxy_service::StreamingFillMode,
 }
 
 #[async_trait::async_trait]
@@ -7641,7 +7740,7 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
         // UNRECORDED-PROXY-SERVE: counted by the caller,
         // `proxy_helpers::serve_scanned_proxy_file`, which records this
         // over-cap serve once it resolves.
-        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format(
+        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format_with_mode(
             self.proxy,
             req.repo_id,
             req.repo_key,
@@ -7651,6 +7750,7 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
             Some(req.filename),
             crate::models::repository::RepositoryFormat::Conda,
             req.is_head(),
+            self.streaming_fill_mode,
         )
         .await
     }
@@ -10755,7 +10855,7 @@ async fn store_conda_package(
             repo.upstream_url.as_deref().unwrap_or(repo.key.as_str()),
             extracted.as_ref(),
         ),
-        conda_identity::process_alias_map(),
+        &conda_identity::process_alias_map(),
     );
     if let Some(error) = &identity.purl_error {
         tracing::warn!(
@@ -22262,7 +22362,6 @@ mod scan_on_upload_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod virtual_channel_tests {
     //! Virtual conda channel merge semantics: hosted members own their names
@@ -25271,7 +25370,7 @@ mod rattler_token_layout_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     //! #4585: the scan-on-proxy gate on conda Remote and Virtual package
@@ -28309,6 +28408,142 @@ mod package_conditional_tests {
         rig.cleanup().await;
     }
 
+    /// Assert the `Range` contract for `key` on every layout (#4183): the 200
+    /// advertises `Accept-Ranges: bytes` and its length; a window is a 206
+    /// with `Content-Range` and exactly those bytes; a suffix range is the
+    /// tail; a start past the end is `416 bytes */N`; `If-Range` with the
+    /// package's ETag keeps the range and a stale one gets the whole file.
+    async fn assert_ranged(state: &SharedState, key: &str, sha: &str, bytes: &[u8]) {
+        use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE};
+        let n = bytes.len();
+        let etag = format!("\"{sha}\"");
+        for uri in layouts(key) {
+            let (status, body, headers) = get(state, &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(&body[..], bytes, "{uri}");
+            assert_eq!(headers[ACCEPT_RANGES], "bytes", "{uri}");
+            assert_eq!(headers[CONTENT_LENGTH], n.to_string().as_str(), "{uri}");
+
+            let (status, body, headers) = get(state, &uri, &[("range", "bytes=0-9")]).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{uri} bytes=0-9");
+            assert_eq!(&body[..], &bytes[..10], "{uri} bytes=0-9");
+            assert_eq!(
+                headers[CONTENT_RANGE],
+                format!("bytes 0-9/{n}").as_str(),
+                "{uri}"
+            );
+            assert_eq!(headers[CONTENT_LENGTH], "10", "{uri}");
+            assert_eq!(headers[ETAG], etag.as_str(), "{uri}: a 206 keeps the ETag");
+
+            let (status, body, _) = get(state, &uri, &[("range", "bytes=-5")]).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{uri} bytes=-5");
+            assert_eq!(&body[..], &bytes[n - 5..], "{uri} bytes=-5");
+
+            let past = format!("bytes={n}-");
+            let (status, body, headers) = get(state, &uri, &[("range", past.as_str())]).await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{uri} {past}");
+            assert!(body.is_empty(), "{uri}: a 416 has no body");
+            assert_eq!(
+                headers[CONTENT_RANGE],
+                format!("bytes */{n}").as_str(),
+                "{uri}"
+            );
+
+            let (status, body, _) = get(
+                state,
+                &uri,
+                &[("range", "bytes=10-19"), ("if-range", etag.as_str())],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::PARTIAL_CONTENT,
+                "{uri} If-Range current"
+            );
+            assert_eq!(&body[..], &bytes[10..20], "{uri} If-Range current");
+            let (status, body, _) = get(
+                state,
+                &uri,
+                &[("range", "bytes=10-19"), ("if-range", "\"0000\"")],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: a stale If-Range is the whole file"
+            );
+            assert_eq!(&body[..], bytes, "{uri}");
+        }
+    }
+
+    /// #4183 review: a resume is not a download; a whole file, a HEAD, a
+    /// range from byte 0 and a malformed range (served whole) are.
+    #[test]
+    fn only_whole_files_and_ranges_from_zero_count_as_downloads_4183() {
+        let with = |r: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(axum::http::header::RANGE, r.parse().unwrap());
+            h
+        };
+        assert!(range_counts_as_download(&HeaderMap::new(), false));
+        assert!(range_counts_as_download(&with("bytes=500-"), true));
+        assert!(range_counts_as_download(&with("bytes=0-99"), false));
+        assert!(range_counts_as_download(&with("bytes=0-"), false));
+        assert!(range_counts_as_download(&with("pages=3"), false));
+        assert!(!range_counts_as_download(&with("bytes=500-"), false));
+        assert!(!range_counts_as_download(&with("bytes=-100"), false));
+    }
+
+    #[tokio::test]
+    async fn hosted_remote_and_virtual_packages_honour_range_4183() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let remote_bytes = b"remote package bytes for the #4183 range test, long enough".to_vec();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/noarch/{FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_bytes.clone()))
+            .mount(&server)
+            .await;
+        let rig = VirtualRig::new(pool, &server.uri()).await;
+        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(rig.hosted_id)
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+
+        let hosted_bytes = b"hosted package bytes for the #4183 range test, long enough".to_vec();
+        let hosted_sha = seed_hosted_package(&rig.state, rig.hosted_id, &hosted_bytes).await;
+        assert_ranged(&rig.state, &hosted_key, &hosted_sha, &hosted_bytes).await;
+        assert_ranged(&rig.state, &rig.virtual_key, &hosted_sha, &hosted_bytes).await;
+
+        // Remote, cold: the first request is a range. It is answered from the
+        // upstream body as a 206 with exactly the window, and the cache still
+        // fills with the whole file (the upstream is never sent `Range`).
+        let (status, body, headers) = get(
+            &rig.state,
+            &format!("/conda/{}/noarch/{FILE}", rig.remote_key),
+            &[("range", "bytes=5-14")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT, "cold Remote range");
+        assert_eq!(&body[..], &remote_bytes[5..15], "cold Remote range");
+        assert_eq!(
+            headers[axum::http::header::CONTENT_RANGE],
+            format!("bytes 5-14/{}", remote_bytes.len()).as_str()
+        );
+        let remote_sha =
+            wait_for_catalog(&rig.pool, rig.remote_id, &format!("noarch/{FILE}")).await;
+        assert_ranged(&rig.state, &rig.remote_key, &remote_sha, &remote_bytes).await;
+
+        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            .bind(rig.remote_id)
+            .execute(&rig.pool)
+            .await;
+        rig.cleanup().await;
+    }
+
     /// A quarantined hosted package is refused before any validator is
     /// consulted: a conditional request is 409, never a 304.
     #[tokio::test]
@@ -28335,8 +28570,18 @@ mod package_conditional_tests {
             &[("if-none-match", etag.as_str())],
         )
         .await;
+        // #4183: a range of a held package is refused the same way, so it
+        // cannot be fetched in pieces past the gate.
+        let (ranged, body, _) = get(
+            &state,
+            &format!("/conda/{}/noarch/{FILE}", fx.repo_key),
+            &[("range", "bytes=0-3")],
+        )
+        .await;
         fx.teardown().await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(ranged, StatusCode::CONFLICT, "a range of a held package");
+        assert!(!body.starts_with(b"held"), "no package bytes are served");
     }
 
     /// #4181: a hosted package request reads the database in ONE statement
@@ -28513,6 +28758,7 @@ mod package_gate_router_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -28550,6 +28796,7 @@ mod duplicate_entry_tests {
         let file = CondaScannedPackage {
             proxy: &proxy,
             upstream_url: "http://upstream.invalid",
+            streaming_fill_mode: crate::services::proxy_service::StreamingFillMode::DetachOnDrop,
         };
         let good: &[u8] = br#"{"name":"demo","version":"1.0.0"}"#;
         let other: &[u8] = br#"{"name":"other","version":"9.9.9"}"#;
@@ -28594,6 +28841,7 @@ mod duplicate_entry_tests {
 
 /// #5484: the conda path token is checked as the password of the user named
 /// `token`; a TOTP-enrolled account must not pass on its password.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod path_token_totp_5484 {
     use super::authenticate_with_token;
@@ -28646,5 +28894,49 @@ mod path_token_totp_5484 {
             Some(axum::http::StatusCode::UNAUTHORIZED)
         );
         assert_eq!(allowed.ok(), Some(id));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates a channel's repodata at its last sync, so on
+    /// main it was held. The young package stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_repodata_and_holds_the_young_package_7237() {
+        let repodata = br#"{"info":{"subdir":"noarch"},"packages":{},"packages.conda":{}}"#;
+        tdh::assert_age_policy_statuses(
+            "conda",
+            super::router,
+            vec![
+                file("channeldata.json", br#"{"packages":{}}"#, true),
+                file("noarch/current_repodata.json", repodata, true),
+                file("noarch/repodata.json", repodata, true),
+                file("noarch/old-1.0-0.tar.bz2", b"old package", false),
+                file("noarch/young-2.0-0.tar.bz2", b"young package", true),
+            ],
+            &[
+                ("noarch/old-1.0-0.tar.bz2", OK),
+                ("noarch/young-2.0-0.tar.bz2", HELD),
+                ("channeldata.json", OK),
+                ("noarch/current_repodata.json", OK),
+                ("noarch/repodata.json", OK),
+            ],
+        )
+        .await;
     }
 }

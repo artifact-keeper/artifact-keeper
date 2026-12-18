@@ -289,6 +289,25 @@ pub(crate) fn request_ip_sql_ref() -> String {
     }
 }
 
+/// The in-flight request's VERIFIED client IP (#1849), read the same way by
+/// [`PermissionService::check_repository_action`] and its set form
+/// [`PermissionService::repository_access_set`] so the two cannot drift.
+/// `None` outside a request scope or behind an unasserted trusted proxy,
+/// which fails conditioned rules closed.
+fn verified_client_ip() -> Option<std::net::IpAddr> {
+    crate::api::middleware::client_ip::current_verified_client_ip()
+}
+
+/// The repositories [`PermissionService::repository_access_set`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessCandidates<'a> {
+    /// These repositories.
+    Ids(&'a [Uuid]),
+    /// Every `private` repository, so a caller that wants all of them need
+    /// not send their ids.
+    AllPrivate,
+}
+
 /// How long cached permission entries remain valid before a fresh DB lookup.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -466,6 +485,12 @@ impl PermissionService {
             .await
     }
 
+    /// The single-repository decision. [`Self::repository_access_set`] is
+    /// its set form (GHSA-m5cg-2v6v-hf7w) and restates the same rules in one
+    /// query for many repositories: a change to the rules here must be made
+    /// there too. `user_can_access_repo_agrees_with_the_set_form_db` and the
+    /// randomised `set_form_matches_single_path_randomised_db`
+    /// (`repository_service` tests) fail when the two disagree.
     async fn check_repository_action_on(
         &self,
         user_id: Uuid,
@@ -485,7 +510,7 @@ impl PermissionService {
         // without the operator's `XFF_TRUSTED_FOR_AUTHZ` assertion — it is
         // None, which matches nothing: conditioned grants fail closed
         // rather than trust an unverifiable XFF chain.
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = verified_client_ip();
         // `candidate_rules` are the rules naming this principal and target;
         // `applicable_rules` the ones whose IP condition holds. Splitting them
         // lets the same query report how the conditions evaluated (#4677).
@@ -577,6 +602,132 @@ impl PermissionService {
         );
 
         Ok(allowed)
+    }
+
+    /// The set form of `RepositoryService::user_can_access_repo` for
+    /// `action` (GHSA-m5cg-2v6v-hf7w): for each of `candidate_ids`, whether
+    /// the user passes its tenant gate and whether
+    /// [`Self::check_repository_action`] (`is_admin = false`, not the MCP
+    /// surface) allows `action`, in ONE query whatever the number of
+    /// candidates. The aggregate paths used to call the single-repository
+    /// check per candidate, one round trip each (about 0.6 ms, so 600 ms for
+    /// a global reader over 1000 private repositories).
+    ///
+    /// Same rules, keyed by candidate, every lookup a hash join:
+    /// * tenant: any role assignment (global, or on the repository), or an
+    ///   applicable rule with a non-empty action set (`permissions_grant_exists`);
+    /// * action: an `admin` role (global or on the repository) allows; else,
+    ///   when a rule naming the user (directly, as a service account or
+    ///   through a group) on the repository or its project is applicable to
+    ///   this request's IP ([`ip_condition_expr`]), the applicable rules
+    ///   decide alone; else the global and repository roles decide.
+    ///
+    /// Returns the candidates that pass the tenant gate and, unless
+    /// `tenant_only`, whose action check allows `action`, in no particular
+    /// order. `user_can_access_repo_agrees_with_the_set_form_db` pins this
+    /// against the single-repository checks.
+    pub async fn repository_access_set(
+        &self,
+        user_id: Uuid,
+        candidates: AccessCandidates<'_>,
+        action: &str,
+        tenant_only: bool,
+    ) -> Result<Vec<Uuid>> {
+        let (candidate_filter, candidate_ids) = match candidates {
+            AccessCandidates::Ids([]) => return Ok(Vec::new()),
+            AccessCandidates::Ids(ids) => ("r.id = ANY($2)", Some(ids)),
+            AccessCandidates::AllPrivate => {
+                ("r.visibility = 'private' AND $2::uuid[] IS NULL", None)
+            }
+        };
+        let client_ip = verified_client_ip();
+        let query = format!(
+            r#"
+            WITH cand AS (
+                SELECT r.id, r.project_id FROM repositories r WHERE {candidate_filter}
+            ),
+            user_rules AS (
+                SELECT p.target_type, p.target_id, p.actions
+                FROM permissions p
+                WHERE (
+                    (p.principal_type IN ('user', 'service_account') AND p.principal_id = $1)
+                    OR (
+                        p.principal_type = 'group'
+                        AND p.principal_id IN (
+                            SELECT group_id FROM user_group_members WHERE user_id = $1
+                        )
+                    )
+                )
+                AND p.target_type IN ('repository', 'project')
+                AND {ip_ok}
+            ),
+            rule_hits AS (
+                SELECT c.id AS repo_id, u.actions
+                FROM cand c
+                JOIN user_rules u ON u.target_type = 'repository' AND u.target_id = c.id
+                UNION ALL
+                SELECT c.id AS repo_id, u.actions
+                FROM cand c
+                JOIN user_rules u ON u.target_type = 'project' AND u.target_id = c.project_id
+            ),
+            rules AS (
+                SELECT repo_id,
+                       bool_or(actions <> '{{}}') AS tenant,
+                       bool_or($3 = ANY(actions) OR 'admin' = ANY(actions)) AS allows
+                FROM rule_hits
+                GROUP BY repo_id
+            ),
+            user_roles AS (
+                SELECT ra.repository_id, r.permissions
+                FROM role_assignments ra
+                JOIN roles r ON r.id = ra.role_id
+                WHERE ra.user_id = $1
+            ),
+            global_roles AS (
+                SELECT COUNT(*) > 0 AS assigned,
+                       COALESCE(bool_or('admin' = ANY(permissions)), false) AS admin,
+                       COALESCE(
+                           bool_or($3 = ANY(permissions) OR 'admin' = ANY(permissions)),
+                           false
+                       ) AS allows
+                FROM user_roles
+                WHERE repository_id IS NULL
+            ),
+            repo_roles AS (
+                SELECT repository_id AS repo_id,
+                       bool_or('admin' = ANY(permissions)) AS admin,
+                       bool_or($3 = ANY(permissions) OR 'admin' = ANY(permissions)) AS allows
+                FROM user_roles
+                WHERE repository_id IS NOT NULL
+                GROUP BY repository_id
+            )
+            SELECT c.id
+            FROM cand c
+            CROSS JOIN global_roles g
+            LEFT JOIN repo_roles rr ON rr.repo_id = c.id
+            LEFT JOIN rules ru ON ru.repo_id = c.id
+            WHERE (g.assigned OR rr.repo_id IS NOT NULL OR COALESCE(ru.tenant, false))
+              AND (
+                    $5
+                    OR g.admin
+                    OR COALESCE(rr.admin, false)
+                    OR CASE
+                        WHEN ru.repo_id IS NOT NULL THEN ru.allows
+                        ELSE g.allows OR COALESCE(rr.allows, false)
+                    END
+              )
+            "#,
+            ip_ok = ip_condition_expr("p", "$4"),
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*query))
+            .bind(user_id)
+            .bind(candidate_ids)
+            .bind(action)
+            .bind(client_ip.map(|ip| ip.to_string()))
+            .bind(tenant_only)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Check an action for an ANONYMOUS (unauthenticated) caller against

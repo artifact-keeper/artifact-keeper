@@ -20,7 +20,19 @@ host, 2026-09-23:
                                           test build uses 256 codegen units,
                                           #4223; the others not re-measured)
 
-(The non-test library the BIN_SHARD leg also builds for `--bins` peaks at
+Re-measured 2026-11-30 (#6336), same flags, `/usr/bin/time -v` around
+`cargo test --lib --no-run`, x86_64 (grace), after gating the router out of
+every leg and splitting handlers-1 (a-o, 18.7 GiB on main) in two:
+
+    handlers-1 (a-h)    15.2 GiB      services-1    14.4 GiB
+    handlers-3 (i-o)    14.9 GiB      services-2    14.3 GiB
+    handlers-2 (p-z)    16.1 GiB      router        14.8 GiB
+
+About 12 GB of each is the front end for the whole crate (it is done
+before monomorphization, so it is the same in every leg); only splitting
+the crate moves that.
+
+(The non-test library the bins leg (BIN_LEG) builds for `--bins` peaks at
 9.6 GiB in a process of its own. Under sccache that rustc is a child of the
 sccache server, not of cargo, so `/usr/bin/time -v cargo ...` -- and with it
 the peak run-measured-build.sh records on the pool -- does not see it.)
@@ -41,6 +53,14 @@ harness with no test modules peaked at 14.7 GiB, and all five legs ran at
 15.3-18.1 GiB, into swap (#6143). `check` therefore refuses `pub async fn`
 anywhere in test code, and `apply` rewrites it to `pub(crate) async fn`,
 which means the same there.
+
+The same happened again through an UNGATED module (#6336): an ungated test
+module is compiled in every leg, and by late November one of them
+(api/handlers/virtual_token_scope_tests.rs) built the router, while
+handlers-1 also reached it through conda's scan_on_proxy_tests and three
+modules calling a router-building helper in test_db_helpers. `check` now
+fails on an ungated module that builds the router, and a call through such
+a helper counts as building it (see ROUTER_MARKER).
 
 HOW
 ---
@@ -119,8 +139,10 @@ USAGE
                                        the nextest `-E` filterset for SHARD's
                                        leg: skip the tests of ungated modules
                                        assigned to another shard
-    test-shards.py shards              the shard names, one per line (the CI
-                                       matrix is checked against this)
+    test-shards.py shards              the shard names, one per line
+    test-shards.py legs                the CI unit-test legs: every shard,
+                                       then the bins leg (the CI matrix and
+                                       the coverage merge use this)
 """
 
 import argparse
@@ -128,7 +150,7 @@ import os
 import re
 import sys
 
-SHARDS = ["handlers-1", "handlers-2", "services-1", "services-2", "router"]
+SHARDS = ["handlers-1", "handlers-2", "handlers-3", "services-1", "services-2", "router"]
 
 # file (relative to backend/src) -> (shard, why). The test module in the
 # file must be compiled in the same shard as the tests that import it.
@@ -147,14 +169,21 @@ OVERRIDES = {
 }
 
 # The bin targets' sources: main.rs (the `artifact-keeper` binary) and
-# bin/** (ak-mcp-introspector). Their tests are the bin-target tests, which
-# ci.yml builds and runs in ONE leg (BIN_SHARD) with `--bins`. That leg also
-# builds the non-test library, about 7 min on a hosted runner, so they go to
-# the leg with the least other work: router, a median 9.6 min per job
-# (services-1 12.2, handlers-2 12.7, handlers-1 17.8; 52 PR runs,
-# 2026-11-14..16), against services-2's 21.2, which was the critical path
-# while it carried them (#6133). Single runs vary by several minutes.
+# bin/** (ak-mcp-introspector). Their tests are the bin-target tests. Their
+# test modules are gated to BIN_SHARD, and ci.yml builds and runs them in a
+# leg of their own, BIN_LEG, with `--bins --features test-shard-<BIN_SHARD>`.
+#
+# They used to share the router leg (#6133). That leg then compiled twice,
+# the lib-test target and the non-test library plus main.rs's harness, and
+# was the PR critical path: a build step of 824-1284 s against 290-586 s on
+# the other legs (29 runs, 2026-12-02/03, #6737). The bins leg compiles no
+# lib-test target at all, so it needs neither the 14-16 GiB rustc nor a
+# second pass on any other leg.
 BIN_SHARD = "router"
+BIN_LEG = "bins"
+# Every unit-test leg ci.yml runs: one per shard, plus the bins leg. The
+# coverage merge needs a report from each.
+LEGS = SHARDS + [BIN_LEG]
 
 
 def is_bin(rel):
@@ -170,12 +199,46 @@ def is_bin(rel):
 # Measured: a shard with such a module peaked at 10.4-10.8 GiB, the same
 # volume of tests without one at 7.5-8.4 GiB. Keeping them together pays
 # that cost once instead of in every shard.
-ROUTER_MARKER = re.compile(r"\bcreate_router\(")
+#
+# A call through a shared test helper counts too (#6336): `scan` adds the
+# name of every `pub`/`pub(crate)` fn of a helper module (a `#[cfg(test)]`
+# module with no tests, such as test_db_helpers) whose body builds the
+# router, directly or through another such helper. Before that,
+# admin.rs, admin_security.rs and download_holds.rs reached the whole router
+# through `tdh::assert_admin_routes_refuse_repo_scoped_tokens` and were
+# hand-gated to `router`, which `check` reported as unexpected.
+ROUTER_ROOT = "create_router"
+ROUTER_MARKER = re.compile(rf"\b{ROUTER_ROOT}\(")
+HELPER_FN = re.compile(r"^(\s*)pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+(\w+)")
+
+
+def router_helpers(modules):
+    """Names of the helper-module fns that build the whole router."""
+    helpers = [m for m in modules if m["tests"] == 0]
+    names = set()
+    while True:
+        marker = re.compile(r"\b(?:" + "|".join(sorted(names | {ROUTER_ROOT})) + r")\(")
+        found = set(names)
+        for mod in helpers:
+            lines = mod["body"].split("\n")
+            for n, line in enumerate(lines):
+                m = HELPER_FN.match(line)
+                if not m or m.group(2) in found:
+                    continue
+                closing = m.group(1) + "}"
+                k = n + 1
+                while k < len(lines) and lines[k].rstrip() != closing:
+                    k += 1
+                if marker.search("\n".join(lines[n + 1:k + 1])):
+                    found.add(m.group(2))
+        if found == names:
+            return names
+        names = found
 
 # Otherwise files under each prefix are split by the first letter of the
 # path below it: (last letter, shard) in ascending order.
 RANGES = [
-    ("api/handlers/", [("o", "handlers-1"), ("z", "handlers-2")]),
+    ("api/handlers/", [("h", "handlers-1"), ("o", "handlers-3"), ("z", "handlers-2")]),
     ("services/", [("q", "services-1"), ("z", "services-2")]),
 ]
 # formats, middleware, storage, models, config, ... (bin targets: BIN_SHARD)
@@ -308,6 +371,9 @@ def scan(src):
             modules.append(mod)
             if mod["body_file"] and mod["tests"]:
                 gated_files.add(mod["body_file"])
+    global ROUTER_MARKER
+    ROUTER_MARKER = re.compile(
+        r"\b(?:" + "|".join(sorted(router_helpers(modules) | {ROUTER_ROOT})) + r")\(")
     for rel, (lines, mods) in per_file.items():
         if rel in gated_files:
             continue
@@ -474,10 +540,11 @@ def check_manifest(repo):
 
 
 def check_workflow(repo, bin_shard):
-    """ci.yml's unit-test matrix runs exactly SHARDS, and its BIN_SHARD leg
-    (the one that builds and runs `--bins`) is the shard the bin-target tests
-    are gated to. A shard missing from the matrix is a slice of the suite
-    that never runs; a wrong BIN_SHARD is main.rs's tests never running."""
+    """ci.yml's unit-test matrix runs exactly LEGS (every shard, then the
+    bins leg), and its BIN_SHARD (the feature the bins leg builds with) is
+    the shard the bin-target tests are gated to. A shard missing from the
+    matrix is a slice of the suite that never runs; a missing bins leg or a
+    wrong BIN_SHARD is main.rs's tests never running."""
     path = os.path.join(repo, ".github/workflows/ci.yml")
     if not os.path.exists(path):
         return []
@@ -485,8 +552,9 @@ def check_workflow(repo, bin_shard):
     problems = []
     m = re.search(r"^\s*shard:\s*\[([^\]]*)\]", text, re.M)
     matrix = [x.strip() for x in m.group(1).split(",")] if m else []
-    if matrix != SHARDS:
-        problems.append(f".github/workflows/ci.yml unit-test matrix {matrix} != SHARDS {SHARDS}")
+    if matrix != LEGS:
+        problems.append(f".github/workflows/ci.yml unit-test matrix {matrix} != SHARDS + "
+                        f"[BIN_LEG] {LEGS}")
     m = re.search(r"^\s*BIN_SHARD:\s*([\w-]+)", text, re.M)
     declared = m.group(1) if m else None
     if bin_shard and declared != bin_shard:
@@ -518,7 +586,17 @@ def cmd_check(src, repo):
         want = it["want"]
         if have is None and want is None:
             continue  # used from several shards: ungated by design
-        if have is None:
+        if have is None and not is_bin(mod["file"]) and ROUTER_MARKER.search(mod["body"]):
+            # Compiled in every leg, it puts the whole router into each of
+            # them: the regression that took every leg from ~10 to ~18 GiB
+            # (#6143, again in #6336). A plain ungated module only costs its
+            # own compile, so that stays a warning.
+            problems.append(f"{where}: {mod['tests']} tests that build the whole router "
+                            "(create_router) but no shard gate, so EVERY unit-test leg "
+                            "compiles the router (several GiB of rustc peak each, "
+                            f'#6336); add #[cfg(ak_test_shard = "router")] above '
+                            "#[cfg(test)] (`apply` does)")
+        elif have is None:
             warnings.append((mod["file"], mod["attr"] + 1, "Test module has no shard gate",
                              f"{where}: {mod['tests']} tests but no "
                              f'#[cfg(ak_test_shard = "{want}")] above #[cfg(test)]. They '
@@ -528,11 +606,12 @@ def cmd_check(src, repo):
             problems.append(f"{where}: gated to {have!r}, which is not a shard -- its "
                             f"tests would never run (expected {want!r})")
         elif is_bin(mod["file"]) and have != BIN_SHARD:
-            # Only the BIN_SHARD leg builds `--bins`: anywhere else these
-            # tests are compiled out of the one build that has them (#6133).
+            # The bins leg builds `--bins` with BIN_SHARD's feature only:
+            # gated anywhere else, these tests are compiled out of the one
+            # build that has them (#6133).
             problems.append(f"{where}: a bin-target test module gated to {have!r}; "
-                            f"only the {BIN_SHARD!r} leg runs `--bins`, so its tests "
-                            "never run")
+                            f"the {BIN_LEG!r} leg builds `--bins` with test-shard-{BIN_SHARD} "
+                            "only, so its tests never run")
         elif want is None:
             pass  # a user in another shard: reported by the reference check below
         elif have != want:
@@ -598,7 +677,7 @@ def cmd_filter(src, shard):
     """The nextest filterset for `shard`'s leg. Every shard build compiles
     every ungated test module; this keeps each one's tests to the single
     leg `plan` assigns it. `kind(lib)`, and the bin targets left out: the
-    bin-target tests are built and run in one leg only (BIN_SHARD) whatever
+    bin-target tests are built and run in one leg only (BIN_LEG) whatever
     their gate."""
     if shard not in SHARDS:
         print(f"test-shards: unknown shard {shard!r}; one of {SHARDS}", file=sys.stderr)
@@ -683,7 +762,7 @@ def cmd_list(src):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("command", choices=["check", "apply", "list", "shards", "filter"])
+    parser.add_argument("command", choices=["check", "apply", "list", "shards", "legs", "filter"])
     parser.add_argument("shard", nargs="?", help="filter: the leg's shard")
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.normpath(os.path.join(here, "..", ".."))
@@ -692,6 +771,9 @@ def main(argv):
     args = parser.parse_intermixed_args(argv[1:])
     if args.command == "shards":
         print("\n".join(SHARDS))
+        return 0
+    if args.command == "legs":
+        print("\n".join(LEGS))
         return 0
     if args.command == "apply":
         return cmd_apply(args.src)

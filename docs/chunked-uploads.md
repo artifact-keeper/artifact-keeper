@@ -59,6 +59,12 @@ format's own chunked endpoints:
 - `POST /incus/{repo_key}/images/{product}/{version}/{filename}/uploads`
 - `PATCH`, `PUT`, `GET` and `DELETE /incus/{repo_key}/uploads/{uuid}`
 
+Every request on an existing session must be authenticated as the user who
+started it. `GET` (progress) and `PATCH`/`PUT` need the `write:artifacts`
+scope, `DELETE` needs `delete:artifacts`. Anyone else gets
+`404 Upload session not found`, the answer an unknown id gets, and an
+unauthenticated request gets `401`.
+
 These endpoints predate `/api/v1/uploads` and keep their own session and
 staging state. They are deprecated in favour of the shared resumable API, and
 every response now carries the RFC 9745 and RFC 8288 headers:

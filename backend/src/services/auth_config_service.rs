@@ -40,6 +40,52 @@ fn validate_oidc_issuer(url: &str) -> Result<()> {
     validate_outbound_sso_url(url, "OIDC issuer URL")
 }
 
+/// Shape of a `post_logout_redirect_uri` (#6505): an absolute http(s) URL
+/// with a host, no credentials and no fragment (OpenID Connect RP-Initiated
+/// Logout 1.0 forbids one). Which origins it may point at is checked at
+/// logout time (`sso::allowed_post_logout_redirect`).
+pub fn validate_post_logout_redirect_uri(uri: &str) -> Result<()> {
+    let invalid = |why: &str| {
+        Err(AppError::Validation(format!(
+            "attribute_mapping.post_logout_redirect_uri {why}"
+        )))
+    };
+    let Ok(url) = url::Url::parse(uri) else {
+        return invalid("must be an absolute http(s) URL");
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return invalid("must be an absolute http(s) URL");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return invalid("must not carry credentials");
+    }
+    if url.fragment().is_some() {
+        return invalid("must not have a fragment");
+    }
+    Ok(())
+}
+
+/// The RP-initiated logout keys of an OIDC `attribute_mapping` (#6505):
+/// `rp_initiated_logout` is a boolean and `post_logout_redirect_uri`, when
+/// set, is a well-formed URL. `null` clears either.
+pub fn validate_oidc_logout_settings(attribute_mapping: &serde_json::Value) -> Result<()> {
+    match attribute_mapping.get("rp_initiated_logout") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(_)) => {}
+        Some(_) => {
+            return Err(AppError::Validation(
+                "attribute_mapping.rp_initiated_logout must be true or false".into(),
+            ))
+        }
+    }
+    match attribute_mapping.get("post_logout_redirect_uri") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(uri)) => validate_post_logout_redirect_uri(uri.trim()),
+        Some(_) => Err(AppError::Validation(
+            "attribute_mapping.post_logout_redirect_uri must be a string".into(),
+        )),
+    }
+}
+
 /// Maximum length of a SAML `slug`, matching `VARCHAR(64)` in migration 218.
 const SAML_SLUG_MAX_LEN: usize = 64;
 
@@ -764,6 +810,9 @@ impl AuthConfigService {
         req: CreateOidcConfigRequest,
     ) -> Result<OidcConfigResponse> {
         validate_oidc_issuer(&req.issuer_url)?;
+        if let Some(mapping) = &req.attribute_mapping {
+            validate_oidc_logout_settings(mapping)?;
+        }
         let id = Uuid::new_v4();
         let encrypted = encrypt_credentials(&req.client_secret, &encryption_key());
         let encrypted_hex = hex::encode(&encrypted);
@@ -855,6 +904,7 @@ impl AuthConfigService {
                 map.insert("admin_group".to_string(), serde_json::Value::String(group));
             }
         }
+        validate_oidc_logout_settings(&attribute_mapping)?;
         let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
         let auto_create_users = req.auto_create_users.unwrap_or(existing.auto_create_users);
         let pkce_enabled = req.pkce_enabled.unwrap_or(existing.pkce_enabled);
@@ -2085,14 +2135,34 @@ impl AuthConfigService {
         Ok(session)
     }
 
-    /// Remove all expired SSO sessions. Intended to be called periodically.
-    pub async fn cleanup_expired_sessions(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM sso_sessions WHERE expires_at < NOW()")
+    /// Remove expired SSO sessions: the login state of SSO flows that were
+    /// started but never completed (#6657). Deletes in batches of
+    /// `batch_size` rows, one short statement each, until none are left or
+    /// `lost` is cancelled. Returns the rows deleted.
+    pub async fn cleanup_expired_sessions(
+        pool: &PgPool,
+        batch_size: i64,
+        lost: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<u64> {
+        // A batch of zero would delete nothing and stop at once.
+        let batch_size = batch_size.max(1);
+        let mut deleted = 0;
+        while !lost.is_some_and(|t| t.is_cancelled()) {
+            let batch = sqlx::query(
+                "DELETE FROM sso_sessions WHERE id = ANY (ARRAY( \
+                     SELECT id FROM sso_sessions WHERE expires_at < NOW() LIMIT $1))",
+            )
+            .bind(batch_size)
             .execute(pool)
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to cleanup SSO sessions: {e}")))?;
-
-        Ok(result.rows_affected())
+            .map_err(|e| AppError::Internal(format!("Failed to cleanup SSO sessions: {e}")))?
+            .rows_affected();
+            deleted += batch;
+            if batch < batch_size as u64 {
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------
@@ -2175,14 +2245,35 @@ impl AuthConfigService {
         Ok(row)
     }
 
-    /// Remove all expired exchange codes. Intended to be called periodically.
-    pub async fn cleanup_expired_exchange_codes(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM sso_exchange_codes WHERE expires_at < NOW()")
+    /// Remove expired exchange codes: codes that were never redeemed (#6658).
+    /// Deletes in batches of `batch_size` rows, oldest first, one short
+    /// statement each, until none are left or `lost` is cancelled. Returns the
+    /// rows deleted.
+    pub async fn cleanup_expired_exchange_codes(
+        pool: &PgPool,
+        batch_size: i64,
+        lost: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<u64> {
+        // A batch of zero would delete nothing and stop at once.
+        let batch_size = batch_size.max(1);
+        let mut deleted = 0;
+        while !lost.is_some_and(|t| t.is_cancelled()) {
+            let batch = sqlx::query(
+                "DELETE FROM sso_exchange_codes WHERE code = ANY (ARRAY( \
+                     SELECT code FROM sso_exchange_codes WHERE expires_at < NOW() \
+                     ORDER BY expires_at LIMIT $1))",
+            )
+            .bind(batch_size)
             .execute(pool)
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to cleanup exchange codes: {e}")))?;
-
-        Ok(result.rows_affected())
+            .map_err(|e| AppError::Internal(format!("Failed to cleanup exchange codes: {e}")))?
+            .rows_affected();
+            deleted += batch;
+            if batch < batch_size as u64 {
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------
@@ -2392,6 +2483,77 @@ impl From<CreateLdapConfigRequest> for UpdateLdapConfigRequest {
             priority: c.priority,
         }
     }
+}
+
+/// Environment variable holding the interval, in seconds, between passes
+/// that delete expired SSO login sessions (#6657). Unset or not a number keeps
+/// [`DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS`]; `0` turns the pass off.
+pub const SSO_SESSION_CLEANUP_INTERVAL_ENV: &str = "SSO_SESSION_CLEANUP_INTERVAL_SECS";
+/// The interval used when none is configured.
+pub const DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS: u64 = 600;
+/// The shortest interval accepted; a smaller non-zero value is raised to it.
+pub const MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS: u64 = 10;
+/// Scheduler lease name; one replica runs a pass at a time.
+pub const SSO_SESSION_CLEANUP_LEASE_NAME: &str = "sso_session_cleanup";
+/// Lease TTL, renewed for as long as a pass runs.
+pub const SSO_SESSION_CLEANUP_LEASE_TTL_SECS: f64 = 300.0;
+/// Rows deleted per statement.
+pub const SSO_SESSION_CLEANUP_BATCH_SIZE: i64 = 5000;
+
+/// The pass interval an environment value configures: `None` (off) for `0`,
+/// the default when unset or not a number, otherwise the value (at least
+/// [`MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS`]).
+pub fn sso_session_cleanup_interval_from_value(value: Option<&str>) -> Option<u64> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(secs.max(MIN_SSO_SESSION_CLEANUP_INTERVAL_SECS)),
+        None => Some(DEFAULT_SSO_SESSION_CLEANUP_INTERVAL_SECS),
+    }
+}
+
+/// The configured pass interval (`None`: the pass is off).
+pub fn sso_session_cleanup_interval_from_env() -> Option<u64> {
+    sso_session_cleanup_interval_from_value(
+        std::env::var(SSO_SESSION_CLEANUP_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Environment variable holding the interval, in seconds, between passes
+/// that delete expired SSO exchange codes (#6658). Unset or not a number keeps
+/// [`DEFAULT_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS`]; `0` turns the pass off.
+pub const SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_ENV: &str = "SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS";
+/// The interval used when none is configured: codes live 60 seconds, so an
+/// unredeemed one is gone within about two minutes of being issued.
+pub const DEFAULT_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS: u64 = 60;
+/// The shortest interval accepted; a smaller non-zero value is raised to it.
+pub const MIN_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS: u64 = 10;
+/// Scheduler lease name; one replica runs a pass at a time.
+pub const SSO_EXCHANGE_CODE_CLEANUP_LEASE_NAME: &str = "sso_exchange_code_cleanup";
+/// Lease TTL, renewed for as long as a pass runs.
+pub const SSO_EXCHANGE_CODE_CLEANUP_LEASE_TTL_SECS: f64 = 120.0;
+/// Rows deleted per statement.
+pub const SSO_EXCHANGE_CODE_CLEANUP_BATCH_SIZE: i64 = 5000;
+
+/// The pass interval an environment value configures: `None` (off) for `0`,
+/// the default when unset or not a number, otherwise the value (at least
+/// [`MIN_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS`]).
+pub fn sso_exchange_code_cleanup_interval_from_value(value: Option<&str>) -> Option<u64> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(secs.max(MIN_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS)),
+        None => Some(DEFAULT_SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_SECS),
+    }
+}
+
+/// The configured pass interval (`None`: the pass is off).
+pub fn sso_exchange_code_cleanup_interval_from_env() -> Option<u64> {
+    sso_exchange_code_cleanup_interval_from_value(
+        std::env::var(SSO_EXCHANGE_CODE_CLEANUP_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -4752,5 +4914,167 @@ mod tests {
 
             cleanup_saml(&pool, created.id).await;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expired SSO session cleanup (#6657)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sso_session_cleanup_interval_default_off_switch_and_floor() {
+        assert_eq!(sso_session_cleanup_interval_from_value(None), Some(600));
+        assert_eq!(
+            sso_session_cleanup_interval_from_value(Some("x")),
+            Some(600)
+        );
+        assert_eq!(sso_session_cleanup_interval_from_value(Some(" 0 ")), None);
+        assert_eq!(sso_session_cleanup_interval_from_value(Some("1")), Some(10));
+        assert_eq!(
+            sso_session_cleanup_interval_from_value(Some("120")),
+            Some(120)
+        );
+    }
+
+    /// Expired sessions are deleted in batches, live ones are kept, and a
+    /// fired lease-loss token stops the pass before it deletes.
+    #[tokio::test]
+    async fn cleanup_expired_sessions_deletes_only_expired_sessions_in_batches() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let prefix = format!("cleanup-{}-", Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, -120.0), (2, -180.0), (3, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_sessions (provider_type, provider_id, state, expires_at) \
+                 VALUES ('oidc', gen_random_uuid(), $1, NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed session");
+        }
+        let left = || async {
+            let mut states: Vec<String> =
+                sqlx::query_scalar("SELECT state FROM sso_sessions WHERE state LIKE $1")
+                    .bind(format!("{prefix}%"))
+                    .fetch_all(&pool)
+                    .await
+                    .expect("read sessions");
+            states.sort();
+            states
+        };
+
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let none = AuthConfigService::cleanup_expired_sessions(&pool, 2, Some(&lost))
+            .await
+            .expect("interrupted pass");
+        assert_eq!(none, 0, "a lost lease deletes nothing");
+        assert_eq!(left().await.len(), 4);
+
+        let deleted = AuthConfigService::cleanup_expired_sessions(&pool, 2, None)
+            .await
+            .expect("pass");
+        assert!(
+            deleted >= 3,
+            "the three expired sessions go, in two batches"
+        );
+        assert_eq!(
+            left().await,
+            vec![format!("{prefix}3")],
+            "the live session stays"
+        );
+
+        let _ = sqlx::query("DELETE FROM sso_sessions WHERE state LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Expired SSO exchange code cleanup (#6658)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sso_exchange_code_cleanup_interval_default_off_switch_and_floor() {
+        assert_eq!(
+            sso_exchange_code_cleanup_interval_from_value(None),
+            Some(60)
+        );
+        assert_eq!(
+            sso_exchange_code_cleanup_interval_from_value(Some("x")),
+            Some(60)
+        );
+        assert_eq!(
+            sso_exchange_code_cleanup_interval_from_value(Some(" 0 ")),
+            None
+        );
+        assert_eq!(
+            sso_exchange_code_cleanup_interval_from_value(Some("1")),
+            Some(10)
+        );
+        assert_eq!(
+            sso_exchange_code_cleanup_interval_from_value(Some("30")),
+            Some(30)
+        );
+    }
+
+    /// Expired codes are deleted in batches, live ones are kept, and a fired
+    /// lease-loss token stops the pass before it deletes.
+    #[tokio::test]
+    async fn cleanup_expired_exchange_codes_deletes_only_expired_codes_in_batches() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let prefix = format!("cleanup{}", Uuid::new_v4().simple());
+        for (n, offset_secs) in [(0, -60.0), (1, -120.0), (2, -180.0), (3, 600.0)] {
+            sqlx::query(
+                "INSERT INTO sso_exchange_codes (code, access_token, refresh_token, expires_at) \
+                 VALUES ($1, 'a', 'r', NOW() + make_interval(secs => $2))",
+            )
+            .bind(format!("{prefix}{n}"))
+            .bind(offset_secs)
+            .execute(&pool)
+            .await
+            .expect("seed exchange code");
+        }
+        let left = || async {
+            let mut codes: Vec<String> =
+                sqlx::query_scalar("SELECT code FROM sso_exchange_codes WHERE code LIKE $1")
+                    .bind(format!("{prefix}%"))
+                    .fetch_all(&pool)
+                    .await
+                    .expect("read codes");
+            codes.sort();
+            codes
+        };
+
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let none = AuthConfigService::cleanup_expired_exchange_codes(&pool, 2, Some(&lost))
+            .await
+            .expect("interrupted pass");
+        assert_eq!(none, 0, "a lost lease deletes nothing");
+        assert_eq!(left().await.len(), 4);
+
+        // One row per batch: the pass must loop until every expired code is gone.
+        let deleted = AuthConfigService::cleanup_expired_exchange_codes(&pool, 1, None)
+            .await
+            .expect("pass");
+        assert!(deleted >= 3, "the three expired codes go, one batch each");
+        AuthConfigService::cleanup_expired_exchange_codes(&pool, 0, None)
+            .await
+            .expect("a zero batch size is raised to one");
+        assert_eq!(
+            left().await,
+            vec![format!("{prefix}3")],
+            "the live code stays"
+        );
+
+        let _ = sqlx::query("DELETE FROM sso_exchange_codes WHERE code LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(&pool)
+            .await;
     }
 }

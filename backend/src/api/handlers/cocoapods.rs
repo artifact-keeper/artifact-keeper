@@ -221,7 +221,7 @@ async fn cdn_all_pods_versions(
           AND left(md5(name), 3) = $2
           AND (
             quarantine_status IS NULL
-            OR quarantine_status NOT IN ('quarantined', 'rejected')
+            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               quarantine_status = 'quarantined'
               AND quarantine_until IS NOT NULL
@@ -2753,6 +2753,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

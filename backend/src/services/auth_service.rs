@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::models::user::{AuthProvider, User};
+use crate::services::password_pbkdf2;
 
 /// Federated authentication credentials
 #[derive(Debug, Clone)]
@@ -217,6 +218,11 @@ pub struct Claims {
     pub email: String,
     /// Is admin
     pub is_admin: bool,
+    /// Whether this subject is a service account. Carried so registry rate
+    /// limiting can honor the service-account exemption without an extra users
+    /// lookup on every verified OCI request (#6401 review).
+    #[serde(default)]
+    pub is_service_account: bool,
     /// Repository IDs this token is restricted to (None = unrestricted).
     ///
     /// Stamped on refresh tokens too, so a refresh re-mints the access token
@@ -1072,26 +1078,28 @@ pub(crate) async fn is_token_invalidated_replica_safe(
     }
 }
 
-/// Read the live server-side admin role for a user from the DB.
+/// Live authorization flags read from the DB for an active user.
 ///
-/// The JWT `is_admin` claim is client-supplied (modulo the HMAC signature) and
-/// must never be the authorization source of truth. Every admin gate consumes
-/// the validated `Claims`, so re-deriving `is_admin` here — at the validation
-/// chokepoint — makes the claim advisory and the DB role authoritative for all
-/// downstream consumers (HTTP middleware, OCI registry, gRPC) at once.
+/// `is_admin` is re-derived so a forged/stale JWT claim cannot grant admin.
+/// `is_service_account` is carried so registry rate limiting can honor the
+/// service-account exemption without a second users lookup (#6401 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveUserAuthz {
+    pub is_admin: bool,
+    pub is_service_account: bool,
+}
+
+/// Read live server-side authorization flags for a user from the DB.
 ///
-/// Returns:
-///   * `Ok(Some(is_admin))` — the live `users.is_admin` for an active user.
-///   * `Ok(None)`           — no active user row (deleted / deactivated). The
-///     caller MUST treat this as a failed authentication, never as admin.
-///
-/// Runtime `query_scalar` (not the `query!` macro) so this does not require
-/// regenerating the offline `.sqlx` cache. The lookup is an indexed primary-key
-/// read.
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    let row = sqlx::query_scalar::<_, bool>(
+/// Returns `Ok(None)` when no active user row exists (deleted/deactivated).
+/// Callers MUST treat `None` as failed authentication.
+pub(crate) async fn fetch_live_user_authz(
+    db: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<LiveUserAuthz>> {
+    let row = sqlx::query_as::<_, (bool, bool)>(
         r#"
-        SELECT is_admin
+        SELECT is_admin, is_service_account
         FROM users
         WHERE id = $1 AND is_active = true
         "#,
@@ -1101,23 +1109,27 @@ pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Op
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(row)
+    Ok(row.map(|(is_admin, is_service_account)| LiveUserAuthz {
+        is_admin,
+        is_service_account,
+    }))
 }
 
 /// Global record of users whose API-token cache entries have been forcibly
-/// invalidated (e.g. when an admin sets `is_active=false`). The value is the
-/// Unix timestamp of the invalidation so cache entries inserted before that
-/// point are rejected even on cache hit, without waiting for the
+/// invalidated (an admin sets `is_active=false`, or `is_admin` changes). The
+/// value is the moment of the invalidation: a cache entry whose validation
+/// began at or before it is not answered from, and the request is validated
+/// against the database instead, without waiting for the
 /// `API_TOKEN_CACHE_TTL_SECS` window to elapse. Entries are pruned after
 /// twice the cache TTL since beyond that any stale cache entry has expired
-/// on its own and the `WHERE is_active = true` SQL filter takes over.
+/// on its own.
 ///
-/// **Replica scope:** this map is per-process. In multi-replica deployments
-/// (Helm chart `replicas > 1`), a deactivation processed by replica A is not
-/// visible to replicas B..N, so cache hits on those replicas continue
-/// authorising the user for up to `API_TOKEN_CACHE_TTL_SECS` (5 min). A
-/// follow-up in v1.2.0 will move the invalidation signal into the database
-/// (or a Redis pub-sub channel) so it is observed by every replica.
+/// **Replica scope:** this map is per-process. Other replicas learn of a
+/// deactivation, a delete or a change of `is_admin` from the
+/// `user_api_tokens_invalidated` notification the database sends for them
+/// (migrations 142 and 472) and mark the user in their own map. A replica
+/// whose listener is disconnected at that moment is covered only by the cache
+/// TTL (5 min) for an entry it inserts after its reconnect flush.
 static API_TOKEN_USER_INVALIDATIONS: OnceLock<RwLock<HashMap<Uuid, Instant>>> = OnceLock::new();
 
 fn api_token_user_invalidation_map() -> &'static RwLock<HashMap<Uuid, Instant>> {
@@ -1427,31 +1439,34 @@ fn try_acquire_permit_from(
 /// Mark every cached API-token validation belonging to `user_id` as stale and
 /// also flush matching entries from every registered long-lived cache.
 ///
-/// Called when the user is deactivated (`is_active=false`), hard-deleted, or
-/// otherwise loses the right to authenticate. Subsequent cache hits for any
-/// of that user's API tokens will be rejected immediately, closing the up-to
+/// Called when the user is deactivated (`is_active=false`), hard-deleted,
+/// loses or gains `is_admin`, or otherwise changes what their tokens may do.
+/// Subsequent cache hits for any of that user's API tokens are not answered
+/// from the cache: they fall through to database validation, which refuses an
+/// inactive user and reads the current `is_admin`. That closes the up-to
 /// `API_TOKEN_CACHE_TTL_SECS` window during which the cache would otherwise
-/// continue accepting them. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS`
-/// are pruned on each call to keep memory bounded.
+/// keep answering. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS` are
+/// pruned on each call to keep memory bounded.
 ///
-/// **Call ordering (LOW-5 TOCTOU mitigation):** invoke this BEFORE the SQL
-/// `UPDATE users SET is_active=false` (or `DELETE`). Pre-marking is
-/// fail-secure: if the SQL fails the worst case is a small false-positive
-/// on cache rejection (forcing one extra DB re-validation), while the
-/// timestamp guarantees that any cache entry already in flight is rejected
-/// by the time the SQL commits.
+/// **Call ordering:** call this AFTER the write has committed. A cache entry
+/// is dated from before its validation read the user row, so any validation
+/// that saw the old row is older than a mark made after the commit. Calling
+/// it BEFORE the write as well (LOW-5) is harmless and narrows the window in
+/// which other entries are served; on its own it is not enough, because a
+/// validation that starts between the mark and the commit reads the old row
+/// and is dated after the mark.
 ///
 /// **Replica scope:** this function is per-process. See the docstring on
-/// [`API_TOKEN_USER_INVALIDATIONS`] for the multi-replica caveat.
+/// [`API_TOKEN_USER_INVALIDATIONS`] for how other replicas are told.
 pub fn invalidate_user_token_cache_entries(user_id: Uuid) {
     // 0) Drop LDAP Basic-auth passthrough cache entries for this user. Both
     //    the positive bind cache and the negative/per-username failure cache
-    //    must stop answering before the SQL that flips `is_active` commits,
-    //    because a positive entry otherwise carries the directory password
-    //    past a deactivation (#3830).
+    //    must stop answering, because a positive entry otherwise carries the
+    //    directory password past a deactivation (#3830).
     crate::services::ldap_basic_auth::invalidate_user(user_id);
 
-    // 1) Record the invalidation timestamp BEFORE any SQL has committed.
+    // 1) Record the moment of the invalidation: entries whose validation
+    //    began at or before it are not answered from.
     if let Ok(mut map) = api_token_user_invalidation_map().write() {
         map.insert(user_id, Instant::now());
         // Note: the heavy retain-prune still runs here on insert as a safety
@@ -1520,8 +1535,16 @@ pub fn flush_all_api_token_cache_entries() -> usize {
     flushed
 }
 
-/// Returns true if a cache entry inserted at `cached_at` should be rejected
-/// because the user's API tokens have been invalidated since it was cached.
+/// Whether a federated sign-in changed an existing user's `is_admin`: `was`
+/// is the value before the sign-in's write (`None` for a user it created).
+pub(crate) fn federated_sign_in_changed_admin(was: Option<bool>, now: bool) -> bool {
+    was.is_some_and(|was| was != now)
+}
+
+/// Returns true if a cache entry dated `cached_at` (the moment its validation
+/// began) must not be answered from because the user's API tokens have been
+/// invalidated at or after that moment. The caller then validates against the
+/// database.
 pub(crate) fn is_user_api_tokens_invalidated_after(user_id: Uuid, cached_at: Instant) -> bool {
     if let Ok(map) = api_token_user_invalidation_map().read() {
         if let Some(&invalidated_at) = map.get(&user_id) {
@@ -2489,6 +2512,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: access.iat_secs,
             iat_ms: Some(access.iat_ms),
@@ -2576,6 +2600,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: iat_secs,
             iat_ms: Some(now_ms),
@@ -2634,6 +2659,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now_ms),
@@ -2860,16 +2886,18 @@ impl AuthService {
         self.reject_if_session_family_revoked(&token_data.claims)
             .await?;
 
-        // Re-derive `is_admin` from the live server-side role. The JWT claim is
+        // Re-derive live authorization flags from the DB. JWT claims are
         // client-supplied and must not be the authorization source of truth; a
-        // validly-signed token forged for a real low-priv subject with
-        // `is_admin:true` must NOT be granted admin. Overwriting here makes the
-        // claim advisory and the DB role authoritative for every downstream
-        // consumer of these claims (HTTP middleware, OCI, gRPC). A missing
-        // active row (None) means the subject is gone/deactivated — fail
-        // authentication rather than trust the claim.
-        match fetch_live_is_admin(&self.db, token_data.claims.sub).await? {
-            Some(db_is_admin) => token_data.claims.is_admin = db_is_admin,
+        // forged/stale `is_admin:true` must not grant admin. Carrying
+        // `is_service_account` here lets registry rate limiting honor the
+        // service-account exemption without an extra users lookup per OCI
+        // request (#6401 review). A missing active row means the subject is
+        // gone/deactivated — fail authentication rather than trust the claim.
+        match fetch_live_user_authz(&self.db, token_data.claims.sub).await? {
+            Some(authz) => {
+                token_data.claims.is_admin = authz.is_admin;
+                token_data.claims.is_service_account = authz.is_service_account;
+            }
             None => {
                 return Err(AppError::Authentication(
                     "Token subject is no longer an active user".to_string(),
@@ -3517,12 +3545,21 @@ impl AuthService {
     /// saturation this returns `AppError::ServiceUnavailable` immediately,
     /// fast-shedding load so the rest of the API does not starve the
     /// blocking-thread pool (#991, #1088).
+    ///
+    /// A stored `$pbkdf2-sha256$` / `$pbkdf2-sha512$` hash is verified with
+    /// PBKDF2 instead, on the same blocking path under the same permit
+    /// (#6730, see [`password_pbkdf2`]). Nothing writes one yet; a later
+    /// FIPS build will, and every build must be able to read it back. Every
+    /// other hash goes to bcrypt exactly as before.
     pub async fn verify_password(password: &str, hash: &str) -> Result<bool> {
         #[cfg(test)]
         bcrypt_verify_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pwd = password.to_string();
         let h = hash.to_string();
         run_bcrypt_under_permit(move || {
+            if password_pbkdf2::is_pbkdf2(&h) {
+                return password_pbkdf2::verify(&pwd, &h);
+            }
             verify(&pwd, &h)
                 .map_err(|e| AppError::Internal(format!("Password verification failed: {}", e)))
         })
@@ -3645,7 +3682,8 @@ impl AuthService {
     }
 
     /// The cached validation for `cache_key`, if one is fresh. `Some(Err)`
-    /// when the entry shows the token expired or its user deactivated.
+    /// when the entry shows the token expired; `None` (validate against the
+    /// database) when the user's API tokens were invalidated since.
     fn cached_api_token(&self, cache_key: &str) -> Option<ApiTokenOutcome> {
         // Check in-memory cache before the expensive bcrypt verification.
         // Package managers like cargo send credentials on every request (index
@@ -3669,16 +3707,14 @@ impl AuthService {
                 )));
             }
         }
-        // Reject if the user has been deactivated (or hard-deleted)
-        // since this entry was cached. Without this check, a cached
-        // validation would keep accepting requests for up to
-        // `API_TOKEN_CACHE_TTL_SECS` (5 min) after `is_active`
-        // flipped to false, even though the SQL filter
-        // `WHERE id = $1 AND is_active = true` would now reject.
+        // Do not answer from an entry cached at or before the user's last
+        // invalidation (deactivation, delete, or a change of `is_admin`): go
+        // back to the database, which refuses an inactive user and reads the
+        // current `is_admin`. Without this check a cached validation would
+        // keep answering for up to `API_TOKEN_CACHE_TTL_SECS` (5 min) after
+        // the change. The fresh validation replaces the entry.
         if is_user_api_tokens_invalidated_after(entry.validation.user.id, *cached_at) {
-            return Some(Err(AppError::Authentication(
-                "User account is deactivated".to_string(),
-            )));
+            return None;
         }
         Some(Ok((entry.validation.clone(), entry.token_id)))
     }
@@ -3816,6 +3852,15 @@ impl AuthService {
             });
         }
 
+        // The cache entry is dated from BEFORE the user is read, not from when
+        // it is inserted. An invalidation that lands after the change commits
+        // (the handler's own, or the cross-replica notification) is then
+        // always at or after this instant for any validation that could have
+        // read the pre-change row, so `is_user_api_tokens_invalidated_after`
+        // rejects the entry. Dated at insert, an entry built from the old row
+        // could look newer than the invalidation and live its whole TTL.
+        let read_started = Instant::now();
+
         // Fetch user
         let user = sqlx::query_as!(
             User,
@@ -3910,7 +3955,7 @@ impl AuthService {
                 token_id: stored_token.id,
                 expires_at: stored_token.expires_at,
             };
-            cache.insert(cache_key.to_string(), (entry, Instant::now()));
+            cache.insert(cache_key.to_string(), (entry, read_started));
         }
 
         Ok((validation, stored_token.id))
@@ -4344,6 +4389,9 @@ impl AuthService {
         // self-invalidation guard). No floored-second watermark is needed.
         if privilege_changed {
             invalidate_user_tokens(user_id);
+            // API tokens carry `is_admin` in the validation cache, which the
+            // JWT watermark above does not reach.
+            invalidate_user_token_cache_entries(user_id);
         }
 
         Ok(())
@@ -4405,6 +4453,18 @@ impl AuthService {
         // federated principal may only be provisioned when auto-create is on;
         // otherwise the login is rejected rather than silently creating a user.
         guard_federated_provisioning(existing_user.is_some(), credentials.auto_create_users)?;
+
+        // What `is_admin` was before this sign-in rewrites it from the
+        // provider's mapping, to tell a real change from a repeat of the same
+        // value.
+        let was_admin: Option<bool> = match existing_user {
+            Some(existing_id) => sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                .bind(existing_id)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?,
+            None => None,
+        };
 
         let user = if let Some(existing_id) = existing_user {
             // Update existing user with latest information from provider.
@@ -4495,6 +4555,17 @@ impl AuthService {
                 }
             })?
         };
+
+        // The write above has already set `is_admin` from the provider's
+        // mapping, so `apply_role_mapping` sees no change of it and marks
+        // nothing when the role set is the same. Mark here, after that write,
+        // when it changed the value: this replica must not wait for the
+        // notification to stop serving a demoted administrator's cached API
+        // tokens. A sign-in that leaves `is_admin` as it was marks nothing, so
+        // an ordinary login costs the user's cached tokens nothing.
+        if federated_sign_in_changed_admin(was_admin, user.is_admin) {
+            invalidate_user_token_cache_entries(user.id);
+        }
 
         // Apply role mapping
         self.apply_role_mapping(user.id, &role_mapping).await?;
@@ -4720,6 +4791,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -4760,6 +4832,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -5889,6 +5962,8 @@ mod tests {
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -5923,6 +5998,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -6038,6 +6114,203 @@ mod tests {
         assert_eq!(empty.allowed_repo_ids, AccessScope::Restricted(vec![]));
         assert!(!empty.allowed_repo_ids.grants(repo_a));
         assert!(!empty.allowed_repo_ids.grants(repo_b));
+    }
+
+    /// A change of `users.is_admin` is broadcast on the cache-invalidation
+    /// channel, whoever writes it, so every replica drops the user's cached
+    /// API-token validations. Before migration 472 only deactivation and
+    /// delete were, and a demoted admin's API tokens stayed admin on the other
+    /// replicas for the cache lifetime.
+    #[tokio::test]
+    async fn admin_change_is_broadcast_for_api_token_caches() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen("ak_cache_invalidation_v1")
+            .await
+            .expect("listen");
+        async fn heard(
+            listener: &mut sqlx::postgres::PgListener,
+            user_id: Uuid,
+            wait_ms: u64,
+        ) -> bool {
+            let needle = user_id.to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+            while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, listener.recv()).await {
+                if n.payload().contains(&needle)
+                    && n.payload().contains("user_api_tokens_invalidated")
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        let set_admin = |value: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE users SET is_admin = $2, updated_at = NOW() WHERE id = $1")
+                    .bind(user_id)
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .expect("update is_admin");
+            }
+        };
+
+        set_admin(true).await;
+        let promoted = heard(&mut listener, user_id, 3000).await;
+        set_admin(false).await;
+        let demoted = heard(&mut listener, user_id, 3000).await;
+        // Re-applying the same value is not a change and stays silent.
+        set_admin(false).await;
+        let unchanged = heard(&mut listener, user_id, 300).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(promoted, "a promotion must be broadcast");
+        assert!(demoted, "a demotion must be broadcast");
+        assert!(!unchanged, "an unchanged is_admin must not be broadcast");
+    }
+
+    /// A demotion reaches API tokens already cached as admin, through each of
+    /// the ways it arrives: the cross-replica notification (modelled by the
+    /// listener's call), and an SSO role sync on the same replica.
+    #[tokio::test]
+    async fn demoted_admin_api_token_is_not_served_from_cache() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let promote = || async {
+            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("promote");
+            invalidate_user_token_cache_entries(user_id);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(user_id, "demotion", vec!["admin".to_string()], None)
+            .await
+            .expect("mint API token");
+
+        // 1) A validation that read the user before the demotion committed,
+        //    followed by the invalidation that arrives after the commit.
+        promote().await;
+        let racing = svc.validate_api_token(&token).await.expect("validates");
+        assert!(racing.user.is_admin, "premise: cached as admin");
+        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("demote");
+        invalidate_user_token_cache_entries(user_id);
+        let after_notify = svc.validate_api_token(&token).await.expect("validates");
+
+        // 2) SSO role sync demotes on this replica.
+        promote().await;
+        let cached = svc.validate_api_token(&token).await.expect("validates");
+        assert!(cached.user.is_admin, "premise: cached as admin");
+        svc.apply_role_mapping(
+            user_id,
+            &RoleMapping {
+                is_admin: Some(false),
+                roles: vec![],
+            },
+        )
+        .await
+        .expect("role sync");
+        let after_role_sync = svc.validate_api_token(&token).await.expect("validates");
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            !after_notify.user.is_admin,
+            "the demoted user stays active, so the token still validates, without admin"
+        );
+        assert!(
+            !after_role_sync.user.is_admin,
+            "an SSO demotion must drop the cached admin validation"
+        );
+    }
+
+    /// An entry dated at or before the user's last invalidation is not an
+    /// error: the token is validated against the database again. A user who
+    /// was only demoted (or whose update failed after the pre-mark) keeps
+    /// working; a deactivated one is refused by the query itself.
+    #[tokio::test]
+    async fn invalidated_cache_entry_falls_back_to_the_database() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(
+                user_id,
+                "fallback",
+                vec!["read:artifacts".to_string()],
+                None,
+            )
+            .await
+            .expect("mint API token");
+        svc.validate_api_token(&token).await.expect("cached");
+        // Date the invalidation after the entry without dropping the entry,
+        // which is what a validation in flight during the change leaves.
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let still_active = svc.validate_api_token(&token).await;
+
+        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("deactivate");
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let deactivated = svc.validate_api_token(&token).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            still_active.is_ok(),
+            "an active user is re-validated, not refused"
+        );
+        assert!(deactivated.is_err(), "a deactivated user is refused");
+    }
+
+    /// A federated sign-in marks the user's cached API tokens only when it
+    /// changed `is_admin`: not for a new account, and not when the provider
+    /// repeats the value the account already has.
+    #[test]
+    fn federated_sign_in_marks_only_a_change_of_admin() {
+        assert!(federated_sign_in_changed_admin(Some(true), false));
+        assert!(federated_sign_in_changed_admin(Some(false), true));
+        assert!(!federated_sign_in_changed_admin(Some(true), true));
+        assert!(!federated_sign_in_changed_admin(Some(false), false));
+        assert!(!federated_sign_in_changed_admin(None, true));
+        assert!(!federated_sign_in_changed_admin(None, false));
     }
 
     /// #4228: deleting repositories must only ever NARROW a restricted
@@ -6298,6 +6571,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6314,6 +6588,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6486,6 +6761,7 @@ mod tests {
             username: "user".to_string(),
             email: "user@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6519,6 +6795,7 @@ mod tests {
             username: "expired".to_string(),
             email: "expired@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: (now - Duration::hours(2)).timestamp(),
             iat_ms: None,
@@ -6553,6 +6830,7 @@ mod tests {
                 username: "leeway".to_string(),
                 email: "leeway@test.com".to_string(),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: (now - Duration::minutes(5)).timestamp(),
                 iat_ms: None,
@@ -6587,6 +6865,7 @@ mod tests {
             username: "user".to_string(),
             email: "u@t.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6615,6 +6894,7 @@ mod tests {
             username: "test".to_string(),
             email: "test@x.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6645,6 +6925,7 @@ mod tests {
             username: "u".to_string(),
             email: "u@x.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -7630,7 +7911,7 @@ mod tests {
     /// `validate_access_token_async` end-to-end. Since the async validator now
     /// re-stamps `is_admin` from the live `users` row (the admin-authz fix), the
     /// subject must be a real active DB row; an invalid/lazy pool would fail the
-    /// `fetch_live_is_admin` read. Inserts an active NON-admin user with the
+    /// `fetch_live_user_authz` read. Inserts an active NON-admin user with the
     /// given `user_id` (matching `make_test_user`'s default `is_admin = false`)
     /// and backdated watermarks so the credential-change check starts permissive
     /// and the *invalidation ordering* under test is the only discriminator.
@@ -7691,6 +7972,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat,
             iat_ms: Some(iat_ms),
@@ -7992,6 +8274,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: iat_sec,
             iat_ms: None,
@@ -8484,6 +8767,7 @@ mod tests {
             username: "attacker".to_string(),
             email: "evil@test.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: Utc::now().timestamp(),
             iat_ms: None,
@@ -9764,6 +10048,7 @@ mod tests {
             username: "forged".to_string(),
             email: "forged@test.local".to_string(),
             is_admin: claim_is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -9895,7 +10180,7 @@ mod tests {
         let cfg = make_test_config();
         let svc = AuthService::new(pool.clone(), cfg.clone());
 
-        // An inactive user. fetch_live_is_admin returns None (no active row),
+        // An inactive user. fetch_live_user_authz returns None (no active row),
         // so validation must FAIL — never silently grant (or even authenticate).
         let username = format!("restamp_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
@@ -9932,7 +10217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_live_is_admin_reads_db_role() {
+    async fn test_fetch_live_user_authz_reads_db_flags() {
         let url = match std::env::var("DATABASE_URL") {
             Ok(v) => v,
             Err(_) => return,
@@ -9942,17 +10227,38 @@ mod tests {
             Err(_) => return,
         };
 
-        // Non-admin active user => Some(false).
+        // Non-admin, non-service-account active user.
         let username = format!("fla_low_{}", &Uuid::new_v4().to_string()[..8]);
         let low_id = insert_test_user(&pool, &username).await;
         assert_eq!(
-            fetch_live_is_admin(&pool, low_id).await.expect("query ok"),
-            Some(false)
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: false,
+                is_service_account: false,
+            })
+        );
+
+        // Both flags come from the live row, not from any token claim.
+        sqlx::query("UPDATE users SET is_admin = true, is_service_account = true WHERE id = $1")
+            .bind(low_id)
+            .execute(&pool)
+            .await
+            .expect("promote test user");
+        assert_eq!(
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: true,
+                is_service_account: true,
+            })
         );
 
         // Unknown subject => None.
         assert_eq!(
-            fetch_live_is_admin(&pool, Uuid::new_v4())
+            fetch_live_user_authz(&pool, Uuid::new_v4())
                 .await
                 .expect("query ok"),
             None
@@ -11670,7 +11976,7 @@ mod tests {
     /// Meta-test: assert that `validate_access_token_async` re-stamps `is_admin`
     /// from the live DB role. Admin authorization MUST derive from
     /// `users.is_admin`, not the client-supplied JWT claim. A future refactor
-    /// that drops the `fetch_live_is_admin` re-stamp would silently reopen the
+    /// that drops the `fetch_live_user_authz` re-stamp would silently reopen the
     /// "forged is_admin=true for a real low-priv subject grants admin" gap.
     ///
     /// Implemented as a source-text search (mirroring
@@ -11679,30 +11985,56 @@ mod tests {
     /// to observe.
     #[test]
     fn test_validate_async_restamps_is_admin_from_db() {
+        /// The body of the `fn` whose signature starts with `signature`, up to
+        /// its closing brace at four-space indentation (rustfmt layout). The
+        /// checks below are scoped to it so a match elsewhere in the file (the
+        /// helper's own definition, a comment, this test) cannot satisfy them.
+        fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("`{signature}` not found"));
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("end of `{signature}` not found"));
+            &src[start..start + len]
+        }
+
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
+        let validator = fn_body(&src, "pub async fn validate_access_token_async(");
 
-        // The validator must call the live-role helper.
+        // The validator must call the live-authz helper.
         assert!(
-            src.contains("fetch_live_is_admin"),
-            "validate_access_token_async MUST consult fetch_live_is_admin so \
+            validator.contains("fetch_live_user_authz("),
+            "validate_access_token_async MUST consult fetch_live_user_authz so \
              admin authorization derives from the DB role, not the JWT claim."
         );
         // And it must assign the result back onto the claims (the re-stamp).
         assert!(
-            src.contains("token_data.claims.is_admin = "),
+            validator.contains("token_data.claims.is_admin = authz.is_admin;"),
             "validate_access_token_async MUST overwrite token_data.claims.is_admin \
              with the live DB role; do not return the client-supplied claim."
+        );
+        assert!(
+            validator.contains("token_data.claims.is_service_account = authz.is_service_account;"),
+            "validate_access_token_async MUST overwrite is_service_account with the \
+             live DB flag; the rate-limit exemption reads it (#6401)."
         );
 
         // The gRPC interceptor must do the same when a DB pool is wired.
         let grpc_path = std::path::Path::new(manifest_dir).join("src/grpc/auth_interceptor.rs");
         let grpc = std::fs::read_to_string(&grpc_path).expect("read auth_interceptor.rs");
+        let intercept = fn_body(&grpc, "pub fn intercept(");
         assert!(
-            grpc.contains("fetch_live_is_admin"),
+            intercept.contains("fetch_live_user_authz("),
             "the gRPC interceptor MUST re-stamp is_admin from the DB role before \
              the require_admin gate when a DB pool is present."
+        );
+        assert!(
+            intercept.contains("token_data.claims.is_admin = authz.is_admin;"),
+            "the gRPC interceptor MUST overwrite token_data.claims.is_admin with \
+             the live DB role before the require_admin gate."
         );
     }
 
@@ -12488,5 +12820,248 @@ mod tests {
         assert_eq!(first, Some(token_id), "cache miss");
         assert_eq!(cached, Some(token_id), "cache hit");
         assert_eq!(refused, None, "a refused token records nothing");
+    }
+
+    // -----------------------------------------------------------------------
+    // #6730: read-only PBKDF2 verification through `verify_password`.
+    // -----------------------------------------------------------------------
+
+    use crate::services::password_pbkdf2::{self, phc_for_tests, Digest as Pbkdf2Digest};
+
+    fn pbkdf2_hash_6730(digest: Pbkdf2Digest, secret: &str) -> String {
+        phc_for_tests(digest, password_pbkdf2::MIN_ITERATIONS, &[0x5a; 16], secret)
+    }
+
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_password_accepts_both_digests() {
+        for digest in [Pbkdf2Digest::Sha256, Pbkdf2Digest::Sha512] {
+            let stored = pbkdf2_hash_6730(digest, "Correct-Horse-Battery-2026");
+            assert!(
+                AuthService::verify_password("Correct-Horse-Battery-2026", &stored)
+                    .await
+                    .expect("verify"),
+                "{digest:?}"
+            );
+            assert!(
+                !AuthService::verify_password("correct-horse-battery-2026", &stored)
+                    .await
+                    .expect("verify"),
+                "{digest:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_password_rejects_malformed_and_out_of_range() {
+        let good = pbkdf2_hash_6730(Pbkdf2Digest::Sha256, "pw");
+        for stored in [
+            good.replace("$i=1000$", "$i=999$"),
+            good.replace("$i=1000$", "$i=10000001$"),
+            good.replace("$pbkdf2-sha256$", "$pbkdf2-sha1$"),
+            format!("{good}="),
+            "$pbkdf2-sha512$".to_string(),
+        ] {
+            let err = AuthService::verify_password("pw", &stored)
+                .await
+                .expect_err(&stored);
+            assert!(
+                matches!(&err, AppError::Internal(m) if m.contains("malformed PBKDF2 hash")),
+                "{stored}: {err:?}"
+            );
+        }
+    }
+
+    /// bcrypt verification is byte-for-byte what it was before #6730: the
+    /// same results as calling the `bcrypt` crate directly, the same error
+    /// text for a hash it cannot parse, and the timing pad is still bcrypt.
+    #[tokio::test]
+    async fn bcrypt_6730_verification_is_unchanged() {
+        // OpenBSD / John the Ripper bcrypt vector, and fresh `$2b$` hashes at
+        // the test cost and at the legacy cost 10.
+        let mut cases = vec![(
+            "U*U".to_string(),
+            "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW".to_string(),
+        )];
+        for cost in [4, 10] {
+            cases.push((
+                format!("pw-{cost}"),
+                bcrypt::hash(format!("pw-{cost}"), cost).expect("hash"),
+            ));
+        }
+        for (password, stored) in &cases {
+            for candidate in [password.as_str(), "not-the-password", ""] {
+                assert_eq!(
+                    AuthService::verify_password(candidate, stored)
+                        .await
+                        .expect("verify"),
+                    bcrypt::verify(candidate, stored).expect("bcrypt verify"),
+                    "{stored} / {candidate}"
+                );
+            }
+            assert!(AuthService::verify_password(password, stored)
+                .await
+                .expect("verify"));
+        }
+
+        // A hash neither scheme can parse keeps bcrypt's error. The last two
+        // pin the routing: only a `$pbkdf2-` prefix goes to PBKDF2, so a
+        // string without the leading `$` or without the `-` stays on bcrypt.
+        for stored in [
+            "",
+            "plaintext",
+            "$2b$04$short",
+            "pbkdf2-sha256$i=1000$a$b",
+            "$pbkdf2$i=1000$a$b",
+        ] {
+            let expected = bcrypt::verify("pw", stored).expect_err(stored).to_string();
+            let err = AuthService::verify_password("pw", stored)
+                .await
+                .expect_err(stored);
+            assert!(
+                matches!(&err, AppError::Internal(m)
+                    if *m == format!("Password verification failed: {expected}")),
+                "{stored}: {err:?}"
+            );
+        }
+
+        // The unknown-user timing pad is still a bcrypt hash at the bcrypt
+        // cost, not PBKDF2.
+        let pad = AuthService::dummy_bcrypt_hash();
+        assert!(!password_pbkdf2::is_pbkdf2(pad));
+        assert!(
+            pad.starts_with(&format!("$2b${:02}$", bcrypt_cost())),
+            "{pad}"
+        );
+        // And `hash_password` still writes bcrypt only.
+        let written = AuthService::hash_password("pw").await.expect("hash");
+        assert!(written.starts_with("$2b$"), "{written}");
+    }
+
+    /// A PBKDF2 verify takes the same auth permit as bcrypt: with the only
+    /// slot held elsewhere it sheds to 503 like a bcrypt verify does, and
+    /// once the slot frees it runs and returns it.
+    ///
+    /// Installs a one-slot cap; nextest's process-per-test isolation keeps
+    /// the `OnceLock` private to this test.
+    #[tokio::test]
+    async fn pbkdf2_6730_verify_takes_the_auth_permit() {
+        let sem = Arc::new(Semaphore::new(1));
+        install_global_auth_semaphore(Some(sem.clone()));
+        let installed = installed_global_auth_semaphore().expect("a cap is installed");
+        assert!(
+            Arc::ptr_eq(&installed, &sem),
+            "another cap was installed first in this process"
+        );
+        let stored = pbkdf2_hash_6730(Pbkdf2Digest::Sha512, "pw");
+
+        let held = sem.clone().acquire_owned().await.expect("permit");
+        let shed = AuthService::verify_password("pw", &stored).await;
+        assert!(
+            matches!(shed, Err(AppError::ServiceUnavailable(_))),
+            "a PBKDF2 verify must queue on the auth cap and shed: {shed:?}"
+        );
+        drop(held);
+
+        assert!(AuthService::verify_password("pw", &stored)
+            .await
+            .expect("verify"));
+        assert_eq!(sem.available_permits(), 1, "the permit came back");
+    }
+
+    /// Login against a stored PBKDF2 password hash, and the hash is never
+    /// rewritten by a successful login.
+    #[tokio::test]
+    async fn pbkdf2_6730_login_with_a_pbkdf2_password_hash() {
+        let Some((pool, svc)) = login_test_service().await else {
+            return;
+        };
+        for digest in [Pbkdf2Digest::Sha256, Pbkdf2Digest::Sha512] {
+            let username = format!("pbkdf2_{}", &Uuid::new_v4().to_string()[..8]);
+            let user_id = insert_test_user(&pool, &username).await;
+            let password = "Correct-Horse-Battery-2026";
+            let stored = pbkdf2_hash_6730(digest, password);
+            sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+                .bind(&stored)
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("store PBKDF2 hash");
+
+            let wrong = svc.authenticate(&username, "wrong-password").await;
+            let ok = svc.authenticate(&username, password).await;
+            let login = svc
+                .authenticate_for_login(&username, password, TimingPad::On)
+                .await;
+            let after: Option<String> =
+                sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read hash");
+            drop_test_user(&pool, user_id).await;
+
+            assert!(wrong.is_err(), "{digest:?}: wrong password accepted");
+            assert!(ok.is_ok(), "{digest:?}: login failed: {:?}", ok.err());
+            assert!(login.is_ok(), "{digest:?}: login endpoint path failed");
+            assert_eq!(
+                after.as_deref(),
+                Some(stored.as_str()),
+                "{digest:?}: the PBKDF2 hash must not be rewritten"
+            );
+        }
+    }
+
+    /// An API token whose stored hash is PBKDF2 validates, a token with the
+    /// same prefix and a different secret does not, and the row is not
+    /// rewritten.
+    #[tokio::test]
+    async fn pbkdf2_6730_api_token_with_a_pbkdf2_hash() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let minter = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, token_id) = minter
+            .generate_api_token(user_id, "pbkdf2-6730", vec!["read:artifacts".into()], None)
+            .await
+            .expect("mint API token");
+        let stored = pbkdf2_hash_6730(Pbkdf2Digest::Sha256, &token);
+        sqlx::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
+            .bind(&stored)
+            .bind(token_id)
+            .execute(&pool)
+            .await
+            .expect("store PBKDF2 token hash");
+
+        // Same 8-byte prefix, different secret.
+        let mut forged = token.clone();
+        let last = forged.pop().expect("non-empty token");
+        forged.push(if last == '0' { '1' } else { '0' });
+
+        let forged_result = AuthService::new(pool.clone(), Arc::new(Config::test_config()))
+            .validate_api_token(&forged)
+            .await;
+        let valid = AuthService::new(pool.clone(), Arc::new(Config::test_config()))
+            .validate_api_token(&token)
+            .await;
+        let after: String = sqlx::query_scalar("SELECT token_hash FROM api_tokens WHERE id = $1")
+            .bind(token_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read token hash");
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(
+            forged_result.is_err(),
+            "a different secret must not validate"
+        );
+        assert!(
+            valid.is_ok(),
+            "PBKDF2 token hash must validate: {:?}",
+            valid.err()
+        );
+        assert_eq!(after, stored, "the token hash must not be rewritten");
     }
 }

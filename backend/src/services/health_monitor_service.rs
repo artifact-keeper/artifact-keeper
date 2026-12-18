@@ -754,18 +754,87 @@ impl HealthMonitorService {
         Ok(())
     }
 
-    /// Cleanup old health log entries.
-    pub async fn cleanup_health_log(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
-            "DELETE FROM service_health_log WHERE checked_at < NOW() - make_interval(days => $1)",
-        )
-        .bind(keep_days)
-        .execute(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(result.rows_affected())
+    /// Delete health log rows whose `checked_at` is older than `keep_days`
+    /// days, oldest first, in batches of `batch_size` rows (one short
+    /// statement each, so a large backlog never holds a long lock), until none
+    /// are left or `lost` is cancelled. Returns the rows deleted (#6656).
+    pub async fn cleanup_health_log(
+        &self,
+        keep_days: i32,
+        batch_size: i64,
+        lost: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<u64> {
+        // A batch of zero would delete nothing and stop at once.
+        let batch_size = batch_size.max(1);
+        let mut deleted = 0;
+        // A pass stops after a bounded number of batches, so the first pass
+        // over a long backlog spreads its deletes (and their WAL, vacuum and
+        // replica lag) over several ticks instead of one burst.
+        for _ in 0..HEALTH_LOG_RETENTION_MAX_BATCHES_PER_PASS {
+            if lost.is_some_and(|t| t.is_cancelled()) {
+                break;
+            }
+            // `id = ANY (ARRAY(...))` keeps the batch on the `checked_at`
+            // index instead of a hash join against the whole table.
+            let batch = sqlx::query(
+                "DELETE FROM service_health_log WHERE id = ANY (ARRAY( \
+                     SELECT id FROM service_health_log \
+                     WHERE checked_at < NOW() - make_interval(days => $1) \
+                     ORDER BY checked_at LIMIT $2))",
+            )
+            .bind(keep_days)
+            .bind(batch_size)
+            .execute(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .rows_affected();
+            deleted += batch;
+            if batch < batch_size as u64 {
+                break;
+            }
+        }
+        Ok(deleted)
     }
+}
+
+/// Environment variable holding the health log retention period in days
+/// (#6656). Unset or not a number keeps
+/// [`DEFAULT_HEALTH_LOG_RETENTION_DAYS`]; zero or negative keeps every row.
+pub const HEALTH_LOG_RETENTION_DAYS_ENV: &str = "HEALTH_LOG_RETENTION_DAYS";
+/// The retention period used when none is configured.
+pub const DEFAULT_HEALTH_LOG_RETENTION_DAYS: i32 = 30;
+/// The longest period accepted; a larger value is lowered to it, keeping
+/// `NOW() - make_interval(days => n)` inside the timestamp range.
+pub const MAX_HEALTH_LOG_RETENTION_DAYS: i32 = 365_000;
+/// Scheduler lease name; one replica runs a pass at a time.
+pub const HEALTH_LOG_RETENTION_LEASE_NAME: &str = "health_log_retention";
+/// Lease TTL, renewed for as long as a pass runs.
+pub const HEALTH_LOG_RETENTION_LEASE_TTL_SECS: f64 = 600.0;
+/// Interval between passes.
+pub const HEALTH_LOG_RETENTION_INTERVAL_SECS: u64 = 3600;
+/// Rows deleted per statement.
+pub const HEALTH_LOG_RETENTION_BATCH_SIZE: i64 = 5000;
+/// Batches one pass deletes at most; the rest of a backlog waits for the
+/// next pass (an hour later).
+pub const HEALTH_LOG_RETENTION_MAX_BATCHES_PER_PASS: u32 = 100;
+
+/// The retention period an environment value configures: `Some(days)` for a
+/// positive number (at most [`MAX_HEALTH_LOG_RETENTION_DAYS`]), `None`
+/// (keep everything) for zero or a negative number, and the default when the
+/// value is unset or not a number.
+pub fn health_log_retention_days_from_value(value: Option<&str>) -> Option<i32> {
+    match value.map(|v| v.trim().parse::<i64>()) {
+        Some(Ok(days)) if days <= 0 => None,
+        Some(Ok(days)) => Some(days.min(i64::from(MAX_HEALTH_LOG_RETENTION_DAYS)) as i32),
+        _ => Some(DEFAULT_HEALTH_LOG_RETENTION_DAYS),
+    }
+}
+
+/// The configured health log retention period (`None`: keep everything).
+pub fn health_log_retention_days_from_env() -> Option<i32> {
+    health_log_retention_days_from_value(
+        std::env::var(HEALTH_LOG_RETENTION_DAYS_ENV).ok().as_deref(),
+    )
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -1477,5 +1546,75 @@ mod tests {
         let again = monitor.check_database().await.expect("check");
         assert_eq!(again.len(), 1, "{again:?}");
         assert_eq!(again[0].status, "healthy");
+    }
+
+    // -----------------------------------------------------------------------
+    // Health log retention (#6656)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn health_log_retention_days_default_off_switch_and_bounds() {
+        assert_eq!(health_log_retention_days_from_value(None), Some(30));
+        assert_eq!(health_log_retention_days_from_value(Some("soon")), Some(30));
+        assert_eq!(health_log_retention_days_from_value(Some(" 7 ")), Some(7));
+        assert_eq!(health_log_retention_days_from_value(Some("0")), None);
+        assert_eq!(health_log_retention_days_from_value(Some("-1")), None);
+        assert_eq!(
+            health_log_retention_days_from_value(Some("99999999999")),
+            Some(MAX_HEALTH_LOG_RETENTION_DAYS)
+        );
+    }
+
+    /// Rows older than the period are deleted in batches, newer rows are
+    /// kept, and a fired lease-loss token stops the pass before it deletes.
+    #[tokio::test]
+    async fn cleanup_health_log_deletes_rows_older_than_the_period_in_batches() {
+        let Some(pool) = crate::testing::try_pool_with(3).await else {
+            return;
+        };
+        // Ages far beyond any other test's rows, so the pass deletes only ours.
+        let service = format!("retention-{}", uuid::Uuid::new_v4().simple());
+        for days_ago in [4000, 4001, 4002, 1] {
+            sqlx::query(
+                "INSERT INTO service_health_log (service_name, status, checked_at) \
+                 VALUES ($1, 'healthy', NOW() - make_interval(days => $2))",
+            )
+            .bind(&service)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("seed health log");
+        }
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM service_health_log WHERE service_name = $1",
+            )
+            .bind(&service)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        };
+        let monitor = HealthMonitorService::new(pool.clone(), MonitorConfig::default());
+
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let none = monitor
+            .cleanup_health_log(3650, 2, Some(&lost))
+            .await
+            .expect("interrupted pass");
+        assert_eq!(none, 0, "a lost lease deletes nothing");
+        assert_eq!(count().await, 4);
+
+        let deleted = monitor
+            .cleanup_health_log(3650, 2, None)
+            .await
+            .expect("pass");
+        assert!(deleted >= 3, "the three expired rows go, in two batches");
+        assert_eq!(count().await, 1, "the recent row is kept");
+
+        let _ = sqlx::query("DELETE FROM service_health_log WHERE service_name = $1")
+            .bind(&service)
+            .execute(&pool)
+            .await;
     }
 }

@@ -1869,7 +1869,7 @@ async fn list_provider_versions(
           AND a.version IS NOT NULL
           AND (
             a.quarantine_status IS NULL
-            OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+            OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               a.quarantine_status = 'quarantined'
               AND a.quarantine_until IS NOT NULL
@@ -2972,7 +2972,7 @@ async fn local_provider_versions(
           AND version IS NOT NULL
           AND (
             quarantine_status IS NULL
-            OR quarantine_status NOT IN ('quarantined', 'rejected')
+            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               quarantine_status = 'quarantined'
               AND quarantine_until IS NOT NULL
@@ -3015,7 +3015,7 @@ async fn local_provider_packages(
           AND a.is_deleted = false
           AND (
             a.quarantine_status IS NULL
-            OR a.quarantine_status NOT IN ('quarantined', 'rejected')
+            OR a.quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               a.quarantine_status = 'quarantined'
               AND a.quarantine_until IS NOT NULL

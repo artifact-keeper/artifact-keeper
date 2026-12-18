@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::handlers::repositories::require_repo_id_config_visible;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -23,7 +23,7 @@ use crate::services::audit_service::{
 use crate::services::repository_service::RepositoryService;
 use crate::services::signing_service::{
     normalize_key_type, validate_key_spec, CreateKeyRequest, SigningKeyTrustChallenge,
-    SigningService, VerifyTrustAttestationRequest,
+    SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME,
 };
 
 /// Create signing key management routes.
@@ -350,6 +350,9 @@ async fn delete_key(
 }
 
 /// Revoke (deactivate) a signing key.
+///
+/// Revoking a hosted hex repository's registry key provisions its replacement
+/// here, so an anonymous registry read never generates one.
 #[utoipa::path(
     post,
     path = "/keys/{key_id}/revoke",
@@ -382,6 +385,16 @@ async fn revoke_key(
         serde_json::json!({}),
     )
     .await;
+    if let (HEX_REGISTRY_KEY_NAME, Some(repo_id)) = (key.name.as_str(), key.repository_id) {
+        // The registry read path still provisions a key when this fails
+        if let Err(e) = svc.provision_hex_registry_key(repo_id).await {
+            tracing::warn!(
+                repo_id = %repo_id,
+                error = %e,
+                "Failed to provision the replacement hex registry signing key"
+            );
+        }
+    }
     Ok(Json(serde_json::json!({"revoked": true})))
 }
 
@@ -596,7 +609,7 @@ async fn get_repo_signing_config(
     // signatures are required and which key signs its artifacts. Gate on the
     // repo's visibility before reading. Missing repo and not-visible repo return
     // the SAME existence-hiding 404 so the id is not a cross-tenant oracle.
-    require_repo_id_visible(&state.db, &auth, repo_id, "Repository not found").await?;
+    require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found").await?;
 
     let svc = signing_service(&state);
     let config = svc.get_signing_config(repo_id).await?;
@@ -842,7 +855,9 @@ async fn audit_signing_key(
 /// the repo signing config all subvert the artifact-signing trust model, so
 /// they are admin-only. Centralizing the check keeps the policy in one place.
 fn require_signing_admin(auth: &AuthExtension) -> Result<()> {
-    auth.require_admin()
+    // A repository-restricted credential is never a signing admin, whatever
+    // repository it names: token scope binds ahead of admin (#3901).
+    auth.require_unscoped_admin("repository signing administration")
 }
 
 /// Project a repository signing config into its scalar fields, defaulting to
@@ -1754,6 +1769,58 @@ mod tests {
         tdh::cleanup_user(&pool, outsider).await;
     }
 
+    /// Revoking a hex registry key provisions its RSA-4096 replacement in the
+    /// authenticated request, before any registry read (#6814)
+    #[tokio::test]
+    async fn revoking_the_hex_registry_key_provisions_its_replacement_6814() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "hex").await;
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let mut admin = admin_jwt();
+        admin.user_id = user_id;
+        let sdir = std::env::temp_dir().join(format!("sk6814-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+        let old = signing_service(&state)
+            .create_key(CreateKeyRequest {
+                repository_id: Some(repo_id),
+                name: HEX_REGISTRY_KEY_NAME.to_string(),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("seed registry key");
+
+        let revoked = revoke_key(State(state.clone()), Extension(admin), Path(old.id)).await;
+        let active: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, algorithm FROM signing_keys \
+             WHERE repository_id = $1 AND name = $2 AND is_active = true",
+        )
+        .bind(repo_id)
+        .bind(HEX_REGISTRY_KEY_NAME)
+        .fetch_all(&pool)
+        .await
+        .expect("active registry keys");
+
+        for sql in [
+            "DELETE FROM signing_keys WHERE repository_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+        }
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(revoked.is_ok(), "revoke must succeed: {revoked:?}");
+        assert_eq!(active.len(), 1, "one replacement key: {active:?}");
+        assert_ne!(active[0].0, old.id);
+        assert_eq!(active[0].1, "rsa4096");
+    }
+
     /// #4710: rotating and revoking a signing key each write one audit row
     /// naming the admin and the key (id, algorithm, fingerprint), never key
     /// material.
@@ -2106,5 +2173,54 @@ mod config_route_key_capability_tests {
             post_config(&f, serde_json::json!({"signing_key_id": Uuid::new_v4()})).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         f.teardown().await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod scoped_admin_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// An admin principal whose credential is restricted to another
+    /// repository (as if `with_scope_gated_admin` had kept `is_admin`): the
+    /// handler gate must refuse it on its own (#3901, GHSA-8jr5-m466-gr96).
+    fn scoped_admin() -> crate::api::middleware::auth::AuthExtension {
+        let mut a =
+            crate::api::handlers::test_db_helpers::admin_auth(uuid::Uuid::new_v4(), "scoped-admin");
+        a.is_api_token = true;
+        a.scopes = Some(vec!["admin".to_string()]);
+        a.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        a
+    }
+
+    fn forbidden<T: std::fmt::Debug>(r: &crate::error::Result<T>) -> bool {
+        matches!(r, Err(crate::error::AppError::Authorization(_)))
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_write_signing_config_outside_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_b, _kb, _db) = tdh::create_repo(&pool, "local", "generic").await;
+        let (owner, _) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let r = update_repo_signing_config(
+            State(state),
+            Extension(scoped_admin()),
+            Path(repo_b),
+            Json(UpdateSigningConfigPayload {
+                signing_key_id: None,
+                sign_metadata: Some(true),
+                sign_packages: Some(true),
+                require_signatures: Some(true),
+            }),
+        )
+        .await
+        .map(|_| ());
+        tdh::cleanup(&pool, repo_b, owner).await;
+        assert!(forbidden(&r), "signing config on B: {r:?}");
     }
 }

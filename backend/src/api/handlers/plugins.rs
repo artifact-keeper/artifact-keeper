@@ -16,6 +16,14 @@ use crate::models::format_handler::{FormatHandlerResponse, FormatHandlerType};
 use crate::services::wasm_plugin_service::WasmPluginService;
 
 /// Get the WASM plugin service from shared state, returning an error if unavailable.
+/// Tell every replica that plugin `id` changed, so each reconciles its WASM
+/// registry with the `plugins` table (#6639). This replica hears it too.
+async fn notify_replicas(state: &SharedState, id: Uuid) {
+    if let Some(svc) = state.wasm_plugin_service.as_deref() {
+        svc.notify_plugins_changed(id).await;
+    }
+}
+
 fn wasm_service(state: &SharedState) -> Result<&WasmPluginService> {
     state
         .wasm_plugin_service
@@ -404,6 +412,7 @@ pub async fn uninstall_plugin(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("Plugin not found".to_string()));
     }
+    notify_replicas(&state, id).await;
 
     Ok(())
 }
@@ -452,6 +461,7 @@ pub async fn enable_plugin(
         }
         // Plugin exists but wasn't disabled - that's fine
     }
+    notify_replicas(&state, id).await;
 
     Ok(())
 }
@@ -498,6 +508,7 @@ pub async fn disable_plugin(
             return Err(AppError::NotFound("Plugin not found".to_string()));
         }
     }
+    notify_replicas(&state, id).await;
 
     Ok(())
 }

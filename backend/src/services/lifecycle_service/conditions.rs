@@ -143,31 +143,20 @@ const COMPOSITE_SELECT_SQL: &str = retention_select_sql!(
     ["$4", "$5", "$6", "$7"],
     composite_condition!()
 );
-const COMPOSITE_UPDATE_SQL: &str = retention_update_sql!(
-    "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
-    composite_condition!()
-);
 const COMPOSITE_MIN_KEEP_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
     ["$4", "$5", "$6", "$7"],
     "$8",
     composite_condition!()
 );
-const COMPOSITE_MIN_KEEP_UPDATE_SQL: &str = retention_ranked_update_sql!(
-    "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
-    "$8",
-    composite_condition!()
-);
 
-/// The `(count, soft-delete)` statement pair of a composite run; both halves
-/// from one macro family, as for [`max_age_sql`].
-pub(crate) fn composite_sql(min_keep: bool) -> (&'static str, &'static str) {
+/// The candidate query of a composite run, as for [`max_age_sql`]: a preview
+/// and the run read the same rows from it.
+pub(crate) fn composite_sql(min_keep: bool) -> &'static str {
     if min_keep {
-        (COMPOSITE_MIN_KEEP_SELECT_SQL, COMPOSITE_MIN_KEEP_UPDATE_SQL)
+        COMPOSITE_MIN_KEEP_SELECT_SQL
     } else {
-        (COMPOSITE_SELECT_SQL, COMPOSITE_UPDATE_SQL)
+        COMPOSITE_SELECT_SQL
     }
 }
 

@@ -76,6 +76,23 @@ else
   fail "summary"; printf '%s\n' "$out" | sed 's/^/      /'
 fi
 
+# 4b. MEMCAP_METRICS: one JSON line with the step's numbers (#6739), and
+#     nothing at all without it.
+mkroot
+rc=0
+out="$(MEMCAP_CGROUP_ROOT="$WORK/cg" MEMCAP_MEMINFO="$WORK/meminfo" MEMCAP_SUDO="" MEMCAP_NAME=t \
+  MEMCAP_METRICS="$WORK/metrics.jsonl" MEMCAP_LABEL=clippy \
+  bash "$C" -- bash -c 'echo 15032385536 > "'"$WORK"'/cg/t/memory.peak"; echo 1073741824 > "'"$WORK"'/cg/t/memory.swap.peak"; printf "high 5\n" > "'"$WORK"'/cg/t/memory.events"; exit 4' 2>&1)" || rc=$?
+if [ "$rc" = 4 ] && python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).read()); assert d["name"]=="clippy" and d["status"]==4 and d["capped"] is True and d["memory_peak"]==15032385536 and d["memory_swap_peak"]==1073741824 and d["throttled"]==5 and d["wall_s"]>=0, d' "$WORK/metrics.jsonl"; then
+  pass "MEMCAP_METRICS: name, status, peak, swap peak and throttle count as JSON"
+else
+  fail "MEMCAP_METRICS: rc=$rc"; cat "$WORK/metrics.jsonl" 2>/dev/null; printf '%s\n' "$out" | sed 's/^/      /'
+fi
+rm -f "$WORK/metrics.jsonl"
+mkroot
+run -- true
+if [ ! -e "$WORK/metrics.jsonl" ]; then pass "no MEMCAP_METRICS: no metrics file"; else fail "metrics written without MEMCAP_METRICS"; fi
+
 # 5. No memory controller: a ::warning::, the command still runs, exit 0.
 mkroot; echo "cpu io pids" > "$WORK/cg/cgroup.controllers"
 run -- echo ran

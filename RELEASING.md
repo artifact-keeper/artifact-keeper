@@ -6,6 +6,22 @@ that fixes reach the branch by cherry-pick from `main` first (see
 "Release Branch Strategy" in [CLAUDE.md](CLAUDE.md) and the
 release-branch-gate workflow).
 
+## Supported lines and backports
+
+The three newest minor lines are supported (#6951, replacing the 30-day
+window first set in D3 of #6183). When `X.Y.0` ships, `release/X.(Y-3).x`
+reaches end of life.
+
+- **Newest line:** every fix, released from `main`.
+- **The two older lines:** security fixes and S1/S2 bug fixes only, by
+  cherry-pick from `main`. No `feat` commits (#6179).
+- **Every security fix goes to all three lines.** When the advisory is
+  published, its patched versions list one release per supported line. If a
+  fix cannot be backported safely to a line, record why on the tracking issue
+  and say in the advisory that upgrading is the fix for that line.
+- Keep `SECURITY.md` and the site's Support Policy page in step with this
+  section when a minor ships.
+
 Throughout, `X.Y.Z` is the version being released and the git tag is
 `vX.Y.Z` (Docker tags drop the `v`).
 
@@ -214,7 +230,7 @@ names the same commit.
    ```bash
    scripts/release/assemble-changelog.sh --check   # preview the section; changes nothing
    scripts/release/assemble-changelog.sh           # write it
-   git add CHANGELOG.md changes/unreleased
+   git add CHANGELOG.md changes/unreleased .github/release-notes
    ```
 
    It renders every fragment into a new `## [X.Y.Z] - <date>` section
@@ -223,7 +239,18 @@ names the same commit.
    file name), merges in any bullets still written under `## [Unreleased]`
    (PRs opened before fragments existed), carries any other `### ` heading
    there through verbatim, leaves `## [Unreleased]` holding only its pointer
-   line, and deletes the fragments it rendered. Then add the Sponsors and
+   line, and deletes the fragments it rendered. It also writes
+   `.github/release-notes/<version>.changes.json`, the machine-readable
+   upgrade-risk sidecar the website's "Should I Upgrade" page reads: one
+   entry per fragment with its `section`, `lead` sentence, `issues` and the
+   four upgrade-risk fields (`risk`, `migration`, `affects`,
+   `action_required`; see [changes/README.md](changes/README.md),
+   "Upgrade-risk fields", and the schema in
+   `scripts/ci/changelog-fragments.py`). Commit it with the section; it sits
+   beside the curated notes so it is inside the release-prep path set and
+   travels with them to a certified candidate, and the bookkeeping check only
+   reads `*.md` there. Bullets still under `## [Unreleased]` carry no fields
+   and are not in it. Then add the Sponsors and
    Thank You recognition sections to the new section per the "Changelog and
    Release Notes" policy in [CLAUDE.md](CLAUDE.md) (`scripts/release/sponsors.sh`
    prints the Sponsors block from the active GitHub sponsorships, and
@@ -235,7 +262,8 @@ names the same commit.
    If PRs merge after the prep and before the tag, their fragments are not in
    the section; preflight check 5 says so. Fold them in with
    `scripts/release/assemble-changelog.sh --append` in a
-   `docs(changelog):` commit (exempt, see the table above). That commit is
+   `docs(changelog):` commit (exempt, see the table above); `--append`
+   merges their entries into the sidecar too. That commit is
    its own PR, opened after the fragment is on `main`: the CHANGELOG
    placement gate (`check-changelog-placement.sh`) recognises a fold-in by
    the fragment the diff deletes and the section's version having no tag
@@ -664,6 +692,27 @@ names the same commit.
 
    `SECURITY.md` carries the same commands written out for a user who does
    not have the repository checked out; keep the two in step.
+
+   **TLS provider canary (1.13.0 and later, #6728).** Before and after the
+   canary soak on Rocky (a full release gate plus 48 hours on the rc), assert
+   that the canary instance runs the provider and group list the release
+   ships. The password is read from the environment and sent on stdin, never
+   on the command line:
+
+   ```bash
+   ADMIN_USER=admin ADMIN_PASS="$(cat /path/to/canary-admin-password)" \
+     scripts/ci/assert-tls-crypto-provider.sh https://<canary-host> aws-lc-rs on \
+     X25519MLKEM768,X25519,secp256r1,secp384r1
+   ```
+
+   Exit 0 is a match, 1 a mismatch or a missing metric, 2 a usage or fetch
+   error (including an unset `ADMIN_PASS`). A 1 after the soak means the
+   instance was rolled back (`AK_TLS_PQ=off` or `AK_TLS_PROVIDER=ring`) or
+   restarted on another image: find out which before tagging.
+
+   The Windows TLS Smoke workflow (`windows-tls-smoke.yml`) is dispatched by
+   `release.yml` for every tag once the Release exists. It is advisory: the
+   release does not wait for it. Check its run in the Actions tab.
 
 ## Cut from a nightly-green commit
 

@@ -171,6 +171,7 @@ pub(crate) async fn readable_repo_ids(
         .collect()
 }
 
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +293,8 @@ mod tests {
             group_by: group_by.map(str::to_string),
             cursor: None,
             count: None,
+            sort_by: None,
+            sort_order: None,
         }
     }
 

@@ -1,0 +1,38 @@
+# Quarantined tests (#6172). A test listed here leaves the blocking unit-test
+# run (nextest profile `ci`, retries = 0) and runs in a non-blocking step of
+# the same leg instead, so a known flake neither fails a PR nor ejects a
+# merge-queue batch (#6171), and is still run and reported.
+#
+# Quarantine is a short stop on the way to a fix, never a place to keep a
+# test. scripts/ci/quarantine.py `check` (Check Rust) fails on:
+#   - an entry without an id, issue, owner, added, expires or renewals;
+#   - an id that is not a lib test's nextest name (module::path::fn), or
+#     whose fn is not in the backend/src file its module path names;
+#   - a security test, by a best-effort name denylist (auth, tokens, SSO,
+#     crypto, encryption, passwords, permissions, access, keys, SSRF,
+#     admin, sessions, tenants, scopes, traversal, login, TLS, roles,
+#     injection, bypass, ...);
+#   - `expires` more than max_lifetime_days after `added` (counted from the
+#     first quarantine, so renewing cannot keep a test here for good);
+#   - more renewals than max_renewals, or more entries than max_entries.
+# An entry past `expires` stops excluding its test: the test is dropped
+# from the filters and blocking again, and `check` only warns.
+#
+# Only lib (unit) tests can be quarantined; integration targets are not
+# filtered. Agents do not add or renew entries unless a maintainer asks.
+# Changes here are reviewed like code; requiring a code-owner review for
+# them is a repository setting (see the pull request that added this file).
+
+# Entry format:
+#
+#   [[test]]
+#   id = "services::sync_worker::tests::recovery_fences_stale_owner"  # nextest name
+#   issue = 5671                                                     # the flake's issue
+#   owner = "@artifact-keeper/backend"                               # who fixes it
+#   added = 2026-12-03                                               # first quarantined
+#   expires = 2026-12-17
+#   renewals = 0
+
+max_entries = 10
+max_lifetime_days = 30
+max_renewals = 2

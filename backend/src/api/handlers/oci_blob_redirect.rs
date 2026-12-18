@@ -14,8 +14,9 @@
 //! Decisions shared by every call site:
 //!
 //! * **HEAD is never redirected.** A presigned URL is bound to one HTTP method
-//!   (#3181/#3209). `handle_head_blob` is a separate function that never calls
-//!   into this module, so HEAD keeps answering with the real headers.
+//!   (#3181/#3209). `handle_head_blob` never calls into this module, and the
+//!   virtual walk it shares with GET skips it when `is_head` is set, so HEAD
+//!   keeps answering with the real headers.
 //! * **Range requests are redirected too.** Clients resend `Range` on the
 //!   follow-up request, and S3, GCS, Azure and CloudFront all honour it on a
 //!   presigned GET, so a resumed pull still gets its 206 — from the object
@@ -156,7 +157,7 @@ pub(crate) async fn try_proxy_cached_blob_redirect(
     Some(into_oci_blob_redirect(resp, digest))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

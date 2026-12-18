@@ -1030,13 +1030,17 @@ mod tests {
         );
     }
 
-    /// #5084: the usage-ledger triggers (migration 182) lock a repository's
-    /// `repository_usage_ledger` row on its first counted write and hold it to
-    /// commit, so two transactions that write the same two repositories in
-    /// opposite order deadlock on those rows. Run as whole units through
-    /// [`retry_on_deadlock`] (as the strict backup restore now is), the
-    /// deadlock victim re-runs after the winner commits: both commit, and each
-    /// repository is charged both writes exactly once.
+    /// #5084 / #6321: two transactions that lock the same two repositories'
+    /// `repository_usage_ledger` rows in opposite order deadlock on those rows.
+    /// Since migration 446 the usage-ledger triggers only queue their deltas
+    /// and apply them at COMMIT in repository-id order, so plain artifact
+    /// writes no longer form this cycle. Quota admission still takes a ledger
+    /// row `FOR UPDATE` in statement order (#2523), so the test forces the
+    /// cycle the same way: each transaction locks its first repository's row
+    /// explicitly before the barrier and its second one after it. Run as
+    /// whole units through [`retry_on_deadlock`] (as the strict backup
+    /// restore is), the deadlock victim re-runs after the winner commits:
+    /// both commit, and each repository is charged both writes exactly once.
     #[tokio::test]
     async fn opposite_order_ledger_writes_both_commit_under_retry_5084() {
         let Some(pool) = crate::testing::try_pool_with(4).await else {
@@ -1056,7 +1060,30 @@ mod tests {
             .execute(pool)
             .await
             .expect("seed fixture repository");
+            // The ledger row must exist for `FOR UPDATE` to lock it.
+            sqlx::query(
+                "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
+                 ON CONFLICT (repository_id) DO NOTHING",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("seed fixture ledger row");
             id
+        }
+        // Take the repository's ledger row lock the way quota admission does.
+        async fn lock_ledger(
+            conn: &mut sqlx::PgConnection,
+            repo: Uuid,
+        ) -> std::result::Result<(), sqlx::Error> {
+            sqlx::query(
+                "SELECT hosted_bytes FROM repository_usage_ledger \
+                  WHERE repository_id = $1 FOR UPDATE",
+            )
+            .bind(repo)
+            .fetch_one(conn)
+            .await
+            .map(|_| ())
         }
         async fn charge(
             conn: &mut sqlx::PgConnection,
@@ -1080,7 +1107,8 @@ mod tests {
             .map(|_| ())
         }
         // One whole transaction: `first` then `second`. On its first attempt
-        // it waits at `barrier` holding `first`'s ledger row, so both
+        // it waits at `barrier` holding `first`'s ledger row (locked
+        // explicitly, since the triggers no longer lock at INSERT), so both
         // transactions hold one row each before reaching for the other's.
         async fn write_pair(
             pool: &PgPool,
@@ -1092,10 +1120,12 @@ mod tests {
             retry_on_deadlock("ledger pair (#5084 test)", || async move {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut tx = pool.begin().await?;
+                lock_ledger(&mut tx, first).await?;
                 charge(&mut tx, first, size).await?;
                 if attempt == 1 {
                     barrier.wait().await;
                 }
+                lock_ledger(&mut tx, second).await?;
                 charge(&mut tx, second, size).await?;
                 tx.commit().await
             })

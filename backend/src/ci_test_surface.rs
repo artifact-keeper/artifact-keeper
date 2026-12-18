@@ -337,10 +337,12 @@ mod tests {
     ///
     /// A single-shard invocation (`--features "test-shard-..."`, the hosted
     /// unit-test matrix) may run `--lib` alone: main.rs's test module is
-    /// gated to ONE shard, whose leg carries `--bins`, and
-    /// scripts/ci/test-shards.py `check` pins that leg (`BIN_SHARD`) to the
-    /// shard main.rs's tests are actually gated to. The `with_bins` floor
-    /// below still requires that leg's `--lib --bins` invocation to exist.
+    /// gated to ONE shard (`BIN_SHARD`), and the matrix's `bins` leg runs
+    /// `--bins` with that shard's feature (#6737; it used to be that shard's
+    /// own leg, `--lib --bins`). scripts/ci/test-shards.py `check` pins the
+    /// matrix to include the `bins` leg and `BIN_SHARD` to the shard
+    /// main.rs's tests are actually gated to. The `with_bins` floor below
+    /// still requires a `--bins` invocation that runs tests to exist.
     #[test]
     fn nextest_lib_invocations_include_bins() {
         let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
@@ -351,12 +353,15 @@ mod tests {
             if logical.contains("--no-run") {
                 continue;
             }
-            if logical.contains("nextest run") && logical.contains("--lib") {
-                if logical.contains("--bins") {
-                    with_bins += 1;
-                } else if !logical.contains("--features \"test-shard-") {
-                    violations.push(logical);
-                }
+            // The non-blocking quarantine step (`--profile nightly`, #6172)
+            // runs a handful of tests at most; only blocking runs count.
+            if !logical.contains("nextest run") || logical.contains("--profile nightly") {
+                continue;
+            }
+            if logical.contains("--bins") {
+                with_bins += 1;
+            } else if logical.contains("--lib") && !logical.contains("--features \"test-shard-") {
+                violations.push(logical);
             }
         }
         assert!(
@@ -367,9 +372,9 @@ mod tests {
         );
         assert!(
             with_bins >= 1,
-            "expected the unit-test job to run `--lib --bins`; found no such \
-             invocation — did the job get restructured? Update this pin \
-             deliberately, not by deletion."
+            "expected the unit-test job to run `--bins` (the `bins` leg); found \
+             no such invocation — did the job get restructured? Update this \
+             pin deliberately, not by deletion."
         );
     }
 

@@ -107,6 +107,58 @@ impl Drop for SilentUpstream {
     }
 }
 
+pub struct NoProxyGuard {
+    previous_upper: Option<String>,
+    previous_lower: Option<String>,
+}
+
+impl Drop for NoProxyGuard {
+    fn drop(&mut self) {
+        match &self.previous_upper {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        match &self.previous_lower {
+            Some(v) => std::env::set_var("no_proxy", v),
+            None => std::env::remove_var("no_proxy"),
+        }
+    }
+}
+
+/// Keep HTTP(S)_PROXY from swallowing the wiremock listener. Restored on
+/// drop (including panic) so it shares the same restore discipline as
+/// [`non_loopback_mock_server`].
+pub fn pin_no_proxy(server: &wiremock::MockServer) -> NoProxyGuard {
+    let host = server
+        .uri()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let previous_upper = std::env::var("NO_PROXY").ok();
+    let previous_lower = std::env::var("no_proxy").ok();
+    if !host.is_empty() {
+        let mut no_proxy = previous_upper.clone().unwrap_or_default();
+        if !no_proxy
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
+        {
+            if !no_proxy.is_empty() && !no_proxy.ends_with(',') {
+                no_proxy.push(',');
+            }
+            no_proxy.push_str(&host);
+            std::env::set_var("NO_PROXY", &no_proxy);
+            std::env::set_var("no_proxy", &no_proxy);
+        }
+    }
+    NoProxyGuard {
+        previous_upper,
+        previous_lower,
+    }
+}
+
 /// Start wiremock on a non-loopback interface accepted by the upstream SSRF
 /// policy, returning a guard that restores the process environment on drop.
 pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTestAllowlistGuard) {
@@ -853,6 +905,8 @@ fn cfg(storage_path: &str) -> Config {
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
         rate_limit_api_per_window: 5000,
+        rate_limit_registry_per_window: 100000,
+        rate_limit_registry_per_ip_per_window: 50000,
         rate_limit_search_per_window: 300,
         rate_limit_presign_per_window: 30,
 
@@ -887,6 +941,7 @@ fn cfg(storage_path: &str) -> Config {
         presigned_downloads_enabled: false,
         presigned_download_expiry_secs: 300,
         download_verify_checksums: true,
+        oci_presign_repair_check_interval_secs: 24 * 60 * 60,
         storage_scrub_interval_secs: 0,
         storage_scrub_max_objects: 500,
         storage_scrub_max_bytes: 2 << 30,
@@ -2381,6 +2436,57 @@ pub(crate) async fn cleanup_member_repo(pool: &PgPool, member_id: Uuid, dir: &st
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// How a Remote created by [`limited_remote`] refuses fetches by its own
+/// upstream limits (#6400, #6589).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteLimit {
+    /// No limit: the Remote answers whatever its upstream answers.
+    None,
+    /// `max_object_bytes` of 16: any real upstream body is refused with
+    /// `502 UPSTREAM_OBJECT_TOO_LARGE`.
+    TooLarge,
+    /// `bytes_per_day` of 1, already spent today: every fetch that would
+    /// contact the upstream is refused with `429 UPSTREAM_BUDGET_EXCEEDED`.
+    BudgetSpent,
+}
+
+/// A public Remote of `format` on `upstream_url` under `limit`, for the
+/// virtual-walk limit-refusal tests (#6589). Clean it up with
+/// [`cleanup_member_repo`].
+pub(crate) async fn limited_remote(
+    pool: &PgPool,
+    format: &str,
+    upstream_url: &str,
+    limit: RemoteLimit,
+) -> (Uuid, String, PathBuf) {
+    let (id, key, dir) = create_repo(pool, "remote", format).await;
+    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+        .bind(upstream_url)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("configure remote");
+    let limits = crate::services::upstream_limits::RemoteUpstreamLimits {
+        max_object_bytes: (limit == RemoteLimit::TooLarge).then_some(16),
+        bytes_per_day: (limit == RemoteLimit::BudgetSpent).then_some(1),
+    };
+    crate::services::upstream_limits::save_limits(pool, id, limits)
+        .await
+        .expect("save upstream limits");
+    if limit == RemoteLimit::BudgetSpent {
+        sqlx::query(
+            "INSERT INTO remote_upstream_usage (repository_id, day, bytes) \
+             VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, 4096) \
+             ON CONFLICT (repository_id) DO UPDATE SET bytes = 4096, day = EXCLUDED.day",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("spend the budget");
+    }
+    (id, key, dir)
+}
+
 /// Count `audit_log` rows for a given resource id + action string.
 ///
 /// Shared by the auth-event audit trail tests (#386 / #1617 Phase 1) across
@@ -3003,6 +3109,63 @@ pub(crate) async fn artifact_id_at(pool: &PgPool, repo_id: Uuid, path: &str) -> 
     .fetch_one(pool)
     .await
     .expect("read artifact id at path")
+}
+
+/// #5244: give `artifact_id` one completed scan with a high finding and score
+/// `repository_id`, so a test can watch a delete take the finding out
+pub(crate) async fn score_one_high_finding(pool: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
+    let scan_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
+         VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
+    )
+    .bind(artifact_id)
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert scan");
+    sqlx::query(
+        "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                    affected_component, affected_version) \
+         VALUES ($1, $2, 'high', 't', 'CVE-2031-5244', 'lib', '1')",
+    )
+    .bind(scan_id)
+    .bind(artifact_id)
+    .execute(pool)
+    .await
+    .expect("insert finding");
+    crate::services::scan_result_service::ScanResultService::new(pool.clone())
+        .recalculate_score(repository_id)
+        .await
+        .expect("recalculate_score");
+    assert_eq!(score_findings(pool, repository_id).await, (1, 1));
+}
+
+/// `(total_findings, high_count)` of `repository_id`'s security score row
+pub(crate) async fn score_findings(pool: &PgPool, repository_id: Uuid) -> (i32, i32) {
+    sqlx::query_as(
+        "SELECT total_findings, high_count FROM repo_security_scores WHERE repository_id = $1",
+    )
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await
+    .expect("score row")
+}
+
+/// [`score_findings`] once it reaches `want`, or after 5 s, for a refresh a
+/// handler spawned off the request path
+pub(crate) async fn score_findings_settled(
+    pool: &PgPool,
+    repository_id: Uuid,
+    want: (i32, i32),
+) -> (i32, i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let got = score_findings(pool, repository_id).await;
+        if got == want || tokio::time::Instant::now() >= deadline {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 /// Bundles all the per-test scaffolding so each handler test body is a
@@ -3738,6 +3901,64 @@ pub(crate) async fn enable_proxy_quarantine(pool: &PgPool, repo_id: Uuid, minute
     .await
     .expect("enable quarantine config");
     crate::services::quarantine_service::invalidate_config_cache(repo_id);
+}
+
+/// An upstream file for [`assert_age_policy_statuses`]: its path, body, and
+/// whether upstream dates it now (`young`) or in 2015.
+pub(crate) struct DatedFile {
+    pub path: &'static str,
+    pub body: Vec<u8>,
+    pub young: bool,
+}
+
+/// #7237: GET each request path (relative to the repository) in order from a
+/// public Remote of `format` under a one day Package Age Policy, proxying an
+/// upstream that serves `files` with their dates, and assert its status.
+pub(crate) async fn assert_age_policy_statuses(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    files: Vec<DatedFile>,
+    expected: &[(&str, StatusCode)],
+) {
+    use wiremock::matchers::{method, path};
+    let Some(fx) = Fixture::setup("remote", format).await else {
+        return;
+    };
+    publish_repo(&fx.pool, fx.repo_id).await;
+    let upstream = wiremock::MockServer::start().await;
+    let date = |young: bool| {
+        let at = if young {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::from_timestamp(1_445_412_480, 0).expect("2015")
+        };
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    };
+    for file in files {
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{}", file.path)))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", date(file.young).as_str())
+                    .set_body_bytes(file.body),
+            )
+            .mount(&upstream)
+            .await;
+    }
+    let (state, _cache) = rewire_remote_proxy(&fx, &upstream.uri()).await;
+    enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+    let mut got = Vec::new();
+    for (request, _) in expected {
+        let app = router_anon(router(), state.clone());
+        let (status, _) = send(app, get(format!("/{}/{request}", fx.repo_key))).await;
+        got.push((*request, status));
+    }
+    crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    fx.teardown().await;
+    assert_eq!(
+        got, expected,
+        "{format} Remote under the Package Age Policy"
+    );
 }
 
 /// Build a state whose scanner service holds exactly the given mock leaf

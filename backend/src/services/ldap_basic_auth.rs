@@ -47,7 +47,6 @@ use sha2::Sha256;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::middleware::client_ip::current_client_ip;
 use crate::api::middleware::rate_limit::{login_rate_limit_key, LoginRateLimitState};
 use crate::error::AppError;
 use crate::models::user::{AuthProvider, User};
@@ -58,6 +57,7 @@ use crate::services::audit_service::{
 use crate::services::auth_config_service::{AuthConfigService, LdapConfigRow};
 use crate::services::auth_service::{looks_like_issued_token, AuthService, FederatedCredentials};
 use crate::services::ldap_service::{LdapService, LdapUserInfo};
+use crate::util::request_context::current_client_ip;
 
 /// Opt-in switch for the passthrough. Unset or false (the default) keeps the
 /// historical format-route contract: directory passwords do not authenticate

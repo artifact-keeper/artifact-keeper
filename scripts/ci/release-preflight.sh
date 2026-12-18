@@ -970,21 +970,79 @@ else
     # an issue number is a NOT_FOUND error that fails the whole query; here an
     # issue resolves to an empty object, is left out of the map, and is still
     # in range_prs, so an entry citing that issue accounts for the commit.
+    #
+    # A merged PR can also stop resolving at all: when its author's account is
+    # deleted GitHub answers its number with NOT_FOUND (#6407 since
+    # 2026-11-21). One such alias used to fail the whole query and leave check
+    # 5 INFRA on main. GraphQL still returns `data` for every other alias next
+    # to the `errors`, so the response is read in full: a NOT_FOUND on a PR
+    # alias whose value is null is tolerated and reported by number below;
+    # any other error, or a response with no `data.repository`, is still
+    # INFRA. An unresolvable PR keeps its place in range_prs, so it is
+    # reconciled by PR number and commit paths, just without closing issues.
     closes_map=""
+    unresolvable_prs=""
     if [[ -n "$range_prs" ]]; then
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "INFRA: jq is required to read the PR->closing-issue map for ${prev_tag}..HEAD" >&2
+        infra_exit
+      fi
       gql="query{repository(owner:\"${REPO%%/*}\",name:\"${REPO##*/}\"){"
       idx=0
+      gql_prs=()
       while IFS= read -r p; do
         [[ -z "$p" ]] && continue
         gql+=" p${idx}: issueOrPullRequest(number:${p}){... on PullRequest{number closingIssuesReferences(first:20){nodes{number}}}}"
+        gql_prs[idx]="$p"
         idx=$((idx + 1))
       done <<< "$range_prs"
       gql+="}}"
-      if ! closes_map="$(gh api graphql -f query="$gql" \
-            --jq '.data.repository | to_entries[] | select(.value.number != null) | "\(.value.number):\([.value.closingIssuesReferences.nodes[].number] | join(","))"' \
-            2>/dev/null)"; then
+      # gh exits non-zero whenever `errors` is present, and then prints the
+      # raw body without applying --jq, so the body is taken as is and judged
+      # here rather than by gh's exit code alone.
+      gql_rc=0
+      gql_body="$(gh api graphql -f query="$gql" 2>/dev/null)" || gql_rc=$?
+      # One line per finding: `MAP <pr>:<issues>`, `GONE <alias>` (a tolerated
+      # NOT_FOUND) or `BAD <reason>` (anything that must fail closed).
+      # shellcheck disable=SC2016 # a jq program, not shell
+      gql_lines="$(printf '%s' "$gql_body" | jq -r '
+        if type != "object" then "BAD the response is not a JSON object"
+        elif (.data.repository | type) != "object" then
+          "BAD no data.repository: \([.errors[]?.message] | join("; "))"
+        else
+          ((.errors // [])[] as $e
+           | if $e.type == "NOT_FOUND"
+                and ($e.path | type) == "array" and ($e.path | length) == 2
+                and $e.path[0] == "repository"
+                and ($e.path[1] | type) == "string" and ($e.path[1] | test("^p[0-9]+$"))
+                and .data.repository[$e.path[1]] == null
+             then "GONE \($e.path[1])"
+             else "BAD \($e.type // "untyped error"): \($e.message // "")"
+             end),
+          (if $gql_rc_nonzero and ((.errors // []) | length) == 0
+           then "BAD gh exited non-zero with no GraphQL errors" else empty end),
+          (.data.repository | to_entries[] | select(.value.number != null)
+           | "MAP \(.value.number):\([.value.closingIssuesReferences.nodes[].number] | join(","))")
+        end' --argjson gql_rc_nonzero "$([[ $gql_rc -ne 0 ]] && echo true || echo false)" 2>/dev/null)" \
+        || gql_lines="BAD the response is not valid JSON (gh exit ${gql_rc})"
+      # jq reads an empty body as no input at all and prints nothing, which
+      # would pass for an empty map.
+      [[ -z "${gql_body//[[:space:]]/}" ]] && gql_lines="BAD empty response (gh exit ${gql_rc})"
+      if printf '%s\n' "$gql_lines" | grep -q '^BAD '; then
         echo "INFRA: could not resolve the PR->closing-issue map for ${prev_tag}..HEAD" >&2
+        printf '%s\n' "$gql_lines" | sed -n 's/^BAD /       /p' | head -5 >&2
         infra_exit
+      fi
+      closes_map="$(printf '%s\n' "$gql_lines" | sed -n 's/^MAP //p')"
+      while IFS= read -r alias; do
+        [[ -z "$alias" ]] && continue
+        unresolvable_prs+="${gql_prs[${alias#p}]}"$'\n'
+      done < <(printf '%s\n' "$gql_lines" | sed -n 's/^GONE //p')
+      unresolvable_prs="$(printf '%s' "$unresolvable_prs" | grep -E '^[0-9]+$' | sort -un || true)"
+      if [[ -n "$unresolvable_prs" ]]; then
+        note "unresolvable PRs (deleted or inaccessible): $(printf '%s\n' "$unresolvable_prs" | sed 's/^/#/' | paste -sd, - | sed 's/,/, /g')"
+        note "  -> GitHub answers these numbers with NOT_FOUND, so their closing issues are"
+        note "     unknown; each is still reconciled by its PR number and changed paths."
       fi
     fi
     closing_issues="$(printf '%s\n' "$closes_map" | cut -d: -f2 | tr ',' '\n' \
@@ -1157,7 +1215,7 @@ else
     fi
 
     if [[ -z "$unresolved" && "$undocumented" -eq 0 ]]; then
-      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt, $backed_out backed out)"
+      ok "pending sections reconcile with ${prev_tag}..HEAD ($(printf '%s\n' "$primary_refs" | grep -c . || true) distinct entry references, $(printf '%s\n' "$range_prs" | grep -c . || true) merged PRs, $exempted exempt, $backed_out backed out$([[ -n "$unresolvable_prs" ]] && printf ', %s unresolvable' "$(printf '%s\n' "$unresolvable_prs" | grep -c .)"))"
     fi
   fi
 fi

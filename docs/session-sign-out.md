@@ -23,6 +23,65 @@ and it ends only that session: the user's other logins keep working.
 API tokens (`POST /api/v1/auth/tokens`) are not sessions and are not affected
 by logout; revoke them explicitly.
 
+## Signing out of the OIDC provider
+
+Logout ends the Artifact Keeper session only. With an OIDC provider whose own
+session stays open, the next "Sign in with SSO" signs the same user straight
+back in. Since 1.13.0 ([#6505]) an OIDC provider can opt in to OpenID Connect
+RP-Initiated Logout 1.0, so that signing out also ends the session at the
+provider.
+
+Set it per provider in `attribute_mapping` (no migration, off by default):
+
+| Key | Meaning |
+|---|---|
+| `rp_initiated_logout` | `true` turns it on. Must be a boolean. |
+| `post_logout_redirect_uri` | Optional. Where the provider sends the browser after signing out. Register it at the provider. Must be an absolute `http` or `https` URL with a host, without credentials or fragment (`400` otherwise). |
+
+How it works:
+
+1. A browser sign-in through such a provider keeps the verified id_token in
+   the `ak_oidc_logout_hint` cookie: `HttpOnly`, `SameSite=Strict`, `Secure`
+   on https, and `Path=/api/v1/auth/logout`, so no script reads it and only
+   the logout request carries it. An id_token over 3800 bytes is not kept
+   (browsers drop cookies over 4 KiB), and that session's logout stays local.
+2. Every other completed browser sign-in removes the cookie: password, LDAP,
+   SAML, an OIDC provider without the setting, TOTP verify and TOTP
+   enrollment. A token refresh keeps it.
+3. `POST /api/v1/auth/logout` ends the local session as before, removes the
+   cookie, and returns
+   `{"end_session_url": "<end_session_endpoint>?client_id=...&id_token_hint=...&post_logout_redirect_uri=..."}`
+   when the browser sent the cookie, its `iss` and `aud` name an enabled OIDC
+   provider with `rp_initiated_logout`, and that provider's discovery document
+   has an `end_session_endpoint`. When a session is presented, the hint must
+   also be that user's own (same provider, `sub` equal to the user's external
+   id). With no session (the access token already expired) the hint alone
+   decides, so an idle user's logout still reaches the provider. Otherwise the
+   body is `{}`. The web UI sends the browser to `end_session_url` after its
+   local clean-up.
+
+`post_logout_redirect_uri` is never read from the request. At logout it is
+sent only when its origin is this instance's external URL, the origin of the
+provider's `redirect_uri`, or a `CORS_ORIGINS` entry; otherwise it is left
+out (logged at WARN) and the provider shows its own signed-out page. The
+`end_session_endpoint` must be https, or http only when the issuer is http.
+A discovery failure is logged and never fails the logout.
+
+Limits:
+
+- **OIDC users who enrolled Artifact Keeper TOTP get a local logout only.**
+  Their OIDC callback stops at the TOTP challenge, which sets no cookie before
+  the second factor ([#5484](two-factor-and-passwords.md)), and TOTP verify
+  removes any hint. Their provider session stays open after logout. Tracked in
+  [#6744]. This concerns only providers with `rp_initiated_logout` and users
+  who added Artifact Keeper TOTP on top of the provider's own MFA (non-local
+  providers are exempt from enforced TOTP).
+- CLI and bearer-only logouts never reach the provider (no cookie).
+- SAML Single Logout is not supported.
+
+[#6505]: https://github.com/artifact-keeper/artifact-keeper/issues/6505
+[#6744]: https://github.com/artifact-keeper/artifact-keeper/issues/6744
+
 ## Cross-replica bound
 
 After a logout or a replay detection, the session's access token is refused

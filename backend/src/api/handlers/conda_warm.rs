@@ -53,6 +53,7 @@ use crate::services::conda_warm_service::{
     ClaimedItem, ItemStatus, JobStop, RemoteCandidate, Resolution, WarmConfig, WarmJob,
     WarmService, MAX_ATTEMPTS,
 };
+use crate::services::proxy_service::UpstreamByteMeter;
 use crate::services::repository_service::RepositoryService;
 
 /// Body of [`start_warm`].
@@ -572,8 +573,11 @@ async fn run_job(state: &SharedState, job_id: Uuid) -> Result<()> {
         remotes,
     };
     svc.mark_running(job_id).await?;
-    // The job's byte budget, counting what earlier runs already fetched.
-    let used = AtomicU64::new(svc.bytes_fetched(job_id).await?.max(0) as u64);
+    // The job's byte budget, counting what earlier runs already fetched. A
+    // fetch increments it as upstream bytes arrive, not after the item settles.
+    let used = Arc::new(AtomicU64::new(
+        svc.bytes_fetched(job_id).await?.max(0) as u64
+    ));
     let shutdown = shutdown_token().get().cloned().unwrap_or_default();
     let batch = (cfg.concurrency * 4) as i64;
     loop {
@@ -618,14 +622,19 @@ async fn run_job(state: &SharedState, job_id: Uuid) -> Result<()> {
                     let (status, remote, bytes, detail) =
                         if used.load(Ordering::Relaxed) >= cfg.max_job_bytes {
                             // The budget is spent: put the item back unfetched;
-                            // the loop then ends the job.
-                            (ItemStatus::Pending, None, None, Some("the job's byte budget is spent".to_string()))
+                            // the loop then ends the job. Preserve a commit-not-confirmed
+                            // mismatch marker so the same item can still evict its own
+                            // late-committed wrong entry on a later retry (#6488).
+                            let detail = item
+                                .detail
+                                .as_deref()
+                                .filter(|d| d.contains(UNCONFIRMED_MISMATCH_MARKER))
+                                .map(str::to_string)
+                                .or_else(|| Some("the job's byte budget is spent".to_string()));
+                            (ItemStatus::Pending, None, None, detail)
                         } else {
                             let (status, remote, bytes, detail) =
-                                warm_item(state, ctx, &item, cfg.item_timeout).await;
-                            if matches!(status, ItemStatus::Fetched | ItemStatus::ChecksumMismatch) {
-                                used.fetch_add(bytes.unwrap_or(0).max(0) as u64, Ordering::Relaxed);
-                            }
+                                warm_item(state, ctx, &item, cfg.item_timeout, used).await;
                             (settle(status, item.attempts), remote, bytes, detail)
                         };
                     if !status.is_open() {
@@ -693,6 +702,11 @@ async fn await_commit(
     }
 }
 
+/// Detail marker for a 2xx checksum mismatch whose cache commit was not
+/// confirmed. Only this item may evict the late-committed entry on retry
+/// (#6488).
+const UNCONFIRMED_MISMATCH_MARKER: &str = "commit not confirmed; this warm item may evict on retry";
+
 /// A cache entry as [`warm_item_with`] sees it.
 #[derive(Debug, Clone)]
 struct CachedEntry {
@@ -700,7 +714,22 @@ struct CachedEntry {
     held: bool,
     /// The sha256 its sidecar records; empty when it records none.
     sha256: String,
-    size: i64,
+}
+
+/// The upstream bytes one fetch actually consumed, as an item's recorded size.
+fn metered_bytes(meter: &UpstreamByteMeter) -> Option<i64> {
+    let bytes = meter.bytes();
+    (bytes > 0).then_some(bytes as i64)
+}
+
+/// Publish each attempt's bytes as soon as that attempt ends, rather than
+/// waiting for the item to settle (#6488).
+fn record_metered_fetch(meter: &UpstreamByteMeter, published: &mut u64) {
+    let total = meter.bytes();
+    if total > *published {
+        record_fetch(total - *published);
+        *published = total;
+    }
 }
 
 /// The side effects of warming one item, so the decisions in
@@ -724,13 +753,16 @@ trait WarmOps {
     async fn cached(&self, remote: &RemoteCandidate, cache_key: &str) -> Option<CachedEntry>;
     /// A process-wide fetch permit, after pacing. `None`: shutting down.
     async fn acquire(&self) -> Option<OwnedSemaphorePermit>;
-    /// Fetch through the Remote's download path (and drain the body).
+    /// Fetch through the Remote's download path (and drain the body). The
+    /// meter counts upstream bytes even when the status is not 2xx or the
+    /// deadline cuts the body short (#6488).
     async fn fetch(
         &self,
         remote: &RemoteCandidate,
         via_virtual: Option<Uuid>,
         subdir: &str,
         filename: &str,
+        meter: &UpstreamByteMeter,
     ) -> (StatusCode, Option<(String, u64)>);
     /// Wait up to `wait` for the fetched entry to be committed.
     async fn await_commit(
@@ -785,7 +817,6 @@ impl WarmOps for LiveOps<'_> {
         Some(CachedEntry {
             held: entry.quarantine_gate().is_err(),
             sha256: entry.checksum_sha256().to_string(),
-            size: entry.size_bytes(),
         })
     }
 
@@ -801,12 +832,16 @@ impl WarmOps for LiveOps<'_> {
         via_virtual: Option<Uuid>,
         subdir: &str,
         filename: &str,
+        meter: &UpstreamByteMeter,
     ) -> (StatusCode, Option<(String, u64)>) {
         let Some(repo) = self.remotes.iter().find(|r| r.id == remote.id) else {
             return (StatusCode::NOT_FOUND, None);
         };
-        conda::warm_remote_package(self.state, self.proxy, repo, via_virtual, subdir, filename)
-            .await
+        UpstreamByteMeter::scope(
+            meter.clone(),
+            conda::warm_remote_package(self.state, self.proxy, repo, via_virtual, subdir, filename),
+        )
+        .await
     }
 
     async fn await_commit(
@@ -837,6 +872,7 @@ async fn warm_item(
     ctx: &JobContext,
     item: &ClaimedItem,
     item_timeout: Duration,
+    job_bytes: &Arc<AtomicU64>,
 ) -> ItemOutcome {
     let Some(proxy) = state.proxy_service.as_deref() else {
         return (
@@ -851,7 +887,7 @@ async fn warm_item(
         proxy,
         remotes: &ctx.remotes,
     };
-    warm_item_with(&ops, &ctx.scope, item, item_timeout).await
+    warm_item_with(&ops, &ctx.scope, item, item_timeout, job_bytes).await
 }
 
 /// The decisions for one item: resolve it to the Remote(s) that serve it,
@@ -863,6 +899,7 @@ async fn warm_item_with<O: WarmOps>(
     scope: &Scope,
     item: &ClaimedItem,
     item_timeout: Duration,
+    job_bytes: &Arc<AtomicU64>,
 ) -> ItemOutcome {
     let Some(pkg) = parse_package_url(&item.url) else {
         return (
@@ -932,6 +969,10 @@ async fn warm_item_with<O: WarmOps>(
 
     let cache_key = conda::conda_package_cache_key(&pkg.subdir, &pkg.filename);
     let expected = item.expected_sha256.as_deref();
+    // One meter for the item: every attempt contributes to it, including a
+    // timed-out body and a non-2xx answer (#6488).
+    let meter = UpstreamByteMeter::new(Some(Arc::clone(job_bytes)));
+    let mut published_bytes = 0;
     let mut last_detail = None;
     for remote in ids
         .iter()
@@ -939,25 +980,61 @@ async fn warm_item_with<O: WarmOps>(
     {
         // Idempotent: a fresh entry is not fetched again.
         if let Some(entry) = ops.cached(remote, &cache_key).await {
+            // Bytes metered on an earlier Remote of this item still reach
+            // the item row, whatever this lookup decides (#6488).
             if entry.held {
-                return (ItemStatus::Held, Some(remote.id), None, None);
+                return (
+                    ItemStatus::Held,
+                    Some(remote.id),
+                    metered_bytes(&meter),
+                    None,
+                );
             }
             match expected {
-                // Cached before this warm by a client's own pull, so it is
-                // reported, not removed.
+                // A mismatch left by a late commit from an earlier attempt of
+                // this item is safe to remove now: this lookup proves the
+                // entry is fully present (#6488). Neither attempts > 1 nor
+                // recorded bytes prove this item wrote the entry (a restart,
+                // lapsed lease, budget-spent requeue or a failed fetch can
+                // leave either), so eviction is keyed on the unconfirmed-commit
+                // marker in the item's detail, which only a 2xx mismatch whose
+                // commit was not confirmed writes, from the same Remote. A
+                // mismatch in an entry this job did not write (e.g. cached by
+                // a client pull) is reported but not evicted, so a read-only
+                // warm cannot delete cache entries it does not own.
                 Some(want) if !entry.sha256.is_empty() && entry.sha256 != want => {
+                    let wrote_it = item
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains(UNCONFIRMED_MISMATCH_MARKER))
+                        && item.remote_repository_id == Some(remote.id);
+                    let evicted = if wrote_it {
+                        match ops.evict(remote, &cache_key).await {
+                            Ok(()) => "removed from the cache".to_string(),
+                            Err(e) => format!("could not be removed from the cache: {e}"),
+                        }
+                    } else {
+                        "not removed from the cache because this job did not write it".to_string()
+                    };
                     return (
                         ItemStatus::ChecksumMismatch,
                         Some(remote.id),
-                        None,
+                        metered_bytes(&meter),
                         Some(format!(
-                            "cached sha256 {}, the lockfile pins {want}",
+                            "cached sha256 {}, the lockfile pins {want}; {evicted}",
                             entry.sha256
                         )),
-                    )
+                    );
                 }
+                // The entry is already cached: its size is not bytes this job
+                // fetched, so it must not reach the budget (#6488).
                 _ if !entry.sha256.is_empty() => {
-                    return (ItemStatus::Cached, Some(remote.id), Some(entry.size), None)
+                    return (
+                        ItemStatus::Cached,
+                        Some(remote.id),
+                        metered_bytes(&meter),
+                        None,
+                    )
                 }
                 _ => {}
             }
@@ -975,17 +1052,19 @@ async fn warm_item_with<O: WarmOps>(
         let deadline = tokio::time::Instant::now() + item_timeout;
         let fetched = tokio::time::timeout_at(
             deadline,
-            ops.fetch(remote, via_virtual, &pkg.subdir, &pkg.filename),
+            ops.fetch(remote, via_virtual, &pkg.subdir, &pkg.filename, &meter),
         )
         .await;
         // The commit wait below holds no permit: it costs the upstream
         // nothing.
         drop(permit);
+        let bytes = metered_bytes(&meter);
         let Ok((status, served)) = fetched else {
+            record_metered_fetch(&meter, &mut published_bytes);
             return (
                 ItemStatus::Pending,
                 Some(remote.id),
-                None,
+                bytes,
                 Some(format!(
                     "no complete response from {} within {}s; retried",
                     remote.key,
@@ -993,56 +1072,65 @@ async fn warm_item_with<O: WarmOps>(
                 )),
             );
         };
-        if let Some((_, size)) = &served {
-            record_fetch(*size);
-        }
+        record_metered_fetch(&meter, &mut published_bytes);
         let commit_wait = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .clamp(MIN_COMMIT_WAIT, COMMIT_WAIT);
         match status.as_u16() {
             200..=299 => {
-                let (sha, size) = served.unwrap_or_default();
+                let (sha, _) = served.unwrap_or_default();
                 // The streaming tee commits after the body is drained; the
                 // item is warm only once the entry is there to serve.
                 let committed = ops.await_commit(remote, &cache_key, commit_wait).await;
                 if let Some(want) = expected.filter(|want| *want != sha) {
-                    // Not the pinned bytes: take them out of the cache, so
-                    // nothing the lock does not pin stays cached and a rerun
-                    // fetches again.
-                    let evicted = match ops.evict(remote, &cache_key).await {
-                        Ok(()) => "removed from the cache".to_string(),
-                        Err(e) => format!("could not be removed from the cache: {e}"),
+                    // Only evict once the commit is confirmed. If the response
+                    // was served without caching there is no entry to evict, so
+                    // the mismatch is final. If the commit was not confirmed,
+                    // keep this item pending so its own retry can evict the
+                    // late-committed entry on lookup (#6488); a rerun creates new
+                    // items with no recorded bytes. A late commit that lands after
+                    // the final attempt can still leave a wrong entry cached.
+                    let evicted = match &committed {
+                        Ok(()) => match ops.evict(remote, &cache_key).await {
+                            Ok(()) => "removed from the cache".to_string(),
+                            Err(e) => format!("could not be removed from the cache: {e}"),
+                        },
+                        Err(e) => {
+                            let detail = if e.contains("served without caching") {
+                                format!("upstream sha256 {sha}, the lockfile pins {want}; {e}")
+                            } else {
+                                format!(
+                                    "upstream sha256 {sha}, the lockfile pins {want}; commit not confirmed ({e}); retried; {UNCONFIRMED_MISMATCH_MARKER}"
+                                )
+                            };
+                            let status = if e.contains("served without caching") {
+                                ItemStatus::ChecksumMismatch
+                            } else {
+                                ItemStatus::Pending
+                            };
+                            return (status, Some(remote.id), bytes, Some(detail));
+                        }
                     };
                     return (
                         ItemStatus::ChecksumMismatch,
                         Some(remote.id),
-                        Some(size as i64),
+                        bytes,
                         Some(format!(
                             "upstream sha256 {sha}, the lockfile pins {want}; {evicted}"
                         )),
                     );
                 }
                 return match committed {
-                    Ok(()) => (
-                        ItemStatus::Fetched,
-                        Some(remote.id),
-                        Some(size as i64),
-                        None,
-                    ),
-                    Err(why) => (
-                        ItemStatus::Failed,
-                        Some(remote.id),
-                        Some(size as i64),
-                        Some(why),
-                    ),
+                    Ok(()) => (ItemStatus::Fetched, Some(remote.id), bytes, None),
+                    Err(why) => (ItemStatus::Failed, Some(remote.id), bytes, Some(why)),
                 };
             }
-            409 => return (ItemStatus::Held, Some(remote.id), None, None),
+            409 => return (ItemStatus::Held, Some(remote.id), bytes, None),
             403 => {
                 return (
                     ItemStatus::Blocked,
                     Some(remote.id),
-                    None,
+                    bytes,
                     Some("refused by the repository's scan or origin policy".into()),
                 )
             }
@@ -1052,7 +1140,7 @@ async fn warm_item_with<O: WarmOps>(
                 return (
                     ItemStatus::Failed,
                     Some(remote.id),
-                    None,
+                    bytes,
                     Some("the file name is not a servable conda package path".into()),
                 )
             }
@@ -1060,7 +1148,7 @@ async fn warm_item_with<O: WarmOps>(
                 return (
                     ItemStatus::Pending,
                     Some(remote.id),
-                    None,
+                    bytes,
                     Some(format!("HTTP {code} from {}; retried", remote.key)),
                 )
             }
@@ -1069,7 +1157,7 @@ async fn warm_item_with<O: WarmOps>(
     (
         ItemStatus::Failed,
         None,
-        None,
+        metered_bytes(&meter),
         last_detail.or(Some("no Remote serves it".into())),
     )
 }
@@ -1127,12 +1215,14 @@ mod tests {
         cached: std::collections::HashMap<Uuid, CachedEntry>,
         fetch: std::collections::HashMap<Uuid, (StatusCode, Option<(String, u64)>)>,
         fetch_takes: Option<Duration>,
+        fetch_bytes: Option<u64>,
         commit: Option<std::result::Result<(), String>>,
         shutting_down: bool,
         permits: Option<Arc<Semaphore>>,
         fetched: Mutex<Vec<(Uuid, Option<Uuid>)>>,
         evicted: Mutex<Vec<(Uuid, String)>>,
         commit_saw_free_permit: Mutex<Option<bool>>,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl WarmOps for Fake {
@@ -1170,15 +1260,23 @@ mod tests {
             via_virtual: Option<Uuid>,
             _: &str,
             _: &str,
+            meter: &UpstreamByteMeter,
         ) -> (StatusCode, Option<(String, u64)>) {
             self.fetched.lock().unwrap().push((remote.id, via_virtual));
+            let outcome = self
+                .fetch
+                .get(&remote.id)
+                .cloned()
+                .unwrap_or((StatusCode::NOT_FOUND, None));
+            let bytes = self
+                .fetch_bytes
+                .or_else(|| outcome.1.as_ref().map(|(_, size)| *size))
+                .unwrap_or(0);
+            meter.add(bytes as usize);
             if let Some(d) = self.fetch_takes {
                 tokio::time::sleep(d).await;
             }
-            self.fetch
-                .get(&remote.id)
-                .cloned()
-                .unwrap_or((StatusCode::NOT_FOUND, None))
+            outcome
         }
         async fn await_commit(
             &self,
@@ -1186,6 +1284,7 @@ mod tests {
             _: &str,
             _: Duration,
         ) -> std::result::Result<(), String> {
+            self.events.lock().unwrap().push("commit");
             if let Some(sem) = &self.permits {
                 *self.commit_saw_free_permit.lock().unwrap() = Some(sem.available_permits() == 1);
             }
@@ -1196,6 +1295,7 @@ mod tests {
             remote: &RemoteCandidate,
             cache_key: &str,
         ) -> std::result::Result<(), String> {
+            self.events.lock().unwrap().push("evict");
             self.evicted
                 .lock()
                 .unwrap()
@@ -1238,12 +1338,36 @@ mod tests {
         }
     }
 
-    fn item(url: &str, sha: Option<&str>, attempts: i32) -> ClaimedItem {
+    fn item(url: &str, sha: Option<&str>, attempts: i32, bytes: Option<i64>) -> ClaimedItem {
+        item_from(url, sha, attempts, bytes, None)
+    }
+
+    fn item_from(
+        url: &str,
+        sha: Option<&str>,
+        attempts: i32,
+        bytes: Option<i64>,
+        remote_repository_id: Option<Uuid>,
+    ) -> ClaimedItem {
+        item_with_detail(url, sha, attempts, bytes, remote_repository_id, None)
+    }
+
+    fn item_with_detail(
+        url: &str,
+        sha: Option<&str>,
+        attempts: i32,
+        bytes: Option<i64>,
+        remote_repository_id: Option<Uuid>,
+        detail: Option<&str>,
+    ) -> ClaimedItem {
         ClaimedItem {
             id: 1,
             url: url.into(),
             expected_sha256: sha.map(str::to_string),
             attempts,
+            bytes,
+            remote_repository_id,
+            detail: detail.map(str::to_string),
         }
     }
 
@@ -1254,8 +1378,12 @@ mod tests {
         (StatusCode::OK, Some((sha.to_string(), 42)))
     }
 
+    fn job_bytes() -> Arc<AtomicU64> {
+        Arc::new(AtomicU64::new(0))
+    }
+
     async fn run(fake: &Fake, scope: &Scope, sha: Option<&str>) -> ItemOutcome {
-        warm_item_with(fake, scope, &item(URL, sha, 1), T).await
+        warm_item_with(fake, scope, &item(URL, sha, 1, None), T, &job_bytes()).await
     }
 
     #[tokio::test]
@@ -1266,7 +1394,7 @@ mod tests {
             "https://elsewhere.example/ch/linux-64/a-1.0-0.conda",
             "https://ak.example/conda/fleet/linux-64/README.md",
         ] {
-            let out = warm_item_with(&fake, &s, &item(url, None, 1), T).await;
+            let out = warm_item_with(&fake, &s, &item(url, None, 1, None), T, &job_bytes()).await;
             assert_eq!(out.0, ItemStatus::NotRemote, "{url}");
         }
         // A URL on the route of the Virtual's hosted member.
@@ -1278,8 +1406,10 @@ mod tests {
                 "https://ak.example/conda/hosted/linux-64/a-1.0-0.conda",
                 None,
                 1,
+                None,
             ),
             T,
+            &job_bytes(),
         )
         .await;
         assert_eq!(out.0, ItemStatus::NotRemote);
@@ -1328,7 +1458,6 @@ mod tests {
                 CachedEntry {
                     held,
                     sha256: sha.into(),
-                    size: 7,
                 },
             )]
             .into(),
@@ -1339,12 +1468,16 @@ mod tests {
         assert_eq!(run(&held, &s, Some(SHA)).await.0, ItemStatus::Held);
         let same = entry(false, SHA);
         let out = run(&same, &s, Some(SHA)).await;
-        assert_eq!((out.0, out.2), (ItemStatus::Cached, Some(7)));
-        // A client's earlier pull cached other bytes: reported, not evicted.
+        assert_eq!((out.0, out.2), (ItemStatus::Cached, None));
+        // A mismatched entry this job did not write (cached by a client
+        // pull, or from a different provenance) is reported but not evicted,
+        // so a read-only warm cannot delete cache entries it does not own.
         let other = entry(false, OTHER);
         let out = run(&other, &s, Some(SHA)).await;
-        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
-        assert!(out.3.unwrap().starts_with("cached sha256"));
+        assert_eq!((out.0, out.2), (ItemStatus::ChecksumMismatch, None));
+        let detail = out.3.unwrap();
+        assert!(detail.starts_with("cached sha256"), "{detail}");
+        assert!(detail.contains("not removed from the cache"), "{detail}");
         assert!(other.evicted.lock().unwrap().is_empty());
         for f in [&held, &same, &other] {
             assert!(f.fetched.lock().unwrap().is_empty());
@@ -1394,6 +1527,11 @@ mod tests {
                 conda::conda_package_cache_key("linux-64", "a-1.0-h0_0.conda")
             )]
         );
+        assert_eq!(
+            fake.events.lock().unwrap().as_slice(),
+            &["commit", "evict"],
+            "the mismatch is removed only after the commit is confirmed"
+        );
         // No pin: any bytes are the right ones.
         let unpinned = Fake {
             fetch: [(id, ok(OTHER))].into(),
@@ -1401,6 +1539,312 @@ mod tests {
         };
         assert_eq!(run(&unpinned, &s, None).await.0, ItemStatus::Fetched);
         assert!(unpinned.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_uncommitted_mismatch_is_retried_until_commit_is_confirmed() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            fetch: [(id, ok(OTHER))].into(),
+            commit: Some(Err("no commit yet".into())),
+            ..Fake::default()
+        };
+        let out = run(&fake, &s, Some(SHA)).await;
+        assert_eq!(out.0, ItemStatus::Pending);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("commit not confirmed"), "{detail}");
+        assert!(detail.contains("retried"), "{detail}");
+        assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_uncommitted_mismatch_is_evicted_on_its_own_retry() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let cache_key = conda::conda_package_cache_key("linux-64", "a-1.0-h0_0.conda");
+        let pending = Fake {
+            fetch: [(id, ok(OTHER))].into(),
+            commit: Some(Err("no commit yet".into())),
+            ..Fake::default()
+        };
+        let first = run(&pending, &s, Some(SHA)).await;
+        assert_eq!(first.0, ItemStatus::Pending);
+        assert_eq!(first.2, Some(42));
+
+        // The commit lands late: the next lookup sees the wrong entry and the
+        // item has recorded bytes from this remote, so its own retry evicts it.
+        let retry = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        let out = warm_item_with(
+            &retry,
+            &s,
+            &item_with_detail(URL, Some(SHA), 2, first.2, Some(id), first.3.as_deref()),
+            T,
+            &job_bytes(),
+        )
+        .await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("removed from the cache"), "{detail}");
+        assert_eq!(retry.evicted.lock().unwrap().as_slice(), &[(id, cache_key)]);
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_left_by_own_late_commit_is_evicted_on_lookup() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // This item recorded bytes from an earlier attempt of the same remote:
+        // a late commit is safe to evict.
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item_with_detail(
+                URL,
+                Some(SHA),
+                2,
+                Some(1024),
+                Some(id),
+                Some(UNCONFIRMED_MISMATCH_MARKER),
+            ),
+            T,
+            &job_bytes(),
+        )
+        .await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(detail.contains("removed from the cache"), "{detail}");
+        assert_eq!(fake.evicted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_from_a_never_fetched_retry_is_not_evicted() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // attempts > 1 but this item never recorded fetched bytes (restart,
+        // lapsed lease, budget-spent requeue): the cached entry may belong to a
+        // client pull and must not be evicted.
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 2, None), T, &job_bytes()).await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(
+            detail.contains("not removed from the cache because this job did not write it"),
+            "{detail}"
+        );
+        assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recorded_bytes_without_the_marker_do_not_evict() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            cached: [(
+                id,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        // An earlier attempt fetched bytes from this Remote but failed with a
+        // retryable answer: recorded bytes and ownership alone do not prove it
+        // wrote the cached entry, only the unconfirmed-commit marker does.
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item_with_detail(
+                URL,
+                Some(SHA),
+                2,
+                Some(1024),
+                Some(id),
+                Some("HTTP 503 from fleet; retried"),
+            ),
+            T,
+            &job_bytes(),
+        )
+        .await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        let detail = out.3.unwrap();
+        assert!(
+            detail.contains("not removed from the cache because this job did not write it"),
+            "{detail}"
+        );
+        assert!(fake.evicted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_served_without_caching_is_final() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let fake = Fake {
+            fetch: [(id, ok(OTHER))].into(),
+            commit: Some(Err(
+                "served without caching: the body exceeds the cache size cap".into(),
+            )),
+            ..Fake::default()
+        };
+        let out = run(&fake, &s, Some(SHA)).await;
+        assert_eq!(out.0, ItemStatus::ChecksumMismatch);
+        assert_eq!(out.2, Some(42));
+        let detail = out.3.unwrap();
+        assert!(detail.contains("served without caching"), "{detail}");
+        assert!(!detail.contains(UNCONFIRMED_MISMATCH_MARKER), "{detail}");
+        assert!(fake.evicted.lock().unwrap().is_empty());
+        assert_eq!(fake.events.lock().unwrap().as_slice(), &["commit"]);
+    }
+
+    #[tokio::test]
+    async fn bytes_metered_on_an_earlier_remote_reach_the_item() {
+        let v = virtual_scope();
+        let (r1, r2) = (v.candidates[0].id, v.candidates[1].id);
+        // r1 answers 404 with a body; r2 already caches the entry.
+        let cached = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: false,
+                    sha256: SHA.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&cached, &v, Some(SHA)).await;
+        assert_eq!(
+            (out.0, out.1, out.2),
+            (ItemStatus::Cached, Some(r2), Some(10))
+        );
+        assert_eq!(cached.fetched.lock().unwrap().len(), 1);
+        // A held entry on r2 keeps r1's bytes too.
+        let held = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: true,
+                    sha256: SHA.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&held, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.2), (ItemStatus::Held, Some(10)));
+        // A mismatched entry on r2 this job did not write keeps them as well.
+        let other = Fake {
+            cached: [(
+                r2,
+                CachedEntry {
+                    held: false,
+                    sha256: OTHER.into(),
+                },
+            )]
+            .into(),
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&other, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.2), (ItemStatus::ChecksumMismatch, Some(10)));
+        // Every Remote answers 404 with a body: all of it is recorded.
+        let none = Fake {
+            fetch_bytes: Some(10),
+            ..Fake::default()
+        };
+        let out = run(&none, &v, Some(SHA)).await;
+        assert_eq!((out.0, out.1, out.2), (ItemStatus::Failed, None, Some(20)));
+        assert_eq!(
+            none.fetched
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.0)
+                .collect::<Vec<_>>(),
+            vec![r1, r2]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_upstream_byte_counts_toward_the_job_budget() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let job_bytes = job_bytes();
+        let fake = Fake {
+            fetch: [(id, (StatusCode::FORBIDDEN, None))].into(),
+            fetch_bytes: Some(17),
+            ..Fake::default()
+        };
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1, None), T, &job_bytes).await;
+        assert_eq!((out.0, out.2), (ItemStatus::Blocked, Some(17)));
+        assert_eq!(job_bytes.load(Ordering::Relaxed), 17);
+
+        let retry_bytes = Arc::new(AtomicU64::new(0));
+        let fake = Fake {
+            fetch: [(id, (StatusCode::BAD_GATEWAY, None))].into(),
+            fetch_bytes: Some(9),
+            ..Fake::default()
+        };
+        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1, None), T, &retry_bytes).await;
+        assert_eq!((out.0, out.2), (ItemStatus::Pending, Some(9)));
+        assert_eq!(retry_bytes.load(Ordering::Relaxed), 9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_retry_counts_the_bytes_it_did_fetch() {
+        let s = remote_scope();
+        let id = s.candidates[0].id;
+        let job_bytes = job_bytes();
+        let fake = Fake {
+            fetch: [(id, ok(SHA))].into(),
+            fetch_bytes: Some(11),
+            fetch_takes: Some(Duration::from_secs(3_600)),
+            ..Fake::default()
+        };
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item(URL, Some(SHA), 1, None),
+            Duration::from_secs(5),
+            &job_bytes,
+        )
+        .await;
+        assert_eq!((out.0, out.2), (ItemStatus::Pending, Some(11)));
+        assert_eq!(job_bytes.load(Ordering::Relaxed), 11);
     }
 
     #[tokio::test]
@@ -1485,7 +1929,14 @@ mod tests {
             permits: Some(permits.clone()),
             ..Fake::default()
         };
-        let out = warm_item_with(&fake, &s, &item(URL, Some(SHA), 1), Duration::from_secs(5)).await;
+        let out = warm_item_with(
+            &fake,
+            &s,
+            &item(URL, Some(SHA), 1, None),
+            Duration::from_secs(5),
+            &job_bytes(),
+        )
+        .await;
         assert_eq!(out.0, ItemStatus::Pending);
         assert!(out.3.unwrap().contains("within 5s"));
         assert_eq!(permits.available_permits(), 1, "the permit is released");
@@ -1596,6 +2047,81 @@ mod tests {
             .await
             .unwrap();
         tdh::cleanup_member_repo(&fx.pool, virt, &vdir).await;
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn live_ops_reads_and_evicts_a_real_cache_entry() {
+        let Some(fx) = tdh::Fixture::setup("remote", "conda").await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let filename = "a-1.0-h0_0.conda";
+        let path = format!("/linux-64/{filename}");
+        let body = b"warmed-conda-package".to_vec();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path.as_str()))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(server.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, _backend) = tdh::build_scoped_presign_proxy(fx.pool.clone(), scope);
+        let state = tdh::build_state_with_proxy(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy.clone(),
+        );
+        let repo = RepositoryService::new(fx.pool.clone())
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let candidate = RemoteCandidate {
+            id: repo.id,
+            key: repo.key.clone(),
+            upstream_url: repo.upstream_url.clone().unwrap(),
+        };
+        let remotes = [repo];
+        let ops = LiveOps {
+            state: &state,
+            proxy: &proxy,
+            remotes: &remotes,
+        };
+        let cache_key = conda::conda_package_cache_key("linux-64", filename);
+
+        assert!(ops.cached(&candidate, &cache_key).await.is_none());
+        let meter = UpstreamByteMeter::new(None);
+        let (status, served) = ops
+            .fetch(&candidate, None, "linux-64", filename, &meter)
+            .await;
+        assert!(status.is_success(), "{status}");
+        let (sha, size) = served.expect("a successful warm returns the served digest");
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(meter.bytes(), body.len() as u64);
+
+        ops.await_commit(&candidate, &cache_key, Duration::from_secs(5))
+            .await
+            .expect("the warm fills the proxy cache");
+        let entry = ops
+            .cached(&candidate, &cache_key)
+            .await
+            .expect("LiveOps::cached sees the fetched entry");
+        assert!(!entry.held);
+        assert_eq!(entry.sha256, sha);
+
+        ops.evict(&candidate, &cache_key)
+            .await
+            .expect("LiveOps::evict invalidates the cache entry");
+        assert!(
+            ops.cached(&candidate, &cache_key).await.is_none(),
+            "the evicted entry is no longer fresh"
+        );
         fx.teardown().await;
     }
 

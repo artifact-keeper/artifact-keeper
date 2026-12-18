@@ -6,7 +6,7 @@ A model of `check_download_allowed`, `admin_quarantine_allowed` and
 
 The gate reads `artifacts.quarantine_status` and `quarantine_until`. This file
 proves what the gate guarantees about each kind of hold as time passes, and
-records one thing it does not guarantee.
+that it fails closed: a status this build does not recognise blocks.
 
 Paired Rust tests: `download_gate_props` in
 `backend/src/services/quarantine_service.rs` checks the theorems as
@@ -17,11 +17,13 @@ every answer in `formal/vectors/quarantine_download_gate.txt`, which
 
 namespace ArtifactKeeper.Quarantine.DownloadGate
 
-/-- `artifacts.quarantine_status`. `other` stands for every value the gate has
-no arm for: `released`, `clean`, `unscanned`, `flagged`, NULL, and any status
-this build does not know. -/
+/-- `artifacts.quarantine_status`. `cleared` stands for the values that carry no
+hold: `released`, `clean`, `unscanned`, `flagged` and NULL. `unrecognised`
+stands for every other value: a status a newer build writes during a rolling
+upgrade, a different spelling, or a value written with the CHECK constraint
+dropped. -/
 inductive Status where
-  | quarantined | rejected | other
+  | quarantined | rejected | cleared | unrecognised
   deriving DecidableEq, Repr
 
 /-- Time as a number; only the order matters. -/
@@ -35,7 +37,8 @@ def downloadAllowed (status : Status) (expiry : Option Time) (now : Time) : Bool
     | some t => decide (t ≤ now)
     | none => false
   | .rejected => false
-  | .other => true
+  | .cleared => true
+  | .unrecognised => false
 
 /-- A rejected artifact is never downloadable, whatever the clock or the
 expiry column says. -/
@@ -84,15 +87,31 @@ theorem admin_quarantine_always_blocks (current : Status) (now : Time)
 later be released. -/
 theorem admin_quarantine_refused_on_rejection : adminQuarantine .rejected = none := rfl
 
-/-! ## What the gate does not guarantee
+/-! ## The gate fails closed
 
-Every status without an arm is downloadable. That is intended for `released`,
-`clean`, `unscanned` and `flagged`, but it also covers a status this build has
-never heard of: the gate fails open on an unrecognised value. It is safe only
-as long as a database constraint keeps the column to known values, the same
-situation as `classify_scan_state` (#5715). -/
+A status this build does not recognise blocks, whatever the clock or the
+expiry column says. The gate used to let it through and relied on the CHECK
+constraint to keep such values out of the column, the same situation as
+`classify_scan_state` (#5715). -/
 
-theorem unrecognised_status_downloads (expiry : Option Time) (now : Time) :
-    downloadAllowed .other expiry now = true := rfl
+theorem unrecognised_status_blocks (expiry : Option Time) (now : Time) :
+    downloadAllowed .unrecognised expiry now = false := rfl
+
+/-- The only downloads are a status that carries no hold, or a timed
+quarantine whose window has passed. -/
+theorem downloads_only_when_cleared_or_lapsed (status : Status)
+    (expiry : Option Time) (now : Time)
+    (h : downloadAllowed status expiry now = true) :
+    status = .cleared ∨ (status = .quarantined ∧ ∃ t, expiry = some t ∧ t ≤ now) := by
+  cases status with
+  | cleared => exact Or.inl rfl
+  | rejected => simp [downloadAllowed] at h
+  | unrecognised => simp [downloadAllowed] at h
+  | quarantined =>
+    cases expiry with
+    | none => simp [downloadAllowed] at h
+    | some t =>
+      simp [downloadAllowed] at h
+      exact Or.inr ⟨rfl, t, rfl, h⟩
 
 end ArtifactKeeper.Quarantine.DownloadGate

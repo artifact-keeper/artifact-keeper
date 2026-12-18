@@ -36,7 +36,9 @@ use crate::services::repository_service::{
 /// repositories' packages with it. Token scope is confinement, not a
 /// privilege boundary, so it narrows admins too.
 fn repo_visibility_for(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts lists
+    // what an anonymous caller lists.
+    match crate::api::middleware::auth::read_principal(auth) {
         None => RepoVisibility::PublicOnly,
         // Repo-scoped token: restrict strictly to the token's allowed set,
         // whether its owner is an admin or not (#3901).
@@ -145,9 +147,9 @@ async fn resolve_package_filter(
         Err(AppError::NotFound(_)) => return Ok(ResolvedRepoFilter::empty()),
         Err(error) => return Err(error),
     }
-    if auth.is_some_and(|a| !a.has_scope("read:artifacts")) {
-        return Ok(ResolvedRepoFilter::empty());
-    }
+    // The token's read ceiling (GHSA-cq62-w9h8-9q63) is enforced by
+    // `require_visible` above and by the member visibility below: a credential
+    // that may not read artifacts is the anonymous caller there.
 
     // Expand the virtual repo to its leaf members through the same recursive
     // walk as `fetch_virtual_members` (#3840): nested virtuals contribute
@@ -1621,22 +1623,34 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn virtual_context_keeps_token_action_ceilings_and_denies_write_only_member_grants() {
+        async fn virtual_context_write_scope_reads_other_action_scopes_do_not_and_write_only_grants_are_denied(
+        ) {
             let Some(f) = VirtualCatalog::setup().await else {
                 return;
             };
-            let mut auth = f.auth();
-            auth.scopes = Some(vec!["write:artifacts".to_string()]);
-            for suffix in ["", "/versions"] {
-                let (status, _) = tdh::send(
-                    app_for(&f.fixture, Some(auth.clone())),
-                    tdh::get(format!(
-                        "/{}{suffix}?repository_key={}",
-                        f.package_id, f.fixture.repo_key
-                    )),
-                )
-                .await;
-                assert_eq!(status, StatusCode::NOT_FOUND);
+            // Publishing includes reading (GHSA-cq62-w9h8-9q63): a
+            // `write:artifacts` token reads the catalog its owner may read; a
+            // token with no artifact read or write scope is the anonymous
+            // caller and gets the unknown-package 404.
+            for (scope, expected) in [
+                ("write:artifacts", StatusCode::OK),
+                ("promote:artifacts", StatusCode::NOT_FOUND),
+                ("trigger:sync", StatusCode::NOT_FOUND),
+            ] {
+                let mut auth = f.auth();
+                auth.is_api_token = true;
+                auth.scopes = Some(vec![scope.to_string()]);
+                for suffix in ["", "/versions"] {
+                    let (status, _) = tdh::send(
+                        app_for(&f.fixture, Some(auth.clone())),
+                        tdh::get(format!(
+                            "/{}{suffix}?repository_key={}",
+                            f.package_id, f.fixture.repo_key
+                        )),
+                    )
+                    .await;
+                    assert_eq!(status, expected, "{scope}{suffix}");
+                }
             }
             sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
                 .bind(f.fixture.user_id)
@@ -2531,7 +2545,8 @@ mod tests {
 
         /// A Remote package reports its pull-through serves from
         /// `proxy_download_statistics`: rows that carry the version's digest,
-        /// and older rows with no digest that link to a cached object with it.
+        /// and older rows with no digest served at the path of a cached object
+        /// with it.
         /// A version cataloged without a digest cannot be attributed and is
         /// `null`, as is a package with only such versions.
         #[tokio::test]
@@ -2563,6 +2578,9 @@ mod tests {
             record_proxy_download(&f.pool, f.repo_id, path, Some(&digest), None).await;
             // Recorded before the digest column existed (#4542).
             record_proxy_download(&f.pool, f.repo_id, path, None, Some(cache_id)).await;
+            // #6648: the same, linked to a placeholder of this path since
+            // removed. Counted by the path it was served at.
+            record_proxy_download(&f.pool, f.repo_id, path, None, Some(Uuid::new_v4())).await;
             // Another object's serve.
             record_proxy_download(&f.pool, f.repo_id, "other.jar", Some(&"b".repeat(64)), None)
                 .await;
@@ -2574,10 +2592,10 @@ mod tests {
             let untracked_listed = listed_count(&f, "com.example:streamed").await;
             f.teardown().await;
 
-            assert_eq!(versions["1.0.0"], 3, "three serves of the version's digest");
+            assert_eq!(versions["1.0.0"], 4, "four serves of the version's digest");
             assert!(versions["0.9.0"].is_null(), "no digest: not tracked");
-            assert_eq!(detail, 3);
-            assert_eq!(listed, 3);
+            assert_eq!(detail, 4);
+            assert_eq!(listed, 4);
             assert!(
                 untracked_detail.is_null(),
                 "untracked package is null, not 0"

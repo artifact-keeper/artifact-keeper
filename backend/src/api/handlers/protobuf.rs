@@ -31,7 +31,7 @@ use axum::Extension;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tracing::info;
 
+use crate::api::handlers::protobuf_federation as federation;
 use crate::api::handlers::protobuf_wire as wire;
 use crate::api::handlers::protobuf_wire::proto::{v1 as pb1, v1beta1 as pb1b};
 use crate::api::handlers::protobuf_wire::{ids, Codec};
@@ -437,6 +438,11 @@ struct UploadContent {
     dep_refs: Vec<ModuleRef>,
     #[serde(default)]
     label_refs: Vec<LabelRef>,
+    /// The registry holding each dependency commit, by commit id. Only
+    /// v1beta1's `Upload` names one (#6010): it is the API the CLI pushes
+    /// over when a dependency lives on another registry.
+    #[serde(skip)]
+    dep_registries: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1052,7 +1058,7 @@ fn extract_files_from_bundle(data: &[u8]) -> Result<Vec<DownloadFile>, Response>
     // Wrap the gzip stream in the shared total-byte budget (#2556) so a crafted
     // bundle aborts mid-inflate, and enforce the entry-count + per-entry caps so
     // worst-case buffered memory is deterministic.
-    let gz_decoder = GzDecoder::new(data);
+    let gz_decoder = MultiGzDecoder::new(data);
     let mut archive = tar::Archive::new(budgeted(gz_decoder));
 
     let mut files = Vec::new();
@@ -1119,7 +1125,65 @@ fn extract_files_from_bundle(data: &[u8]) -> Result<Vec<DownloadFile>, Response>
 // ---------------------------------------------------------------------------
 
 /// Load the label index for a module. Returns a map of label_name -> commit_digest.
+///
+/// #6606: a label whose commit is no longer live is left out. Neither a
+/// delete nor a lifecycle sweep rewrites the stored `_labels` document, so
+/// without this label resolution and GetLabels kept naming a deleted commit,
+/// whose fetch then answered 404. Pruning here covers every delete path (REST,
+/// sweep, peer-replicated, migration) with one query.
+///
+/// Read-only: label writes ([`update_labels`]) start from the stored map
+/// ([`load_stored_label_index`]), so a label of a deleted commit survives
+/// other label writes and comes back when the commit is restored or
+/// re-pushed, as it did before the filter.
 async fn load_label_index(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    module_name: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, Response> {
+    let labels = load_stored_label_index(db, repo_id, module_name).await?;
+    let commits: Vec<String> = labels
+        .values()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if commits.is_empty() {
+        return Ok(labels);
+    }
+    let live: Vec<String> = sqlx::query_scalar(
+        r#"SELECT DISTINCT version
+        FROM artifacts
+        WHERE repository_id = $1
+          AND name = $2
+          AND version = ANY($3)
+          AND is_deleted = false"#,
+    )
+    .bind(repo_id)
+    .bind(module_name)
+    .bind(&commits)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        connect_error(
+            crate::api::handlers::db_status(&e),
+            "internal",
+            &format!("Database error loading labels: {}", e),
+        )
+    })?;
+    Ok(retain_labels_of_live_commits(labels, &live))
+}
+
+/// Drop every label whose commit is not in `live` (#6606).
+fn retain_labels_of_live_commits(
+    mut labels: serde_json::Map<String, serde_json::Value>,
+    live: &[String],
+) -> serde_json::Map<String, serde_json::Value> {
+    let live: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
+    labels.retain(|_, commit| commit.as_str().is_some_and(|c| live.contains(c)));
+    labels
+}
+
+/// The label index exactly as stored, including labels of deleted commits.
+async fn load_stored_label_index(
     db: &PgPool,
     repo_id: uuid::Uuid,
     module_name: &str,
@@ -1398,7 +1462,10 @@ async fn update_labels(
         return Ok(());
     }
 
-    let mut labels = load_label_index(&state.db, repo.id, module_name).await?;
+    // The stored map, not the pruned one (#6606): a label of a commit that is
+    // deleted right now must survive this write, so restoring the commit
+    // brings it back.
+    let mut labels = load_stored_label_index(&state.db, repo.id, module_name).await?;
 
     for label_ref in label_refs {
         labels.insert(
@@ -1811,7 +1878,7 @@ async fn upload(
     };
 
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
-    let user_id = require_auth_basic_scope(auth, "protobuf", "write:artifacts")?.user_id;
+    let user_id = require_auth_basic_scope(auth.clone(), "protobuf", "write:artifacts")?.user_id;
     let repo = resolve_protobuf_repo(&state.db, &repo_key).await?;
 
     proxy_helpers::reject_write_if_not_hosted(&repo.repo_type)?;
@@ -1878,7 +1945,15 @@ async fn upload(
         // by the commit id the CLI sent, and the digest the CLI verifies this
         // commit against covers every dependency's own b5, which this
         // repository holds only for the modules it hosts itself (#5066).
-        let b5 = resolve_push_b5(&state, &repo, &decoded_files, &dep_names).await?;
+        let (b5, external_graph) = resolve_push_b5(
+            &state,
+            &repo,
+            auth.as_ref(),
+            &decoded_files,
+            &dep_names,
+            &content.dep_registries,
+        )
+        .await?;
         // Over the CLI's codec a commit without a b5 is one every later
         // request would refuse, so it is refused here, before its bundle is
         // stored, labelled or queued for sync. The JSON codec records bare
@@ -1887,7 +1962,7 @@ async fn upload(
         if let (true, B5Outcome::UnresolvedDeps(deps)) = (codec.is_proto(), &b5) {
             return Err(connect_unresolved_deps(&module_name, deps));
         }
-        let protobuf_metadata = build_protobuf_metadata(
+        let mut protobuf_metadata = build_protobuf_metadata(
             &module_name,
             &commit_digest,
             content.files.len(),
@@ -1895,6 +1970,11 @@ async fn upload(
             &ids::commit(&module_name, &commit_digest),
             &b5,
         );
+        // The foreign commits the b5 was composed from, recorded with it so
+        // GetGraph can answer them without asking the upstream again (#6010).
+        if !external_graph.is_empty() {
+            protobuf_metadata[federation::METADATA_KEY] = external_graph.to_metadata();
+        }
 
         // Check for duplicate (idempotent)
         let existing = sqlx::query(
@@ -2617,6 +2697,9 @@ async fn get_graph(
     let mut queue: std::collections::VecDeque<(String, Option<String>)> =
         std::collections::VecDeque::new();
     let mut walked: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // Dependencies held by another registry, as recorded at push time with
+    // each commit that depends on them (#6010).
+    let mut external = federation::ExternalGraph::default();
 
     for resource_ref in &body.resource_refs {
         queue.push_back(resolve_resource_ref(&state, &repo, resource_ref, codec).await?);
@@ -2639,6 +2722,9 @@ async fn get_graph(
         }
 
         let metadata: Option<serde_json::Value> = row.get("metadata");
+        if codec.is_proto() {
+            external.merge(federation::ExternalGraph::from_metadata(metadata.as_ref()));
+        }
         let commit_edges = extract_graph_edges(&metadata, &commit.id);
         // The JSON codec answers the commits asked for and their direct
         // edges, as it always has; only the CLI's codec walks the closure.
@@ -2659,7 +2745,7 @@ async fn get_graph(
     let resp = GetGraphResponse { commits, edges };
     if codec.is_proto() {
         return Ok(wire::respond_proto(&pb1::GetGraphResponse {
-            graph: Some(pb_graph(&state, &repo, &resp.commits, &resp.edges).await?),
+            graph: Some(pb_graph(&state, &repo, &resp.commits, &resp.edges, &external).await?),
         }));
     }
     Ok(wire::respond_json(&resp))
@@ -3197,6 +3283,7 @@ impl UploadRequest {
                             _ => None,
                         })
                         .collect(),
+                    dep_registries: Default::default(),
                 })
                 .collect(),
         }
@@ -3207,6 +3294,13 @@ impl UploadRequest {
     /// content. The dep refs are therefore attached to every content, which is
     /// what they apply to.
     fn from_pb(req: pb1b::UploadRequest) -> Self {
+        // The registry beside each commit id is what a dependency held by
+        // another registry is resolved through (#6010).
+        let dep_registries: std::collections::BTreeMap<String, String> = req
+            .dep_refs
+            .iter()
+            .map(|d| (d.commit_id.clone(), d.registry.clone()))
+            .collect();
         let dep_refs: Vec<ModuleRef> = req
             .dep_refs
             .into_iter()
@@ -3251,6 +3345,7 @@ impl UploadRequest {
                             _ => None,
                         })
                         .collect(),
+                    dep_registries: dep_registries.clone(),
                 })
                 .collect(),
         }
@@ -3346,11 +3441,12 @@ fn connect_unresolved_deps(module_name: &str, deps: &[String]) -> Response {
         "failed_precondition",
         &format!(
             "cannot resolve the dependencies [{1}] of module '{0}'. A hosted repository \
-             resolves a dependency by the commit id it recorded at push time, so this is a \
-             dependency held by another registry, or one recorded as a bare module name, \
-             which names no commit to compose a digest from. Push the dependency here \
-             first, or serve the module through a virtual repository with the upstream \
-             registry as a member.",
+             resolves a dependency by its commit id: a commit pushed to this repository, or \
+             a commit held by another registry (such as buf.build), which is looked up \
+             through a remote protobuf repository whose upstream URL is that registry \
+             (for example https://buf.build) and that the pusher can read. Create such a \
+             remote repository, or depend on a commit pushed here. A dependency recorded as \
+             a bare module name names no commit and cannot be resolved.",
             module_name,
             deps.join(", ")
         ),
@@ -3521,20 +3617,40 @@ async fn resolve_dep_b5s(
     Ok((digests, unresolved))
 }
 
-/// The b5 a commit being pushed is given. Naming the dependencies that went
-/// unresolved beats recording a digest computed from an incomplete set.
+/// The b5 a commit being pushed is given, and the foreign dependency graph it
+/// was composed from. Naming the dependencies that went unresolved beats
+/// recording a digest computed from an incomplete set.
+///
+/// A dependency this repository does not hold is looked up on the registry
+/// the client said holds it, through the remote repository configured for
+/// that registry (#6010). Without a registry (v1's `Upload`, the JSON codec)
+/// only this repository's own commits resolve, as before.
 async fn resolve_push_b5(
     state: &SharedState,
     repo: &RepoInfo,
+    auth: Option<&AuthExtension>,
     files: &[(String, Vec<u8>)],
     deps: &[String],
-) -> Result<B5Outcome, Response> {
-    let (digests, unresolved) = resolve_dep_b5s(state, repo, deps).await?;
-    Ok(if unresolved.is_empty() {
+    dep_registries: &std::collections::BTreeMap<String, String>,
+) -> Result<(B5Outcome, federation::ExternalGraph), Response> {
+    let (mut digests, mut unresolved) = resolve_dep_b5s(state, repo, deps).await?;
+    let mut external = federation::ExternalGraph::default();
+    if !unresolved.is_empty() && !dep_registries.is_empty() {
+        external = federation::resolve(state, auth, &unresolved, dep_registries).await?;
+        unresolved.retain(|id| match external.commit(id) {
+            Some(commit) => {
+                digests.push(commit.b5_digest.clone());
+                false
+            }
+            None => true,
+        });
+    }
+    let outcome = if unresolved.is_empty() {
         B5Outcome::Resolved(wire::b5_digest(files, &digests))
     } else {
         B5Outcome::UnresolvedDeps(unresolved)
-    })
+    };
+    Ok((outcome, external))
 }
 
 /// Bring a stored commit's metadata up to what a push records now, when the
@@ -3605,6 +3721,15 @@ fn merge_backfilled_metadata(
         if let Some(deps) = fresh_object.get("dependencies") {
             merged.insert("dependencies".to_string(), deps.clone());
         }
+        // The foreign graph belongs to the same composition (#6010).
+        match fresh_object.get(federation::METADATA_KEY) {
+            Some(graph) => {
+                merged.insert(federation::METADATA_KEY.to_string(), graph.clone());
+            }
+            None => {
+                merged.remove(federation::METADATA_KEY);
+            }
+        }
         merged.remove("b5UnresolvedDeps");
     }
     (&merged != stored_object).then_some(serde_json::Value::Object(merged))
@@ -3653,8 +3778,9 @@ async fn pb_graph(
     repo: &RepoInfo,
     commits: &[CommitInfo],
     edges: &[GraphEdge],
+    external: &federation::ExternalGraph,
 ) -> Result<pb1::Graph, Response> {
-    let pb_commits_list = pb_commits(state, repo, commits).await?;
+    let mut pb_commits_list = pb_commits(state, repo, commits).await?;
 
     // `GraphEdge::from_commit_id` is the artifact row's own uuid, so the edge
     // is tied back to the commit it was extracted from by position in the
@@ -3676,9 +3802,11 @@ async fn pb_graph(
         // built against and the id the graph's node carries as it stands. A
         // bare module name (the JSON codec's `depRefs`) names no commit, and
         // the node has to be one, so it is refused for the same reason its b5
-        // is -- see `dep_b5`.
+        // is -- see `dep_b5`. A commit held by another registry resolves to
+        // the record its push made of it (#6010).
         let to_commit_id = match commit_by_derived_id(state, repo, &edge.to_commit_id).await? {
             Some(_) => edge.to_commit_id.clone(),
+            None if external.commit(&edge.to_commit_id).is_some() => edge.to_commit_id.clone(),
             None => {
                 return Err(connect_unresolved_deps(
                     &from.module_id,
@@ -3696,10 +3824,32 @@ async fn pb_graph(
         });
     }
 
+    // The foreign commits travel in the same lists, and `registry_commit_ids`
+    // tells the CLI which registry holds each: that is where it resolves
+    // their names and downloads them from.
+    let mut registry_commit_ids = Vec::with_capacity(external.commits.len());
+    for commit in &external.commits {
+        pb_commits_list.push(commit.to_pb()?);
+        registry_commit_ids.push(pb1::graph::RegistryCommitId {
+            commit_id: commit.id.clone(),
+            registry: commit.registry.clone(),
+        });
+    }
+    for edge in &external.edges {
+        pb_edges.push(pb1::graph::Edge {
+            from_node: Some(pb1::graph::Node {
+                commit_id: edge.from_commit_id.clone(),
+            }),
+            to_node: Some(pb1::graph::Node {
+                commit_id: edge.to_commit_id.clone(),
+            }),
+        });
+    }
+
     Ok(pb1::Graph {
         commits: pb_commits_list,
         edges: pb_edges,
-        registry_commit_ids: Vec::new(),
+        registry_commit_ids,
     })
 }
 
@@ -4720,6 +4870,17 @@ mod tests {
     // -----------------------------------------------------------------------
     // build_label_path
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_retain_labels_of_live_commits_6606() {
+        let mut labels = serde_json::Map::new();
+        labels.insert("main".into(), serde_json::json!("c-live"));
+        labels.insert("v1".into(), serde_json::json!("c-gone"));
+        labels.insert("broken".into(), serde_json::json!(42));
+        let kept = retain_labels_of_live_commits(labels, &["c-live".to_string()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["main"], "c-live");
+    }
 
     #[test]
     fn test_build_label_path() {
@@ -7350,11 +7511,223 @@ pub(crate) mod integrity_tests {
         assert!(res.unverifiable >= 1, "{res:?}");
         assert_eq!(findings, 0);
     }
+
+    /// #6606: GetLabels for `acme/integrity`, as the JSON codec answers it.
+    async fn get_labels(fx: &tdh::Fixture) -> serde_json::Value {
+        let body = serde_json::json!({
+            "labelRefs": [{ "owner": "acme", "module": "integrity" }],
+        });
+        let (status, resp) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::post(
+                format!(
+                    "/{}/buf.registry.module.v1.LabelService/GetLabels",
+                    fx.repo_key
+                ),
+                "application/json",
+                bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await;
+        assert!(status.is_success(), "GetLabels failed: {status}");
+        serde_json::from_slice(&resp).expect("GetLabels json")
+    }
+
+    /// #6606: once a label's commit is deleted, by any path, the label is
+    /// no longer advertised, although the stored `_labels` document still
+    /// names the commit.
+    #[tokio::test]
+    async fn label_of_a_deleted_commit_is_not_advertised_6606() {
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        let before = get_labels(&fx).await;
+        // What a REST delete or a lifecycle sweep leaves: the commit row in
+        // the trash, the label document untouched.
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("delete the commit");
+        let after = get_labels(&fx).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        fx.teardown().await;
+
+        assert_eq!(before["labels"][0]["name"], "main", "{before}");
+        assert_eq!(before["labels"][0]["commitId"], digest.as_str(), "{before}");
+        assert_eq!(after["labels"], serde_json::json!([]), "{after}");
+        assert_eq!(resolved, None);
+    }
+
+    /// #6782: a `max_versions` sweep keeps the module's `_labels` index and
+    /// does not count it as a version, so the kept commit keeps its label.
+    #[tokio::test]
+    async fn max_versions_sweep_keeps_the_label_index_6782() {
+        use crate::services::lifecycle_service::{CreateLifecyclePolicyRequest, LifecycleService};
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        let service = LifecycleService::new(fx.pool.clone());
+        let policy = service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(fx.repo_id),
+                name: format!("labels-6782-{}", fx.repo_id),
+                description: None,
+                policy_type: "max_versions".to_string(),
+                config: serde_json::json!({"keep": 1}),
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create policy");
+        let run = service.execute_policy(policy.id, false).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let labels = get_labels(&fx).await;
+        let _ = service.delete_policy(policy.id).await;
+        fx.teardown().await;
+
+        assert_eq!(run.expect("execute policy").artifacts_removed, 0);
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+        assert_eq!(labels["labels"][0]["name"], "main", "{labels}");
+    }
+
+    /// #6606: the prune is a read-time filter, so the stored document keeps
+    /// the label. Re-pushing the same commit revives its row, and the label
+    /// resolves to it again.
+    #[tokio::test]
+    async fn label_resolves_again_when_the_deleted_commit_is_repushed_6606() {
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("delete the commit");
+        let stored = super::load_stored_label_index(&fx.pool, fx.repo_id, "acme/integrity")
+            .await
+            .ok()
+            .and_then(|labels| {
+                labels
+                    .get("main")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+        let pruned =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let repushed = push_module(&fx).await;
+        let resolved =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        fx.teardown().await;
+
+        assert_eq!(
+            stored.as_deref(),
+            Some(digest.as_str()),
+            "the document keeps it"
+        );
+        assert_eq!(pruned, None, "not advertised while the commit is deleted");
+        assert_eq!(repushed, digest, "same content, same commit");
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+    }
+
+    /// #6606 review: the prune is read-only. A label write while a commit is
+    /// deleted keeps that commit's labels in the stored document, so
+    /// restoring the commit brings them back.
+    #[tokio::test]
+    async fn label_write_keeps_labels_of_a_deleted_commit_6606() {
+        use base64::Engine;
+
+        let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
+            return;
+        };
+        let digest = push_module(&fx).await;
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("delete the commit");
+        // A second commit of the same module under another label: a label
+        // write (update_labels) while `main`'s commit is deleted.
+        let body = serde_json::json!({
+            "contents": [{
+                "moduleRef": { "owner": "acme", "module": "integrity" },
+                "labelRefs": [{ "name": "other" }],
+                "files": [{
+                    "path": "acme/integrity/v1/thing.proto",
+                    "content": base64::engine::general_purpose::STANDARD
+                        .encode(b"syntax = \"proto3\";\nmessage Other {}\n"),
+                }],
+            }],
+        });
+        let (status, _) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::post(
+                format!(
+                    "/{}/buf.registry.module.v1beta1.UploadService/Upload",
+                    fx.repo_key
+                ),
+                "application/json",
+                bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await;
+        let hidden =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        // Restore from trash.
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = false, updated_at = NOW() \
+             WHERE repository_id = $1 AND name = 'acme/integrity' AND version = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("restore the commit");
+        let restored =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "main").await;
+        let other =
+            super::resolve_commit_by_label(&fx.pool, fx.repo_id, "acme/integrity", "other").await;
+        fx.teardown().await;
+
+        assert!(status.is_success(), "second push failed: {status}");
+        assert_eq!(hidden, None, "not advertised while deleted");
+        assert_eq!(
+            restored.as_deref(),
+            Some(digest.as_str()),
+            "back after restore"
+        );
+        assert!(
+            other.is_some_and(|c| c != digest),
+            "the new label kept its commit"
+        );
+    }
 }
 
 /// #5197: a `Download` naming a module but no commit or label means "latest
 /// commit". The `_labels` index shares the module's `name`, so the latest-row
 /// query has to skip it.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod download_latest_commit_tests {
     use crate::api::handlers::test_db_helpers as tdh;

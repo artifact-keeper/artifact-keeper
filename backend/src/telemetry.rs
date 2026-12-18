@@ -1843,7 +1843,7 @@ mod tests {
             .unwrap();
         let ip: std::net::IpAddr = "198.51.100.9".parse().unwrap();
         let response =
-            crate::api::middleware::client_ip::with_client_ip_scope(Some(ip), app.oneshot(request))
+            crate::util::request_context::with_client_ip_scope(Some(ip), app.oneshot(request))
                 .await
                 .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::CREATED);
@@ -1959,7 +1959,7 @@ mod tests {
             .unwrap();
         let ip: std::net::IpAddr = "198.51.100.20".parse().unwrap();
         let in_flight =
-            crate::api::middleware::client_ip::with_client_ip_scope(Some(ip), app.oneshot(request));
+            crate::util::request_context::with_client_ip_scope(Some(ip), app.oneshot(request));
         let outcome = tokio::time::timeout(std::time::Duration::from_millis(100), in_flight).await;
         assert!(outcome.is_err(), "the handler never answers");
 
