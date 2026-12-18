@@ -1868,6 +1868,25 @@ async fn resolve_pool_expected_checksum(
     )
 }
 
+/// A Virtual member's Tier B digest (#7320), from one of the resolvers its
+/// direct pull uses, deferred so a cache hit never reads an index. A lookup
+/// shed under ingestion pressure (#2561) gates nothing, like a missing index:
+/// the body is already on its way to the client by then.
+fn deferred_debian_digest(
+    lookup: impl std::future::Future<Output = crate::error::Result<Option<String>>> + Send + 'static,
+) -> crate::services::proxy_service::ExpectedCommitDigest {
+    proxy_helpers::deferred_member_digest(
+        crate::services::proxy_service::CommitDigestAlgorithm::Sha256,
+        async move {
+            lookup
+                .await
+                .ok()
+                .flatten()
+                .map(crate::services::proxy_service::CacheCommitDigest::Sha256Hex)
+        },
+    )
+}
+
 /// The distribution a cached Packages index path belongs to:
 /// `dists/{distribution}/{component}/binary-{arch}/Packages*` (a nested
 /// distribution such as `bookworm/updates` included).
@@ -4031,11 +4050,21 @@ async fn flat_virtual(
         let members = allowed.into_iter().map(|(m, _, _)| m).collect();
         // #5810: no member scans; the virtual's member-fallback policy.
         let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
-        let result = proxy_helpers::resolve_virtual_download_from_members(
+        // #7320: each member's package is gated on the SHA256 its own cached
+        // flat `Packages` index records, as on a direct pull of the member.
+        let member_digest = |member: &crate::models::repository::Repository| {
+            let proxy = state.proxy_service.clone()?;
+            let (member_key, package_path) = (member.key.clone(), path.clone());
+            Some(deferred_debian_digest(async move {
+                resolve_flat_expected_checksum(&proxy, &member_key, &package_path).await
+            }))
+        };
+        let result = proxy_helpers::resolve_virtual_download_from_members_with_digest(
             members,
             fallback,
             Some(proxy),
             &path,
+            &member_digest,
             Some(ctx),
             |_member_id, _location| async {
                 Err((StatusCode::NOT_FOUND, "Not found").into_response())
@@ -4274,11 +4303,31 @@ async fn pool_download(
                 let upstream_path = format!("pool/{}/{}", component, path);
                 let artifact_path_clone = artifact_path.clone();
                 let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
-                let result = proxy_helpers::resolve_virtual_download_from_members(
+                // #7320: each Remote member's `.deb` is gated on the SHA256 its
+                // own cached `Packages` index records, as on a direct pull.
+                let member_digest = |member: &crate::models::repository::Repository| {
+                    let proxy = state.proxy_service.clone()?;
+                    let db = state.db.clone();
+                    let (member_id, member_key) = (member.id, member.key.clone());
+                    let (component, artifact_path) = (component.clone(), artifact_path.clone());
+                    Some(deferred_debian_digest(async move {
+                        resolve_pool_expected_checksum(
+                            &db,
+                            &proxy,
+                            member_id,
+                            &member_key,
+                            &component,
+                            &artifact_path,
+                        )
+                        .await
+                    }))
+                };
+                let result = proxy_helpers::resolve_virtual_download_from_members_with_digest(
                     allowed_members,
                     fallback,
                     state.proxy_service.as_deref(),
                     &upstream_path,
+                    &member_digest,
                     Some(&ctx),
                     |member_id, location| {
                         let db = db.clone();
@@ -8949,6 +8998,103 @@ mod virtual_dists_cap_tests {
         assert_eq!(pre_catalog, Some(sha));
     }
 
+    /// #7320: a Virtual's Remote member `.deb` is gated on the SHA256 that
+    /// member's own cached `Packages` index records, as a direct pull of the
+    /// member is (#2459 Tier B). A body failing it is served but not cached,
+    /// so after the upstream is repaired the Virtual serves the good package
+    /// with no invalidation.
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn virtual_pool_deb_failing_member_index_sha256_is_not_cached_7320() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index_path = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/v/vmd/vmd_1.0_amd64.deb";
+        let good = b"!<arch>\nthe published package".to_vec();
+        let corrupt = b"!<arch>\na mirror's broken copy".to_vec();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{index_path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "Package: vmd\nFilename: {deb}\nSize: {}\nSHA256: {}\n",
+                good.len(),
+                hex::encode(Sha256::digest(&good))
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wm_path("/dists/noble/InRelease"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("release"))
+            .mount(&server)
+            .await;
+        for (body, times) in [(&corrupt, 1), (&good, 1)] {
+            Mock::given(method("GET"))
+                .and(wm_path(format!("/{deb}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("dbg-vmd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let member_id = insert_remote_debian_member(&pool, root, &server.uri()).await;
+        let member_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(member_id)
+            .fetch_one(&pool)
+            .await
+            .expect("member key");
+        // The member's index, cached the way apt's `update` leaves it.
+        let member = proxy_helpers::build_remote_repo_with_format(
+            member_id,
+            &member_key,
+            &server.uri(),
+            RepositoryFormat::Debian,
+        );
+        for cached in [index_path, "dists/noble/InRelease"] {
+            proxy
+                .fetch_artifact(&member, cached)
+                .await
+                .expect("cache index");
+        }
+        let (virtual_id, virtual_key) = insert_virtual_debian(&pool, root, &[(member_id, 1)]).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let state = tdh::build_state_with_proxy(pool.clone(), root, proxy);
+        let pull = || async {
+            let got = tdh::send(
+                tdh::router_anon(super::router(), state.clone()),
+                tdh::get(format!("/{virtual_key}/{deb}")),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            got
+        };
+
+        let first = pull().await;
+        let second = pull().await;
+        for id in [virtual_id, member_id] {
+            let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(first, (StatusCode::OK, bytes::Bytes::from(corrupt)));
+        assert_eq!(
+            second,
+            (StatusCode::OK, bytes::Bytes::from(good)),
+            "the corrupt package must not be kept in the member's cache"
+        );
+    }
+
     /// #6650: the lookup runs on every pool download over the same cached
     /// indexes, so it reads their sidecars through the metadata LRU instead of
     /// storage. With the sidecar removed behind the service's back, a second
@@ -10679,6 +10825,75 @@ mod flat_repository_tests {
         assert_eq!(&body[..], &up.in_release[..]);
         assert_eq!(deb_status, StatusCode::OK);
         assert_eq!(&deb[..], &up.deb[..]);
+    }
+
+    /// #7320: a flat member's package through a Virtual is gated on the
+    /// SHA256 the member's own cached flat `Packages` records, as a direct
+    /// pull of the member is. A body failing it is served but not cached.
+    #[tokio::test]
+    async fn virtual_flat_package_failing_member_index_sha256_is_not_cached_7320() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let up = flat_upstream().await;
+        // Ahead of the fixture's good package, once.
+        Mock::given(method("GET"))
+            .and(wm_path(format!("{BASE}/{DEB}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"a broken copy".to_vec()))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&up.server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("flat-vmd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let (member_id, _member_key, _) = tdh::create_repo(&pool, "remote", "debian").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(format!("{}{BASE}", up.server.uri()))
+            .bind(member_id)
+            .execute(&pool)
+            .await
+            .expect("member upstream");
+        tdh::publish_repo(&pool, member_id).await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&pool, "virtual", "debian").await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        tdh::link_virtual_member(&pool, virtual_id, member_id, 1).await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let state = tdh::build_state_with_proxy(pool.clone(), root, proxy);
+        let pull = |path: &'static str| {
+            let app = tdh::router_anon(super::router(), state.clone());
+            let uri = format!("/{virtual_key}/{path}");
+            async move {
+                let got = tdh::send(app, tdh::get(uri)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                got
+            }
+        };
+
+        // apt's `update`: the member's flat index lands in its cache.
+        let (index_status, _) = pull("Packages.gz").await;
+        let first = pull(DEB).await;
+        let second = pull(DEB).await;
+
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virtual_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![virtual_id, member_id])
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(index_status, StatusCode::OK);
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(&first.1[..], b"a broken copy");
+        assert_eq!(second.0, StatusCode::OK);
+        assert_eq!(
+            &second.1[..],
+            &up.deb[..],
+            "the broken package must not be kept in the member's cache"
+        );
     }
 }
 

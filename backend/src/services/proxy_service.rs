@@ -1086,6 +1086,10 @@ pub enum CommitDigestAlgorithm {
     Sha256,
     Sha512,
     Sha1,
+    /// Known only once the digest resolves (#7320): an npm packument names a
+    /// tarball by SRI SHA-512, SHA-256 or SHA-1, or only by `dist.shasum`. The
+    /// tee hashes SHA-1 and SHA-512, the storage layer observes SHA-256.
+    Any,
 }
 
 /// A commit-gate digest that resolves concurrently with the body stream
@@ -1123,6 +1127,8 @@ pub enum ExpectedCommitDigest {
 enum TeeDigestHasher {
     Sha1(sha1::Sha1),
     Sha512(sha2::Sha512),
+    /// [`CommitDigestAlgorithm::Any`] (#7320).
+    Both(sha1::Sha1, sha2::Sha512),
 }
 
 impl TeeDigestHasher {
@@ -1134,6 +1140,9 @@ impl TeeDigestHasher {
         match algorithm {
             CommitDigestAlgorithm::Sha1 => Some(Self::Sha1(sha1::Sha1::default())),
             CommitDigestAlgorithm::Sha512 => Some(Self::Sha512(sha2::Sha512::default())),
+            CommitDigestAlgorithm::Any => {
+                Some(Self::Both(sha1::Sha1::default(), sha2::Sha512::default()))
+            }
             // SHA-256 expectations never get one — the storage layer's
             // observed checksum covers those.
             CommitDigestAlgorithm::Sha256 => None,
@@ -1144,13 +1153,50 @@ impl TeeDigestHasher {
         match self {
             Self::Sha1(h) => sha1::Digest::update(h, bytes),
             Self::Sha512(h) => sha2::Digest::update(h, bytes),
+            Self::Both(h1, h512) => {
+                sha1::Digest::update(h1, bytes);
+                sha2::Digest::update(h512, bytes);
+            }
         }
     }
 
-    fn finalize_hex(self) -> String {
+    fn finalize(self) -> TeeDigests {
         match self {
-            Self::Sha1(h) => hex::encode(sha1::Digest::finalize(h)),
-            Self::Sha512(h) => hex::encode(sha2::Digest::finalize(h)),
+            Self::Sha1(h) => TeeDigests {
+                sha1: Some(hex::encode(sha1::Digest::finalize(h))),
+                sha512: None,
+            },
+            Self::Sha512(h) => TeeDigests {
+                sha1: None,
+                sha512: Some(hex::encode(sha2::Digest::finalize(h))),
+            },
+            Self::Both(h1, h512) => TeeDigests {
+                sha1: Some(hex::encode(sha1::Digest::finalize(h1))),
+                sha512: Some(hex::encode(sha2::Digest::finalize(h512))),
+            },
+        }
+    }
+}
+
+/// The lowercase hex digests a [`TeeDigestHasher`] observed.
+#[derive(Debug, Clone, Default)]
+struct TeeDigests {
+    sha1: Option<String>,
+    sha512: Option<String>,
+}
+
+impl TeeDigests {
+    /// The observed digest `expected` is compared against: the storage
+    /// layer's SHA-256 (`sha256`) or the tee's own SHA-1 / SHA-512.
+    fn observed_for<'a>(
+        observed: Option<&'a Self>,
+        sha256: &'a str,
+        expected: &CacheCommitDigest,
+    ) -> Option<&'a str> {
+        match expected {
+            CacheCommitDigest::Sha256Hex(_) => Some(sha256),
+            CacheCommitDigest::Sha1Hex(_) => observed?.sha1.as_deref(),
+            CacheCommitDigest::Sha512Hex(_) => observed?.sha512.as_deref(),
         }
     }
 }
@@ -1194,6 +1240,9 @@ struct CacheMetadataTemplate {
     /// Owning repository id for the persisted proxy-cache catalog row
     /// (#2218/#2270). Threaded so the streaming Commit arm can upsert
     repository_id: Uuid,
+    /// Owning repository key, the label of a digest mismatch the commit gate
+    /// counts (#7320).
+    repo_key: String,
     /// Logical cache path (e.g. `simple/click/click-8.0.0-...whl`) — the
     /// catalog's `(repository_id, path)` identity.
     path: String,
@@ -4476,7 +4525,7 @@ impl CachePersister {
                 let _ = digest.await;
             });
         }
-        let tee_digest_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+        let tee_digest_slot = Arc::new(std::sync::Mutex::new(None::<TeeDigests>));
         let tee_digest_slot_writer = Arc::clone(&tee_digest_slot);
         // #7212: set at upstream EOF, or at the last advertised byte, before
         // `tx` is dropped. A tee dropped earlier (its fill cancelled) closes
@@ -4566,24 +4615,55 @@ impl CachePersister {
                             None => None,
                         };
                         if let Some(expected) = expected.as_ref() {
-                            let observed_hex = match expected {
-                                CacheCommitDigest::Sha256Hex(_) => {
-                                    Some(result.checksum_sha256.clone())
+                            let tee_digests = tee_digest_slot_writer
+                                .lock()
+                                .ok()
+                                .and_then(|slot| slot.clone());
+                            let observed_hex = TeeDigests::observed_for(
+                                tee_digests.as_ref(),
+                                &result.checksum_sha256,
+                                expected,
+                            );
+                            if observed_hex != Some(expected.as_hex()) {
+                                if observed_hex.is_none() {
+                                    // The fill was abandoned before the
+                                    // whole body was hashed (a client gone
+                                    // mid-stream): nothing to compare.
+                                    tracing::debug!(
+                                        repository = %template.repo_key,
+                                        path = %template.path,
+                                        "no digest observed for an abandoned fill; not caching it"
+                                    );
+                                } else if template.content_encoding.is_some() {
+                                    // #3149: the stored bytes are the coded
+                                    // ones, while a digest may name the
+                                    // decoded body (an OCI layer sent with
+                                    // HTTP compression). Not a corrupt file:
+                                    // left uncached, not counted.
+                                    tracing::debug!(
+                                        repository = %template.repo_key,
+                                        path = %template.path,
+                                        encoding = ?template.content_encoding,
+                                        "content-coded body does not hash to the requested digest; \
+                                         not caching it"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        target: "security",
+                                        repository = %template.repo_key,
+                                        cache_key = %cache_key_for_writer,
+                                        path = %template.path,
+                                        expected = %expected.as_hex(),
+                                        observed = %observed_hex.unwrap_or_default(),
+                                        "streamed body checksum does not match the requested digest; \
+                                         not caching (no metadata sidecar) so the cache entry cannot \
+                                         be poisoned"
+                                    );
+                                    // #7320: the mismatch an operator can alert on.
+                                    crate::services::metrics_service::record_proxy_cache_checksum_mismatch(
+                                        &template.repo_key,
+                                    );
                                 }
-                                CacheCommitDigest::Sha512Hex(_) | CacheCommitDigest::Sha1Hex(_) => {
-                                    tee_digest_slot_writer
-                                        .lock()
-                                        .ok()
-                                        .and_then(|slot| slot.clone())
-                                }
-                            };
-                            if observed_hex.as_deref() != Some(expected.as_hex()) {
-                                tracing::warn!(
-                                    cache_key = %cache_key_for_writer,
-                                    "streamed body checksum does not match the requested digest; \
-                                     not caching (no metadata sidecar) so the cache entry cannot \
-                                     be poisoned"
-                                );
                                 discard_staging(&storage_clone, &staging_key).await;
                                 return;
                             }
@@ -5064,7 +5144,7 @@ impl CachePersister {
                                         .store(true, std::sync::atomic::Ordering::Release);
                                     if let Some(hasher) = tee_hasher.take() {
                                         if let Ok(mut slot) = tee_digest_slot.lock() {
-                                            *slot = Some(hasher.finalize_hex());
+                                            *slot = Some(hasher.finalize());
                                         }
                                     }
                                 }
@@ -5126,7 +5206,7 @@ impl CachePersister {
             // an empty slot fails the gate closed regardless.
             if let (Some(hasher), false) = (tee_hasher, cache_abandoned) {
                 if let Ok(mut slot) = tee_digest_slot.lock() {
-                    *slot = Some(hasher.finalize_hex());
+                    *slot = Some(hasher.finalize());
                 }
             }
             // upstream EOF: drop tx so the writer sees end-of-stream
@@ -9228,6 +9308,29 @@ impl ProxyService {
         .await
     }
 
+    /// [`Self::fetch_artifact_streaming_with_cache_path_gated_digest`] for a
+    /// digest that may be [`ExpectedCommitDigest::Deferred`] (#7320): a
+    /// Virtual walk resolves each Remote member's published digest only for
+    /// the member it fetches upstream, alongside the body. `None` commits on
+    /// the upstream `Content-Length` alone, like
+    /// [`Self::fetch_artifact_streaming_with_cache_path`].
+    pub async fn fetch_artifact_streaming_with_cache_path_expected(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        expected_checksum: Option<ExpectedCommitDigest>,
+    ) -> Result<StreamingFetchResult> {
+        self.streaming_gated_fetch(
+            repo,
+            fetch_path,
+            cache_path,
+            expected_checksum,
+            StreamingFillMode::DetachOnDrop,
+        )
+        .await
+    }
+
     /// The single-flight streaming body shared by every digest-gated public
     /// variant.
     ///
@@ -10164,6 +10267,7 @@ impl ProxyService {
                 // #2218/#2270: identity for the persisted catalog row, written
                 // by the streaming Commit arm with the true byte count/checksum.
                 repository_id: repo.id,
+                repo_key: repo.key.clone(),
                 path: cache_path.to_string(),
                 upstream_url: Some(full_url.clone()),
                 keep_release,
@@ -17598,6 +17702,7 @@ mod tests {
             ttl_secs: 60,
             expected_checksum: None,
             repository_id: Uuid::nil(),
+            repo_key: "test-repo".to_string(),
             path: "test/path".to_string(),
             upstream_url: None,
             keep_release: false,
@@ -20321,6 +20426,115 @@ mod tests {
         );
     }
 
+    /// Drain one tee of `body` gated on `expected`, and say whether it
+    /// published onto the live key.
+    async fn tee_commits(expected: ExpectedCommitDigest, body: &'static [u8]) -> bool {
+        let backend = TeeRecordingBackend::ok();
+        let storage = Arc::new(RealStorageService::new(backend.clone()));
+        let mut gated = template();
+        gated.expected_checksum = Some(expected);
+        let mut client = CachePersister::new(test_catalog_pool(), storage).tee_stream(
+            upstream_chunks(vec![body]),
+            "cache-key".to_string(),
+            "meta-key".to_string(),
+            gated,
+            Some(body.len() as u64),
+            None,
+        );
+        while let Some(chunk) = client.next().await {
+            let _ = chunk.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let copies = backend.copies.lock().await.len();
+        copies == 1
+    }
+
+    fn deferred(
+        algorithm: CommitDigestAlgorithm,
+        digest: CacheCommitDigest,
+    ) -> ExpectedCommitDigest {
+        use futures::FutureExt as _;
+        ExpectedCommitDigest::Deferred {
+            algorithm,
+            digest: futures::future::ready(Some(digest)).boxed().shared(),
+        }
+    }
+
+    /// #7320: an npm packument names a tarball by SHA-512, SHA-256 or SHA-1,
+    /// known only once it is read. A deferred digest of `Any` algorithm is
+    /// checked against whichever one it resolves to.
+    #[tokio::test]
+    async fn test_tee_any_algorithm_gate_checks_the_digest_it_resolves_to_7320() {
+        const BODY: &[u8] = b"tarball bytes";
+        let any = CommitDigestAlgorithm::Any;
+        for digest in [
+            CacheCommitDigest::Sha1Hex(hex::encode(sha1::Sha1::digest(BODY))),
+            CacheCommitDigest::Sha512Hex(hex::encode(sha2::Sha512::digest(BODY))),
+            CacheCommitDigest::Sha256Hex(hex::encode(sha2::Sha256::digest(BODY))),
+        ] {
+            assert!(
+                tee_commits(deferred(any, digest.clone()), BODY).await,
+                "{digest:?} matches the body and commits"
+            );
+        }
+        for digest in [
+            CacheCommitDigest::Sha1Hex(hex::encode(sha1::Sha1::digest(b"other"))),
+            CacheCommitDigest::Sha512Hex(hex::encode(sha2::Sha512::digest(b"other"))),
+            CacheCommitDigest::Sha256Hex(hex::encode(sha2::Sha256::digest(b"other"))),
+        ] {
+            assert!(
+                !tee_commits(deferred(any, digest.clone()), BODY).await,
+                "{digest:?} does not match the body and is not cached"
+            );
+        }
+        // A declared algorithm still compares only its own hash.
+        let sha1_as_sha512 = CacheCommitDigest::Sha1Hex(hex::encode(sha1::Sha1::digest(BODY)));
+        assert!(
+            !tee_commits(
+                deferred(CommitDigestAlgorithm::Sha512, sha1_as_sha512),
+                BODY
+            )
+            .await
+        );
+    }
+
+    /// #7320: a body the commit gate refuses is counted on
+    /// `ak_proxy_cache_checksum_mismatch_total` for its repository, so an
+    /// operator learns of it before a client does.
+    #[tokio::test]
+    async fn test_tee_digest_mismatch_is_counted_7320() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let wrong = CacheCommitDigest::Sha1Hex(hex::encode(sha1::Sha1::digest(b"other")));
+        assert!(!tee_commits(ExpectedCommitDigest::Resolved(wrong), b"body").await);
+        let right = CacheCommitDigest::Sha1Hex(hex::encode(sha1::Sha1::digest(b"body")));
+        assert!(tee_commits(ExpectedCommitDigest::Resolved(right), b"body").await);
+
+        let counted: Vec<(String, u64)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "ak_proxy_cache_checksum_mismatch_total")
+            .map(|(key, _, _, value)| {
+                let repo = key
+                    .key()
+                    .labels()
+                    .find(|l| l.key() == "repository")
+                    .map(|l| l.value().to_string())
+                    .unwrap_or_default();
+                match value {
+                    DebugValue::Counter(n) => (repo, n),
+                    other => panic!("expected a counter, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(counted, vec![("test-repo".to_string(), 1)]);
+    }
+
     /// GHSA-qxv7-p3mq-88fv: a body whose tee-computed SHA-512 MATCHES the
     /// expected digest commits normally — the gate must admit good bytes, or
     /// every npm tarball would be a permanent cache miss.
@@ -20910,6 +21124,7 @@ mod tests {
             ttl_secs: 7200,
             expected_checksum: None,
             repository_id: Uuid::nil(),
+            repo_key: "test-repo".to_string(),
             path: "test/path".to_string(),
             upstream_url: None,
             keep_release: false,
