@@ -1506,6 +1506,7 @@ egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
 egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
 egress services/proxy_service.rs::fetch_dists_with_revalidation route-helper
 egress services/proxy_service.rs::forget_cached_sidecar_miss not-a-storage-read
+egress services/proxy_service.rs::get_cache_note internal-read
 egress services/proxy_service.rs::get_cache_ttl_override not-a-storage-read
 egress services/proxy_service.rs::get_cached route-helper
 egress services/proxy_service.rs::get_cached_artifact_by_path_ignoring_expiry route-helper

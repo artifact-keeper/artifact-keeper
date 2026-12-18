@@ -340,6 +340,13 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // so it gets a longer, finite lifetime.
         RepositoryFormat::Mcp => classify_mcp(&lower),
 
+        // Terraform Remote (#7310): a registry module version never changes,
+        // so the archive a Remote caches for it under
+        // `v1/modules/<ns>/<name>/<provider>/<version>/archive` is kept
+        // forever, which is what lets `terraform init` run through an
+        // upstream outage. Everything else revalidates.
+        RepositoryFormat::Terraform => classify_terraform(&lower),
+
         // Agent Plugins Remote (#5289): an archive is cached under
         // `{name}/{version}/{sha256}/{name}-{version}.zip`, the digest the
         // upstream index lists, so it is content-addressed. The marketplace
@@ -962,6 +969,18 @@ fn classify_bazel(lower: &str) -> Mutability {
         Mutability::Immutable
     } else {
         Mutability::mutable_default()
+    }
+}
+
+/// Terraform proxy-cache paths: only a module version's archive is immutable.
+fn classify_terraform(lower: &str) -> Mutability {
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["v1", "modules", ns, name, provider, version, "archive"]
+            if [ns, name, provider, version].iter().all(|s| !s.is_empty()) =>
+        {
+            Mutability::Immutable
+        }
+        _ => Mutability::mutable_default(),
     }
 }
 
@@ -1776,6 +1795,41 @@ mod tests {
                  snapshot directory from the mutable rule"
             );
         }
+    }
+
+    /// #7310: a Terraform module version's archive is kept forever, nothing
+    /// else a Terraform Remote caches is
+    #[test]
+    fn terraform_module_archive_is_immutable_7310() {
+        let tf = RepositoryFormat::Terraform;
+        assert_eq!(
+            classify(
+                &tf,
+                "v1/modules/terraform-aws-modules/vpc/aws/5.0.0/archive"
+            ),
+            Mutability::Immutable
+        );
+        for mutable in [
+            "v1/modules/terraform-aws-modules/vpc/aws/versions",
+            "v1/modules/terraform-aws-modules/vpc/aws/5.0.0/download",
+            "v1/modules/terraform-aws-modules/vpc/aws/5.0.0",
+            "v1/modules/a//aws/5.0.0/archive",
+            "v1/modules/a/b/aws/5.0.0/archive/x",
+            "v1/providers/hashicorp/aws/versions",
+        ] {
+            assert_eq!(
+                classify(&tf, mutable),
+                Mutability::mutable_default(),
+                "{mutable}"
+            );
+        }
+        assert_eq!(
+            classify(
+                &RepositoryFormat::Generic,
+                "v1/modules/a/b/aws/5.0.0/archive"
+            ),
+            Mutability::mutable_default()
+        );
     }
 
     /// #5253: MCP registry paths are never immutable; the listing and version

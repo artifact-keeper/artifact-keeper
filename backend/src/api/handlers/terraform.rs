@@ -510,6 +510,9 @@ async fn download_module(
                         repo: &repo,
                         upstream_url,
                         proxy,
+                        codeload_url: &state.config.terraform_module_codeload_url,
+                        db: &state.db,
+                        shared_proxy: state.proxy_service.clone(),
                     };
                     return remote_module_download(&remote, &coords).await;
                 }
@@ -616,6 +619,9 @@ async fn download_module_archive(
                 repo: &repo,
                 upstream_url,
                 proxy,
+                codeload_url: &state.config.terraform_module_codeload_url,
+                db: &state.db,
+                shared_proxy: state.proxy_service.clone(),
             };
             return remote_module_archive(&state, &remote, &coords, &ctx).await;
         }
@@ -663,6 +669,15 @@ impl ModuleCoords<'_> {
     fn upstream_download_path(&self) -> String {
         format!(
             "v1/modules/{}/{}/{}/{}/download",
+            self.namespace, self.name, self.provider, self.version
+        )
+    }
+
+    /// The upstream registry's document for this version, which carries its
+    /// `published_at`.
+    fn upstream_version_path(&self) -> String {
+        format!(
+            "v1/modules/{}/{}/{}/{}",
             self.namespace, self.name, self.provider, self.version
         )
     }
@@ -984,6 +999,13 @@ struct RemoteModuleUpstream<'a> {
     repo: &'a RepoInfo,
     upstream_url: &'a str,
     proxy: &'a crate::services::proxy_service::ProxyService,
+    /// Where a GitHub-hosted source is fetched from (#7310), see
+    /// [`github_codeload_source`]. Empty: off, GitHub sources pass through.
+    codeload_url: &'a str,
+    /// For the Remote's Package Age Policy settings.
+    db: &'a PgPool,
+    /// `proxy` again, owned, for a revalidation that outlives the request.
+    shared_proxy: Option<std::sync::Arc<crate::services::proxy_service::ProxyService>>,
 }
 
 /// Where an upstream registry says a module version's source lives.
@@ -1002,6 +1024,18 @@ enum UpstreamModuleSource {
         /// The location as an absolute address, for handing to the client
         /// unchanged when the archive turns out not to be one we serve.
         absolute: String,
+    },
+    /// A GitHub repository at a ref, fetched as GitHub's tarball of that ref
+    /// (#7310). Always a `.tar.gz` whose one top-level directory is
+    /// `<repo>-<ref>/`, served with that directory stripped
+    /// ([`strip_top_directory`]): Terraform and OpenTofu take a registry
+    /// `//subdir` literally, so a `*` glob over the top directory does not
+    /// install (checked with terraform 1.9 and tofu 1.8).
+    Codeload {
+        fetch_url: String,
+        subdir: Option<String>,
+        /// The source address as the registry wrote it.
+        location: String,
     },
     /// A source this server does not proxy — a forced getter (`git::`,
     /// `s3::`, ...), a non-HTTP scheme, or an archive format go-getter knows
@@ -1025,6 +1059,96 @@ fn split_getter_subdir(src: &str) -> (String, Option<String>) {
         subdir.truncate(q);
     }
     (source, Some(subdir).filter(|s| !s.is_empty()))
+}
+
+/// A GitHub source address pinned to a ref, as the codeload tarball of that
+/// ref under `codeload_url` (#7310). registry.terraform.io and the OpenTofu
+/// registry publish every module as `git::https://github.com/<o>/<r>?ref=<sha>`,
+/// which `terraform init` would otherwise clone from GitHub on every run.
+///
+/// Recognised: `git::https://github.com/<o>/<r>[.git]`,
+/// `git::ssh://git@github.com/<o>/<r>[.git]` and go-getter's GitHub shorthand
+/// `github.com/<o>/<r>`, each with a `ref` (and optionally `depth`) query and an
+/// optional `//<subdir>`. Anything else is `None` and keeps the generic
+/// handling: another host, no `ref` (the default branch moves), credentials
+/// in the address, another query parameter, a name GitHub would not accept,
+/// or a dot segment in the ref or subdir.
+fn github_codeload_source(location: &str, codeload_url: &str) -> Option<UpstreamModuleSource> {
+    let (source, subdir) = split_getter_subdir(location.trim());
+    let url = match source.strip_prefix("git::") {
+        Some(forced) => reqwest::Url::parse(forced).ok()?,
+        None if source.starts_with("github.com/") => {
+            reqwest::Url::parse(&format!("https://{source}")).ok()?
+        }
+        None => return None,
+    };
+    let user_ok = match url.scheme() {
+        "https" => url.username().is_empty(),
+        "ssh" => url.username() == "git",
+        _ => false,
+    };
+    if !user_ok
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.host_str() != Some("github.com")
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+
+    let mut path = url.path().trim_start_matches('/').split('/');
+    let (owner, repo) = (path.next()?, path.next()?);
+    if path.next().is_some() {
+        return None;
+    }
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let owner_ok = (1..=39).contains(&owner.len())
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let repo_ok = (1..=100).contains(&repo.len())
+        && !matches!(repo, "." | "..")
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !owner_ok || !repo_ok {
+        return None;
+    }
+
+    let mut git_ref = None;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "ref" if git_ref.is_none() => git_ref = Some(v.into_owned()),
+            "depth" => {}
+            _ => return None,
+        }
+    }
+    let git_ref = git_ref?;
+    let clean = |p: &str| p.split('/').all(|seg| !matches!(seg, "" | "." | ".."));
+    if git_ref.len() > 255 || !clean(&git_ref) {
+        return None;
+    }
+    if subdir.as_deref().is_some_and(|d| !clean(d)) {
+        return None;
+    }
+
+    let mut fetch = reqwest::Url::parse(codeload_url).ok()?;
+    if !matches!(fetch.scheme(), "http" | "https") || fetch.cannot_be_a_base() {
+        return None;
+    }
+    fetch.set_query(None);
+    fetch.set_fragment(None);
+    fetch
+        .path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend([owner, repo, "tar.gz"])
+        .extend(git_ref.split('/'));
+    Some(UpstreamModuleSource::Codeload {
+        fetch_url: fetch.to_string(),
+        subdir,
+        location: location.trim().to_string(),
+    })
 }
 
 /// Classify the location an upstream registry returned for a module version.
@@ -1146,6 +1270,12 @@ async fn resolve_upstream_module_source(
                 )
                     .into_response()
             })?;
+    if let Some(source) = Some(remote.codeload_url)
+        .filter(|base| !base.is_empty())
+        .and_then(|base| github_codeload_source(&location, base))
+    {
+        return Ok(source);
+    }
     Ok(classify_upstream_module_location(
         &location,
         &answer.effective_url,
@@ -1195,13 +1325,17 @@ fn check_upstream_archive_url(
 /// the archive's first bytes, the sniff to learn its type and `/archive` to
 /// name the type in `Content-Type` and the attachment file name, so an
 /// upstream `HEAD` could not answer either.
+///
+/// `released_at` dates an archive whose host sends no `Last-Modified` for the
+/// Package Age Policy (#7310).
 async fn fetch_upstream_module_archive(
     remote: &RemoteModuleUpstream<'_>,
     coords: &ModuleCoords<'_>,
     fetch_url: &str,
+    released_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<crate::services::proxy_service::StreamingFetchResult, Response> {
     check_upstream_archive_url(remote, fetch_url)?;
-    proxy_helpers::proxy_fetch_streaming_with_cache_key(
+    proxy_helpers::proxy_fetch_streaming_released(
         remote.proxy,
         remote.repo.id,
         &remote.repo.key,
@@ -1209,7 +1343,7 @@ async fn fetch_upstream_module_archive(
         fetch_url,
         &coords.archive_cache_path(),
         RepositoryFormat::Terraform,
-        false,
+        released_at,
     )
     .await
 }
@@ -1224,7 +1358,7 @@ async fn sniff_upstream_module_archive(
     coords: &ModuleCoords<'_>,
     fetch_url: &str,
 ) -> Option<ModuleArchiveType> {
-    let result = fetch_upstream_module_archive(remote, coords, fetch_url)
+    let result = fetch_upstream_module_archive(remote, coords, fetch_url, None)
         .await
         .ok()?;
     let (archive, mut body) = peek_module_archive(result.body).await;
@@ -1246,26 +1380,195 @@ async fn remote_module_download(
     Ok(module_location_response(location))
 }
 
-/// The `204` + `X-Terraform-Get` answer to a module `/download`.
+/// The `204` + `X-Terraform-Get` answer to a module `/download`. A location
+/// that is no valid header value (a JSON `location` may hold anything) is a
+/// `502`, not a panic.
 fn module_location_response(location: String) -> Response {
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header("X-Terraform-Get", location)
-        .body(Body::empty())
-        .unwrap()
+    match axum::http::HeaderValue::from_str(&location) {
+        Ok(value) => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("X-Terraform-Get", value)
+            .body(Body::empty())
+            .unwrap(),
+        Err(_) => (
+            StatusCode::BAD_GATEWAY,
+            "Upstream registry returned a module location that is not a valid header value",
+        )
+            .into_response(),
+    }
 }
 
-/// Where a remote's module version is to be fetched from: `advertise_key`'s
-/// own `/archive` with the archive hint when the upstream archive is one we
-/// serve, or the upstream's own location when it is not. `advertise_key` is
-/// the remote itself, or the virtual a client reached it through (#4598).
-async fn remote_module_location(
+/// Where a remote module version is served from, as resolved from the
+/// upstream registry and kept next to the version's cached archive (#7310).
+/// `/download` asks the registry first and falls back to it when the registry
+/// is down (a 5xx, a timeout, no connection), `/archive` fetches from it, a
+/// cache hit once the archive was fetched. Written only after this server
+/// served the whole archive, so a location that never worked is never kept.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ModuleSourceRecord {
+    /// The Remote's upstream when the record was written. A record kept for
+    /// another upstream is ignored.
+    upstream_url: String,
+    /// The archive URL, as resolved from the registry's location.
+    fetch_url: String,
+    /// go-getter archive hint (`zip`, `tar.gz`).
+    archive: String,
+    /// go-getter `//<subdir>` on the advertised location.
+    subdir: Option<String>,
+    /// The registry's release date, for an archive host that sends no
+    /// `Last-Modified` (codeload). Only looked up under an age policy.
+    released_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Serve the archive without its one top directory (codeload).
+    #[serde(default)]
+    strip_top: bool,
+}
+
+/// File name of a [`ModuleSourceRecord`] in the version's cache directory.
+const MODULE_SOURCE_NOTE: &str = "__module_source__.json";
+
+impl ModuleSourceRecord {
+    fn archive_type(&self) -> Option<ModuleArchiveType> {
+        ModuleArchiveType::from_getter_hint(&self.archive).filter(|a| *a != ModuleArchiveType::Tar)
+    }
+
+    /// Whether the record may be stored: a fetch URL with a query (a signed
+    /// URL, which expires) or with credentials in it is not kept.
+    fn storable(&self) -> bool {
+        reqwest::Url::parse(&self.fetch_url)
+            .is_ok_and(|u| u.query().is_none() && u.username().is_empty() && u.password().is_none())
+    }
+
+    /// Whether a stored record may answer for the Remote on `upstream_url`:
+    /// written for that upstream, well-formed, and with a subdir that is
+    /// safe to hand a client.
+    fn usable_for(&self, upstream_url: &str) -> bool {
+        self.upstream_url == upstream_url
+            && self.archive_type().is_some()
+            && self.storable()
+            && self.subdir.as_deref().is_none_or(subdir_is_clean)
+    }
+}
+
+/// A go-getter subdir with no empty, `.` or `..` segment and nothing a URL or
+/// a header would read differently.
+fn subdir_is_clean(subdir: &str) -> bool {
+    subdir
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | ".."))
+        && !subdir
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '?' | '#'))
+}
+
+/// The record a previous serve kept, if any and usable. The Remote's origin
+/// policy is applied first, as on every read of its cache, so a refused
+/// Remote answers `403` here instead of a location.
+async fn read_module_source_record(
     remote: &RemoteModuleUpstream<'_>,
     coords: &ModuleCoords<'_>,
-    advertise_key: &str,
-) -> Result<String, Response> {
-    let location = match resolve_upstream_module_source(remote, coords).await? {
-        UpstreamModuleSource::Passthrough(location) => location,
+) -> Result<Option<ModuleSourceRecord>, Response> {
+    let note = proxy_helpers::proxy_cache_note(
+        remote.proxy,
+        remote.repo.id,
+        &remote.repo.key,
+        remote.upstream_url,
+        &coords.upstream_version_path(),
+        MODULE_SOURCE_NOTE,
+    )
+    .await?;
+    Ok(note.and_then(|note| {
+        serde_json::from_slice::<ModuleSourceRecord>(&note)
+            .ok()
+            .filter(|r| r.usable_for(remote.upstream_url))
+    }))
+}
+
+/// Keep `record` for the version, when it may be stored.
+async fn keep_module_source_record(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_key: &str,
+    coords_dir: &str,
+    record: &ModuleSourceRecord,
+) {
+    if !record.storable() {
+        return;
+    }
+    if let Ok(note) = serde_json::to_vec(record) {
+        proxy
+            .put_cache_note(repo_key, coords_dir, MODULE_SOURCE_NOTE, Bytes::from(note))
+            .await;
+    }
+}
+
+/// Drop the version's record: the registry now names a source this server
+/// does not serve.
+async fn forget_module_source_record(remote: &RemoteModuleUpstream<'_>, coords: &ModuleCoords<'_>) {
+    remote
+        .proxy
+        .delete_cache_note(
+            &remote.repo.key,
+            &coords.upstream_version_path(),
+            MODULE_SOURCE_NOTE,
+        )
+        .await;
+}
+
+/// A remote module version, resolved against the upstream registry.
+enum ResolvedRemoteModule {
+    /// Served under this server's `/archive`.
+    Served(ModuleSourceRecord),
+    /// Handed to the client as the upstream wrote it.
+    Passthrough(String),
+}
+
+/// Ask the upstream registry where a module version lives and decide whether
+/// this server serves it.
+///
+/// A GitHub source is fetched from codeload right away, so a codeload this
+/// server cannot use is found before a client is pointed here: anything but a
+/// hold or a policy refusal (codeload unreachable, not allowed out, a private
+/// repository's 404) hands the `git::` address through as before #7310. The
+/// fetch is not waited for, the fill goes on in the background
+/// (DetachOnDrop) and `/archive` joins it.
+async fn resolve_remote_module(
+    remote: &RemoteModuleUpstream<'_>,
+    coords: &ModuleCoords<'_>,
+) -> Result<ResolvedRemoteModule, Response> {
+    let record = match resolve_upstream_module_source(remote, coords).await? {
+        UpstreamModuleSource::Passthrough(location) => {
+            return Ok(ResolvedRemoteModule::Passthrough(location))
+        }
+        UpstreamModuleSource::Codeload {
+            fetch_url,
+            subdir,
+            location,
+        } => {
+            let released_at = if age_policy_applies(remote).await {
+                module_release_date(remote, coords).await
+            } else {
+                None
+            };
+            match fetch_upstream_module_archive(remote, coords, &fetch_url, released_at).await {
+                Ok(result) => drop(result),
+                Err(resp) if proxy_helpers::is_member_hold_response(&resp) => {}
+                Err(resp) => {
+                    tracing::info!(
+                        repo = %remote.repo.key,
+                        status = %resp.status(),
+                        "codeload tarball unavailable, handing the module's git address through"
+                    );
+                    return Ok(ResolvedRemoteModule::Passthrough(location));
+                }
+            }
+            ModuleSourceRecord {
+                upstream_url: remote.upstream_url.to_string(),
+                fetch_url,
+                archive: ModuleArchiveType::TarGz.getter_hint().to_string(),
+                subdir,
+                released_at,
+                strip_top: true,
+            }
+        }
         UpstreamModuleSource::Http {
             fetch_url,
             subdir,
@@ -1277,14 +1580,188 @@ async fn remote_module_location(
                 None => sniff_upstream_module_archive(remote, coords, &fetch_url).await,
             };
             match archive {
-                Some(archive) if archive != ModuleArchiveType::Tar => {
-                    coords.archive_url(advertise_key, archive, subdir.as_deref())
-                }
-                _ => absolute,
+                Some(archive) if archive != ModuleArchiveType::Tar => ModuleSourceRecord {
+                    upstream_url: remote.upstream_url.to_string(),
+                    fetch_url,
+                    archive: archive.getter_hint().to_string(),
+                    subdir,
+                    released_at: None,
+                    strip_top: false,
+                },
+                _ => return Ok(ResolvedRemoteModule::Passthrough(absolute)),
             }
         }
     };
-    Ok(location)
+    Ok(ResolvedRemoteModule::Served(record))
+}
+
+/// Whether the Remote's Package Age Policy holds new cache entries.
+async fn age_policy_applies(remote: &RemoteModuleUpstream<'_>) -> bool {
+    use crate::services::quarantine_service as q;
+    q::should_quarantine(&q::resolve_config(remote.db, remote.repo.id).await)
+}
+
+/// The registry's release date for a module version, or `None` when it does
+/// not say: the version document's `published_at` (registry.terraform.io),
+/// else the `versions` listing's `discovered` for that version (the OpenTofu
+/// registry, which has no version document). Dates a codeload tarball for the
+/// Package Age Policy, which would otherwise hold every version for the whole
+/// window from its first fetch.
+async fn module_release_date(
+    remote: &RemoteModuleUpstream<'_>,
+    coords: &ModuleCoords<'_>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let parse = |v: &serde_json::Value| {
+        chrono::DateTime::parse_from_rfc3339(v.as_str()?)
+            .ok()
+            .map(|d| d.with_timezone(&chrono::Utc))
+    };
+    let fetch = |path: String| async move {
+        let (body, _, _) = proxy_helpers::proxy_fetch_uncached_decoded(
+            remote.proxy,
+            remote.repo.id,
+            &remote.repo.key,
+            remote.upstream_url,
+            &path,
+        )
+        .await
+        .ok()?;
+        serde_json::from_slice::<serde_json::Value>(&body).ok()
+    };
+    if let Some(date) = fetch(coords.upstream_version_path())
+        .await
+        .and_then(|doc| parse(doc.get("published_at")?))
+    {
+        return Some(date);
+    }
+    let listing = fetch(format!(
+        "v1/modules/{}/{}/{}/versions",
+        coords.namespace, coords.name, coords.provider
+    ))
+    .await?;
+    listing
+        .get("modules")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| m.get("versions")?.as_array())
+        .flatten()
+        .find(|v| v.get("version").and_then(|v| v.as_str()) == Some(coords.version))
+        .and_then(|v| parse(v.get("discovered")?))
+}
+
+/// Whether a failed upstream fetch is an outage (a 5xx: the host down, a
+/// timeout, no connection, the proxy's 502/504 for those) rather than an
+/// answer. A 404 or a policy refusal is an answer.
+fn registry_unavailable(resp: &Response) -> bool {
+    resp.status().is_server_error()
+}
+
+/// Where a remote's module version is to be fetched from: `advertise_key`'s
+/// own `/archive` with the archive hint when the upstream archive is one we
+/// serve, or the upstream's own location when it is not. `advertise_key` is
+/// the remote itself, or the virtual a client reached it through (#4598).
+///
+/// #7310: a version with a [`ModuleSourceRecord`] answers from it right away,
+/// without waiting on the registry, which in an outage may only fail after
+/// Terraform's own 10 s client timeout. The registry is asked in the
+/// background ([`revalidate_module_source_record`]): a source it now hands
+/// through, or a different location, drops the record, so the next request
+/// resolves afresh. Without a record the registry is asked inline.
+async fn remote_module_location(
+    remote: &RemoteModuleUpstream<'_>,
+    coords: &ModuleCoords<'_>,
+    advertise_key: &str,
+) -> Result<String, Response> {
+    let record = match read_module_source_record(remote, coords).await? {
+        Some(record) => {
+            revalidate_module_source_record(remote, coords, &record);
+            record
+        }
+        None => match resolve_remote_module(remote, coords).await? {
+            ResolvedRemoteModule::Served(record) => record,
+            ResolvedRemoteModule::Passthrough(location) => return Ok(location),
+        },
+    };
+    let archive = record.archive_type().unwrap_or(LEGACY_MODULE_ARCHIVE_TYPE);
+    Ok(coords.archive_url(advertise_key, archive, record.subdir.as_deref()))
+}
+
+/// Revalidations in flight, by Remote and coordinate, so an outage does not
+/// pile one up per request.
+static MODULE_REVALIDATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How long a background revalidation may wait on the registry.
+const MODULE_REVALIDATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ask the registry about a recorded version in a detached task and drop the
+/// record when the answer no longer matches it: a passthrough source, or a
+/// different location. A failure (the registry down) keeps it.
+fn revalidate_module_source_record(
+    remote: &RemoteModuleUpstream<'_>,
+    coords: &ModuleCoords<'_>,
+    record: &ModuleSourceRecord,
+) {
+    let Some(proxy) = remote.shared_proxy.clone() else {
+        return;
+    };
+    let key = format!("{}/{}", remote.repo.id, coords.upstream_version_path());
+    {
+        let mut inflight = MODULE_REVALIDATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(key.clone()) {
+            return;
+        }
+    }
+    let repo = remote.repo.clone();
+    let upstream_url = remote.upstream_url.to_string();
+    let codeload_url = remote.codeload_url.to_string();
+    let db = remote.db.clone();
+    let (namespace, name, provider, version) = (
+        coords.namespace.to_string(),
+        coords.name.to_string(),
+        coords.provider.to_string(),
+        coords.version.to_string(),
+    );
+    let kept = record.clone();
+    tokio::spawn(async move {
+        let remote = RemoteModuleUpstream {
+            repo: &repo,
+            upstream_url: &upstream_url,
+            proxy: &proxy,
+            codeload_url: &codeload_url,
+            db: &db,
+            shared_proxy: None,
+        };
+        let coords = ModuleCoords {
+            namespace: &namespace,
+            name: &name,
+            provider: &provider,
+            version: &version,
+        };
+        let stale = match tokio::time::timeout(
+            MODULE_REVALIDATION_DEADLINE,
+            resolve_remote_module(&remote, &coords),
+        )
+        .await
+        {
+            Ok(Ok(ResolvedRemoteModule::Passthrough(_))) => true,
+            Ok(Ok(ResolvedRemoteModule::Served(fresh))) => {
+                (&fresh.fetch_url, &fresh.archive, &fresh.subdir)
+                    != (&kept.fetch_url, &kept.archive, &kept.subdir)
+            }
+            _ => false,
+        };
+        if stale {
+            forget_module_source_record(&remote, &coords).await;
+        }
+        MODULE_REVALIDATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    });
 }
 
 /// `GET .../archive` on a remote repository: stream the upstream archive
@@ -1295,17 +1772,64 @@ async fn remote_module_archive(
     coords: &ModuleCoords<'_>,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
-    let UpstreamModuleSource::Http { fetch_url, .. } =
-        resolve_upstream_module_source(remote, coords).await?
-    else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "The upstream registry serves this module from a source this \
-             repository does not proxy; use the location its download endpoint returns",
-        )
-            .into_response());
+    // #7310: a recorded version is fetched from its recorded location, a
+    // cache hit when it was fetched before, without asking the registry. A
+    // miss that fails there (a signed URL that expired, a location that
+    // moved) resolves again; a hold or a policy refusal stands.
+    let mut recorded_err = None;
+    if let Some(record) = read_module_source_record(remote, coords).await? {
+        match fetch_upstream_module_archive(remote, coords, &record.fetch_url, record.released_at)
+            .await
+        {
+            Ok(result) => {
+                return serve_remote_module_archive(state, remote, coords, ctx, result, record)
+                    .await
+            }
+            Err(resp) if resp.status() == StatusCode::NOT_FOUND || registry_unavailable(&resp) => {
+                if resp.status() == StatusCode::NOT_FOUND {
+                    // The miss was negative-cached under the coordinate's
+                    // cache path, which the location resolved next shares.
+                    let _ = remote
+                        .proxy
+                        .invalidate_cache_by_key(&remote.repo.key, &coords.archive_cache_path())
+                        .await;
+                }
+                recorded_err = Some(resp);
+            }
+            Err(resp) => return Err(resp),
+        }
+    }
+    let record = match resolve_remote_module(remote, coords).await {
+        Ok(ResolvedRemoteModule::Served(record)) => record,
+        Ok(ResolvedRemoteModule::Passthrough(_)) => {
+            forget_module_source_record(remote, coords).await;
+            return Err((
+                StatusCode::NOT_FOUND,
+                "The upstream registry serves this module from a source this \
+                 repository does not proxy; use the location its download endpoint returns",
+            )
+                .into_response());
+        }
+        Err(resp) => return Err(recorded_err.unwrap_or(resp)),
     };
-    let result = fetch_upstream_module_archive(remote, coords, &fetch_url).await?;
+    let result =
+        fetch_upstream_module_archive(remote, coords, &record.fetch_url, record.released_at)
+            .await?;
+    serve_remote_module_archive(state, remote, coords, ctx, result, record).await
+}
+
+/// Count and serve a remote module archive, and keep its record once every
+/// byte was served. An error mid-stream (an upstream cut, a tarball the
+/// repack refuses) ends the response body with an error, the client sees a
+/// failed transfer, and no record is kept.
+async fn serve_remote_module_archive(
+    state: &SharedState,
+    remote: &RemoteModuleUpstream<'_>,
+    coords: &ModuleCoords<'_>,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+    mut result: crate::services::proxy_service::StreamingFetchResult,
+    record: ModuleSourceRecord,
+) -> Result<Response, Response> {
     // #3649: count the proxied serve, keyed on the cache path it commits under.
     proxy_helpers::record_proxy_download(
         state,
@@ -1315,7 +1839,190 @@ async fn remote_module_archive(
         ctx,
     )
     .await;
+    let mut body = std::mem::replace(&mut result.body, futures::stream::empty().boxed());
+    if record.strip_top {
+        body = strip_top_directory(body).await?;
+        // The bytes are not the cached object's any more.
+        result.content_length = None;
+        result.etag = None;
+        result.commit_sha = None;
+        result.content_encoding = None;
+    }
+    let keep = state.proxy_service.clone().map(|proxy| {
+        (
+            proxy,
+            remote.repo.key.clone(),
+            coords.upstream_version_path(),
+            record,
+        )
+    });
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = failed.clone();
+    let tail = futures::stream::once(async move {
+        if let (false, Some((proxy, repo_key, dir, record))) =
+            (failed.load(std::sync::atomic::Ordering::Relaxed), keep)
+        {
+            keep_module_source_record(&proxy, &repo_key, &dir, &record).await;
+        }
+        None
+    })
+    .filter_map(futures::future::ready);
+    result.body = body
+        .inspect(move |chunk| {
+            if chunk.is_err() {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .chain(tail)
+        .boxed();
     serve_module_archive(result, coords).await
+}
+
+/// At most this many codeload tarballs are repacked at once, each on its own
+/// blocking thread (#7310).
+const MAX_CONCURRENT_MODULE_REPACKS: usize = 8;
+
+/// How long an `/archive` waits for a repack slot before answering 503.
+const MODULE_REPACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+static MODULE_REPACK_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODULE_REPACKS))
+    });
+
+/// A codeload tarball repacked without its one top directory (`<repo>-<ref>/`),
+/// so the module sits at the archive root (#7310). Streams through a blocking
+/// tar and gzip rewrite, nothing is buffered whole, at most
+/// [`MAX_CONCURRENT_MODULE_REPACKS`] at once (503 after
+/// [`MODULE_REPACK_WAIT`] when all are busy). An archive the repack refuses,
+/// or one that ends early, ends the stream with an error.
+async fn strip_top_directory(
+    body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+) -> Result<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>, Response> {
+    use futures::TryStreamExt;
+    use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
+
+    let permit = tokio::time::timeout(
+        MODULE_REPACK_WAIT,
+        MODULE_REPACK_SLOTS.clone().acquire_owned(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many module archives are being prepared, retry shortly",
+        )
+            .into_response()
+    })?;
+    let input = SyncIoBridge::new(StreamReader::new(
+        body.map_err(|e| std::io::Error::other(e.to_string())),
+    ));
+    let (sink, pipe) = tokio::io::duplex(64 * 1024);
+    let output = SyncIoBridge::new(sink);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _ = done_tx.send(repack_without_top_directory(input, output));
+    });
+    let verdict = futures::stream::once(async move {
+        match done_rx.await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(Err(crate::error::AppError::Storage(format!(
+                "module archive repack: {e}"
+            )))),
+            Err(_) => Some(Err(crate::error::AppError::Storage(
+                "module archive repack stopped".to_string(),
+            ))),
+        }
+    })
+    .filter_map(futures::future::ready);
+    Ok(ReaderStream::new(pipe)
+        .map_err(|e| crate::error::AppError::Storage(format!("module archive repack: {e}")))
+        .chain(verdict)
+        .boxed())
+}
+
+/// [`strip_top_directory`]'s blocking half: gzip tar in, gzip tar out, every
+/// member moved up out of the one top directory. pax global headers (git's
+/// commit id) are dropped, symlinks are kept as links. Anything else than
+/// files, directories and symlinks, a second top directory, a member beside
+/// it, and a `..`, absolute or backslash path are refused.
+fn repack_without_top_directory(
+    input: impl std::io::Read,
+    output: impl std::io::Write,
+) -> std::io::Result<()> {
+    use std::path::{Component, PathBuf};
+    use tar::EntryType;
+
+    let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(input));
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        output,
+        flate2::Compression::default(),
+    ));
+    builder.follow_symlinks(false);
+    let mut top: Option<PathBuf> = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if matches!(kind, EntryType::XGlobalHeader | EntryType::XHeader) {
+            continue;
+        }
+        if !matches!(
+            kind,
+            EntryType::Regular | EntryType::Continuous | EntryType::Directory | EntryType::Symlink
+        ) {
+            return Err(bad("a member that is no file, directory or symlink"));
+        }
+        let path = entry.path()?.into_owned();
+        if path.to_string_lossy().contains('\\') {
+            return Err(bad("a member path with a backslash"));
+        }
+        let mut components = path.components();
+        let Some(Component::Normal(first)) = components.next() else {
+            return Err(bad("a member outside the top directory"));
+        };
+        match &top {
+            Some(t) if t.as_os_str() != first => {
+                return Err(bad("more than one top directory"));
+            }
+            Some(_) => {}
+            None => top = Some(PathBuf::from(first)),
+        }
+        let rest = components.as_path().to_path_buf();
+        if rest.as_os_str().is_empty() {
+            if kind != EntryType::Directory {
+                return Err(bad("a member beside the top directory"));
+            }
+            continue;
+        }
+        if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(bad("a member path with a `..` or root component"));
+        }
+        // A fresh header: git writes a long path into the ustar prefix field,
+        // which a copied header would keep in front of the new name.
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(entry.header().mode()? & 0o777);
+        header.set_mtime(entry.header().mtime()?);
+        header.set_size(match kind {
+            EntryType::Regular | EntryType::Continuous => entry.size(),
+            _ => 0,
+        });
+        if kind == EntryType::Symlink {
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| bad("a symlink without a target"))?
+                .into_owned();
+            builder.append_link(&mut header, &rest, target)?;
+        } else {
+            builder.append_data(&mut header, &rest, &mut entry)?;
+        }
+    }
+    let mut out = builder.into_inner()?.finish()?;
+    std::io::Write::flush(&mut out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,6 +2116,9 @@ async fn virtual_module_download(
             repo: &info,
             upstream_url,
             proxy,
+            codeload_url: &state.config.terraform_module_codeload_url,
+            db: &state.db,
+            shared_proxy: state.proxy_service.clone(),
         };
         match remote_module_location(&remote, coords, &repo.key).await {
             Ok(location) => return Ok(module_location_response(location)),
@@ -1475,6 +2185,9 @@ async fn virtual_module_archive(
             repo: &info,
             upstream_url,
             proxy,
+            codeload_url: &state.config.terraform_module_codeload_url,
+            db: &state.db,
+            shared_proxy: state.proxy_service.clone(),
         };
         match remote_module_archive(state, &remote, coords, ctx).await {
             Ok(response) => return Ok(response),
@@ -4072,8 +4785,9 @@ mod tests {
         assert_eq!(requests.len(), 1, "only the location document is fetched");
     }
 
-    /// #4590: a source AK does not proxy (a `git::` address) goes to the client
-    /// as the upstream wrote it, and `/archive` refuses it rather than guess.
+    /// #4590: a source AK does not proxy (a `git::` address off GitHub, #7310)
+    /// goes to the client as the upstream wrote it, and `/archive` refuses it
+    /// rather than guess.
     #[tokio::test]
     async fn test_remote_module_git_source_passes_through_4590() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -4084,7 +4798,7 @@ mod tests {
             return;
         };
         let server = MockServer::start().await;
-        let git = "git::https://github.com/acme/terraform-aws-net?ref=v3.0.0";
+        let git = "git::https://gitlab.example/acme/terraform-aws-net.git?ref=v3.0.0";
         Mock::given(method("GET"))
             .and(path("/v1/modules/acme/net/aws/3.0.0/download"))
             .respond_with(ResponseTemplate::new(204).insert_header("X-Terraform-Get", git))
@@ -7612,6 +8326,1365 @@ mod virtual_module_download_4598 {
 
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(headers["x-terraform-get"], git);
+    }
+}
+
+/// #7310: a Terraform Remote serves GitHub-hosted module sources from
+/// codeload's tarball through the proxy cache, and keeps each version's
+/// resolved location next to it, so `terraform init` survives a registry or
+/// GitHub outage once a version was fetched.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod module_source_cache_7310 {
+    use super::{github_codeload_source, split_getter_subdir, UpstreamModuleSource, MOUNT_PREFIX};
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::Router;
+    use bytes::Bytes;
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SHA: &str = "467bc6be2d4da11cf656834601d9c4df22c4700f";
+    const CODELOAD: &str = "https://codeload.github.com";
+
+    fn mounted_router() -> Router<SharedState> {
+        Router::new().nest(MOUNT_PREFIX, super::router())
+    }
+
+    /// A tarball shaped like codeload's: one `<repo>-<ref>/` top directory.
+    fn codeload_tarball(top: &str) -> Vec<u8> {
+        codeload_tarball_with(top, None)
+    }
+
+    /// [`codeload_tarball`] with one more file at the module root.
+    fn codeload_tarball_with(top: &str, extra: Option<&str>) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            let mut files = vec![
+                (
+                    "main.tf".to_string(),
+                    &b"module \"vpc\" { source = \"./modules/vpc\" }\n"[..],
+                ),
+                (
+                    "modules/vpc/main.tf".to_string(),
+                    &b"output \"x\" { value = 1 }\n"[..],
+                ),
+            ];
+            if let Some(extra) = extra {
+                files.push((extra.to_string(), &b"# moved\n"[..]));
+            }
+            for (name, body) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("{top}/{name}"), body)
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    /// Member paths of a gzip tar, in order.
+    fn tar_paths(bytes: &[u8]) -> Vec<String> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path().unwrap().to_string_lossy().into_owned();
+                path.trim_end_matches('/').to_string()
+            })
+            .collect()
+    }
+
+    /// [`codeload_tarball`]'s members as served: at the archive root.
+    fn stripped() -> Vec<String> {
+        vec!["main.tf".to_string(), "modules/vpc/main.tf".to_string()]
+    }
+
+    fn repack(input: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        super::repack_without_top_directory(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// A tar shaped like `git archive`'s: a pax global header with the commit
+    /// id, the top directory entry, a path over 100 bytes and a symlink.
+    fn git_archive_tarball(members: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            let mut global = tar::Header::new_ustar();
+            global.set_entry_type(tar::EntryType::XGlobalHeader);
+            let comment = format!("52 comment={SHA}\n");
+            global.set_size(comment.len() as u64);
+            global.set_path("pax_global_header").unwrap();
+            global.set_cksum();
+            tar.append(&global, comment.as_bytes()).unwrap();
+            for (name, link) in members {
+                let mut header = tar::Header::new_ustar();
+                header.set_mode(0o644);
+                match link {
+                    Some(target) => {
+                        header.set_entry_type(tar::EntryType::Symlink);
+                        header.set_size(0);
+                        tar.append_link(&mut header, name, target).unwrap();
+                    }
+                    None if name.ends_with('/') => {
+                        header.set_entry_type(tar::EntryType::Directory);
+                        header.set_size(0);
+                        tar.append_data(&mut header, name, &b""[..]).unwrap();
+                    }
+                    // tar-rs refuses to write `..`, a crafted archive has it.
+                    None if name.contains("..") => {
+                        header.set_size(2);
+                        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                        header.set_cksum();
+                        tar.append(&header, &b"x\n"[..]).unwrap();
+                    }
+                    None => {
+                        header.set_size(2);
+                        tar.append_data(&mut header, name, &b"x\n"[..]).unwrap();
+                    }
+                }
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn repack_moves_every_member_out_of_the_top_directory() {
+        // codeload's top directory carries the 40 hex commit id
+        let top = format!("net-{SHA}");
+        let at = |p: &str| format!("{top}/{p}");
+        // over 100 bytes in one name: a GNU long name header
+        let long = format!("modules/{}/main.tf", "d".repeat(120));
+        // over 100 bytes only with the top directory: git's ustar prefix
+        // field, which must not stay in front of the shorter name
+        let prefixed = format!("{}main.tf", "examples/".repeat(6));
+        let (t, m, mods, l, p, cur) = (
+            format!("{top}/"),
+            at("main.tf"),
+            at("modules/"),
+            at(&long),
+            at(&prefixed),
+            at("current"),
+        );
+        let input = git_archive_tarball(&[
+            (&t, None),
+            (&m, None),
+            (&mods, None),
+            (&l, None),
+            (&p, None),
+            (&cur, Some("modules")),
+        ]);
+        let out = repack(&input).unwrap();
+        assert_eq!(
+            tar_paths(&out),
+            vec![
+                "main.tf".to_string(),
+                "modules".to_string(),
+                long,
+                prefixed,
+                "current".to_string(),
+            ]
+        );
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&out[..]));
+        let link = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e.header().entry_type() == tar::EntryType::Symlink)
+            .unwrap();
+        assert_eq!(link.link_name().unwrap().unwrap().to_str(), Some("modules"));
+    }
+
+    #[test]
+    fn repack_refuses_what_is_not_one_top_directory() {
+        for members in [
+            vec![("a/main.tf", None), ("b/main.tf", None)],
+            vec![("main.tf", None)],
+            vec![("a/../../etc/passwd", None)],
+        ] {
+            let input = git_archive_tarball(&members);
+            assert!(repack(&input).is_err(), "{members:?}");
+        }
+        assert!(repack(b"not a gzip").is_err());
+    }
+
+    /// Mount a registry answering `/download` for `coord` with `location`,
+    /// and the version document with `published_at`.
+    async fn mount_registry(server: &MockServer, coord: &str, location: &str, published: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/modules/{coord}/download")))
+            .respond_with(ResponseTemplate::new(204).insert_header("X-Terraform-Get", location))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/modules/{coord}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "published_at": published })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_bytes(server: &MockServer, at: &str, body: Vec<u8>) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Every request to `server` fails from now on, and none is recorded
+    /// from before.
+    async fn take_down(server: &MockServer) {
+        server.reset().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(500))
+            .mount(server)
+            .await;
+    }
+
+    /// State whose codeload base is `codeload`, with a fresh proxy cache.
+    fn state_with_codeload(fx: &tdh::Fixture, codeload: &str) -> (SharedState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        let codeload = codeload.to_string();
+        let state = tdh::build_state_with_proxy_with(fx.pool.clone(), storage, proxy, move |c| {
+            c.terraform_module_codeload_url = codeload
+        });
+        (state, dir)
+    }
+
+    async fn point_at(fx: &tdh::Fixture, upstream: &str) {
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+    }
+
+    /// `.../download`, then the advertised location the way go-getter fetches
+    /// it: `//subdir` and the `archive=` hint split off first.
+    async fn walk(
+        state: &SharedState,
+        repo_key: &str,
+        coord: &str,
+    ) -> (StatusCode, String, StatusCode, Bytes, HeaderMap) {
+        let (doc_status, _, doc_headers) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{repo_key}/v1/modules/{coord}/download"
+            )),
+        )
+        .await;
+        let advertised = doc_headers
+            .get("X-Terraform-Get")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if !advertised.starts_with('/') {
+            return (
+                doc_status,
+                advertised,
+                StatusCode::NOT_FOUND,
+                Bytes::new(),
+                HeaderMap::new(),
+            );
+        }
+        let (fetch, _subdir) = split_getter_subdir(&advertised);
+        let (status, body, headers) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(fetch),
+        )
+        .await;
+        (doc_status, advertised, status, body, headers)
+    }
+
+    fn codeload(location: &str) -> Option<(String, Option<String>)> {
+        match github_codeload_source(location, CODELOAD)? {
+            UpstreamModuleSource::Codeload {
+                fetch_url, subdir, ..
+            } => Some((fetch_url, subdir)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn github_sources_map_to_codeload_tarballs() {
+        let want = |r: &str| format!("{CODELOAD}/acme/terraform-aws-net/tar.gz/{r}");
+        for location in [
+            format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}"),
+            format!("git::https://github.com/acme/terraform-aws-net.git?ref={SHA}"),
+            format!("git::ssh://git@github.com/acme/terraform-aws-net.git?ref={SHA}"),
+            format!("github.com/acme/terraform-aws-net?ref={SHA}"),
+            format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}&depth=1"),
+            format!(" git::https://GitHub.com/acme/terraform-aws-net?ref={SHA} "),
+        ] {
+            assert_eq!(codeload(&location), Some((want(SHA), None)), "{location}");
+        }
+        // `//subdir` after the repository, before or after the query.
+        assert_eq!(
+            codeload("git::https://github.com/acme/terraform-aws-net.git//modules/vpc?ref=v1.2.0"),
+            Some((want("v1.2.0"), Some("modules/vpc".to_string())))
+        );
+        assert_eq!(
+            codeload("github.com/acme/terraform-aws-net//modules/vpc?ref=v1.2.0"),
+            Some((want("v1.2.0"), Some("modules/vpc".to_string())))
+        );
+        // A ref with `/` keeps its separators, anything else is encoded.
+        assert_eq!(
+            codeload("git::https://github.com/acme/terraform-aws-net?ref=release/1.0"),
+            Some((want("release/1.0"), None))
+        );
+        assert_eq!(
+            codeload("git::https://github.com/acme/terraform-aws-net?ref=v1%23x%3Fy%20z%25"),
+            Some((want("v1%23x%3Fy%20z%25"), None))
+        );
+        // The configured base keeps its own path.
+        let Some(UpstreamModuleSource::Codeload { fetch_url, .. }) = github_codeload_source(
+            "git::https://github.com/a/b?ref=c",
+            "https://ghe.example/codeload/",
+        ) else {
+            panic!("mapped");
+        };
+        assert_eq!(fetch_url, "https://ghe.example/codeload/a/b/tar.gz/c");
+    }
+
+    #[test]
+    fn other_sources_keep_the_generic_handling() {
+        for location in [
+            // another host, no ref, an empty ref
+            "git::https://gitlab.example/acme/net.git?ref=v1".to_string(),
+            "git::https://github.com/acme/net".to_string(),
+            "git::https://github.com/acme/net?ref=".to_string(),
+            "github.com/acme/net".to_string(),
+            "git::https://github.com.evil.example/acme/net?ref=v1".to_string(),
+            "git::https://github.com:8443/acme/net?ref=v1".to_string(),
+            "git::http://github.com/acme/net?ref=v1".to_string(),
+            // credentials, another user, scp form, another query parameter
+            "git::https://token@github.com/acme/net?ref=v1".to_string(),
+            "git::ssh://deploy@github.com/acme/net.git?ref=v1".to_string(),
+            "git::git@github.com:acme/net.git?ref=v1".to_string(),
+            "git::https://github.com/acme/net?ref=v1&sshkey=abc".to_string(),
+            "git::https://github.com/acme/net?ref=v1&ref=v2".to_string(),
+            // names GitHub does not accept, a deeper path
+            "git::https://github.com/ac_me/net?ref=v1".to_string(),
+            "git::https://github.com/acme/n%2Fet?ref=v1".to_string(),
+            "git::https://github.com/acme/../net?ref=v1".to_string(),
+            "git::https://github.com/acme/..?ref=v1".to_string(),
+            format!("git::https://github.com/{}/net?ref=v1", "a".repeat(40)),
+            "git::https://github.com/acme/net/tree?ref=v1".to_string(),
+            // dot segments in the ref or the subdir
+            "git::https://github.com/acme/net?ref=../../evil/repo/tar.gz/main".to_string(),
+            "git::https://github.com/acme/net?ref=v1/./x".to_string(),
+            "git::https://github.com/acme/net?ref=v1//x".to_string(),
+            "git::https://github.com/acme/net//../../etc?ref=v1".to_string(),
+            format!("git::https://github.com/acme/net?ref={}", "a".repeat(256)),
+            // not GitHub at all
+            "s3::https://s3.amazonaws.com/b/m.zip".to_string(),
+            "https://github.com/acme/net/archive/v1.tar.gz".to_string(),
+        ] {
+            assert_eq!(
+                github_codeload_source(&location, CODELOAD),
+                None,
+                "{location}"
+            );
+        }
+        // A codeload base that is no http(s) base maps nothing.
+        assert_eq!(
+            github_codeload_source("git::https://github.com/a/b?ref=c", "file:///etc"),
+            None
+        );
+    }
+
+    /// The issue's case: registry.terraform.io answers with a `git::` GitHub
+    /// address. AK advertises its own `/archive`, which serves codeload's
+    /// tarball with the module at the archive root. Main handed the `git::`
+    /// address to the client.
+    #[tokio::test]
+    async fn remote_serves_a_github_source_from_codeload_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/3.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let tarball = codeload_tarball(&format!("terraform-aws-net-{SHA}"));
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            tarball.clone(),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let (doc_status, advertised, status, body, headers) =
+            walk(&state, &fx.repo_key, coord).await;
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        assert_eq!(doc_status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            advertised,
+            format!("/terraform/{key}/v1/modules/{coord}/archive?archive=tar.gz")
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tar_paths(&body), stripped());
+        assert_eq!(headers["content-type"], "application/gzip");
+    }
+
+    /// Once a version was fetched, `/download` and `/archive` answer with the
+    /// registry and codeload both down, without contacting either. Main asked
+    /// the registry on every request and answered 502.
+    #[tokio::test]
+    async fn github_source_survives_an_upstream_outage_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/3.1.0";
+        let git =
+            format!("git::https://github.com/acme/terraform-aws-net.git//modules/vpc?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let tarball = codeload_tarball(&format!("terraform-aws-net-{SHA}"));
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            tarball.clone(),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, cache) = state_with_codeload(&fx, &server.uri());
+
+        let warm = walk(&state, &fx.repo_key, coord).await;
+        tdh::wait_for_cache_commit(cache.path(), tarball.len() as u64).await;
+        take_down(&server).await;
+        let cold = walk(&state, &fx.repo_key, coord).await;
+        let during = server.received_requests().await.unwrap_or_default();
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        let want =
+            format!("/terraform/{key}/v1/modules/{coord}/archive//modules/vpc?archive=tar.gz");
+        assert_eq!(warm.1, want);
+        assert_eq!(warm.2, StatusCode::OK);
+        assert_eq!(cold.0, StatusCode::NO_CONTENT, "{}", cold.1);
+        assert_eq!(cold.1, want);
+        assert_eq!(cold.2, StatusCode::OK);
+        assert_eq!(tar_paths(&cold.3), stripped());
+        // Only the registry's `/download` is asked (it answers 500), the
+        // kept record answers and the archive is a cache hit.
+        assert!(
+            during.iter().all(|r| r.url.path().ends_with("/download")),
+            "{:?}",
+            during
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The same for a plain HTTP archive source, which was already proxied
+    /// and cached but still asked the registry first on every request.
+    #[tokio::test]
+    async fn http_archive_source_survives_an_upstream_outage_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/consul/aws/1.2.3";
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/modules/{coord}/download")))
+            .respond_with(
+                ResponseTemplate::new(204).insert_header("X-Terraform-Get", "/files/consul-1.2.3"),
+            )
+            .mount(&server)
+            .await;
+        let blob = b"PK\x03\x04 #7310 remote module zip bytes".to_vec();
+        mount_bytes(&server, "/files/consul-1.2.3", blob.clone()).await;
+        point_at(&fx, &server.uri()).await;
+        let (state, cache) = state_with_codeload(&fx, CODELOAD);
+
+        let warm = walk(&state, &fx.repo_key, coord).await;
+        tdh::wait_for_cache_commit(cache.path(), blob.len() as u64).await;
+        take_down(&server).await;
+        let cold = walk(&state, &fx.repo_key, coord).await;
+        let during = server.received_requests().await.unwrap_or_default();
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        let want = format!("/terraform/{key}/v1/modules/{coord}/archive?archive=zip");
+        assert_eq!(warm.1, want);
+        assert_eq!(warm.2, StatusCode::OK);
+        assert_eq!(cold.0, StatusCode::NO_CONTENT, "{}", cold.1);
+        assert_eq!(cold.1, want);
+        assert_eq!(cold.2, StatusCode::OK);
+        assert_eq!(&cold.3[..], &blob[..]);
+        // Only the registry's `/download` is asked (it answers 500), the
+        // kept record answers and the archive is a cache hit.
+        assert!(
+            during.iter().all(|r| r.url.path().ends_with("/download")),
+            "{:?}",
+            during
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A virtual over the remote advertises its own `/archive` for a GitHub
+    /// source, serves it, and keeps serving it through the outage. Main
+    /// handed the `git::` address through.
+    #[tokio::test]
+    async fn virtual_serves_a_github_source_through_an_outage_db() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "terraform").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let server = MockServer::start().await;
+        let coord = "acme/vpc/aws/3.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-vpc?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let tarball = codeload_tarball(&format!("terraform-aws-vpc-{SHA}"));
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-vpc/tar.gz/{SHA}"),
+            tarball.clone(),
+        )
+        .await;
+        let (remote_id, _k, remote_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "terraform", &server.uri(), 1).await;
+        let (state, cache) = state_with_codeload(&fx, &server.uri());
+
+        let warm = walk(&state, &fx.repo_key, coord).await;
+        tdh::wait_for_cache_commit(cache.path(), tarball.len() as u64).await;
+        take_down(&server).await;
+        let cold = walk(&state, &fx.repo_key, coord).await;
+        let key = fx.repo_key.clone();
+        tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
+        fx.teardown().await;
+
+        let want = format!("/terraform/{key}/v1/modules/{coord}/archive?archive=tar.gz");
+        assert_eq!(warm.0, StatusCode::NO_CONTENT);
+        assert_eq!(warm.1, want);
+        assert_eq!(warm.2, StatusCode::OK);
+        assert_eq!(tar_paths(&warm.3), stripped());
+        assert_eq!(cold.1, want);
+        assert_eq!(cold.2, StatusCode::OK);
+        assert_eq!(tar_paths(&cold.3), stripped());
+    }
+
+    /// Another git host and a GitHub source without a ref are still handed
+    /// to the client unchanged, and `/archive` refuses them.
+    #[tokio::test]
+    async fn other_git_sources_pass_through_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let sources = [
+            (
+                "acme/a/aws/1.0.0",
+                "git::https://gitlab.example/acme/a.git?ref=v1.0.0",
+            ),
+            (
+                "acme/b/aws/1.0.0",
+                "git::https://github.com/acme/terraform-aws-b",
+            ),
+        ];
+        for (coord, git) in sources {
+            mount_registry(&server, coord, git, "2019-05-01T10:00:00Z").await;
+        }
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+        let mut got = Vec::new();
+        for (coord, _) in sources {
+            got.push(walk(&state, &fx.repo_key, coord).await);
+            let (archive, _) = tdh::send(
+                tdh::router_anon(mounted_router(), state.clone()),
+                tdh::get(format!(
+                    "{MOUNT_PREFIX}/{}/v1/modules/{coord}/archive",
+                    fx.repo_key
+                )),
+            )
+            .await;
+            got.last_mut().unwrap().2 = archive;
+        }
+        fx.teardown().await;
+
+        for ((_, git), (status, advertised, archive, _, _)) in sources.iter().zip(got) {
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(advertised, *git);
+            assert_eq!(archive, StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// GitHub answers 404 for a private repository's tarball. The client may
+    /// still clone it with its own credentials, so the address is handed
+    /// through and nothing is recorded.
+    #[tokio::test]
+    async fn a_private_github_repository_passes_through_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/private/aws/1.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-private?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        Mock::given(method("GET"))
+            .and(path(format!("/acme/terraform-aws-private/tar.gz/{SHA}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let first = walk(&state, &fx.repo_key, coord).await;
+        let second = walk(&state, &fx.repo_key, coord).await;
+        let downloads = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/download"))
+            .count();
+        fx.teardown().await;
+
+        assert_eq!(first.0, StatusCode::NO_CONTENT);
+        assert_eq!(first.1, git);
+        assert_eq!(second.1, git);
+        assert_eq!(downloads, 2, "a passed-through source is not recorded");
+    }
+
+    /// A Remote's origin policy refuses its recorded location like its cached
+    /// archive: once a policy denies the Remote, `/download` answers 403
+    /// instead of the location kept from before.
+    #[tokio::test]
+    async fn origin_policy_refuses_a_recorded_location_db() {
+        use crate::models::security::{OriginPolicyPredicates, PolicyPredicates};
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/6.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let allowed = walk(&state, &fx.repo_key, coord).await;
+        crate::services::policy_service::PolicyService::new(fx.pool.clone())
+            .create_policy(
+                &format!("7310-{}", uuid::Uuid::new_v4()),
+                Some(fx.repo_id),
+                "critical",
+                false,
+                false,
+                None,
+                None,
+                false,
+                Some(PolicyPredicates {
+                    origin: OriginPolicyPredicates {
+                        denied_repositories: vec![fx.repo_key.clone()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("create origin policy");
+        let denied = walk(&state, &fx.repo_key, coord).await;
+        // The record itself is refused too, not only the registry answer
+        // that comes first.
+        let info = super::resolve_terraform_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap();
+        let upstream = server.uri();
+        let remote = super::RemoteModuleUpstream {
+            repo: &info,
+            upstream_url: &upstream,
+            proxy: state.proxy_service.as_deref().unwrap(),
+            codeload_url: &upstream,
+            db: &state.db,
+            shared_proxy: None,
+        };
+        let coords = super::ModuleCoords {
+            namespace: "acme",
+            name: "net",
+            provider: "aws",
+            version: "6.0.0",
+        };
+        let record_status = super::read_module_source_record(&remote, &coords)
+            .await
+            .err()
+            .map(|r| r.status());
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(allowed.0, StatusCode::NO_CONTENT);
+        assert_eq!(allowed.2, StatusCode::OK);
+        assert_eq!(denied.0, StatusCode::FORBIDDEN, "{}", denied.1);
+        assert_eq!(record_status, Some(StatusCode::FORBIDDEN));
+    }
+
+    /// The anti-SSRF check applies to the codeload base like to any archive
+    /// host off the registry's origin: a metadata address is refused before
+    /// anything is fetched, and with nothing fetched the `git::` address is
+    /// handed through as on main.
+    #[tokio::test]
+    async fn codeload_base_is_ssrf_checked_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/4.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        point_at(&fx, &server.uri()).await;
+        let base = "http://169.254.169.254/latest";
+        let (state, _cache) = state_with_codeload(&fx, base);
+
+        let (doc_status, advertised, _, _, _) = walk(&state, &fx.repo_key, coord).await;
+        let info = super::resolve_terraform_repo(&state.db, &fx.repo_key)
+            .await
+            .unwrap();
+        let upstream = server.uri();
+        let remote = super::RemoteModuleUpstream {
+            repo: &info,
+            upstream_url: &upstream,
+            proxy: state.proxy_service.as_deref().unwrap(),
+            codeload_url: base,
+            db: &state.db,
+            shared_proxy: None,
+        };
+        let Some(UpstreamModuleSource::Codeload { fetch_url, .. }) =
+            github_codeload_source(&git, base)
+        else {
+            panic!("mapped");
+        };
+        let refused = super::check_upstream_archive_url(&remote, &fetch_url)
+            .err()
+            .map(|r| r.status());
+        fx.teardown().await;
+
+        assert_eq!(
+            fetch_url,
+            format!("{base}/acme/terraform-aws-net/tar.gz/{SHA}")
+        );
+        assert_eq!(refused, Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(doc_status, StatusCode::NO_CONTENT);
+        assert_eq!(advertised, git);
+    }
+
+    /// Codeload sends no `Last-Modified`, so the Package Age Policy dates the
+    /// tarball with the registry's `published_at`: an old version is served
+    /// on its first fetch, a young one is held. Dated by the ingestion time,
+    /// every version would be held.
+    #[tokio::test]
+    async fn age_policy_dates_a_codeload_tarball_by_published_at_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let young = chrono::Utc::now().to_rfc3339();
+        let versions = [("5.0.0", "2019-05-01T10:00:00Z"), ("5.1.0", young.as_str())];
+        let tarball = codeload_tarball(&format!("terraform-aws-net-{SHA}"));
+        for (version, published) in versions {
+            let git = format!("git::https://github.com/acme/terraform-aws-net?ref=v{version}");
+            mount_registry(&server, &format!("acme/net/aws/{version}"), &git, published).await;
+            mount_bytes(
+                &server,
+                &format!("/acme/terraform-aws-net/tar.gz/v{version}"),
+                tarball.clone(),
+            )
+            .await;
+        }
+        point_at(&fx, &server.uri()).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 7 * 24 * 60).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let old = walk(&state, &fx.repo_key, "acme/net/aws/5.0.0").await;
+        let held = walk(&state, &fx.repo_key, "acme/net/aws/5.1.0").await;
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+
+        assert_eq!(old.2, StatusCode::OK, "{}", String::from_utf8_lossy(&old.3));
+        assert_eq!(tar_paths(&old.3), stripped());
+        assert_eq!(
+            held.2,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&held.3)
+        );
+    }
+
+    /// A tar with raw member names and types, which tar-rs would not write
+    /// (`..`, absolute names, devices), gzipped.
+    fn raw_tar(members: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            for (name, kind, link) in members {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(*kind);
+                header.set_mode(0o644);
+                let data: &[u8] = if *kind == tar::EntryType::Regular {
+                    b"x\n"
+                } else {
+                    b""
+                };
+                header.set_size(data.len() as u64);
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+                header.set_cksum();
+                tar.append(&header, data).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn repack_refuses_links_devices_and_odd_names() {
+        use tar::EntryType as E;
+        let top = ("top/", E::Directory, "");
+        for (what, members) in [
+            (
+                "hardlink",
+                vec![top, ("top/a", E::Regular, ""), ("top/b", E::Link, "top/a")],
+            ),
+            ("fifo", vec![top, ("top/p", E::Fifo, "")]),
+            ("char device", vec![top, ("top/c", E::Char, "")]),
+            ("block device", vec![top, ("top/b", E::Block, "")]),
+            ("absolute", vec![("/etc/passwd", E::Regular, "")]),
+            (
+                "symlink named like the top directory",
+                vec![("top", E::Symlink, "/etc"), ("top/passwd", E::Regular, "")],
+            ),
+            ("backslash", vec![top, ("top/a\\..\\b", E::Regular, "")]),
+            ("dot dot", vec![top, ("top/../b", E::Regular, "")]),
+        ] {
+            assert!(repack(&raw_tar(&members)).is_err(), "{what}");
+        }
+        // control: the same writer's plain archive repacks
+        let ok = raw_tar(&[top, ("top/a", E::Regular, ""), ("top/l", E::Symlink, "a")]);
+        assert_eq!(tar_paths(&repack(&ok).unwrap()), vec!["a", "l"]);
+    }
+
+    /// The modes a repack writes keep only the permission bits.
+    #[test]
+    fn repack_keeps_only_permission_bits() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o4755);
+            header.set_size(2);
+            tar.append_data(&mut header, "top/run.sh", &b"x\n"[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let out = repack(&gz.finish().unwrap()).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&out[..]));
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.header().mode().unwrap(), 0o755);
+    }
+
+    /// `TERRAFORM_MODULE_CODELOAD_URL=off` (empty here) is main's behaviour:
+    /// the `git::` address is handed through and codeload is never asked.
+    #[tokio::test]
+    async fn codeload_off_hands_github_sources_through_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/9.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, "");
+
+        let got = walk(&state, &fx.repo_key, coord).await;
+        let tarball_asked = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.url.path().contains("/tar.gz/"));
+        fx.teardown().await;
+
+        assert_eq!(got.0, StatusCode::NO_CONTENT);
+        assert_eq!(got.1, git);
+        assert!(!tarball_asked);
+    }
+
+    /// Codeload this server cannot use (here a 500, as for a blocked egress)
+    /// hands the `git::` address through and keeps nothing, so a later
+    /// working codeload is used, and nothing answers for the version in an
+    /// outage before that. Main handed the address through too.
+    #[tokio::test]
+    async fn unusable_codeload_hands_through_and_keeps_nothing_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/9.1.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let tarball_path = format!("/acme/terraform-aws-net/tar.gz/{SHA}");
+        Mock::given(method("GET"))
+            .and(path(tarball_path.clone()))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let broken = walk(&state, &fx.repo_key, coord).await;
+        let note = state
+            .proxy_service
+            .as_ref()
+            .unwrap()
+            .get_cache_note(
+                &crate::api::handlers::proxy_helpers::build_remote_repo_with_format(
+                    fx.repo_id,
+                    &fx.repo_key,
+                    &server.uri(),
+                    crate::models::repository::RepositoryFormat::Terraform,
+                ),
+                &format!("v1/modules/{coord}"),
+                super::MODULE_SOURCE_NOTE,
+            )
+            .await
+            .unwrap();
+        mount_bytes(
+            &server,
+            &tarball_path,
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        let working = walk(&state, &fx.repo_key, coord).await;
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        assert_eq!(broken.0, StatusCode::NO_CONTENT);
+        assert_eq!(broken.1, git);
+        assert!(note.is_none(), "a location that never worked is not kept");
+        assert_eq!(
+            working.1,
+            format!("/terraform/{key}/v1/modules/{coord}/archive?archive=tar.gz")
+        );
+        assert_eq!(tar_paths(&working.3), stripped());
+    }
+
+    /// The OpenTofu registry has no version document, so the date comes from
+    /// its `versions` listing's `discovered`: an old version is served on
+    /// its first fetch under an age policy instead of held for the window.
+    #[tokio::test]
+    async fn age_policy_dates_an_opentofu_module_by_discovered_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/7.0.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/modules/{coord}/download")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "location": git })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/modules/acme/net/aws/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "modules": [{"versions": [
+                    {"version": "6.9.0", "discovered": chrono::Utc::now().to_rfc3339()},
+                    {"version": "7.0.0", "discovered": "2019-05-01T00:00:00Z"},
+                ]}]
+            })))
+            .mount(&server)
+            .await;
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 7 * 24 * 60).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let got = walk(&state, &fx.repo_key, coord).await;
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+
+        assert_eq!(got.2, StatusCode::OK, "{}", String::from_utf8_lossy(&got.3));
+        assert_eq!(tar_paths(&got.3), stripped());
+    }
+
+    /// A kept location that fails on a cache miss (404 or 5xx: a moved or
+    /// expired location) is resolved again, and the new location serves.
+    #[tokio::test]
+    async fn a_failing_recorded_location_is_resolved_again_db() {
+        for status in [404, 503] {
+            let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            let coord = "acme/net/aws/8.0.0";
+            let first = "git::https://github.com/acme/terraform-aws-net?ref=v8-a";
+            mount_registry(&server, coord, first, "2019-05-01T10:00:00Z").await;
+            mount_bytes(
+                &server,
+                "/acme/terraform-aws-net/tar.gz/v8-a",
+                codeload_tarball("terraform-aws-net-v8-a"),
+            )
+            .await;
+            point_at(&fx, &server.uri()).await;
+            let (state, cache) = state_with_codeload(&fx, &server.uri());
+            let warm = walk(&state, &fx.repo_key, coord).await;
+            tdh::wait_for_cache_commit(cache.path(), 1).await;
+
+            let proxy = state.proxy_service.clone().unwrap();
+            proxy
+                .invalidate_cache_by_key(&fx.repo_key, &format!("v1/modules/{coord}/archive"))
+                .await
+                .unwrap();
+            server.reset().await;
+            let second = "git::https://github.com/acme/terraform-aws-net?ref=v8-b";
+            mount_registry(&server, coord, second, "2019-05-01T10:00:00Z").await;
+            Mock::given(method("GET"))
+                .and(path("/acme/terraform-aws-net/tar.gz/v8-a"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            mount_bytes(
+                &server,
+                "/acme/terraform-aws-net/tar.gz/v8-b",
+                codeload_tarball_with("terraform-aws-net-v8-b", Some("moved.tf")),
+            )
+            .await;
+            let (archive_status, body) = tdh::send(
+                tdh::router_anon(mounted_router(), state.clone()),
+                tdh::get(format!(
+                    "{MOUNT_PREFIX}/{}/v1/modules/{coord}/archive",
+                    fx.repo_key
+                )),
+            )
+            .await;
+            fx.teardown().await;
+
+            assert_eq!(warm.2, StatusCode::OK, "{status}");
+            assert_eq!(archive_status, StatusCode::OK, "{status}");
+            assert!(
+                tar_paths(&body).contains(&"moved.tf".to_string()),
+                "{status}"
+            );
+        }
+    }
+
+    /// When the registry now names a source this server does not serve, the
+    /// client gets that source and the kept location is dropped, so it does
+    /// not answer in a later outage either.
+    #[tokio::test]
+    async fn a_source_the_registry_now_hands_through_drops_the_record_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/8.1.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+        let warm = walk(&state, &fx.repo_key, coord).await;
+
+        server.reset().await;
+        let gitlab = "git::https://gitlab.example/acme/net.git?ref=v8.1.0";
+        mount_registry(&server, coord, gitlab, "2019-05-01T10:00:00Z").await;
+        // The kept location answers at once, the registry is asked in the
+        // background and its passthrough answer drops the record.
+        // `/download` alone: a full `/archive` serve would keep the record
+        // again.
+        let (first, _, _) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{}/v1/modules/{coord}/download",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let repo = crate::api::handlers::proxy_helpers::build_remote_repo_with_format(
+            fx.repo_id,
+            &fx.repo_key,
+            &server.uri(),
+            crate::models::repository::RepositoryFormat::Terraform,
+        );
+        let proxy = state.proxy_service.clone().unwrap();
+        let dir = format!("v1/modules/{coord}");
+        let mut dropped = false;
+        for _ in 0..200 {
+            if proxy
+                .get_cache_note(&repo, &dir, super::MODULE_SOURCE_NOTE)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                dropped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let moved = walk(&state, &fx.repo_key, coord).await;
+        take_down(&server).await;
+        let outage = walk(&state, &fx.repo_key, coord).await;
+        fx.teardown().await;
+
+        assert_eq!(warm.2, StatusCode::OK);
+        assert_eq!(first, StatusCode::NO_CONTENT);
+        assert!(dropped, "the background revalidation drops the record");
+        assert_eq!(moved.1, gitlab);
+        assert!(outage.0.is_server_error(), "{} {}", outage.0, outage.1);
+    }
+
+    /// A registry that hangs does not hold a recorded version's `/download`:
+    /// the kept location answers at once (Terraform gives up after 10 s),
+    /// and the registry is asked in the background.
+    #[tokio::test]
+    async fn a_hanging_registry_does_not_delay_a_recorded_download_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/8.4.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+        let warm = walk(&state, &fx.repo_key, coord).await;
+
+        server.reset().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tdh::send_with_headers(
+                tdh::router_anon(mounted_router(), state.clone()),
+                tdh::get(format!(
+                    "{MOUNT_PREFIX}/{}/v1/modules/{coord}/download",
+                    fx.repo_key
+                )),
+            ),
+        )
+        .await;
+        let took = started.elapsed();
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        assert_eq!(warm.2, StatusCode::OK);
+        let (status, _, headers) =
+            answered.expect("a recorded /download must not wait on the registry");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            headers["X-Terraform-Get"],
+            format!("/terraform/{key}/v1/modules/{coord}/archive?archive=tar.gz").as_str()
+        );
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// A tarball codeload sends that the repack refuses (here not gzip at
+    /// all) fails the transfer mid-stream after the `200`, the client sees a
+    /// broken download, and no location is kept for it.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // to_bytes: the body error is the point
+    async fn an_invalid_tarball_fails_the_transfer_db() {
+        use tower::ServiceExt;
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/8.2.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let mut junk = b"\x1f\x8b".to_vec();
+        junk.extend(std::iter::repeat_n(b'x', 4096));
+        mount_bytes(
+            &server,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            junk,
+        )
+        .await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+
+        let (doc, _, _) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{}/v1/modules/{coord}/download",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let resp = tdh::router_anon(mounted_router(), state.clone())
+            .oneshot(tdh::get(format!(
+                "{MOUNT_PREFIX}/{}/v1/modules/{coord}/archive",
+                fx.repo_key
+            )))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        take_down(&server).await;
+        let outage = walk(&state, &fx.repo_key, coord).await;
+        fx.teardown().await;
+
+        assert_eq!(doc, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_err(), "the transfer must fail");
+        assert!(outage.0.is_server_error(), "nothing kept: {}", outage.0);
+    }
+
+    /// Through the router, with codeload on another origin than the
+    /// registry: the Remote's upstream credentials go to the registry only.
+    #[tokio::test]
+    async fn codeload_gets_no_upstream_credentials_through_the_router_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let registry = MockServer::start().await;
+        let (codeload, _guard) = tdh::non_loopback_mock_server().await;
+        let coord = "acme/net/aws/8.3.0";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        mount_registry(&registry, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &codeload,
+            &format!("/acme/terraform-aws-net/tar.gz/{SHA}"),
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        point_at(&fx, &registry.uri()).await;
+        crate::services::upstream_auth::save_upstream_auth(
+            &fx.pool,
+            fx.repo_id,
+            "basic",
+            r#"{"username":"ak-7310","password":"not-a-real-secret"}"#,
+        )
+        .await
+        .expect("save upstream credentials");
+        let (state, _cache) = state_with_codeload(&fx, &codeload.uri());
+
+        let got = walk(&state, &fx.repo_key, coord).await;
+        let to_codeload = codeload.received_requests().await.unwrap_or_default();
+        let to_registry = registry.received_requests().await.unwrap_or_default();
+        fx.teardown().await;
+
+        assert_eq!(got.2, StatusCode::OK);
+        assert!(!to_codeload.is_empty());
+        assert!(to_codeload
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")));
+        assert!(to_registry
+            .iter()
+            .all(|r| r.headers.contains_key("authorization")));
+    }
+
+    /// The archive fetch withholds the Remote's upstream credentials from
+    /// another origin, the codeload host included: GHSA-24rf-2gv2-j47c holds
+    /// on the dated fetch this path uses.
+    #[tokio::test]
+    async fn codeload_fetch_gets_no_upstream_credentials_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let registry = MockServer::start().await;
+        let codeload = MockServer::start().await;
+        let tarball = codeload_tarball("net-v1");
+        mount_bytes(&codeload, "/acme/net/tar.gz/v1", tarball.clone()).await;
+        point_at(&fx, &registry.uri()).await;
+        crate::services::upstream_auth::save_upstream_auth(
+            &fx.pool,
+            fx.repo_id,
+            "basic",
+            r#"{"username":"ak-7310","password":"not-a-real-secret"}"#,
+        )
+        .await
+        .expect("save upstream credentials");
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), dir.path().to_str().unwrap());
+
+        let fetched = crate::api::handlers::proxy_helpers::proxy_fetch_streaming_released(
+            &proxy,
+            fx.repo_id,
+            &fx.repo_key,
+            &registry.uri(),
+            &format!("{}/acme/net/tar.gz/v1", codeload.uri()),
+            "v1/modules/acme/net/aws/1.0.0/archive",
+            crate::models::repository::RepositoryFormat::Terraform,
+            None,
+        )
+        .await;
+        let ok = fetched.is_ok();
+        drop(fetched);
+        let requests = codeload.received_requests().await.unwrap_or_default();
+        fx.teardown().await;
+
+        assert!(ok);
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
     }
 }
 

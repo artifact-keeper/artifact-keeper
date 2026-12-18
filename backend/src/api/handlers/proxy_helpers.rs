@@ -3625,6 +3625,48 @@ pub async fn proxy_fetch_streaming_with_cache_key_verified(
     fetched.map_err(|e| map_proxy_error(repo_key, fetch_path, e))
 }
 
+/// [`ProxyService::get_cache_note`] with its origin-policy refusal mapped
+/// like any proxy fetch's (#7310)
+pub async fn proxy_cache_note(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    dir: &str,
+    name: &str,
+) -> Result<Option<Bytes>, Response> {
+    with_proxy_repo(repo_id, repo_key, upstream_url, dir, |repo| async move {
+        proxy_service.get_cache_note(&repo, dir, name).await
+    })
+    .await
+}
+
+/// [`proxy_fetch_streaming_with_cache_key`] for an upstream that sends no
+/// `Last-Modified` while the caller knows the release date (#7310), see
+/// [`ProxyService::fetch_artifact_streaming_with_cache_path_released`]
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_fetch_streaming_released(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    fetch_path: &str,
+    cache_path: &str,
+    format: RepositoryFormat,
+    released_at: Option<DateTime<Utc>>,
+) -> Result<crate::services::proxy_service::StreamingFetchResult, Response> {
+    let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
+    proxy_service
+        .fetch_artifact_streaming_with_cache_path_released(
+            &repo,
+            fetch_path,
+            cache_path,
+            released_at,
+        )
+        .await
+        .map_err(|e| map_proxy_error(repo_key, fetch_path, e))
+}
+
 /// Response-producing sibling of [`proxy_fetch_streaming_with_cache_key`]:
 /// fetches with split fetch/cache paths and builds the outbound streaming
 /// [`Response`] via [`stream_fetch_result`], the same way [`proxy_fetch_streaming`]
@@ -24721,6 +24763,8 @@ mod tests {
                 swagger_enabled: false,
                 plugins_enabled: true,
                 terraform_default_repo: None,
+                terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
+                    .into(),
                 plugins_require_signed: true,
                 plugins_trusted_pubkey: None,
                 conda_attestation_require_verified: true,

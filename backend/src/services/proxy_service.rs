@@ -8679,7 +8679,12 @@ impl ProxyService {
                 // is based on the upstream release date when known
                 // (#1771).
                 let quarantine_until = self
-                    .quarantine_until_for_new_entry(repo, cache_path, resp.last_modified.as_deref())
+                    .quarantine_until_for_new_entry(
+                        repo,
+                        cache_path,
+                        resp.last_modified.as_deref(),
+                        None,
+                    )
                     .await;
 
                 // S3: content-addressed integrity. When `cache_path`
@@ -9091,6 +9096,7 @@ impl ProxyService {
                         cache_path,
                         expected_checksum,
                         StreamingFillMode::DetachOnDrop,
+                        None,
                     )
                     .await;
             };
@@ -9098,7 +9104,12 @@ impl ProxyService {
             // Package Age Policy (#3912): the GET leader refuses a release
             // still inside the hold window with 409; so does its HEAD.
             let quarantine_until = self
-                .quarantine_until_for_new_entry(repo, cache_path, headers.last_modified.as_deref())
+                .quarantine_until_for_new_entry(
+                    repo,
+                    cache_path,
+                    headers.last_modified.as_deref(),
+                    None,
+                )
                 .await;
             if quarantine_until.is_some_and(|until| until > Utc::now()) {
                 return Err(AppError::Conflict(
@@ -9142,8 +9153,31 @@ impl ProxyService {
         cache_path: &str,
         mode: StreamingFillMode,
     ) -> Result<StreamingFetchResult> {
-        self.streaming_gated_fetch(repo, fetch_path, cache_path, None, mode)
+        self.streaming_gated_fetch(repo, fetch_path, cache_path, None, mode, None)
             .await
+    }
+
+    /// [`Self::fetch_artifact_streaming_with_cache_path`] for an upstream that
+    /// sends no `Last-Modified` while the caller knows the release date from
+    /// elsewhere (#7310: GitHub's codeload tarballs, dated by the registry's
+    /// `published_at`). `released_at` stands in for the missing header in the
+    /// Package Age Policy hold, an upstream `Last-Modified` still wins.
+    pub async fn fetch_artifact_streaming_with_cache_path_released(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        released_at: Option<DateTime<Utc>>,
+    ) -> Result<StreamingFetchResult> {
+        self.streaming_gated_fetch(
+            repo,
+            fetch_path,
+            cache_path,
+            None,
+            StreamingFillMode::DetachOnDrop,
+            released_at,
+        )
+        .await
     }
 
     /// Digest-gated sibling of [`Self::fetch_artifact_streaming_with_cache_path`]
@@ -9192,6 +9226,7 @@ impl ProxyService {
             cache_path,
             expected_checksum.map(ExpectedCommitDigest::Resolved),
             StreamingFillMode::DetachOnDrop,
+            None,
         )
         .await
     }
@@ -9224,6 +9259,7 @@ impl ProxyService {
             cache_path,
             Some(ExpectedCommitDigest::Deferred { algorithm, digest }),
             StreamingFillMode::DetachOnDrop,
+            None,
         )
         .await
     }
@@ -9248,6 +9284,7 @@ impl ProxyService {
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
         mode: StreamingFillMode,
+        released_at: Option<DateTime<Utc>>,
     ) -> Result<StreamingFetchResult> {
         // #4506: the Remote's origin policy, before any cache read or upstream contact.
         self.ensure_origin_policy_allows(repo).await?;
@@ -9279,6 +9316,7 @@ impl ProxyService {
                     cache_path,
                     expected_checksum.clone(),
                     mode,
+                    released_at,
                 )
                 .await?
             {
@@ -9293,6 +9331,7 @@ impl ProxyService {
             cache_path,
             expected_checksum,
             mode,
+            released_at,
         )
         .await
     }
@@ -9355,6 +9394,7 @@ impl ProxyService {
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
         mode: StreamingFillMode,
+        released_at: Option<DateTime<Utc>>,
     ) -> Result<Option<StreamingFetchResult>> {
         let cache_key = Self::cache_storage_key(&self.cache_scope, &repo.key, cache_path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
@@ -9392,6 +9432,7 @@ impl ProxyService {
                     cache_key.clone(),
                     metadata_key.clone(),
                     expected_checksum.clone(),
+                    released_at,
                 )
             })
             .await?;
@@ -9914,6 +9955,7 @@ impl ProxyService {
     /// All cache-correctness invariants (#1365 zero-byte guard, #1051 ETag pin,
     /// body→sidecar ordering) stay inside [`CachePersister::tee_stream`] — this
     /// method does not touch bytes.
+    #[allow(clippy::too_many_arguments)]
     async fn open_streaming_leader(
         &self,
         repo: &Repository,
@@ -9922,6 +9964,7 @@ impl ProxyService {
         cache_key: String,
         metadata_key: String,
         expected_checksum: Option<ExpectedCommitDigest>,
+        released_at: Option<DateTime<Utc>>,
     ) -> Result<StreamHandle> {
         // Package Age Policy (#3912): the hold decision needs the upstream
         // release date, which only exists once the streaming response headers
@@ -9980,7 +10023,12 @@ impl ProxyService {
         // so the entry is cached under its hold and later requests are gated
         // by the sidecar until the window elapses or an admin releases it).
         let quarantine_until = self
-            .quarantine_until_for_new_entry(repo, cache_path, upstream.last_modified.as_deref())
+            .quarantine_until_for_new_entry(
+                repo,
+                cache_path,
+                upstream.last_modified.as_deref(),
+                released_at,
+            )
             .await;
         let hold_active = quarantine_until.is_some_and(|until| until > Utc::now());
 
@@ -10470,6 +10518,7 @@ impl ProxyService {
         cache_path: &str,
         expected_checksum: Option<ExpectedCommitDigest>,
         mode: StreamingFillMode,
+        released_at: Option<DateTime<Utc>>,
     ) -> Result<StreamingFetchResult> {
         let cache_key = Self::cache_storage_key(&self.cache_scope, &repo.key, cache_path)?;
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
@@ -10496,6 +10545,7 @@ impl ProxyService {
                 cache_key,
                 metadata_key,
                 expected_checksum,
+                released_at,
             )
             .await?;
         Ok(StreamingFetchResult::from(
@@ -11250,6 +11300,89 @@ impl ProxyService {
                 ReleaseEpochRead::Unreadable
             }
         }
+    }
+
+    /// Write a handler's small note next to a repository's proxy-cache entries
+    /// under `dir`, at `<dir>/<name>`, the way the APT release epoch sits next
+    /// to its distribution (#7310: a Terraform module version's resolved
+    /// source). `name` is a fixed `__<what>__.json` file name, so the key can
+    /// never be a cache entry's body (`__content__`) or sidecar. Best-effort:
+    /// a failure is logged, a missing note only costs the caller a lookup.
+    pub async fn put_cache_note(&self, repo_key: &str, dir: &str, name: &str, note: Bytes) {
+        let key = match Self::cache_note_key(&self.cache_scope, repo_key, dir, name) {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::warn!(repo_key = %repo_key, error = %e, "cache note key rejected");
+                return;
+            }
+        };
+        if let Err(e) = self.storage.put(&key, note).await {
+            tracing::warn!(key = %key, error = %e, "failed to write proxy cache note");
+        }
+    }
+
+    /// Delete a note [`Self::put_cache_note`] wrote, if there is one.
+    /// Best-effort like the write.
+    pub async fn delete_cache_note(&self, repo_key: &str, dir: &str, name: &str) {
+        let Ok(key) = Self::cache_note_key(&self.cache_scope, repo_key, dir, name) else {
+            return;
+        };
+        match self.storage.delete(&key).await {
+            Ok(_) | Err(AppError::NotFound(_)) => {}
+            Err(e) => tracing::warn!(key = %key, error = %e, "failed to delete proxy cache note"),
+        }
+    }
+
+    /// Read a note [`Self::put_cache_note`] wrote. A note is part of what the
+    /// Remote serves from its cache, so the Remote's origin policy (#4506) is
+    /// applied first and its refusal is the error. `None` when there is no
+    /// note or it cannot be read.
+    pub async fn get_cache_note(
+        &self,
+        repo: &Repository,
+        dir: &str,
+        name: &str,
+    ) -> Result<Option<Bytes>> {
+        self.ensure_origin_policy_allows(repo).await?;
+        let Ok(key) = Self::cache_note_key(&self.cache_scope, &repo.key, dir, name) else {
+            return Ok(None);
+        };
+        match self.storage.get(&key).await {
+            Ok(note) => Ok(Some(note)),
+            Err(AppError::NotFound(_)) => Ok(None),
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "failed to read proxy cache note");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Storage key of a cache note: `dir` validated like every cache path,
+    /// `name` a single `__<what>__.json` segment.
+    fn cache_note_key(
+        scope: &ProxyCacheScope,
+        repo_key: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String> {
+        let validated = Self::validate_cache_path(dir)?;
+        let well_formed = name.len() > "____.json".len()
+            && name.starts_with("__")
+            && name.ends_with("__.json")
+            && name[2..name.len() - 7]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_');
+        if !well_formed {
+            return Err(AppError::Validation(format!(
+                "Invalid proxy cache note name: {name}"
+            )));
+        }
+        Ok(format!(
+            "{}{}/{}",
+            scope.repo_root(repo_key),
+            validated,
+            name
+        ))
     }
 
     /// Storage key for the release epoch file.
@@ -13298,6 +13431,7 @@ impl ProxyService {
         repo: &Repository,
         path: &str,
         last_modified: Option<&str>,
+        released_at: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
         let config = quarantine_service::resolve_config(&self.db, repo.id).await;
         if !quarantine_service::should_quarantine(&config) {
@@ -13312,7 +13446,7 @@ impl ProxyService {
         if cache_classifier::is_version_listing(&format, path) {
             return None;
         }
-        let release = last_modified.and_then(parse_http_date);
+        let release = last_modified.and_then(parse_http_date).or(released_at);
         Some(quarantine_service::quarantine_until_from_release(
             &config,
             release,
@@ -24637,7 +24771,15 @@ mod tests {
         let metadata_key =
             ProxyService::cache_metadata_key(&scope, &repo.key, artifact).expect("meta key");
         let handle = proxy
-            .open_streaming_leader(&repo, artifact, artifact, cache_key, metadata_key, None)
+            .open_streaming_leader(
+                &repo,
+                artifact,
+                artifact,
+                cache_key,
+                metadata_key,
+                None,
+                None,
+            )
             .await
             .expect("leader opens");
         let mut published = handle
@@ -24725,6 +24867,7 @@ mod tests {
                         artifact,
                         None,
                         StreamingFillMode::DetachOnDrop,
+                        None,
                     )
                     .await
                     .map(|r| r.is_none())
