@@ -598,12 +598,9 @@ pub async fn delete_project(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
+    // The project row goes first (#7228): its delete waits for a rule write
+    // that holds the row, so the rule DELETE below, a new statement, sees
+    // that rule and takes it too.
     let result = sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -614,6 +611,12 @@ pub async fn delete_project(
         let _ = tx.rollback().await;
         return Err(AppError::NotFound("Project not found".to_string()));
     }
+
+    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     tx.commit()
         .await
