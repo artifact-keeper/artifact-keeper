@@ -1,0 +1,196 @@
+name: Toolchain Auto-Bump
+
+# Keep the pinned Rust toolchain and the pinned CI cargo tools current with one
+# rolling pull request.
+#
+# rust-toolchain.toml pins the compiler (#3551) so that an upstream release
+# cannot turn main red with no diff; check-toolchain-pin.sh keeps the
+# workflows' `toolchain:` inputs and .clippy.toml's msrv in step with it, and
+# check-action-pins.sh requires every install-action `tool:` to name an exact
+# version (#6178). Dependabot moves Cargo.lock, base images and action shas,
+# but none of those pins, so nothing moved them except a person remembering
+# to. scripts/ci/toolchain-autobump.py is the mover; this workflow runs it
+# daily and turns its diff into a pull request on ONE fixed branch,
+# `autobump/toolchain`, so there is never more than one such PR open. New
+# clippy lints a compiler bump raises are fixed on that PR, which is the
+# point: one PR that has to go green instead of a surprise on main.
+#
+# WHO OPENS THE PR
+# A pull request opened or pushed with the default GITHUB_TOKEN does not
+# trigger CI, and that token cannot push changes to .github/workflows at all
+# (it has no `workflows` permission), which a toolchain bump always makes.
+# So this needs a real identity. It uses the same one the ak-bot repository's
+# bots use: the ak-bot GitHub App, minted per run with
+# actions/create-github-app-token from the secrets AK_BOT_APP_ID and
+# AK_BOT_APP_PRIVATE_KEY. Those secrets exist in artifact-keeper/ak-bot only;
+# they have to be added to THIS repository (and the app needs Contents,
+# Pull requests and Workflows write here) before the job can open a PR.
+# Until then every run is a dry run: it computes the bump and writes it to the
+# job summary, and warns that it could not open the PR.
+#
+# HUMAN COMMITS ARE NEVER OVERWRITTEN
+# Each run rebuilds the branch from main and force-pushes it, but only while
+# the branch holds nothing but this workflow's own commit. Once someone has
+# pushed a lint fix to it, the run leaves the branch alone and only refreshes
+# the PR description, so a person's work is never lost to the next schedule.
+
+on:
+  schedule:
+    # 05:17 UTC daily: off the hour, before the working day in the US and EU.
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Compute the bump and report it; push nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolchain-autobump
+  cancel-in-progress: false
+
+jobs:
+  autobump:
+    name: Bump Rust toolchain and CI tool pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRANCH: autobump/toolchain
+      # secrets is not an allowed context in a step `if`; env is.
+      AK_BOT_APP_ID: ${{ secrets.AK_BOT_APP_ID }}
+    steps:
+      - name: Mint a scoped app token
+        id: app
+        if: env.AK_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.AK_BOT_APP_ID }}
+          private-key: ${{ secrets.AK_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute the bump
+        id: bump
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/toolchain-autobump.py --summary "$RUNNER_TEMP/changes.md" | tee "$RUNNER_TEMP/bump.log"
+          grep -q '^changed=true$' "$RUNNER_TEMP/bump.log" && changed=true || changed=false
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Toolchain auto-bump"
+            if [ "$changed" = true ]; then cat "$RUNNER_TEMP/changes.md"; else echo "Every pin is current."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the pins still agree
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          ./scripts/ci/check-toolchain-pin.sh
+          bash scripts/ci/check-action-pins.sh
+
+      - name: Decide whether to push
+        id: mode
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          HAS_TOKEN: ${{ steps.app.outputs.token != '' }}
+          DRY_INPUT: ${{ inputs.dry_run }}
+        run: |
+          push=true
+          if [ "$DRY_INPUT" = true ]; then
+            push=false
+            echo "::notice::dry_run requested; nothing is pushed"
+          elif [ "$HAS_TOKEN" != true ]; then
+            push=false
+            echo "::warning title=No bot identity::AK_BOT_APP_ID / AK_BOT_APP_PRIVATE_KEY are not set in this repository, so the bump above was not pushed. GITHUB_TOKEN cannot push workflow changes and its PRs do not run CI."
+          fi
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "push=$push"
+            echo '```diff'
+            git diff
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update the pull request
+        if: steps.mode.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          bot_user="${APP_SLUG}[bot]"
+          bot_id="$(gh api "/users/${bot_user}" --jq .id)"
+          git config user.name "$bot_user"
+          git config user.email "${bot_id}+${bot_user}@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          title="chore(deps): bump Rust toolchain and CI tool pins"
+          {
+            echo "## Summary"
+            echo "Automated by \`.github/workflows/toolchain-autobump.yml\` (\`scripts/ci/toolchain-autobump.py\`)."
+            echo ""
+            cat "$RUNNER_TEMP/changes.md"
+            echo ""
+            echo "If the compiler moved, new clippy lints and rustfmt diffs land here as red CI."
+            echo "Push the fixes to this branch: once it holds a commit that is not the bot's,"
+            echo "the daily run stops rewriting it and only refreshes this description."
+            echo ""
+            echo "Not moved by this job: the mirrored e2e test-client image"
+            echo "(\`mirror-images.yml\`, \`docker-compose.test.yml\`), which has to be mirrored first."
+            echo ""
+            echo "## Regression test (required for \`fix/*\` PRs)"
+            echo "- [x] N/A - this is not a bug fix"
+            echo ""
+            echo "## Changelog"
+            echo "- [x] N/A - no user-facing change"
+          } > "$RUNNER_TEMP/body.md"
+
+          # Leave the branch alone once a person has pushed to it.
+          rewrite=true
+          if git fetch --quiet origin "$BRANCH" 2>/dev/null; then
+            others="$(git log --format='%ae' "origin/main..origin/$BRANCH" | grep -vcx "${bot_id}+${bot_user}@users.noreply.github.com" || true)"
+            if [ "${others:-0}" -gt 0 ]; then
+              rewrite=false
+              echo "::notice::$BRANCH has $others commit(s) from someone other than ${bot_user}; not rewriting it"
+            fi
+          fi
+
+          if [ "$rewrite" = true ]; then
+            git checkout -B "$BRANCH"
+            git commit --quiet -am "$title" -m "$(cat "$RUNNER_TEMP/changes.md")"
+            # Same change as the branch already carries (main may have moved
+            # under it)? Then do not push: a push re-runs the full CI suite.
+            new_id="$(git diff HEAD~1 HEAD | git patch-id --stable | cut -d' ' -f1)"
+            old_id="$(git diff "origin/$BRANCH~1" "origin/$BRANCH" 2>/dev/null | git patch-id --stable | cut -d' ' -f1 || true)"
+            if [ -n "$old_id" ] && [ "$new_id" = "$old_id" ]; then
+              echo "::notice::$BRANCH already carries exactly this bump; not pushing"
+            else
+              git push --force origin "HEAD:refs/heads/$BRANCH"
+            fi
+          fi
+
+          pr="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            echo "Updated #$pr" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$rewrite" = true ]; then
+            # Same labels Dependabot's PRs carry (.github/dependabot.yml):
+            # no-issue-required satisfies require-linked-issue.yml.
+            url="$(gh pr create --base main --head "$BRANCH" --title "$title" \
+              --body-file "$RUNNER_TEMP/body.md" --label dependencies --label no-issue-required)"
+            echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
