@@ -47,6 +47,8 @@ impl HuggingFaceHandler {
     /// - `api/models/<org>/<name>/revision/<rev>` - specific revision
     /// - `<org>/<name>/resolve/<rev>/<path..>` - file download
     /// - `api/datasets/<org>/<name>` - dataset info
+    /// - `api/datasets/<org>/<name>/revision/<rev>` - dataset info at a revision
+    /// - `datasets/<org>/<name>/resolve/<rev>/<path..>` - dataset file download
     pub fn parse_path(path: &str) -> Result<HuggingFacePathInfo> {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
@@ -80,13 +82,26 @@ impl HuggingFaceHandler {
         if parts.len() >= 4 && parts[0] == "api" && parts[1] == "datasets" {
             let org = parts[2].to_string();
             let name = parts[3].to_string();
+            let revision =
+                (parts.len() >= 6 && parts[4] == "revision").then(|| parts[5].to_string());
 
             return Ok(HuggingFacePathInfo {
                 kind: "dataset".to_string(),
                 org,
                 name,
-                revision: None,
+                revision,
                 file_path: None,
+            });
+        }
+
+        // Pattern: datasets/<org>/<name>/resolve/<rev>/<path..>
+        if parts.len() >= 5 && parts[0] == "datasets" && parts[3] == "resolve" {
+            return Ok(HuggingFacePathInfo {
+                kind: "file".to_string(),
+                org: parts[1].to_string(),
+                name: parts[2].to_string(),
+                revision: Some(parts[4].to_string()),
+                file_path: (parts.len() > 5).then(|| parts[5..].join("/")),
             });
         }
 
@@ -206,6 +221,28 @@ mod tests {
         assert_eq!(info.name, "dataset-name");
         assert_eq!(info.revision, None);
         assert_eq!(info.file_path, None);
+    }
+
+    #[test]
+    fn test_parse_dataset_with_revision() {
+        let info = HuggingFaceHandler::parse_path("api/datasets/acme/faces/revision/v1").unwrap();
+        assert_eq!(info.kind, "dataset");
+        assert_eq!(info.org, "acme");
+        assert_eq!(info.name, "faces");
+        assert_eq!(info.revision, Some("v1".to_string()));
+        assert_eq!(info.file_path, None);
+    }
+
+    #[test]
+    fn test_parse_dataset_file_download() {
+        let info =
+            HuggingFaceHandler::parse_path("datasets/acme/faces/resolve/main/data/train.csv")
+                .unwrap();
+        assert_eq!(info.kind, "file");
+        assert_eq!(info.org, "acme");
+        assert_eq!(info.name, "faces");
+        assert_eq!(info.revision, Some("main".to_string()));
+        assert_eq!(info.file_path, Some("data/train.csv".to_string()));
     }
 
     #[test]

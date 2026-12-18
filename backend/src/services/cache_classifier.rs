@@ -1050,6 +1050,9 @@ fn is_hf_commit_sha(segment: &str) -> bool {
 /// * `api/models/{id}/revision/{rev}`: model info at a revision;
 /// * `api/models/{id}/tree/{rev}[/{dir...}]`: a file listing.
 ///
+/// A dataset has the same four shapes under the Hub's dataset paths (#7270):
+/// `datasets/{id}/resolve/...` and `api/datasets/{id}[/revision|/tree/...]`.
+///
 /// `{id}` is one segment (`gpt2`) or two (`org/name`), so a path can parse
 /// both ways (a model literally named `resolve`). Every parse that fits is
 /// considered and the path is commit-pinned only when all of them are: the
@@ -1071,7 +1074,7 @@ fn classify_huggingface(lower: &str) -> HfPath {
         return HfPath::Unknown;
     }
     let mut verdicts = Vec::new();
-    if let ["api", "models", rest @ ..] = segments.as_slice() {
+    if let ["api", "models" | "datasets", rest @ ..] = segments.as_slice() {
         for id_len in [1, 2] {
             if rest.len() < id_len {
                 continue;
@@ -1084,8 +1087,14 @@ fn classify_huggingface(lower: &str) -> HfPath {
         }
     }
     // Considered for `api/models/...` paths too: a model id may begin with
-    // `api/models`, and every fitting parse must agree.
-    for id_len in [1, 2] {
+    // `api/models`, and every fitting parse must agree. A dataset's id follows
+    // its `datasets` segment, so that prefix allows one segment more.
+    let resolve_id_lens: &[usize] = if segments.first() == Some(&"datasets") {
+        &[1, 2, 3]
+    } else {
+        &[1, 2]
+    };
+    for &id_len in resolve_id_lens {
         if let ["resolve", rev, _file, ..] = segments.get(id_len..).unwrap_or(&[]) {
             verdicts.push(hf_revision_verdict(rev));
         }
@@ -2538,6 +2547,23 @@ mod tests {
             cases.extend(pinned.into_iter().map(|p| (p, HfPath::CommitPinned)));
             cases.extend(pointers.into_iter().map(|p| (p, HfPath::Pointer)));
         }
+        // #7270: a dataset's paths, under the Hub's `datasets` segment.
+        for id in ["squad", "acme/faces"] {
+            let pinned = [
+                format!("datasets/{id}/resolve/{HF_SHA}/README.md"),
+                format!("datasets/{id}/resolve/{HF_SHA}/data/train.parquet"),
+            ];
+            let pointers = [
+                format!("datasets/{id}/resolve/main/data/train.parquet"),
+                format!("datasets/{id}/resolve/refs%2Fconvert%2Fparquet/train.parquet"),
+                format!("api/datasets/{id}"),
+                format!("api/datasets/{id}/revision/main"),
+                format!("api/datasets/{id}/revision/{HF_SHA}"),
+                format!("api/datasets/{id}/tree/{HF_SHA}?recursive=true"),
+            ];
+            cases.extend(pinned.into_iter().map(|p| (p, HfPath::CommitPinned)));
+            cases.extend(pointers.into_iter().map(|p| (p, HfPath::Pointer)));
+        }
         for unknown in [
             "",
             "gpt2",
@@ -2545,7 +2571,11 @@ mod tests {
             &format!("gpt2/resolve/{HF_SHA}"),
             "api/models",
             "api/models/org/name/commits/main",
-            &format!("api/datasets/org/name/revision/{HF_SHA}"),
+            "api/datasets",
+            "datasets/acme/faces",
+            // The hosted dataset layout, `datasets/{id}/{revision}/{file}`.
+            "datasets/acme/faces/main/data.csv",
+            &format!("datasets/acme/faces/{HF_SHA}/data.csv"),
             // The hosted artifact layout, `{id}/{revision}/{file}`.
             "org/name/main/config.json",
             &format!("org/name/{HF_SHA}/config.json"),

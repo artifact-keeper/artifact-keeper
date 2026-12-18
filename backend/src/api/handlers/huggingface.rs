@@ -9,6 +9,18 @@
 //!   POST /huggingface/{repo_key}/api/models/{model_id}/upload/{revision}      - Upload file
 //!   GET  /huggingface/{repo_key}/api/models/{model_id}/tree/{revision}        - List files
 //!
+//! Datasets (`repo_type="dataset"` in `huggingface_hub`) have the same routes
+//! under the Hub's own dataset paths:
+//!   GET  /huggingface/{repo_key}/api/datasets                                         - List datasets
+//!   GET  /huggingface/{repo_key}/api/datasets/{dataset_id}                            - Dataset info
+//!   GET  /huggingface/{repo_key}/datasets/{dataset_id}/resolve/{revision}/{filename}  - Download file
+//!   POST /huggingface/{repo_key}/api/datasets/{dataset_id}/upload/{revision}          - Upload file
+//!   GET  /huggingface/{repo_key}/api/datasets/{dataset_id}/tree/{revision}            - List files
+//!
+//! A dataset is handled as the model ID `datasets/{dataset_id}` (see
+//! [`dataset_key`]), which is the Hub's own spelling of a dataset in a resolve
+//! path, so every `*_impl` below serves both kinds.
+//!
 //! `{model_id}` above is written as a single placeholder, but real Hugging
 //! Face model IDs are almost always namespaced (`org/name`, e.g.
 //! `sentence-transformers/all-MiniLM-L6-v2`). Axum's `:param` segments cannot
@@ -46,7 +58,8 @@ use crate::services::proxy_service::UPSTREAM_COMMIT_HEADER;
 /// Maximum model ID length. The `name` column in the artifacts table is
 /// VARCHAR(512). HuggingFace model IDs follow the pattern `org/model-name`,
 /// so 255 characters provides ample room while preventing DB constraint
-/// violations with a clear error message.
+/// violations with a clear error message. A dataset ID gets the same 255
+/// characters; its `datasets/` prefix is not counted.
 const MAX_MODEL_ID_LEN: usize = 255;
 
 /// Maximum revision length. The `version` column is VARCHAR(255).
@@ -98,7 +111,14 @@ const COMMIT_SHA_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// [`proxy_model_info`]).
 #[allow(clippy::result_large_err)]
 fn validate_model_coordinates(model_id: &str, revision: Option<&str>) -> Result<(), Response> {
-    validate_path_component("Model ID", model_id, MAX_MODEL_ID_LEN)?;
+    // A dataset arrives as `datasets/{id}`. The limit is on the ID the client
+    // sent, so a dataset gets the same room as a model (#7270).
+    let label = if model_id.starts_with(DATASET_PREFIX) {
+        "Dataset ID"
+    } else {
+        "Model ID"
+    };
+    validate_path_component(label, hub_repo_id(model_id), MAX_MODEL_ID_LEN)?;
     if let Some(revision) = revision {
         validate_path_component("Revision", revision, MAX_REVISION_LEN)?;
     }
@@ -295,6 +315,46 @@ fn relative_model_path<'a>(path: &'a str, name: &str, version: &str) -> &'a str 
         .unwrap_or(path)
 }
 
+/// The prefix that marks a model ID as a dataset (#7270).
+const DATASET_PREFIX: &str = "datasets/";
+
+/// The model ID a dataset is handled and stored under: `datasets/{dataset_id}`.
+///
+/// That is how the Hub itself spells a dataset in a resolve path
+/// (`datasets/{id}/resolve/{rev}/{file}`), so the stored path
+/// (`datasets/{id}/{rev}/{file}`), the upstream resolve path and the
+/// synthetic commit of a hosted revision all follow from the one value, and a
+/// dataset never collides with a model of the same name. `datasets` is a
+/// reserved namespace on the Hub, so no model ID starts with it.
+fn dataset_key(dataset_id: &str) -> String {
+    format!("{DATASET_PREFIX}{dataset_id}")
+}
+
+/// The ID a client knows a repository by: the dataset ID without its
+/// `datasets/` prefix, or the model ID as it is.
+fn hub_repo_id(model_id: &str) -> &str {
+    model_id.strip_prefix(DATASET_PREFIX).unwrap_or(model_id)
+}
+
+/// The Hub API path of a repository: `api/datasets/{id}` for a dataset,
+/// `api/models/{id}` for a model.
+fn hub_api_path(model_id: &str) -> String {
+    match model_id.strip_prefix(DATASET_PREFIX) {
+        Some(dataset_id) => format!("api/datasets/{dataset_id}"),
+        None => format!("api/models/{model_id}"),
+    }
+}
+
+/// 404 for a model or dataset the repository does not hold.
+fn repo_not_found(model_id: &str) -> Response {
+    let message = if model_id.starts_with(DATASET_PREFIX) {
+        "Dataset not found"
+    } else {
+        "Model not found"
+    };
+    (StatusCode::NOT_FOUND, message).into_response()
+}
+
 /// 404 for a revision this repository does not hold, with the
 /// `X-Error-Code: RevisionNotFound` header the Hub sends, which
 /// `huggingface_hub` turns into `RevisionNotFoundError`.
@@ -367,6 +427,152 @@ pub fn router() -> Router<SharedState> {
             "/:repo_key/:namespace/:name/resolve/:revision/*filename",
             get(download_file_namespaced),
         )
+        // Datasets (#7270): the same routes under the Hub's dataset paths.
+        // `datasets` is a static segment, so it wins over the `:model_id` and
+        // `:namespace` captures of the model resolve routes above.
+        .route("/:repo_key/api/datasets", get(list_datasets))
+        .route("/:repo_key/api/datasets/:dataset_id", get(dataset_info))
+        .route(
+            "/:repo_key/api/datasets/:namespace/:name",
+            get(dataset_info_namespaced),
+        )
+        .route(
+            "/:repo_key/api/datasets/:dataset_id/revision/:revision",
+            get(dataset_info_revision),
+        )
+        .route(
+            "/:repo_key/api/datasets/:namespace/:name/revision/:revision",
+            get(dataset_info_revision_namespaced),
+        )
+        .route(
+            "/:repo_key/api/datasets/:dataset_id/upload/:revision",
+            post(upload_dataset_file),
+        )
+        .route(
+            "/:repo_key/api/datasets/:namespace/:name/upload/:revision",
+            post(upload_dataset_file_namespaced),
+        )
+        .route(
+            "/:repo_key/api/datasets/:dataset_id/tree/:revision",
+            get(list_dataset_files),
+        )
+        .route(
+            "/:repo_key/api/datasets/:namespace/:name/tree/:revision",
+            get(list_dataset_files_namespaced),
+        )
+        .route(
+            "/:repo_key/datasets/:dataset_id/resolve/:revision/*filename",
+            get(download_dataset_file),
+        )
+        .route(
+            "/:repo_key/datasets/:namespace/:name/resolve/:revision/*filename",
+            get(download_dataset_file_namespaced),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Dataset routes (#7270)
+// ---------------------------------------------------------------------------
+//
+// Each hands the request to the model implementation under the dataset's
+// `datasets/{dataset_id}` key ([`dataset_key`]).
+
+/// `namespace/name` of a namespaced dataset route, as its model ID.
+fn namespaced_dataset_key(namespace: &str, name: &str) -> String {
+    dataset_key(&format!("{namespace}/{name}"))
+}
+
+async fn dataset_info(
+    State(state): State<SharedState>,
+    Path((repo_key, dataset_id)): Path<(String, String)>,
+) -> Result<Response, Response> {
+    model_info_impl(state, repo_key, dataset_key(&dataset_id), None).await
+}
+
+async fn dataset_info_namespaced(
+    State(state): State<SharedState>,
+    Path((repo_key, namespace, name)): Path<(String, String, String)>,
+) -> Result<Response, Response> {
+    let key = namespaced_dataset_key(&namespace, &name);
+    model_info_impl(state, repo_key, key, None).await
+}
+
+async fn dataset_info_revision(
+    State(state): State<SharedState>,
+    Path((repo_key, dataset_id, revision)): Path<(String, String, String)>,
+) -> Result<Response, Response> {
+    model_info_impl(state, repo_key, dataset_key(&dataset_id), Some(revision)).await
+}
+
+async fn dataset_info_revision_namespaced(
+    State(state): State<SharedState>,
+    Path((repo_key, namespace, name, revision)): Path<(String, String, String, String)>,
+) -> Result<Response, Response> {
+    let key = namespaced_dataset_key(&namespace, &name);
+    model_info_impl(state, repo_key, key, Some(revision)).await
+}
+
+async fn list_dataset_files(
+    State(state): State<SharedState>,
+    Path((repo_key, dataset_id, revision)): Path<(String, String, String)>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Response> {
+    list_files_impl(state, repo_key, dataset_key(&dataset_id), revision, query).await
+}
+
+async fn list_dataset_files_namespaced(
+    State(state): State<SharedState>,
+    Path((repo_key, namespace, name, revision)): Path<(String, String, String, String)>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Response> {
+    let key = namespaced_dataset_key(&namespace, &name);
+    list_files_impl(state, repo_key, key, revision, query).await
+}
+
+async fn upload_dataset_file(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((repo_key, dataset_id, revision)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Response> {
+    let key = dataset_key(&dataset_id);
+    upload_file_impl(state, auth, repo_key, key, revision, headers, body).await
+}
+
+async fn upload_dataset_file_namespaced(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((repo_key, namespace, name, revision)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Response> {
+    let key = namespaced_dataset_key(&namespace, &name);
+    upload_file_impl(state, auth, repo_key, key, revision, headers, body).await
+}
+
+async fn download_dataset_file(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((repo_key, dataset_id, revision, filename)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let key = dataset_key(&dataset_id);
+    download_file_impl(state, auth, repo_key, key, revision, filename, headers, ctx).await
+}
+
+type NamespacedFilePath = (String, String, String, String, String);
+
+async fn download_dataset_file_namespaced(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((repo_key, namespace, name, revision, filename)): Path<NamespacedFilePath>,
+    headers: HeaderMap,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let key = namespaced_dataset_key(&namespace, &name);
+    download_file_impl(state, auth, repo_key, key, revision, filename, headers, ctx).await
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +702,23 @@ async fn list_models(
     State(state): State<SharedState>,
     Path(repo_key): Path<String>,
 ) -> Result<Response, Response> {
+    list_repos_impl(state, repo_key, false).await
+}
+
+async fn list_datasets(
+    State(state): State<SharedState>,
+    Path(repo_key): Path<String>,
+) -> Result<Response, Response> {
+    list_repos_impl(state, repo_key, true).await
+}
+
+/// The models a repository holds, or (`datasets`) its datasets. The two are
+/// told apart by the `datasets/` prefix of the stored name ([`dataset_key`]).
+async fn list_repos_impl(
+    state: SharedState,
+    repo_key: String,
+    datasets: bool,
+) -> Result<Response, Response> {
     let repo = resolve_huggingface_repo(&state.db, &repo_key).await?;
 
     use sqlx::Row;
@@ -505,9 +728,11 @@ async fn list_models(
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 \
            AND a.is_deleted = false \
+           AND (LOWER(a.name) LIKE 'datasets/%') = $2 \
          ORDER BY LOWER(a.name), a.created_at DESC",
     )
     .bind(repo.id)
+    .bind(datasets)
     .fetch_all(&state.db)
     .await
     .map_err(super::db_err)?;
@@ -516,7 +741,7 @@ async fn list_models(
         .iter()
         .map(|row| {
             Ok(list_models_entry(
-                &row.try_get::<String, _>("name").map_err(super::db_err)?,
+                hub_repo_id(&row.try_get::<String, _>("name").map_err(super::db_err)?),
                 row.try_get("created_at").map_err(super::db_err)?,
                 row.try_get::<Option<serde_json::Value>, _>("metadata")
                     .map_err(super::db_err)?
@@ -620,7 +845,7 @@ async fn model_info_impl(
             {
                 return Ok(resp);
             }
-            return Err((StatusCode::NOT_FOUND, "Model not found").into_response());
+            return Err(repo_not_found(&model_id));
         }
     };
 
@@ -726,9 +951,10 @@ fn hosted_model_info_json(
         .iter()
         .map(|f| serde_json::json!({ "rfilename": f.rfilename, "size": f.size_bytes }))
         .collect();
+    let repo_id = hub_repo_id(model_id);
     let mut json = serde_json::json!({
-        "id": model_id,
-        "modelId": model_id,
+        "id": repo_id,
+        "modelId": repo_id,
         "sha": local_repo_commit_sha(model_id, revision),
         "disabled": false,
         "gated": false,
@@ -789,12 +1015,10 @@ async fn proxy_model_info(
     model_id: &str,
     revision: Option<&str>,
 ) -> Result<Option<Response>, Response> {
+    let api_path = hub_api_path(model_id);
     let upstream_path = match revision {
-        Some(rev) => format!(
-            "api/models/{model_id}/revision/{}",
-            encode_upstream_revision(rev)
-        ),
-        None => format!("api/models/{model_id}"),
+        Some(rev) => format!("{api_path}/revision/{}", encode_upstream_revision(rev)),
+        None => api_path,
     };
     proxy_hf_metadata_json(state, repo, &upstream_path).await
 }
@@ -1046,7 +1270,8 @@ fn tree_upstream_path(
     }
     let encoded = serializer.finish();
     let base = format!(
-        "api/models/{model_id}/tree/{}",
+        "{}/tree/{}",
+        hub_api_path(model_id),
         encode_upstream_revision(revision)
     );
     if encoded.is_empty() {
@@ -1299,7 +1524,8 @@ async fn fetch_upstream_commit_sha(
     let proxy = state.proxy_service.as_deref()?;
 
     let upstream_path = format!(
-        "api/models/{model_id}/revision/{}",
+        "{}/revision/{}",
+        hub_api_path(model_id),
         encode_upstream_revision(revision)
     );
     let fetch = proxy_helpers::proxy_fetch_capped_with_format(
@@ -1868,7 +2094,9 @@ async fn upload_file_impl(
     )
     .await?;
 
-    if staged.is_empty() {
+    // A dataset holds empty files as a matter of course (the label file of an
+    // image with nothing to label), so only a model refuses one (#7270).
+    if staged.is_empty() && !model_id.starts_with(DATASET_PREFIX) {
         return Err((StatusCode::BAD_REQUEST, "Empty file body").into_response());
     }
 
@@ -3903,6 +4131,19 @@ mod tests {
             validate_model_coordinates("gpt2", Some(&"v".repeat(MAX_REVISION_LEN + 1))).is_err()
         );
         assert!(validate_model_coordinates("gpt2\0", None).is_err());
+    }
+
+    #[test]
+    fn test_validate_model_coordinates_gives_a_dataset_id_the_full_length() {
+        // The `datasets/` prefix is ours, not the client's: it must not eat
+        // into the room a dataset ID gets.
+        let longest = dataset_key(&"a".repeat(MAX_MODEL_ID_LEN));
+        assert!(validate_model_coordinates(&longest, None).is_ok());
+        let too_long = dataset_key(&"a".repeat(MAX_MODEL_ID_LEN + 1));
+        assert!(validate_model_coordinates(&too_long, None).is_err());
+        // The other rules still bite on the dataset ID.
+        assert!(validate_model_coordinates(&dataset_key(""), None).is_err());
+        assert!(validate_model_coordinates(&dataset_key("acme/.."), None).is_err());
     }
 
     #[test]
@@ -6277,5 +6518,288 @@ mod cold_head_tests {
         assert_head_then_gets_fetch_once(state, cache.path(), server, &repo_key).await;
         tdh::cleanup_member_repo(&f.pool, member_id, &member_dir).await;
         f.teardown().await;
+    }
+}
+
+/// #7270: datasets are served by the model code paths under the
+/// `datasets/{dataset_id}` key.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod dataset_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    #[test]
+    fn dataset_key_round_trips_and_names_the_hub_api_path() {
+        let key = dataset_key("acme/faces");
+        assert_eq!(key, "datasets/acme/faces");
+        assert_eq!(namespaced_dataset_key("acme", "faces"), key);
+        assert_eq!(hub_repo_id(&key), "acme/faces");
+        assert_eq!(hub_repo_id("acme/faces"), "acme/faces");
+        assert_eq!(hub_api_path(&key), "api/datasets/acme/faces");
+        assert_eq!(hub_api_path(&dataset_key("squad")), "api/datasets/squad");
+        assert_eq!(hub_api_path("acme/faces"), "api/models/acme/faces");
+        assert_eq!(
+            tree_upstream_path(&key, "refs/pr/1", &TreeQuery::default(), None),
+            "api/datasets/acme/faces/tree/refs%2Fpr%2F1"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test-only body buffering for assertions (#1608).
+    async fn repo_not_found_names_the_kind() {
+        for (id, message) in [
+            ("datasets/acme/faces", "Dataset not found"),
+            ("acme/faces", "Model not found"),
+        ] {
+            let resp = repo_not_found(id);
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], message.as_bytes());
+        }
+    }
+
+    #[test]
+    fn hosted_dataset_info_reports_the_dataset_id() {
+        let key = dataset_key("acme/faces");
+        let json = hosted_model_info_json(&key, "main", &[], None);
+        assert_eq!(json["id"], "acme/faces");
+        assert_eq!(json["sha"], local_repo_commit_sha(&key, "main"));
+        // A model of the same name is another repository with another commit.
+        assert_ne!(json["sha"], local_repo_commit_sha("acme/faces", "main"));
+    }
+
+    async fn upload(fx: &tdh::Fixture, kind: &str, id: &str, filename: &str, body: &str) {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{}/api/{kind}/{id}/upload/main", fx.repo_key))
+            .header("x-filename", filename)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, resp) = tdh::send(fx.router_with_auth(super::router()), req).await;
+        assert!(
+            status.is_success(),
+            "upload {filename} failed: {status} {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    async fn get(fx: &tdh::Fixture, path: String) -> (StatusCode, Bytes) {
+        let uri = format!("/{}{path}", fx.repo_key);
+        tdh::send(fx.router_anon(super::router()), tdh::get(uri)).await
+    }
+
+    async fn get_json(fx: &tdh::Fixture, path: String) -> serde_json::Value {
+        let (status, body) = get(fx, path.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        serde_json::from_slice(&body).expect("a JSON body")
+    }
+
+    fn strings<'a>(value: &'a serde_json::Value, field: &str) -> Vec<&'a str> {
+        value
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|entry| entry[field].as_str().expect("a string field"))
+            .collect()
+    }
+
+    /// The requests `snapshot_download(repo_id, repo_type="dataset")` makes
+    /// against a hosted dataset: dataset info, the tree at the `sha` it
+    /// returned, then every file at `/datasets/<id>/resolve/<sha>/<file>`.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test-only body buffering for assertions (#1608).
+    async fn hosted_dataset_snapshot_sequence() {
+        let Some(fx) = tdh::Fixture::setup("local", "huggingface").await else {
+            return;
+        };
+        let id = "acme/faces";
+        upload(&fx, "datasets", id, "README.md", "# faces").await;
+        upload(&fx, "datasets", id, "data/train.csv", "a,b\n1,2\n").await;
+
+        let info = get_json(&fx, format!("/api/datasets/{id}/revision/main")).await;
+        assert_eq!(info["id"], id);
+        let sha = info["sha"].as_str().expect("sha").to_string();
+        assert_eq!(sha, local_repo_commit_sha(&dataset_key(id), "main"));
+        assert_eq!(
+            strings(&info["siblings"], "rfilename"),
+            ["README.md", "data/train.csv"]
+        );
+        // Without a revision the dataset's `main` is described.
+        let default = get_json(&fx, format!("/api/datasets/{id}")).await;
+        assert_eq!(default["sha"], sha.as_str());
+
+        let tree = get_json(&fx, format!("/api/datasets/{id}/tree/{sha}?recursive=true")).await;
+        assert_eq!(strings(&tree, "path"), ["README.md", "data/train.csv"]);
+        let top = get_json(&fx, format!("/api/datasets/{id}/tree/main")).await;
+        assert_eq!(strings(&top, "type"), ["file", "directory"]);
+
+        let (status, body) = get(&fx, format!("/datasets/{id}/resolve/{sha}/data/train.csv")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"a,b\n1,2\n");
+
+        fx.teardown().await;
+    }
+
+    /// A dataset and a model of the same name are two repositories, and each
+    /// listing holds its own kind only.
+    #[tokio::test]
+    async fn datasets_and_models_do_not_mix() {
+        let Some(fx) = tdh::Fixture::setup("local", "huggingface").await else {
+            return;
+        };
+        upload(&fx, "datasets", "acme/shared", "data.csv", "dataset").await;
+        upload(&fx, "datasets", "squad", "train.json", "{}").await;
+        upload(&fx, "models", "acme/shared", "config.json", "model").await;
+
+        let datasets = get_json(&fx, "/api/datasets".to_string()).await;
+        assert_eq!(strings(&datasets, "id"), ["acme/shared", "squad"]);
+        let models = get_json(&fx, "/api/models".to_string()).await;
+        assert_eq!(strings(&models, "id"), ["acme/shared"]);
+
+        // Each kind serves its own file under its own resolve path.
+        let (_, body) = get(
+            &fx,
+            "/datasets/acme/shared/resolve/main/data.csv".to_string(),
+        )
+        .await;
+        assert_eq!(&body[..], b"dataset");
+        let (_, body) = get(&fx, "/acme/shared/resolve/main/config.json".to_string()).await;
+        assert_eq!(&body[..], b"model");
+        for missing in [
+            "/datasets/acme/shared/resolve/main/config.json",
+            "/acme/shared/resolve/main/data.csv",
+        ] {
+            let (status, _) = get(&fx, missing.to_string()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        }
+
+        // A bare dataset id has its own routes too.
+        let info = get_json(&fx, "/api/datasets/squad/revision/main".to_string()).await;
+        assert_eq!(info["id"], "squad");
+        let default = get_json(&fx, "/api/datasets/squad".to_string()).await;
+        assert_eq!(default["sha"], info["sha"]);
+        let tree = get_json(&fx, "/api/datasets/squad/tree/main".to_string()).await;
+        assert_eq!(strings(&tree, "path"), ["train.json"]);
+        let (status, _) = get(&fx, "/datasets/squad/resolve/main/train.json".to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        fx.teardown().await;
+    }
+
+    /// A dataset file may be empty: it is stored, listed and served as zero
+    /// bytes. A model file still may not.
+    #[tokio::test]
+    async fn empty_dataset_file_is_stored_and_served() {
+        let Some(fx) = tdh::Fixture::setup("local", "huggingface").await else {
+            return;
+        };
+        upload(&fx, "datasets", "acme/faces", "labels/none.txt", "").await;
+
+        let tree = get_json(
+            &fx,
+            "/api/datasets/acme/faces/tree/main?recursive=true".to_string(),
+        )
+        .await;
+        assert_eq!(strings(&tree, "path"), ["labels/none.txt"]);
+        assert_eq!(tree[0]["size"], 0);
+        let (status, body) = get(
+            &fx,
+            "/datasets/acme/faces/resolve/main/labels/none.txt".to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/{}/api/models/acme/faces/upload/main",
+                fx.repo_key
+            ))
+            .header("x-filename", "empty.bin")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = tdh::send(fx.router_with_auth(super::router()), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn missing_dataset_is_404() {
+        let Some(fx) = tdh::Fixture::setup("local", "huggingface").await else {
+            return;
+        };
+        for path in [
+            "/api/datasets/acme/none",
+            "/api/datasets/none/revision/main",
+        ] {
+            let (status, body) = get(&fx, path.to_string()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(&body[..], b"Dataset not found", "{path}");
+        }
+        fx.teardown().await;
+    }
+
+    /// A Remote asks the Hub for a dataset under the Hub's dataset paths:
+    /// `api/datasets/{id}/...` for info and the tree,
+    /// `datasets/{id}/resolve/...` for a file.
+    #[tokio::test]
+    async fn remote_dataset_is_proxied_from_the_hubs_dataset_paths() {
+        use wiremock::matchers::{method, path as wm_path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(f) = tdh::Fixture::setup("remote", "huggingface").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let id = "acme/faces";
+        let info = serde_json::json!({"id": id, "sha": "a".repeat(40), "siblings": []});
+        let tree = serde_json::json!([{"type": "file", "path": "data/train.csv", "size": 8}]);
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/api/datasets/{id}/revision/main")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&info))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/api/datasets/{id}/tree/main")))
+            .and(query_param("recursive", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&tree))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!(
+                "/datasets/{id}/resolve/main/data/train.csv"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_string("a,b\n1,2\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, _cache) = tdh::rewire_remote_proxy(&f, &server.uri()).await;
+        let send = |path: String| {
+            let app = tdh::router_anon(super::router(), state.clone());
+            tdh::send(app, tdh::get(format!("/{}{path}", f.repo_key)))
+        };
+        let (info_status, info_body) = send(format!("/api/datasets/{id}/revision/main")).await;
+        let (tree_status, tree_body) =
+            send(format!("/api/datasets/{id}/tree/main?recursive=true")).await;
+        let (file_status, file_body) =
+            send(format!("/datasets/{id}/resolve/main/data/train.csv")).await;
+        f.teardown().await;
+
+        assert_eq!(info_status, StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_slice(&info_body).unwrap();
+        assert_eq!(got["id"], id);
+        assert_eq!(tree_status, StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_slice(&tree_body).unwrap();
+        assert_eq!(strings(&got, "path"), ["data/train.csv"]);
+        assert_eq!(file_status, StatusCode::OK);
+        assert_eq!(&file_body[..], b"a,b\n1,2\n");
     }
 }

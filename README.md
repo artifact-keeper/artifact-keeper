@@ -161,7 +161,7 @@ flowchart TD
 
 | Format | Ecosystem |
 |--------|-----------|
-| **HuggingFace** | Hub models (proxy and hosted; not datasets or Spaces) |
+| **HuggingFace** | Hub models and datasets (proxy and hosted; not Spaces) |
 | **ML Model** | Generic ML artifacts |
 | **MCP Registry** | Model Context Protocol server catalog (server.json, registry API v0.1; hosted) |
 
