@@ -103,10 +103,12 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(300);
 /// 32 MiB data and fragment queues it needs well under 256 MiB for a full
 /// desktop image; the cap stops a crafted image whose metadata tables
 /// decompress to far more than the image itself from exhausting the pod.
+#[cfg(target_os = "linux")]
 const UNSQUASHFS_ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// CPU-time rlimit on each `unsquashfs` child, in seconds: a backstop to the
 /// wall-clock timeouts that also holds when the host is heavily loaded.
+#[cfg(target_os = "linux")]
 const UNSQUASHFS_CPU_SECONDS: u64 = 300;
 
 /// `-da` / `-fr` queue sizes (MiB) for the extraction. The defaults are
