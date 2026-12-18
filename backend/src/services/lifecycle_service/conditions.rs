@@ -5,7 +5,7 @@
 //!                   { "type": "no_downloads_days", "value": 30 } ],
 //!   "min_keep": 5,
 //!   "match":   { "path_prefix": "v2/app/", "version_pattern": "^sha-" },
-//!   "exclude": { "versions": ["latest", "stable"] } }
+//!   "exclude": { "versions": ["latest", "stable"], "labels": { "retain": "true" } } }
 //! ```
 //!
 //! An artifact is deleted only when it meets **every** condition. Each
@@ -136,17 +136,17 @@ macro_rules! composite_condition {
     };
 }
 
-// Binds: $1 repository, $2 max_age window, $3 no_downloads window, $4..$7 the
-// shared filters, [$8 min_keep].
+// Binds: $1 repository, $2 max_age window, $3 no_downloads window, $4..$9 the
+// shared filters, [$10 min_keep].
 const COMPOSITE_SELECT_SQL: &str = retention_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
+    ["$4", "$5", "$6", "$7", "$8", "$9"],
     composite_condition!()
 );
 const COMPOSITE_MIN_KEEP_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
-    "$8",
+    ["$4", "$5", "$6", "$7", "$8", "$9"],
+    "$10",
     composite_condition!()
 );
 

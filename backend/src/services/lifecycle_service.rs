@@ -25,8 +25,13 @@
 //!
 //! ```json
 //! { "days": 14, "exclude": { "versions": ["latest", "stable"],
-//!                            "version_patterns": ["^v[0-9]+\\.[0-9]+\\.[0-9]+$"] } }
+//!                            "version_patterns": ["^v[0-9]+\\.[0-9]+\\.[0-9]+$"],
+//!                            "labels": { "retain": "true" } } }
 //! ```
+//!
+//! `exclude.labels` protects an artifact that carries every listed label
+//! (`artifact_labels`, #7223). An empty value (`{"retain": ""}`) matches the
+//! key with any value, the rule of a sync policy's `match_tags`.
 //!
 //! Unlike `tag_pattern_keep` -- which is a deletion pass in disguise, see
 //! above -- an exclusion is a genuine protection rule *within its policy*: it
@@ -42,7 +47,8 @@
 //! PostgreSQL regex (validated by PostgreSQL at create/update time) and is
 //! unanchored unless it uses `^` / `$`. `format` limits the policy to
 //! repositories of the given format (or formats): it runs in no other
-//! repository at all. `max_age_days`
+//! repository at all. `labels` limits the policy to artifacts that carry
+//! every listed label, with the same rules as `exclude.labels`. `max_age_days`
 //! additionally accepts `min_keep`: the newest N artifacts of each package
 //! (grouped and ordered exactly as `max_versions` groups them) survive even
 //! when they are past the age window (#2024):
@@ -170,6 +176,63 @@ macro_rules! version_pattern_predicate {
     };
 }
 
+/// The ids of the artifacts that meet every selector of `$labels_param`, a
+/// `JSONB` object of `key -> value` label selectors (#7223). A selector is met
+/// by an `artifact_labels` row with that key and, unless the selector's value
+/// is `""`, that value, the rule of a sync policy's `match_tags`. The key is
+/// unique per artifact, so an artifact meets them all when it matches as many
+/// rows as there are selectors.
+///
+/// Uncorrelated on purpose: the planner hashes it once per statement. The
+/// correlated `EXISTS` per candidate row was ten times slower (0.7 s against
+/// 62 ms for 200k artifacts, 20k of them labelled).
+macro_rules! labelled_artifacts {
+    ($labels_param:literal) => {
+        concat!(
+            "SELECT al.artifact_id FROM artifact_labels al\n        JOIN jsonb_each_text(",
+            $labels_param,
+            "::JSONB) want ON al.label_key = want.key\n         AND (want.value = '' OR al.label_value = want.value)\n        GROUP BY al.artifact_id\n        HAVING COUNT(*) = (SELECT COUNT(*) FROM jsonb_each_text(",
+            $labels_param,
+            "::JSONB))"
+        )
+    };
+}
+
+/// SQL fragment implementing `config.exclude.labels` (#7223): an artifact
+/// carrying every listed label is never selected. `$labels_param` is a
+/// `JSONB` bind of [`PolicyExclusions::labels`]. The empty object (no
+/// `exclude.labels`) makes the conjunct true for every row.
+macro_rules! label_exclusion_predicate {
+    ($alias:literal, $labels_param:literal) => {
+        concat!(
+            "    AND (",
+            $labels_param,
+            "::JSONB = '{}'::JSONB OR ",
+            $alias,
+            "id NOT IN (\n        ",
+            labelled_artifacts!($labels_param),
+            "\n    ))\n"
+        )
+    };
+}
+
+/// SQL fragment implementing `config.match.labels` (#7223): only artifacts
+/// carrying every listed label are candidates. `$labels_param` is a `JSONB`
+/// bind of [`PolicyFilters::labels`]. The empty object matches every row.
+macro_rules! label_match_predicate {
+    ($alias:literal, $labels_param:literal) => {
+        concat!(
+            "    AND (",
+            $labels_param,
+            "::JSONB = '{}'::JSONB OR ",
+            $alias,
+            "id IN (\n        ",
+            labelled_artifacts!($labels_param),
+            "\n    ))\n"
+        )
+    };
+}
+
 /// SQL fragment keeping registry-generated bookkeeping rows out of every
 /// policy: a protobuf module's label index (`modules/<owner>/<module>/_labels`,
 /// `version = '_labels'`) is not a release, and sweeping it wipes every label
@@ -187,22 +250,26 @@ macro_rules! bookkeeping_row_predicate {
 }
 
 /// Every per-policy row filter that is independent of the policy type: the
-/// exclusion list ([`exclusion_predicate!`]), the `match` scope
-/// ([`path_prefix_predicate!`], [`version_pattern_predicate!`]) and the
+/// exclusion list ([`exclusion_predicate!`], [`label_exclusion_predicate!`]),
+/// the `match` scope ([`path_prefix_predicate!`],
+/// [`version_pattern_predicate!`], [`label_match_predicate!`]) and the
 /// bookkeeping rows no policy may select ([`bookkeeping_row_predicate!`]).
 ///
 /// This is the one fragment every candidate query and every soft-delete
 /// appends, always bound through [`bind_policy_filters!`] in the same order
-/// (`versions`, `version_patterns`, `path_prefix`, `version_pattern`), so the
-/// dry-run preview and the live run cannot disagree about which artifacts are
-/// in scope (#2024). The four parameters are always consecutive and start at
-/// the `$versions_param` position.
+/// (`versions`, `version_patterns`, `path_prefix`, `version_pattern`,
+/// `exclude.labels`, `match.labels`), so the dry-run preview and the live run
+/// cannot disagree about which artifacts are in scope (#2024). The six
+/// parameters are always consecutive and start at the `$versions_param`
+/// position.
 macro_rules! policy_filter_predicate {
-    ($alias:literal, $versions_param:literal, $patterns_param:literal, $prefix_param:literal, $version_pattern_param:literal) => {
+    ($alias:literal, $versions_param:literal, $patterns_param:literal, $prefix_param:literal, $version_pattern_param:literal, $exclude_labels_param:literal, $match_labels_param:literal) => {
         concat!(
             exclusion_predicate!($alias, $versions_param, $patterns_param),
+            label_exclusion_predicate!($alias, $exclude_labels_param),
             path_prefix_predicate!($alias, $prefix_param),
             version_pattern_predicate!($alias, $version_pattern_param),
+            label_match_predicate!($alias, $match_labels_param),
             bookkeeping_row_predicate!($alias)
         )
     };
@@ -353,16 +420,24 @@ WHERE a.id = chosen.id
   AND a.updated_at = chosen.seen
 "#;
 
-/// Bind a [`PolicyFilters`] to the four consecutive parameters a
+/// Bind a [`PolicyFilters`] to the six consecutive parameters a
 /// [`policy_filter_predicate!`] expansion expects. Works for both
 /// `sqlx::query` and `sqlx::query_as` builders.
+///
+/// The statement is planned per call (`persistent(false)`). A cached one can
+/// switch to the generic plan after five runs, where the label conjuncts are
+/// not folded away for a policy without labels: 71 ms instead of 19 ms for
+/// 200k artifacts (#7223).
 macro_rules! bind_policy_filters {
     ($query:expr, $filters:expr) => {
         $query
+            .persistent(false)
             .bind(&$filters.exclusions.versions)
             .bind(&$filters.exclusions.version_patterns)
             .bind(&$filters.path_prefix)
             .bind(&$filters.version_pattern)
+            .bind(sqlx::types::Json(&$filters.exclusions.labels))
+            .bind(sqlx::types::Json(&$filters.labels))
     };
 }
 
@@ -538,7 +613,7 @@ macro_rules! max_versions_ranked_cte {
             "\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
             oci_tag_join!(),
             "WHERE a.repository_id = $1\n    AND a.is_deleted = false\n",
-            policy_filter_predicate!("a.", "$3", "$4", "$5", "$6"),
+            policy_filter_predicate!("a.", "$3", "$4", "$5", "$6", "$7", "$8"),
             "),\nranked AS (\n    SELECT id,\n           size_bytes,\n           updated_at,\n           ",
             retention_rank!(),
             " AS rn\n",
@@ -619,11 +694,20 @@ macro_rules! retention_from_where {
     };
 }
 
-/// Expand a `[versions, patterns, prefix, version_pattern]` parameter list
-/// into [`policy_filter_predicate!`] on alias `a.`.
+/// Expand a `[versions, patterns, prefix, version_pattern, exclude_labels,
+/// match_labels]` parameter list into [`policy_filter_predicate!`] on alias
+/// `a.`.
 macro_rules! filters_at {
-    ([$versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal]) => {
-        policy_filter_predicate!("a.", $versions, $patterns, $prefix, $version_pattern)
+    ([$versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $exclude_labels:literal, $match_labels:literal]) => {
+        policy_filter_predicate!(
+            "a.",
+            $versions,
+            $patterns,
+            $prefix,
+            $version_pattern,
+            $exclude_labels,
+            $match_labels
+        )
     };
 }
 
@@ -687,22 +771,29 @@ macro_rules! retention_ranked_select_sql {
     };
 }
 
-// Max-age binds: [$1 repository], days, the four filter parameters, [min_keep].
+// Max-age binds: [$1 repository], days, the six filter parameters, [min_keep].
 const MAX_AGE_SCOPED_SELECT_SQL: &str = retention_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
+    ["$3", "$4", "$5", "$6", "$7", "$8"],
     max_age_expired!("$2")
 );
-const MAX_AGE_GLOBAL_SELECT_SQL: &str =
-    retention_select_sql!("", ["$2", "$3", "$4", "$5"], max_age_expired!("$1"));
+const MAX_AGE_GLOBAL_SELECT_SQL: &str = retention_select_sql!(
+    "",
+    ["$2", "$3", "$4", "$5", "$6", "$7"],
+    max_age_expired!("$1")
+);
 const MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
-    "$7",
+    ["$3", "$4", "$5", "$6", "$7", "$8"],
+    "$9",
     max_age_expired!("$2")
 );
-const MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL: &str =
-    retention_ranked_select_sql!("", ["$2", "$3", "$4", "$5"], "$6", max_age_expired!("$1"));
+const MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL: &str = retention_ranked_select_sql!(
+    "",
+    ["$2", "$3", "$4", "$5", "$6", "$7"],
+    "$8",
+    max_age_expired!("$1")
+);
 
 /// Pick the candidate query of a max-age run. A dry run and the live run it
 /// previews read the identical row set from it. `min_keep` selects the ranked
@@ -749,7 +840,7 @@ macro_rules! no_downloads_idle {
 /// exclusion list that reached only one of the two copies would report an
 /// artifact as protected and then delete it.
 macro_rules! no_downloads_where {
-    ($alias:literal, $versions_parameter:literal, $patterns_parameter:literal, $prefix_parameter:literal, $version_pattern_parameter:literal) => {
+    ($alias:literal, $versions_parameter:literal, $patterns_parameter:literal, $prefix_parameter:literal, $version_pattern_parameter:literal, $exclude_labels_parameter:literal, $match_labels_parameter:literal) => {
         concat!(
             "WHERE ",
             $alias,
@@ -763,7 +854,9 @@ macro_rules! no_downloads_where {
                 $versions_parameter,
                 $patterns_parameter,
                 $prefix_parameter,
-                $version_pattern_parameter
+                $version_pattern_parameter,
+                $exclude_labels_parameter,
+                $match_labels_parameter
             )
         )
     };
@@ -772,7 +865,7 @@ macro_rules! no_downloads_where {
 /// Candidate query for a `no_downloads_days` policy.
 const NO_DOWNLOADS_SELECT_SQL: &str = concat!(
     "SELECT a.id, a.size_bytes, a.updated_at\nFROM artifacts a\n",
-    no_downloads_where!("a.", "$3", "$4", "$5", "$6")
+    no_downloads_where!("a.", "$3", "$4", "$5", "$6", "$7", "$8")
 );
 
 /// Delete `oci_tags` rows whose matching manifest artifact is soft-deleted.
@@ -1100,18 +1193,86 @@ pub(crate) fn parse_window_days(
 pub(crate) const EXCLUDE_CONFIG_KEY: &str = "exclude";
 
 /// The only keys accepted inside `config.exclude`.
-const EXCLUDE_ALLOWED_KEYS: [&str; 2] = ["versions", "version_patterns"];
+const EXCLUDE_ALLOWED_KEYS: [&str; 3] = ["versions", "version_patterns", LABELS_KEY];
+
+/// `exclude.labels` / `match.labels`: a JSON object of label selectors
+/// (#7223).
+const LABELS_KEY: &str = "labels";
+
+/// At most this many selectors in one `exclude.labels` or `match.labels`.
+pub(crate) const MAX_LABEL_SELECTORS: usize = 64;
+
+/// Label key and value limits of `artifact_labels` (migration 063).
+const MAX_LABEL_KEY_CHARS: usize = 128;
+const MAX_LABEL_VALUE_CHARS: usize = 256;
+
+/// Label selectors, `key -> value`. An artifact meets them when it carries
+/// every key, with that value or, for `""`, with any value.
+pub(crate) type LabelSelectors = std::collections::BTreeMap<String, String>;
+
+/// Parse `<block>.labels` (`exclude` or `match`): a JSON object of string
+/// values, a non-empty key of at most 128 characters and a value of at most
+/// 256, the `artifact_labels` limits. Anything else is a validation error, so
+/// a selector no label can meet fails at create time instead of protecting or
+/// selecting nothing. Absent is the empty set. An empty object is refused in
+/// `match`, where it would scope the policy to everything, like an empty
+/// `match.path_prefix`, and accepted in `exclude`, where it protects nothing.
+fn parse_label_selectors(
+    block: &serde_json::Map<String, serde_json::Value>,
+    block_name: &str,
+    allow_empty: bool,
+) -> Result<LabelSelectors> {
+    let Some(value) = block.get(LABELS_KEY) else {
+        return Ok(LabelSelectors::new());
+    };
+    let invalid =
+        |detail: &str| AppError::Validation(format!("{block_name}.{LABELS_KEY} {detail}"));
+    let labels = value
+        .as_object()
+        .ok_or_else(|| invalid("must be an object of label key to string value"))?;
+    if labels.is_empty() && !allow_empty {
+        return Err(invalid("must not be empty"));
+    }
+    if labels.len() > MAX_LABEL_SELECTORS {
+        return Err(invalid(&format!(
+            "has {} entries; at most {MAX_LABEL_SELECTORS} are allowed",
+            labels.len()
+        )));
+    }
+    let mut selectors = LabelSelectors::new();
+    for (key, value) in labels {
+        let value = value.as_str().ok_or_else(|| {
+            invalid(&format!(
+                "'{key}' must be a string (\"\" matches any value)"
+            ))
+        })?;
+        if key.is_empty() || key.chars().count() > MAX_LABEL_KEY_CHARS {
+            return Err(invalid(&format!(
+                "keys must be 1 to {MAX_LABEL_KEY_CHARS} characters"
+            )));
+        }
+        if value.chars().count() > MAX_LABEL_VALUE_CHARS {
+            return Err(invalid(&format!(
+                "values must be at most {MAX_LABEL_VALUE_CHARS} characters"
+            )));
+        }
+        selectors.insert(key.clone(), value.to_string());
+    }
+    Ok(selectors)
+}
 
 /// A policy's exclusion list: artifacts that must survive the policy no
 /// matter what its deletion condition matched.
 ///
-/// Both fields select on `artifacts.version`, which is the artifact's
-/// tag for OCI/Docker formats (`oci_tags.tag`, see `max_versions_ranked_cte!`)
-/// and the package version for everything else -- so one field expresses both
-/// "never delete the `latest` tag" and "never delete release 1.4.2" (#2024).
+/// `versions` and `version_patterns` select on `artifacts.version`, which is
+/// the artifact's tag for OCI/Docker formats (`oci_tags.tag`, see
+/// `max_versions_ranked_cte!`) and the package version for everything else
+/// -- so one field expresses both "never delete the `latest` tag" and "never
+/// delete release 1.4.2" (#2024). `labels` selects on the artifact's labels
+/// (#7223).
 ///
-/// An absent `config.exclude` yields `Self::default()` (two empty vectors),
-/// which makes [`exclusion_predicate!`] a no-op. That is what keeps every
+/// An absent `config.exclude` yields `Self::default()` (all empty), which
+/// makes [`exclusion_predicate!`] and [`label_exclusion_predicate!`] no-ops. That is what keeps every
 /// policy written before this feature selecting exactly the rows it selected
 /// before.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1124,12 +1285,15 @@ pub(crate) struct PolicyExclusions {
     /// (`["^v[0-9]+\\.[0-9]+\\.[0-9]+$"]`). Compiled by PostgreSQL at
     /// create/update time (#4461); use `\\y`, not `\\b`, for a word boundary.
     pub(crate) version_patterns: Vec<String>,
+    /// `exclude.labels`: an artifact carrying every one of these labels is
+    /// never deleted (`{"retain": "true"}`, #7223).
+    pub(crate) labels: LabelSelectors,
 }
 
 impl PolicyExclusions {
     /// True when no exclusion is configured, i.e. the SQL predicate is inert.
     pub(crate) fn is_empty(&self) -> bool {
-        self.versions.is_empty() && self.version_patterns.is_empty()
+        self.versions.is_empty() && self.version_patterns.is_empty() && self.labels.is_empty()
     }
 }
 
@@ -1173,29 +1337,30 @@ pub(crate) fn parse_exclusions(config: &serde_json::Value) -> Result<PolicyExclu
     let Some(exclude) = config.get(EXCLUDE_CONFIG_KEY) else {
         return Ok(PolicyExclusions::default());
     };
-    if !exclude.is_object() {
-        return Err(AppError::Validation(
-            "config 'exclude' must be an object with 'versions' and/or 'version_patterns'"
+    let map = exclude.as_object().ok_or_else(|| {
+        AppError::Validation(
+            "config 'exclude' must be an object with 'versions', 'version_patterns' and/or \
+             'labels'"
                 .to_string(),
-        ));
-    }
-    if let Some(map) = exclude.as_object() {
-        for key in map.keys() {
-            if !EXCLUDE_ALLOWED_KEYS.contains(&key.as_str()) {
-                return Err(AppError::Validation(format!(
-                    "unknown key 'exclude.{key}'. Allowed: {}",
-                    EXCLUDE_ALLOWED_KEYS.join(", ")
-                )));
-            }
+        )
+    })?;
+    for key in map.keys() {
+        if !EXCLUDE_ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(AppError::Validation(format!(
+                "unknown key 'exclude.{key}'. Allowed: {}",
+                EXCLUDE_ALLOWED_KEYS.join(", ")
+            )));
         }
     }
 
     let versions = parse_exclude_string_array(exclude, "versions")?;
     let version_patterns = parse_exclude_string_array(exclude, "version_patterns")?;
+    let labels = parse_label_selectors(map, EXCLUDE_CONFIG_KEY, true)?;
 
     Ok(PolicyExclusions {
         versions,
         version_patterns,
+        labels,
     })
 }
 
@@ -1206,7 +1371,12 @@ pub(crate) const MATCH_CONFIG_KEY: &str = "match";
 /// (repository, tag pattern) are deliberately rejected until they are
 /// implemented, so a config written for them fails instead of silently
 /// matching more.
-const MATCH_ALLOWED_KEYS: [&str; 3] = ["path_prefix", "version_pattern", MATCH_FORMAT_KEY];
+const MATCH_ALLOWED_KEYS: [&str; 4] = [
+    "path_prefix",
+    "version_pattern",
+    MATCH_FORMAT_KEY,
+    LABELS_KEY,
+];
 
 /// `config.match.format`: the repository formats a policy runs in (#2024).
 pub(crate) const MATCH_FORMAT_KEY: &str = "format";
@@ -1236,6 +1406,10 @@ pub(crate) struct PolicyFilters {
     /// `max_versions` ranking, so "keep the 5 newest" counts in-scope
     /// versions only.
     pub(crate) version_pattern: Option<String>,
+    /// `config.match.labels`: only artifacts carrying every one of these
+    /// labels are candidates (#7223). Empty matches all. Like the other
+    /// selectors it applies before `min_keep` / `max_versions` ranking.
+    pub(crate) labels: LabelSelectors,
 }
 
 /// Read one optional non-empty string selector out of `config.match`.
@@ -1262,7 +1436,8 @@ pub(crate) fn parse_match(config: &serde_json::Value) -> Result<(Option<String>,
     };
     let map = matcher.as_object().ok_or_else(|| {
         AppError::Validation(
-            "config 'match' must be an object with 'path_prefix', 'version_pattern' and/or 'format'"
+            "config 'match' must be an object with 'path_prefix', 'version_pattern', 'format' \
+             and/or 'labels'"
                 .to_string(),
         )
     })?;
@@ -1336,10 +1511,15 @@ pub(crate) fn parse_match_formats(config: &serde_json::Value) -> Result<Vec<Stri
 /// Parse a policy's [`PolicyFilters`] from its `config`.
 pub(crate) fn parse_policy_filters(config: &serde_json::Value) -> Result<PolicyFilters> {
     let (path_prefix, version_pattern) = parse_match(config)?;
+    let labels = match config.get(MATCH_CONFIG_KEY).and_then(|m| m.as_object()) {
+        Some(matcher) => parse_label_selectors(matcher, MATCH_CONFIG_KEY, false)?,
+        None => LabelSelectors::new(),
+    };
     Ok(PolicyFilters {
         exclusions: parse_exclusions(config)?,
         path_prefix,
         version_pattern,
+        labels,
     })
 }
 
@@ -2255,7 +2435,7 @@ impl LifecycleService {
         binds: &RetentionBinds<'_>,
     ) -> Result<PolicyExecutionResult> {
         let sql = with_held_children(select_sql, dry_run);
-        // [repository], each condition window, the four filter parameters,
+        // [repository], each condition window, the six filter parameters,
         // [min_keep]: positional, and lined up with the `$N` layout of the
         // statement the caller picked for exactly this shape.
         let mut query = sqlx::query_as::<_, HeldOutcome>(sqlx::AssertSqlSafe(&*sql));
@@ -2397,7 +2577,7 @@ impl LifecycleService {
         let filters = parse_policy_filters(&policy.config)?;
         // The same fragment every policy's candidate query carries, so the
         // exclusion list and the `match` scope apply here too.
-        let select_exclusion = policy_filter_predicate!("a.", "$3", "$4", "$5", "$6");
+        let select_exclusion = policy_filter_predicate!("a.", "$3", "$4", "$5", "$6", "$7", "$8");
 
         let select_sql = format!(
             r#"
@@ -2472,7 +2652,7 @@ impl LifecycleService {
             ) ds ON true
             WHERE a.repository_id = $1 AND a.is_deleted = false
             "#,
-            policy_filter_predicate!("a.", "$2", "$3", "$4", "$5"),
+            policy_filter_predicate!("a.", "$2", "$3", "$4", "$5", "$6", "$7"),
             held_by_live_index!(),
             "ORDER BY ds.last_downloaded_at ASC NULLS FIRST, a.created_at ASC\n"
         ));
