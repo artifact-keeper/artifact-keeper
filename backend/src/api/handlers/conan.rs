@@ -967,6 +967,139 @@ impl<V: ConanListed> ConanAnswer for Vec<V> {
     }
 }
 
+/// The recipe name of a Conan reference (`name/version[@user/channel]`).
+fn conan_reference_name(reference: &str) -> &str {
+    reference.split('/').next().unwrap_or(reference)
+}
+
+/// Which of `names` are recipe names held by a hosted member in `members`
+/// (#6500). A name a hosted member holds, in any version, belongs to the
+/// hosted members: the Remote members of the same virtual repository do not
+/// answer for it, so an upstream cannot add a version (say `acme/99.0` beside
+/// the internal `acme/1.0`) that a version range would then resolve to. A row
+/// still being uploaded counts: the name is claimed as soon as its upload
+/// starts. `members` is the caller-authorized set (#3323), so a hosted member
+/// the caller may not read claims nothing for that caller.
+async fn hosted_recipe_names(
+    db: &PgPool,
+    members: &[crate::models::repository::Repository],
+    names: &[&str],
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let hosted: Vec<uuid::Uuid> = members
+        .iter()
+        .filter(|m| m.repo_type.is_hosted())
+        .map(|m| m.id)
+        .collect();
+    if hosted.is_empty() || names.is_empty() {
+        return Ok(Default::default());
+    }
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    let held: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT a.name
+        FROM artifacts a
+        JOIN artifact_metadata am ON am.artifact_id = a.id
+        WHERE a.repository_id = ANY($1)
+          AND a.is_deleted = false
+          AND am.format = 'conan'
+          AND a.name = ANY($2)
+        "#,
+    )
+    .bind(hosted)
+    .bind(names)
+    .fetch_all(db)
+    .await?;
+    Ok(held.into_iter().collect())
+}
+
+/// Whether the Remote members of a virtual repository are shut out for the
+/// recipe `name` because a hosted member holds it ([`hosted_recipe_names`]).
+/// No query is made when there is no Remote member to shut out.
+async fn hosted_members_own_name(
+    db: &PgPool,
+    members: &[crate::models::repository::Repository],
+    name: &str,
+) -> Result<bool, Response> {
+    if !members
+        .iter()
+        .any(|m| m.repo_type == RepositoryType::Remote)
+    {
+        return Ok(false);
+    }
+    Ok(!hosted_recipe_names(db, members, &[name])
+        .await
+        .map_err(map_db_err)?
+        .is_empty())
+}
+
+/// Drop from a Remote member's search results every reference whose name a
+/// hosted member holds ([`hosted_recipe_names`]).
+async fn without_hosted_names(
+    db: &PgPool,
+    members: &[crate::models::repository::Repository],
+    mut references: Vec<String>,
+) -> Result<Vec<String>, Response> {
+    let names: Vec<&str> = references.iter().map(|r| conan_reference_name(r)).collect();
+    let held = hosted_recipe_names(db, members, &names)
+        .await
+        .map_err(map_db_err)?;
+    if !held.is_empty() {
+        references.retain(|r| !held.contains(conan_reference_name(r)));
+    }
+    Ok(references)
+}
+
+/// The file-download side of [`hosted_recipe_names`] (#6500): through a
+/// virtual repository, a file of a recipe name that a hosted member holds is
+/// served by the hosted members only, in priority order, and is a 404 when
+/// none of them has it. Without this the download walk is plain priority
+/// order, so a higher-priority Remote member could serve its upstream's bytes
+/// for a revision a hosted member holds. `Ok(None)` for any other repository
+/// or name: the caller keeps its untouched path.
+async fn hosted_only_virtual_download(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    name: &str,
+    upstream_path: &str,
+    artifact_path: &str,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Option<Result<Response, Response>>, Response> {
+    if repo.repo_type != RepositoryType::Virtual {
+        return Ok(None);
+    }
+    let members = proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id).await?;
+    if !hosted_members_own_name(&state.db, &members, name).await? {
+        return Ok(None);
+    }
+    let hosted: Vec<_> = members
+        .into_iter()
+        .filter(|m| m.repo_type.is_hosted())
+        .collect();
+    let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
+    let result = proxy_helpers::resolve_virtual_download_from_members(
+        hosted,
+        fallback,
+        state.proxy_service.as_deref(),
+        upstream_path,
+        Some(ctx),
+        |member_id, location| async move {
+            proxy_helpers::local_fetch_by_path(
+                &state.db,
+                state,
+                member_id,
+                &location,
+                artifact_path,
+            )
+            .await
+        },
+    )
+    .await;
+    Ok(Some(result.and_then(|found| {
+        proxy_helpers::stream_fetch_result(found, "application/octet-stream", None)
+    })))
+}
+
 /// Fold a Remote repository's upstream answer into `cached`, what its local
 /// cache answered (#3887). The upstream is not asked when the cache settled
 /// the query or when there is no upstream or proxy to ask. An upstream miss
@@ -1019,21 +1152,23 @@ where
 ///   ([`with_upstream_answer`]).
 /// * A virtual repository walks the members this caller may read (#3323) in
 ///   priority order, in two tiers (#6500). Hosted members answer first. Remote
-///   members are asked only when no hosted member holds the reference, so a
-///   recipe uploaded to a hosted member is never shadowed by, or mixed with, a
-///   public recipe of the same name, whatever the members' priorities. The
-///   rule is per query: a package query names its recipe revision, so a
-///   Remote member can add only binaries of that exact revision, as a Conan 2
-///   client does across its remotes. Each Remote member answers as a Remote
-///   repository does. One that fails is
+///   members are asked only when no hosted member holds a recipe named `name`,
+///   in any version ([`hosted_recipe_names`]), so a recipe uploaded to a
+///   hosted member is never shadowed by, mixed with, or outranked by a newer
+///   version of, a public recipe of the same name, whatever the members'
+///   priorities. A query the hosted members cannot answer for a name they
+///   hold is a miss, and no upstream is asked. Each Remote member answers as
+///   a Remote repository does. One that fails is
 ///   passed over, and the first failure is the answer only when no member
 ///   found anything: a 404 would send a multi-remote Conan client on to its
 ///   next remote (#3887).
+#[allow(clippy::too_many_arguments)]
 async fn conan_metadata_answer<'p, T, L, LF, U, UF>(
     db: &PgPool,
     proxy: Option<&'p crate::services::proxy_service::ProxyService>,
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
+    name: &str,
     local: L,
     upstream: U,
 ) -> Result<T, Response>
@@ -1065,7 +1200,7 @@ where
             return Ok(answer);
         }
     }
-    if answer.found() {
+    if answer.found() || hosted_members_own_name(db, &members, name).await? {
         return Ok(answer);
     }
 
@@ -1340,7 +1475,8 @@ async fn search(
     if repo.repo_type == RepositoryType::Virtual {
         // Walk virtual members in priority order. Hosted members are queried
         // directly; remote members are forwarded to their upstream. Each
-        // member's results are merged and deduped.
+        // member's results are merged and deduped, without a Remote member's
+        // references to a name that a hosted member holds.
         // Caller-authorized member walk (#3323): recipe references, revisions,
         // package ids and file names are content, so a member this caller may
         // not read directly contributes none of them.
@@ -1365,6 +1501,9 @@ async fn search(
                         &pattern,
                     )
                     .await;
+                    // A name a hosted member holds is listed from the hosted
+                    // members only (#6500).
+                    let remote = without_hosted_names(&state.db, &members, remote).await?;
                     push(remote, &mut seen, &mut results);
                 }
             }
@@ -1457,6 +1596,7 @@ async fn recipe_latest(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| latest_recipe_revision_for_repo(db, id, n, v, u, c),
         move |proxy, id, key, url| async move {
             recipe_latest_from_remote(proxy, id, &key, &url, n, v, u, c).await
@@ -1561,6 +1701,7 @@ async fn recipe_revisions(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| recipe_revisions_for_repo(db, id, n, v, u, c),
         move |proxy, id, key, url| async move {
             recipe_revisions_from_remote(proxy, id, &key, &url, n, v, u, c)
@@ -1900,6 +2041,9 @@ async fn recipe_package_search(
         // not read directly contributes none of them.
         let members =
             proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id).await?;
+        // A name a hosted member holds gets its binaries from the hosted
+        // members only (#6500).
+        let hosted_only = hosted_members_own_name(&state.db, &members, &name).await?;
         for member in &members {
             if member.repo_type.is_hosted() {
                 let location = proxy_helpers::repo_info_from_member(member).storage_location();
@@ -1910,7 +2054,7 @@ async fn recipe_package_search(
                 .await?;
                 recipe_found |= exists;
                 add_local(&mut packages, ids);
-            } else if member.repo_type == RepositoryType::Remote {
+            } else if member.repo_type == RepositoryType::Remote && !hosted_only {
                 if let (Some(upstream_url), Some(proxy)) = (
                     member.upstream_url.as_deref(),
                     state.proxy_service.as_deref(),
@@ -2066,6 +2210,7 @@ async fn recipe_files_list(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| recipe_files_list_for_repo(db, id, n, v, u, c, rrev),
         move |proxy, id, key, url| async move {
             recipe_files_list_from_remote(proxy, id, &key, &url, n, v, u, c, rrev)
@@ -2149,6 +2294,19 @@ async fn recipe_file_download(
             // through the inline scan-and-block gate.
             let scan_path =
                 build_recipe_upstream_path(&name, &version, &user, &channel, &revision, &file_path);
+            if let Some(served) = hosted_only_virtual_download(
+                &state,
+                auth.as_ref(),
+                &repo,
+                &name,
+                &scan_path,
+                &artifact_path,
+                &ctx,
+            )
+            .await?
+            {
+                return served;
+            }
             if let Some(served) = serve_scanned_conan_file_download(
                 &state,
                 auth.as_ref(),
@@ -3133,6 +3291,7 @@ async fn package_latest(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| latest_package_revision_for_repo(db, id, n, v, rrev, pid),
         move |proxy, id, key, url| async move {
             package_latest_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid).await
@@ -3240,6 +3399,7 @@ async fn package_revisions(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| package_revisions_for_repo(db, id, n, v, rrev, pid),
         move |proxy, id, key, url| async move {
             package_revisions_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid)
@@ -3368,6 +3528,7 @@ async fn package_files_list(
         state.proxy_service.as_deref(),
         auth.as_ref(),
         &repo,
+        n,
         move |id| package_files_list_for_repo(db, id, n, v, u, c, rrev, pid, prev),
         move |proxy, id, key, url| async move {
             package_files_list_from_remote(proxy, id, &key, &url, n, v, u, c, rrev, pid, prev)
@@ -3491,6 +3652,19 @@ async fn package_file_download(
                 &pkg_revision,
                 &file_path,
             );
+            if let Some(served) = hosted_only_virtual_download(
+                &state,
+                auth.as_ref(),
+                &repo,
+                &name,
+                &scan_path,
+                &artifact_path,
+                &ctx,
+            )
+            .await?
+            {
+                return served;
+            }
             if let Some(served) = serve_scanned_conan_file_download(
                 &state,
                 auth.as_ref(),
@@ -11405,6 +11579,17 @@ mod not_found_3887 {
         remote_public: bool,
         hosted_rev: Option<&str>,
     ) -> Option<Vec<(String, StatusCode, String)>> {
+        probe_virtual_remote_uris(upstream, remote_public, hosted_rev, remote_probe_uris).await
+    }
+
+    /// [`probe_virtual_remote`] for the URIs `uris` builds from the virtual
+    /// repository's key.
+    async fn probe_virtual_remote_uris(
+        upstream: &str,
+        remote_public: bool,
+        hosted_rev: Option<&str>,
+        uris: fn(&str) -> Vec<String>,
+    ) -> Option<Vec<(String, StatusCode, String)>> {
         let fx = tdh::Fixture::setup("virtual", "conan").await?;
         let mut members =
             vec![tdh::attach_remote_member(&fx.pool, fx.repo_id, "conan", upstream, 1).await];
@@ -11431,7 +11616,7 @@ mod not_found_3887 {
         let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
         let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
         let mut out = Vec::new();
-        for uri in remote_probe_uris(&fx.repo_key) {
+        for uri in uris(&fx.repo_key) {
             let app = tdh::router_anon(super::router(), state.clone());
             let (status, body) = send(app, tdh::get(uri.clone())).await;
             out.push((uri, status, text(&body)));
@@ -11513,6 +11698,111 @@ mod not_found_3887 {
             assert!(body.contains("\"hosted\""), "{uri}: body={body}");
             assert!(!body.contains("\"rr\""), "{uri}: body={body}");
         }
+        // The upstream's revision `rr` of the hosted name does not exist
+        // through the virtual: its files, binaries and package revisions are
+        // misses, and the upstream is never asked about the name.
+        for (uri, status, body) in &results[2..] {
+            assert_eq!(*status, StatusCode::NOT_FOUND, "{uri}: body={body}");
+        }
+        let asked = server.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "upstream was asked: {asked:?}");
+    }
+
+    /// Every probe of [`remote_probe_uris`] for `up/2.0`, a version only the
+    /// upstream has, then the recipe search.
+    fn upstream_only_version_uris(key: &str) -> Vec<String> {
+        let mut uris: Vec<String> = remote_probe_uris(key)
+            .into_iter()
+            .map(|uri| uri.replace("/up/1.0/", "/up/2.0/"))
+            .collect();
+        uris.push(format!("/{key}/v2/conans/search?q=*"));
+        uris
+    }
+
+    /// Hosted-first is per recipe NAME (#6500 review): with `up/1.0` in a
+    /// hosted member, the upstream's `up/2.0` is not listed by `/search` and
+    /// not answered by any metadata endpoint, so a client resolving
+    /// `up/[>=1.0]` through the virtual cannot be handed the upstream's
+    /// version. The upstream is asked for the search only, and its other
+    /// names are still listed.
+    #[tokio::test]
+    async fn virtual_hosted_name_shuts_out_remote_versions() {
+        let rev = serde_json::json!({"revision": "rr", "time": "2026-01-01T00:00:00Z"});
+        let body = serde_json::json!({
+            "revision": "rr",
+            "time": "2026-01-01T00:00:00Z",
+            "revisions": [rev],
+            "files": {"conanfile.py": {}},
+            "results": ["up/2.0", "zlib/1.3"],
+        });
+        let server =
+            upstream_answering(wiremock::ResponseTemplate::new(200).set_body_json(body)).await;
+        let Some(results) = probe_virtual_remote_uris(
+            &server.uri(),
+            true,
+            Some("hosted"),
+            upstream_only_version_uris,
+        )
+        .await
+        else {
+            return;
+        };
+        let (search, metadata) = results.split_last().expect("probes");
+        for (uri, status, body) in metadata {
+            assert_eq!(*status, StatusCode::NOT_FOUND, "{uri}: body={body}");
+        }
+        let (uri, status, body) = search;
+        assert_eq!(*status, StatusCode::OK, "{uri}: body={body}");
+        assert!(body.contains("\"up/1.0@_/_\""), "{uri}: body={body}");
+        assert!(body.contains("\"zlib/1.3\""), "{uri}: body={body}");
+        assert!(!body.contains("up/2.0"), "{uri}: body={body}");
+        for request in server.received_requests().await.unwrap_or_default() {
+            assert_eq!(request.url.path(), "/v2/conans/search", "{request:?}");
+        }
+    }
+
+    /// Recipe and package file downloads of the hosted name `up`: a file of
+    /// the hosted revision, then files of the upstream's revision `rr`.
+    fn hosted_name_file_uris(key: &str) -> Vec<String> {
+        let base = format!("/{key}/v2/conans/up/1.0/_/_/revisions");
+        vec![
+            format!("{base}/hosted/files/conanfile.py"),
+            format!("{base}/rr/files/conanfile.py"),
+            format!("{base}/rr/files/conan_export.tgz"),
+            format!("{base}/rr/packages/pid/revisions/p1/files/conan_package.tgz"),
+        ]
+    }
+
+    /// File downloads follow the per-name rule (#6500 review): the Remote
+    /// member at the HIGHER priority is never asked for a file of a name the
+    /// hosted member holds, so it cannot serve its upstream's bytes for a
+    /// hosted revision, and its own revisions of that name are 404.
+    #[tokio::test]
+    async fn virtual_hosted_name_files_are_never_fetched_from_remote_member() {
+        let server =
+            upstream_answering(wiremock::ResponseTemplate::new(200).set_body_string("UPSTREAM"))
+                .await;
+        let Some(results) =
+            probe_virtual_remote_uris(&server.uri(), true, Some("hosted"), hosted_name_file_uris)
+                .await
+        else {
+            return;
+        };
+        for (uri, status, body) in &results {
+            assert_ne!(body, "UPSTREAM", "{uri}: status={status}");
+        }
+        for (uri, status, body) in &results[1..] {
+            assert_eq!(*status, StatusCode::NOT_FOUND, "{uri}: body={body}");
+        }
+        let asked = server.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "upstream was asked: {asked:?}");
+    }
+
+    #[test]
+    fn conan_reference_name_is_the_part_before_the_version() {
+        assert_eq!(super::conan_reference_name("zlib/1.3"), "zlib");
+        assert_eq!(super::conan_reference_name("zlib/1.3@user/stable"), "zlib");
+        assert_eq!(super::conan_reference_name("zlib"), "zlib");
     }
 
     /// Review N2: the no-leak claim, pinned properly. Through the real
