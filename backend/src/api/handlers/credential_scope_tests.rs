@@ -693,14 +693,12 @@ mod tests {
     // Promotion order.
     // -----------------------------------------------------------------------------
 
-    /// The JWT form only: a restricted JWT is not an admin and carries no
-    /// `promote:artifacts` capability (that takes an API token), so it is
-    /// refused before the source is looked up. A STORED restricted token with
-    /// the `admin` scope is promote-capable and reaches the lookup; it, and
-    /// the hidden source of any caller that may promote, are in
-    /// `credential_scope_router_tests`.
+    /// The JWT form of a restricted `admin`-scope token: it is not an admin, but
+    /// its scope still grants `promote:artifacts`, so it reaches the lookup and
+    /// a source outside the token answers like a missing one. The STORED token
+    /// form is in `credential_scope_router_tests`.
     #[tokio::test]
-    async fn promotion_by_a_restricted_admin_jwt_is_refused_before_any_lookup() {
+    async fn promotion_by_a_restricted_admin_jwt_cannot_probe_outside_the_token() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
@@ -732,8 +730,8 @@ mod tests {
         .await;
         remove_repos(&fx.pool, &[hidden.repo, tgt.repo]).await;
         fx.teardown().await;
-        forbidden(result, "a source outside the token");
-        forbidden(absent, "a source that does not exist");
+        not_found(result, "a source outside the token");
+        not_found(absent, "a source that does not exist");
     }
 
     // -----------------------------------------------------------------------------
