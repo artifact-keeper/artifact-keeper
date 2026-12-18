@@ -144,6 +144,10 @@ an account disabled, deleted, locked or turned into a service account since
 approving receives nothing, and one that lost admin loses the admin-only
 scopes.
 
+A device session granted `promote:artifacts` can promote artifacts individually
+or in bulk and reject staged artifacts. The scope does not grant admin access
+or allow `skip_policy_check`. Repository and approval checks still apply.
+
 An approval is measured from the moment the approving session token was
 issued, not from the click. If, after that token was issued, anything
 invalidated the approver's sessions, the token cannot approve (verify, approve
