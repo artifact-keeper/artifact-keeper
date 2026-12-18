@@ -832,7 +832,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15; the toolchain input picks the compiler
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       # Bounded (#6272): each download attempt is capped and retried on
@@ -915,11 +915,11 @@ jobs:
       #   cargo-audit      reads the embedded graph back out, so the claim is
       #                    checked here rather than asserted in a doc
       - name: Install SBOM tooling
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Exact versions (#6178): the ones v1.12.3 resolved from @latest.
           # Keep them equal to release-cli-caches.yml's.
-          tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.10,cargo-audit@0.23.0
+          tool: cargo-auditable@0.7.8,cargo-cyclonedx@0.5.10,cargo-audit@0.23.0
 
       # The build below is `--locked` (#6180): it builds the committed
       # Cargo.lock, the one `cargo audit` checked, or fails. This step used to

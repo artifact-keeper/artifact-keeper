@@ -1221,7 +1221,7 @@ jobs:
       # output. Dropping `auditable` from Dockerfile.backend fails here.
       # Advisories it prints do not block (see the script's header).
       - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Same pin as release.yml and ci.yml (#6178).
           tool: cargo-audit@0.23.0

@@ -147,14 +147,10 @@ impl ArtifactFilter {
             }
         }
 
-        if self.exclude_paths.iter().any(|pattern| {
+        !self.exclude_paths.iter().any(|pattern| {
             let sql_pattern = pattern.replace('*', "%");
             sql_like_match(artifact_path, &sql_pattern)
-        }) {
-            return false;
-        }
-
-        true
+        })
     }
 
     /// Check whether an artifact passes this filter, including tag constraints.

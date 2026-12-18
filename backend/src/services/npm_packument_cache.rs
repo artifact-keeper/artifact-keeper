@@ -2265,7 +2265,7 @@ mod tests {
                 .push(flight_key.to_string());
             let granted = self
                 .lease_grants
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             if !granted {
                 return Ok(None);
@@ -2287,7 +2287,7 @@ mod tests {
                 .push((flight_key.to_string(), token.to_string()));
             let failed = self
                 .release_failures_remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             if failed {
                 return Err(SharedCacheUnavailable);

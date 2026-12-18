@@ -998,7 +998,7 @@ async fn exchange(
     deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Option<bytes::Bytes>), String> {
     let run = async {
-        let resp = app.oneshot(req).await.map_err(|e| e.to_string())?;
+        let Ok(resp) = app.oneshot(req).await;
         let status = resp.status();
         let body = if want_body && status.is_success() {
             #[allow(clippy::disallowed_methods)]

@@ -9,7 +9,7 @@ FROM registry.access.redhat.com/ubi9/ubi:9.9 AS rust-base
 # mismatch does not fail — it silently downloads a second toolchain and builds
 # with the file's version, leaving this ARG looking authoritative while being
 # dead weight. scripts/ci/check-toolchain-pin.sh does not cover Dockerfiles.
-ARG RUST_VERSION=1.98.0
+ARG RUST_VERSION=1.100.1
 ARG PROTOC_VERSION=36.1
 # Build tools at exact versions, so the builder stage is reproducible (#6180).
 # cargo-chef is installed from crates.io with its own lockfile (`--locked`);
@@ -21,9 +21,9 @@ ARG PROTOC_VERSION=36.1
 # the same tool. Refresh both sums when the version moves, from the release's
 # cargo-auditable-<arch>-unknown-linux-musl.tar.xz.sha256 assets.
 ARG CARGO_CHEF_VERSION=0.1.78
-ARG CARGO_AUDITABLE_VERSION=0.7.7
-ARG CARGO_AUDITABLE_SHA256_X86_64=7676443367c5e33d9fb22acef63cccb5e9202de12dae1b0579995eb3e2bc7a18
-ARG CARGO_AUDITABLE_SHA256_AARCH64=c324af56990601354bbf40080f582ba46f8ec8b807a1388e25bb7e429d285c18
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+ARG CARGO_AUDITABLE_SHA256_X86_64=6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033
+ARG CARGO_AUDITABLE_SHA256_AARCH64=3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5
 
 # sha256 of the protoc release assets, per architecture. Fetching over HTTPS
 # authenticates the host, not the bytes; these pin the bytes. Refresh both when

@@ -451,14 +451,10 @@ fn scrub_json_pii(value: &serde_json::Value, level: ScrubLevel) -> serde_json::V
                         "cookie",
                         "session",
                     ];
-                    if level != ScrubLevel::Minimal
-                        && sensitive_keys
+                    level == ScrubLevel::Minimal
+                        || !sensitive_keys
                             .iter()
                             .any(|k| key.to_lowercase().contains(k))
-                    {
-                        return false;
-                    }
-                    true
                 })
                 .map(|(k, v)| (k.clone(), scrub_json_pii(v, level)))
                 .collect();

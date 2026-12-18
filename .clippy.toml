@@ -9,7 +9,7 @@
 # `rust-version = 1.85`, i.e. a floor the workspace could not have honoured
 # anyway. Keep it equal to the pinned channel and bump both together;
 # scripts/ci/check-toolchain-pin.sh fails the build if they disagree.
-msrv = "1.98.0"
+msrv = "1.100.1"
 
 # Streaming-invariant enforcement gate — Part of #1608 (Core Invariant ①).
 #
