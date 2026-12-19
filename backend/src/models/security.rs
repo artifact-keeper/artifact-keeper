@@ -724,6 +724,10 @@ pub struct ScanFinding {
     pub created_at: DateTime<Utc>,
     /// `vulnerability`, `malicious` or `policy` (#3013). See [`FindingClass`].
     pub finding_class: String,
+    /// How firmly the finding was matched to the installed version (#5179).
+    /// One of the `MatchBasis` tokens; `unknown` for legacy rows.
+    #[serde(default)]
+    pub match_basis: String,
 }
 
 /// Materialized security score for a repository.
@@ -1105,6 +1109,56 @@ impl FindingClass {
     }
 }
 
+/// How firmly a finding was matched to the installed version (#5179),
+/// persisted as `scan_findings.match_basis` / `proxy_scan_findings.match_basis`.
+///
+/// The value records the evidence behind the match, not its severity. A weakly
+/// matched finding still counts toward policy and gating by default; this field
+/// exists so operators and policy can tell strong version evidence apart from
+/// weaker matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchBasis {
+    /// No basis recorded (legacy rows or a source that was not classified).
+    #[default]
+    Unknown,
+    /// The installed version was evaluated against a bounded version range.
+    VersionEvaluated,
+    /// The advisory reported no usable version bounds (or only GIT ranges).
+    NoVersionBounds,
+    /// The component identity match was ambiguous (for example a CPE match).
+    AmbiguousIdentity,
+    /// The scanner reported the match but gave no detail we can assert here.
+    EngineReported,
+}
+
+impl MatchBasis {
+    /// Every value the `scan_findings.match_basis` CHECK accepts.
+    pub const ALL: [MatchBasis; 5] = [
+        MatchBasis::Unknown,
+        MatchBasis::VersionEvaluated,
+        MatchBasis::NoVersionBounds,
+        MatchBasis::AmbiguousIdentity,
+        MatchBasis::EngineReported,
+    ];
+
+    /// The persisted / wire token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchBasis::Unknown => "unknown",
+            MatchBasis::VersionEvaluated => "version_evaluated",
+            MatchBasis::NoVersionBounds => "no_version_bounds",
+            MatchBasis::AmbiguousIdentity => "ambiguous_identity",
+            MatchBasis::EngineReported => "engine_reported",
+        }
+    }
+
+    /// Parse a persisted / query token (exact, lowercase).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
 /// Which vulnerability database a scan ran against (#3014), persisted as
 /// `scan_results.vuln_db_version` / `vuln_db_published_at` (migration 259).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1149,6 +1203,8 @@ pub struct RawFinding {
     pub source_url: Option<String>,
     /// What kind of finding this is (#3013).
     pub finding_class: FindingClass,
+    /// How firmly the finding was matched to the installed version (#5179).
+    pub match_basis: MatchBasis,
 }
 
 /// A CVE-identified finding retained from an inline proxy scan so it can be
@@ -1179,6 +1235,9 @@ pub struct ProxyFinding {
     /// most actionable field for an operator whose build was just blocked.
     pub fixed_version: Option<String>,
     pub title: Option<String>,
+    /// How firmly the finding was matched to the installed version (#5179).
+    #[serde(default)]
+    pub match_basis: String,
 }
 
 /// A package observed by a scanner during inventory enumeration, regardless
