@@ -2399,7 +2399,9 @@ fn ticket_path_allowed(bound_path: Option<&str>, request_path: &str) -> bool {
 ///
 /// Wraps [`AuthConfigService::validate_download_ticket`], which atomically
 /// deletes the ticket on success (single-use enforcement) and rejects expired
-/// tickets via `expires_at > NOW()`. After the ticket is consumed, the
+/// tickets via `expires_at > NOW()`. A `HEAD` uses
+/// [`AuthConfigService::peek_download_ticket`] instead, which applies the same
+/// checks and does not consume the ticket. After the ticket is resolved, the
 /// owning user is loaded so the resulting extension carries the same identity
 /// downstream handlers see for any other auth method.
 async fn try_resolve_ticket_auth(
@@ -2412,12 +2414,17 @@ async fn try_resolve_ticket_auth(
         return None;
     }
 
-    let redeemed =
-        crate::services::auth_config_service::AuthConfigService::validate_download_ticket(
-            db, ticket,
-        )
-        .await
-        .ok()?;
+    // A `HEAD` checks the ticket without consuming it: go-getter (Terraform
+    // and OpenTofu module archives) sends a `HEAD` before every `GET` of the
+    // same URL, and a consumed ticket would fail that `GET` (#7339). A `HEAD`
+    // returns no body, and the `GET` is still the single use.
+    use crate::services::auth_config_service::AuthConfigService;
+    let redeemed = if *method == Method::HEAD {
+        AuthConfigService::peek_download_ticket(db, ticket).await
+    } else {
+        AuthConfigService::validate_download_ticket(db, ticket).await
+    }
+    .ok()?;
 
     if !ticket_path_allowed(redeemed.resource_path.as_deref(), request_path) {
         // Ticket has been consumed by validate_download_ticket; treat the
@@ -8759,6 +8766,67 @@ mod tests {
         let pool = lazy_pool();
         let got = try_resolve_ticket_auth(&pool, "no-such-ticket", &Method::GET, "/x").await;
         assert!(got.is_none(), "DB error must surface as None, not a panic");
+    }
+
+    /// go-getter (Terraform and OpenTofu module archives) sends a `HEAD`
+    /// before the `GET` of the same ticketed URL (#7339). The `HEAD` must
+    /// authenticate without consuming the ticket, and the `GET` stays the
+    /// single use: a second `GET` with the same ticket is refused.
+    #[tokio::test]
+    async fn test_try_resolve_ticket_auth_head_does_not_consume_7339() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::AuthConfigService;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        let ticket = AuthConfigService::create_download_ticket_with_ttl(
+            &fx.pool,
+            fx.user_id,
+            &AccessScope::Admin,
+            "terraform-module-archive",
+            Some(path),
+            600,
+        )
+        .await
+        .expect("mint ticket");
+
+        let wrong_path_head =
+            try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, "/other").await;
+        let head_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+        let head_2 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+        let get_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::GET, path).await;
+        let get_2 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::GET, path).await;
+        let head_after = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+
+        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await;
+        let user_id = fx.user_id;
+        fx.teardown().await;
+
+        assert!(
+            wrong_path_head.is_none(),
+            "a HEAD for another path must not authenticate"
+        );
+        assert_eq!(head_1.map(|a| a.user_id), Some(user_id), "first HEAD");
+        assert_eq!(
+            head_2.map(|a| a.user_id),
+            Some(user_id),
+            "a HEAD must not consume the ticket"
+        );
+        assert_eq!(
+            get_1.map(|a| a.user_id),
+            Some(user_id),
+            "the GET after the HEADs must authenticate"
+        );
+        assert!(get_2.is_none(), "the GET consumes the ticket: single use");
+        assert!(
+            head_after.is_none(),
+            "a consumed ticket authenticates nothing"
+        );
     }
 
     #[tokio::test]

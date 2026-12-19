@@ -1469,7 +1469,8 @@ async fn virtual_module_download(
             crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
             let archive = hosted_module_archive_type(state, &info, artifact_id, coords).await;
             let location = coords.archive_url(&repo.key, archive, None);
-            let location = with_module_archive_ticket(state, auth, coords, &repo.key, location).await;
+            let location =
+                with_module_archive_ticket(state, auth, coords, &repo.key, location).await;
             return Ok(module_location_response(location));
         }
         if member.repo_type != RepositoryType::Remote {
@@ -4710,9 +4711,12 @@ mod tests {
     #[test]
     fn test_is_own_module_archive() {
         let path = module_archive_request_path("repo", "ns", "name", "prov", "1.0.0");
-        assert_eq!(path, "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive");
+        assert_eq!(
+            path,
+            "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive"
+        );
         for own in [
-            format!("{path}"),
+            path.clone(),
             format!("{path}?archive=tar.gz"),
             format!("{path}//modules/vpc?archive=zip"),
         ] {
@@ -6763,7 +6767,11 @@ mod tests {
         fx.teardown().await;
 
         assert_eq!(published, axum::http::StatusCode::CREATED, "publish");
-        assert_eq!(doc_status, axum::http::StatusCode::NO_CONTENT, "module download");
+        assert_eq!(
+            doc_status,
+            axum::http::StatusCode::NO_CONTENT,
+            "module download"
+        );
         assert!(
             advertised.contains("?archive=tar.gz&ticket="),
             "an authenticated caller must be handed a ticketed archive location \
@@ -6790,7 +6798,11 @@ mod tests {
         );
         assert_eq!(resolved_path, expected_path);
 
-        assert_eq!(anon_status, axum::http::StatusCode::NO_CONTENT, "anonymous download");
+        assert_eq!(
+            anon_status,
+            axum::http::StatusCode::NO_CONTENT,
+            "anonymous download"
+        );
         assert_eq!(
             anon_location,
             format!("{expected_path}?archive=tar.gz"),
