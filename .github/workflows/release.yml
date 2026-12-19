@@ -915,7 +915,7 @@ jobs:
       #   cargo-audit      reads the embedded graph back out, so the claim is
       #                    checked here rather than asserted in a doc
       - name: Install SBOM tooling
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           # Exact versions (#6178): the ones v1.12.3 resolved from @latest.
           # Keep them equal to release-cli-caches.yml's.
@@ -1618,7 +1618,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           # Pin the release to the commit this run tested. The tag already
