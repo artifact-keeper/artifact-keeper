@@ -73,9 +73,11 @@ Each pass, under a cluster-wide advisory lock (one replica at a time):
    of an index, or is proven by its own edge rows (an image manifest's
    `manifest_blob_refs` or an index's `oci_manifest_refs` parent rows, written
    at push time and kept across a tag overwrite), and has no row. Not for a
-   manifest whose manifest-shaped `artifacts` rows are all in the trash. The
-   body is read from storage and its digest verified first, exactly as the
-   startup backfill does.
+   manifest with no live manifest-shaped `artifacts` row: either every row is
+   in the trash, or the edge rows outlived the artifact row (a purge left
+   them behind and the body is gone from storage). The body is read from
+   storage and its digest verified first, exactly as the startup backfill
+   does.
 2. **Removes** a row when the manifest is no longer addressable:
    - no tag points at it;
    - no index edge names it as a child while that index is tagged, has a live
