@@ -678,7 +678,7 @@ jobs:
       # group restores from the `refs/heads/main` entry (exact key or prefix
       # fallback). The repository sits at the 10 GiB cache limit, and
       # per-ref entries nobody restores are what push main's own entries out.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning] pure lint job, no published artifact, save-if main/release only
         with:
           prefix-key: v2-rust
           shared-key: clippy
@@ -1242,11 +1242,13 @@ jobs:
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
       # #5273 drives npm through a pending scan and its eventual verdict
-      # (npm.rs is in handlers-3).
+      # (npm.rs is in handlers-3). Pure test leg: no published artifact. No
+      # package manager cache is needed for a single global npm install.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.shard == 'handlers-3'
         with:
           node-version: '22'
+          package-manager-cache: false
 
       - name: Install npm regression client
         if: matrix.shard == 'handlers-3'
@@ -1279,7 +1281,7 @@ jobs:
       # only (see the note on check-rust's rust-cache step; a merge group's
       # ref is as unrestorable as a PR's) and from one leg only, so the legs
       # do not race to write the same key.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
         with:
           prefix-key: v1-rust
           shared-key: unit-shard-instrumented
@@ -1685,7 +1687,7 @@ jobs:
       # were never considered fresh (jobs 35213124311 and 35213128071,
       # 2026-09-17). Here CARGO_HOME is the runner's ~/.cargo, the path
       # rust-cache is built for.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
         with:
           prefix-key: v2-rust
           shared-key: integration
@@ -2209,7 +2211,7 @@ jobs:
 
       # The integration job's entry: the same uninstrumented dev-profile
       # dependency graph, dev-dependencies included. Restore only.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
         with:
           prefix-key: v2-rust
           shared-key: integration
@@ -3471,12 +3473,16 @@ jobs:
       # Advisory (never blocks, see CI Complete): it measures whole changed
       # FILES, so a PR touching a file with pre-existing clones fails on code
       # it did not write (#1619). Promote only once it is line-scoped.
+      # Pure analysis job with no published artifact. No package-manager cache:
+      # jscpd is installed globally below, so a cache would only add a
+      # poisoning surface (#6764).
       - name: Setup Node.js for jscpd
         if: ${{ !cancelled() && steps.mb.outcome == 'success' }}
         continue-on-error: true
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
+          package-manager-cache: false
 
       - name: Code duplication gate
         id: jscpd
