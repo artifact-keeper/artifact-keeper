@@ -3375,17 +3375,21 @@ fn hosted_extension_json(
     repo_key: &str,
     flags: u32,
 ) -> serde_json::Value {
-    // Without `IncludeVersions` a client asked for the current release only.
-    let latest_only =
-        flags & GALLERY_INCLUDE_VERSIONS_FLAG == 0 || flags & GALLERY_LATEST_VERSION_ONLY_FLAG != 0;
+    // Like the Remote latest walk-back, keep the first listed build of each
+    // normalized platform. Hosted versions are already ordered newest first.
+    // With neither version flag, retain the single-entry summary.
+    let latest_only = flags & GALLERY_LATEST_VERSION_ONLY_FLAG != 0;
+    let include_versions = flags & GALLERY_INCLUDE_VERSIONS_FLAG != 0;
+    let mut platforms = std::collections::HashSet::new();
     let versions = extension
         .versions
         .iter()
-        .take(if latest_only {
-            1
-        } else {
+        .take(if latest_only || include_versions {
             extension.versions.len()
+        } else {
+            1
         })
+        .filter(|version| !latest_only || platforms.insert(version.target_platform.as_str()))
         .map(|version| hosted_version_json(version, extension, base_url, repo_key, flags))
         .collect::<Vec<_>>();
     let last_updated = extension
@@ -9372,6 +9376,46 @@ mod hosted_gallery_tests {
             GALLERY_INCLUDE_VERSIONS_FLAG,
         );
         assert_eq!(all["versions"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn latest_keeps_one_build_per_normalized_platform() {
+        let build = |version, date, platform| {
+            row(
+                "acme.demo",
+                version,
+                date,
+                metadata("acme", "demo", platform),
+            )
+        };
+        let extensions = hosted_extensions(vec![
+            build("1.0.0", "2024-01-01T00:00:00Z", Some("linux-x64")),
+            build("2.0.0", "2024-03-01T00:00:00Z", Some("darwin-arm64")),
+            build("1.0.0", "2024-01-02T00:00:00Z", None),
+            build("2.0.0", "2024-02-01T00:00:00Z", Some("universal")),
+            build("2.0.0", "2024-04-01T00:00:00Z", Some("Linux-X64")),
+        ]);
+        let render = |flags| hosted_extension_json(&extensions[0], &base_url(), "repo", flags);
+        for flags in [
+            GALLERY_LATEST_VERSION_ONLY_FLAG,
+            GALLERY_LATEST_VERSION_QUERY_FLAGS,
+        ] {
+            let json = render(flags);
+            let versions = json["versions"].as_array().unwrap();
+            assert_eq!(versions.len(), 3);
+            assert!(versions.iter().all(|v| v["version"] == "2.0.0"));
+            assert_eq!(versions[0]["targetPlatform"], "linux-x64");
+            assert_eq!(versions[1]["targetPlatform"], "darwin-arm64");
+            assert!(versions[2].get("targetPlatform").is_none());
+            for version in versions {
+                assert_eq!(
+                    version.get("files").is_some(),
+                    flags & GALLERY_INCLUDE_FILES_FLAG != 0
+                );
+            }
+        }
+        let history = render(GALLERY_INCLUDE_VERSIONS_FLAG);
+        assert_eq!(history["versions"].as_array().unwrap().len(), 5);
     }
 
     /// `TotalCount` is the count of every match, not the page length, and an
