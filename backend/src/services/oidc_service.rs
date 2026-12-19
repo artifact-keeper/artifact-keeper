@@ -895,6 +895,7 @@ mod tests {
     #[test]
     fn test_oidc_config_from_env() {
         let config = Config {
+            download_decision: Default::default(),
             scan_worker_enabled: true,
             scan_queue_enabled: false,
             scan_worker_concurrency: None,
@@ -1089,6 +1090,7 @@ mod tests {
 
     fn make_test_config() -> Config {
         Config {
+            download_decision: Default::default(),
             scan_worker_enabled: true,
             scan_queue_enabled: false,
             scan_worker_concurrency: None,

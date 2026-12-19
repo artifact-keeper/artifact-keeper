@@ -796,6 +796,7 @@ pub fn with_scan_worker(state: SharedState) -> (SharedState, tokio_util::sync::D
 
 fn cfg(storage_path: &str) -> Config {
     Config {
+        download_decision: Default::default(),
         scan_worker_enabled: true,
         scan_queue_enabled: false,
         scan_worker_concurrency: None,
