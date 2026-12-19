@@ -23,6 +23,7 @@ use crate::services::dependency_track_service::DependencyTrackService;
 use crate::services::event_bus::EventBus;
 use crate::services::npm_attestation_cache::NpmAttestationCache;
 use crate::services::npm_packument_cache::NpmPackumentCache;
+use crate::services::npm_signing_service::NpmSigningService;
 use crate::services::opensearch_service::OpenSearchService;
 use crate::services::permission_service::PermissionService;
 use crate::services::plugin_registry::PluginRegistry;
@@ -242,6 +243,16 @@ pub struct AppState {
     /// invalidation: npm forbids republishing a version, so entries are
     /// immutable facts that age out.
     pub npm_attestation_cache: Option<Arc<NpmAttestationCache>>,
+    /// The instance-wide key that signs hosted npm versions and is served on
+    /// `/-/npm/v1/keys` (#6603). `None` until `main` loads it (or when the
+    /// key could not be loaded): hosted packuments then carry no
+    /// `dist.signatures` and the keys endpoint answers `404`, the answer npm
+    /// treats as "this registry does not verify signatures".
+    ///
+    /// A `OnceLock` because the service needs the migrated database and an
+    /// `AppState` is shared behind an `Arc` by the time that is known; tests
+    /// install one the same way.
+    pub npm_signing: std::sync::OnceLock<Arc<NpmSigningService>>,
     /// Live state of this replica's npm upstream change-feed consumer
     /// (#3069): written by the `FeedConsumer` (`main.rs` hands it this
     /// handle), read by `GET /api/v1/admin/npm/upstream-feed/status`.
@@ -362,6 +373,7 @@ impl AppState {
             index_cache: Arc::new(RwLock::new(HashMap::new())),
             npm_packument_cache,
             npm_attestation_cache,
+            npm_signing: std::sync::OnceLock::new(),
             upstream_feed_status: Arc::default(),
             signed_release_cache: Arc::new(RwLock::new(HashMap::new())),
             signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
@@ -395,6 +407,12 @@ impl AppState {
     /// when there is one, else the request pool.
     pub fn probe_db(&self) -> &PgPool {
         self.probe_pool.as_ref().unwrap_or(&self.db)
+    }
+
+    /// The hosted-npm signing key, or `None` when this instance has none
+    /// (tests, or the key could not be loaded at boot).
+    pub fn npm_signing_service(&self) -> Option<&Arc<NpmSigningService>> {
+        self.npm_signing.get()
     }
 
     /// Return whether initial setup (the forced admin password change) is
