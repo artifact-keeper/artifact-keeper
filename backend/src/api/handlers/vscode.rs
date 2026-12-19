@@ -10098,14 +10098,38 @@ mod hosted_gallery_db_tests {
             for platform in platforms {
                 seed_build(&fx, "acme", "widget-tools", version, platform).await;
             }
+            let page = query(
+                &fx,
+                serde_json::json!([]),
+                1,
+                10,
+                super::GALLERY_INCLUDE_VERSIONS_FLAG | super::GALLERY_INCLUDE_FILES_FLAG,
+            )
+            .await;
+            let versions = page["results"][0]["extensions"][0]["versions"]
+                .as_array()
+                .unwrap();
+            let builds: Vec<_> = versions
+                .iter()
+                .filter(|v| v["version"] == version)
+                .collect();
+            assert_eq!(builds.len(), platforms.len());
             let base = format!(
                 "/vscode/{}/extensions/acme/widget-tools/{version}/download",
                 fx.repo_key
             );
             let mut observed = Vec::new();
             for platform in platforms {
-                let (status, body) =
-                    download(&fx, &format!("{base}?targetPlatform={platform}")).await;
+                let build = builds
+                    .iter()
+                    .find(|v| v["targetPlatform"] == platform)
+                    .unwrap();
+                let file = &build["files"][0];
+                assert_eq!(file["assetType"], super::GALLERY_VSIX_ASSET_TYPE);
+                let source: axum::http::Uri = file["source"].as_str().unwrap().parse().unwrap();
+                let path = source.path_and_query().unwrap().as_str();
+                assert_eq!(path, format!("{base}?targetPlatform={platform}"));
+                let (status, body) = download(&fx, path).await;
                 assert_eq!(status, StatusCode::OK);
                 observed.push(String::from_utf8(body.to_vec()).unwrap());
             }
