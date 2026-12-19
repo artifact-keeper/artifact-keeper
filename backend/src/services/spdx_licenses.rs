@@ -425,6 +425,15 @@ fn is_spdx_idstring(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
 }
 
+/// A standalone reference can be joined as written, without wrapping it
+/// in another LicenseRef or looking it up in the license ID list.
+pub(crate) fn is_spdx_license_reference(term: &str) -> bool {
+    if let Some(id) = term.strip_prefix("LicenseRef-") {
+        return is_spdx_idstring(id);
+    }
+    term.starts_with("DocumentRef-") && term.contains(':') && is_spdx_simple_expression(term)
+}
+
 /// A `simple-expression` operand: `license-id ["+"]`, `LicenseRef-<id>` or
 /// `DocumentRef-<id>:LicenseRef-<id>`.
 fn is_spdx_simple_expression(term: &str) -> bool {
