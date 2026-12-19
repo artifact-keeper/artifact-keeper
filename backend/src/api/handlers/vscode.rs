@@ -636,6 +636,15 @@ fn normal_target_platform(platform: Option<&str>) -> Cow<'_, str> {
     }
 }
 
+// PostgreSQL BTRIM defaults to spaces. Match str::trim in
+// normal_target_platform using Unicode White_Space, independent of locale.
+const PLATFORM_WHITESPACE: &str = concat!(
+    "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}",
+    "\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+    "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",
+);
+
 /// Identity used by the shared age-gate policy. Gallery publisher and
 /// extension names are case-insensitive, while Open VSX platform variants are
 /// independently immutable coordinates. Keep the platform in the version
@@ -4195,7 +4204,7 @@ async fn vsix_download_row(
                 SELECT a.id, a.storage_key, a.size_bytes, a.created_at,
                        COUNT(*) OVER () AS build_count,
                        COALESCE(NULLIF(LOWER(BTRIM(am.metadata->>'target_platform',
-                                                  E' \t\n\r\f\013')), ''), 'universal') AS platform
+                                                  $5) COLLATE "C"), ''), 'universal') AS platform
                 FROM artifacts a
                 LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
                 WHERE a.repository_id = $1 AND NOT a.is_deleted
@@ -4212,6 +4221,7 @@ async fn vsix_download_row(
         .bind(extension_id)
         .bind(version)
         .bind(target.as_deref())
+        .bind(PLATFORM_WHITESPACE)
         .fetch_optional(db)
         .await
         .map_err(crate::api::handlers::db_err);
@@ -10146,6 +10156,60 @@ mod hosted_gallery_db_tests {
             }
             platforms.reverse();
         }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_download_normalizes_unicode_whitespace_like_the_gallery() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let exact = seed_build(&fx, "acme", "demo", "1", "darwin-arm64").await;
+        let universal = seed_build(&fx, "acme", "demo", "1", "universal").await;
+        for (id, value) in [
+            (exact, "\u{a0}Darwin-ARM64\u{3000}"),
+            (universal, "\u{2003}\u{202f}"),
+        ] {
+            sqlx::query(
+                "UPDATE artifact_metadata
+                 SET metadata = jsonb_set(metadata, '{target_platform}', to_jsonb($2::text))
+                 WHERE artifact_id = $1",
+            )
+            .bind(id)
+            .bind(value)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+
+        let page = query(
+            &fx,
+            serde_json::json!([]),
+            1,
+            10,
+            super::GALLERY_INCLUDE_VERSIONS_FLAG | super::GALLERY_INCLUDE_FILES_FLAG,
+        )
+        .await;
+        let builds = page["results"][0]["extensions"][0]["versions"]
+            .as_array()
+            .unwrap();
+        let darwin = builds
+            .iter()
+            .find(|v| v["targetPlatform"] == "darwin-arm64")
+            .unwrap();
+        let source: axum::http::Uri = darwin["files"][0]["source"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (status, bytes) = download(&fx, source.path_and_query().unwrap().as_str()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes.as_ref(), b"darwin-arm64");
+        let (status, bytes) =
+            download(&fx, &format!("{}?targetPlatform=linux-x64", source.path())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes.as_ref(), b"universal");
         fx.teardown().await;
     }
 
