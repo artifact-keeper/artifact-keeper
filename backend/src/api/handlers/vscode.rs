@@ -637,6 +637,15 @@ fn normal_target_platform(platform: Option<&str>) -> Cow<'_, str> {
     }
 }
 
+// PostgreSQL BTRIM defaults to spaces. Match str::trim in
+// normal_target_platform using Unicode White_Space, independent of locale.
+const PLATFORM_WHITESPACE: &str = concat!(
+    "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}",
+    "\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+    "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",
+);
+
 /// Identity used by the shared age-gate policy. Gallery publisher and
 /// extension names are case-insensitive, while Open VSX platform variants are
 /// independently immutable coordinates. Keep the platform in the version
@@ -3375,17 +3384,21 @@ fn hosted_extension_json(
     repo_key: &str,
     flags: u32,
 ) -> serde_json::Value {
-    // Without `IncludeVersions` a client asked for the current release only.
-    let latest_only =
-        flags & GALLERY_INCLUDE_VERSIONS_FLAG == 0 || flags & GALLERY_LATEST_VERSION_ONLY_FLAG != 0;
+    // Like the Remote latest walk-back, keep the first listed build of each
+    // normalized platform. Hosted versions are already ordered newest first.
+    // With neither version flag, retain the single-entry summary.
+    let latest_only = flags & GALLERY_LATEST_VERSION_ONLY_FLAG != 0;
+    let include_versions = flags & GALLERY_INCLUDE_VERSIONS_FLAG != 0;
+    let mut platforms = std::collections::HashSet::new();
     let versions = extension
         .versions
         .iter()
-        .take(if latest_only {
-            1
-        } else {
+        .take(if latest_only || include_versions {
             extension.versions.len()
+        } else {
+            1
         })
+        .filter(|version| !latest_only || platforms.insert(version.target_platform.as_str()))
         .map(|version| hosted_version_json(version, extension, base_url, repo_key, flags))
         .collect::<Vec<_>>();
     let last_updated = extension
@@ -3467,6 +3480,7 @@ async fn hosted_gallery_search(
     db: &PgPool,
     repo: &RepoInfo,
     query: &HostedGalleryQuery,
+    flags: u32,
 ) -> Result<(Vec<HostedExtension>, i64), Response> {
     let offset =
         (query.page_number.saturating_sub(1) as i64).saturating_mul(query.page_size as i64);
@@ -3502,7 +3516,10 @@ async fn hosted_gallery_search(
     .fetch_one(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
-    Ok((hosted_gallery_extensions(db, repo, &page).await?, total))
+    Ok((
+        hosted_gallery_extensions(db, repo, &page, flags).await?,
+        total,
+    ))
 }
 
 /// The listed versions of the named extensions (casefolded ids), at most
@@ -3511,32 +3528,48 @@ async fn hosted_gallery_extensions(
     db: &PgPool,
     repo: &RepoInfo,
     extension_ids: &[String],
+    flags: u32,
 ) -> Result<Vec<HostedExtension>, Response> {
     if extension_ids.is_empty() {
         return Ok(Vec::new());
     }
+    // For latest-only, select one visible build per platform before the
+    // per-extension cap. For history, rank the whole extension together.
     let rows = sqlx::query_as::<_, HostedGalleryRow>(concat!(
         r#"
-        SELECT name, version, created_at, metadata
-        FROM (
-            SELECT a.name, a.version, a.created_at, am.metadata,
+        WITH builds AS (
+            SELECT a.id, a.name, a.version, a.created_at, am.metadata,
                    ROW_NUMBER() OVER (
-                       PARTITION BY LOWER(a.name) ORDER BY a.created_at DESC
-                   ) AS newest_rank
+                       PARTITION BY LOWER(a.name), CASE WHEN $4 THEN
+                           COALESCE(NULLIF(LOWER(BTRIM(am.metadata->>'target_platform',
+                                                      $5) COLLATE "C"), ''), 'universal')
+                       END
+                       ORDER BY a.created_at DESC, a.id
+                   ) AS build_rank
             FROM artifacts a
             LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
             WHERE "#,
         hosted_gallery_listed!(),
         r#"
               AND LOWER(a.name) = ANY($2)
+        )
+        SELECT name, version, created_at, metadata
+        FROM (
+            SELECT builds.*, ROW_NUMBER() OVER (
+                PARTITION BY LOWER(name) ORDER BY created_at DESC, id
+            ) AS newest_rank
+            FROM builds
+            WHERE build_rank <= CASE WHEN $4 THEN 1 ELSE $3::bigint END
         ) ranked
         WHERE newest_rank <= $3
-        ORDER BY LOWER(name), created_at DESC
+        ORDER BY LOWER(name), created_at DESC, id
         "#
     ))
     .bind(repo.id)
     .bind(extension_ids)
     .bind(HOSTED_GALLERY_VERSIONS_PER_EXTENSION)
+    .bind(flags & GALLERY_LATEST_VERSION_ONLY_FLAG != 0)
+    .bind(PLATFORM_WHITESPACE)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3557,7 +3590,7 @@ async fn serve_hosted_gallery_query(
         .or_else(|| gallery_query_flags(body))
         .unwrap_or(0);
     let query = hosted_gallery_query(request.as_ref());
-    let (page, total) = hosted_gallery_search(&state.db, repo, &query).await?;
+    let (page, total) = hosted_gallery_search(&state.db, repo, &query, flags).await?;
     let base_url = gallery_response_base_url(headers);
     Ok(json_response(&hosted_gallery_page(
         &page, total, &base_url, repo_key, flags,
@@ -3575,8 +3608,13 @@ async fn serve_hosted_gallery_latest(
     name: &str,
 ) -> Result<Response, Response> {
     let identity = format!("{publisher}.{name}").to_lowercase();
-    let extensions =
-        hosted_gallery_extensions(&state.db, repo, std::slice::from_ref(&identity)).await?;
+    let extensions = hosted_gallery_extensions(
+        &state.db,
+        repo,
+        std::slice::from_ref(&identity),
+        GALLERY_LATEST_VERSION_QUERY_FLAGS,
+    )
+    .await?;
     let extension = extensions.first().ok_or_else(gallery_extension_not_found)?;
     let base_url = gallery_response_base_url(headers);
     Ok(json_response(&hosted_extension_json(
@@ -3730,7 +3768,8 @@ async fn virtual_gallery_page(
         if member.repo_type == RepositoryType::Local {
             // Paged by the client's own `pageNumber`/`pageSize`, as a Remote
             // member is upstream, so page 2 does not repeat page 1's hits.
-            let (page, total) = hosted_gallery_search(&state.db, &member_repo, &query).await?;
+            let (page, total) =
+                hosted_gallery_search(&state.db, &member_repo, &query, flags).await?;
             pages.push(VirtualGalleryPage {
                 total: u64::try_from(total).unwrap_or(0),
                 extensions: page
@@ -9374,6 +9413,46 @@ mod hosted_gallery_tests {
         assert_eq!(all["versions"].as_array().map(Vec::len), Some(2));
     }
 
+    #[test]
+    fn latest_keeps_one_build_per_normalized_platform() {
+        let build = |version, date, platform| {
+            row(
+                "acme.demo",
+                version,
+                date,
+                metadata("acme", "demo", platform),
+            )
+        };
+        let extensions = hosted_extensions(vec![
+            build("1.0.0", "2024-01-01T00:00:00Z", Some("linux-x64")),
+            build("2.0.0", "2024-03-01T00:00:00Z", Some("darwin-arm64")),
+            build("1.0.0", "2024-01-02T00:00:00Z", None),
+            build("2.0.0", "2024-02-01T00:00:00Z", Some("universal")),
+            build("2.0.0", "2024-04-01T00:00:00Z", Some("Linux-X64")),
+        ]);
+        let render = |flags| hosted_extension_json(&extensions[0], &base_url(), "repo", flags);
+        for flags in [
+            GALLERY_LATEST_VERSION_ONLY_FLAG,
+            GALLERY_LATEST_VERSION_QUERY_FLAGS,
+        ] {
+            let json = render(flags);
+            let versions = json["versions"].as_array().unwrap();
+            assert_eq!(versions.len(), 3);
+            assert!(versions.iter().all(|v| v["version"] == "2.0.0"));
+            assert_eq!(versions[0]["targetPlatform"], "linux-x64");
+            assert_eq!(versions[1]["targetPlatform"], "darwin-arm64");
+            assert!(versions[2].get("targetPlatform").is_none());
+            for version in versions {
+                assert_eq!(
+                    version.get("files").is_some(),
+                    flags & GALLERY_INCLUDE_FILES_FLAG != 0
+                );
+            }
+        }
+        let history = render(GALLERY_INCLUDE_VERSIONS_FLAG);
+        assert_eq!(history["versions"].as_array().unwrap().len(), 5);
+    }
+
     /// `TotalCount` is the count of every match, not the page length, and an
     /// empty page is still a well-formed envelope. Selection and paging run in
     /// SQL; `hosted_gallery_db_tests` covers them.
@@ -10005,6 +10084,23 @@ mod hosted_gallery_db_tests {
         .execute(&fx.pool)
         .await
         .expect("seed a long version history");
+        // A platform whose only build predates the entire history window.
+        let darwin = seed_extension(&fx, "acme", "big", "0.0.0").await;
+        sqlx::query("UPDATE artifacts SET created_at = NOW() - INTERVAL '1 week' WHERE id = $1")
+            .bind(darwin)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE artifact_metadata
+             SET metadata = jsonb_set(metadata, '{target_platform}', to_jsonb($2::text))
+             WHERE artifact_id = $1",
+        )
+        .bind(darwin)
+        .bind("\u{a0}Darwin-ARM64\u{3000}")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         seed_extension(&fx, "zeta", "tool", "1.0.0").await;
 
         let all = query(&fx, serde_json::json!([]), 1, 50, 0).await;
@@ -10025,6 +10121,21 @@ mod hosted_gallery_db_tests {
             super::GALLERY_INCLUDE_VERSIONS_FLAG,
         )
         .await;
+        let latest = query(
+            &fx,
+            serde_json::json!([{ "filterType": 7, "value": "acme.big" }]),
+            1,
+            50,
+            super::GALLERY_LATEST_VERSION_QUERY_FLAGS,
+        )
+        .await;
+        let (status, body) = tdh::send(
+            fx.router_anon(super::router()),
+            tdh::get(format!("/{}/gallery/acme/big/latest", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let direct: serde_json::Value = serde_json::from_slice(&body).unwrap();
         fx.teardown().await;
 
         assert_eq!(names(&all), vec!["big", "tool"]);
@@ -10043,6 +10154,16 @@ mod hosted_gallery_db_tests {
         );
         assert_eq!(listed[0]["version"], "9.9.9");
         assert_eq!(listed[1]["version"], "0.0.1");
+        for entry in [&direct, &latest["results"][0]["extensions"][0]] {
+            let builds = entry["versions"].as_array().unwrap();
+            assert_eq!(builds.len(), 3);
+            assert_eq!(builds[0]["version"], "9.9.9");
+            assert_eq!(builds[0]["targetPlatform"], "linux-x64");
+            assert_eq!(builds[1]["version"], "0.0.1");
+            assert!(builds[1].get("targetPlatform").is_none());
+            assert_eq!(builds[2]["version"], "0.0.0");
+            assert_eq!(builds[2]["targetPlatform"], "darwin-arm64");
+        }
     }
 
     /// A version the download gate refuses is not advertised: installing it
