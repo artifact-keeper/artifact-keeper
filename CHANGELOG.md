@@ -9,6 +9,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.12.9] - 2026-12-20
+
+**1.12.9 is a security patch release on 1.12: fixes for three security advisories, released together with 1.13.3 and 1.11.17, plus the wasmtime RustSec update and the storage GC and repository-delete race fixes backported from 1.13. One online migration (483), no API removals.** Upgrade from 1.12.8 directly. **Read the behaviour changes below before upgrading**: the credential-scope fix can refuse SBOM, approval and promotion calls that 1.12.8 allowed, and hosted Debian, RPM and Alpine packages whose distribution release cannot be determined now read as partially scanned.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Thank You
+
+Thanks to the external contributors and issue reporters who shaped this release.
+
+**Contributed code**
+
+- **[@nicola-preda](https://github.com/nicola-preda)**: the wasmtime update (#7357).
+
+**Reported the issues this release closes**
+
+- **[@KaloyanNaumov](https://github.com/KaloyanNaumov)** (repository-restricted tokens on promotion and approval, GHSA-v5vh-rj82-h9p9, fixed with #7364) and **[@nicola-preda](https://github.com/nicola-preda)** (the wasmtime RustSec advisories, #7356).
+
+### Fixed
+
+- **Storage deletes run only within their lease, so a stalled GC pass or repository delete can no longer remove bytes an upload committed meanwhile** (#7290, #6968, #7287). An upload of identical content trusts a stored object again once the 15-minute delete lease on it has lapsed. A GC or trash purge delete that started after that (a slow store, a stalled process) could still land and leave a live artifact with no bytes, and so could a repository delete worker that lost its job claim while it stalled: it also dropped or cleared the lease of the worker that resumed the job. Every such delete now checks, right before it starts, that the lease is still its own and has more than a minute left, and is cut off a minute before the lease ends. A key it gives up on is kept, counted in `ak_storage_gc_deletes_skipped_lease_total`, and retried by the candidate sweep with a fresh reference check.
+
+- **Storage GC no longer hard-deletes a trashed artifact that is still inside its trash retention window** (#7291, #6968, #7288). With `GC_TRASH_RETENTION_DAYS` set, the orphan-key sweep checked a key's trashed rows against the window, then deleted every trashed row of the key. An artifact of the same content uploaded and trashed between the two steps was deleted with them, so it could no longer be restored. The sweep now deletes only the rows it checked.
+
+- **A repository delete no longer leaks the stored object of an upload that landed during its last step** (#7292, #6968, #7289). The delete job removes a repository's rows in batches, recording each object for its purge, then deletes the repository row, which cascades whatever is left. An upload that committed after the last batch (a replica with a stale repository cache keeps accepting uploads under the old key for up to a minute) was cascaded with no record, so its object stayed in storage forever. The final step now locks the repository row, which waits for such an upload to commit, and records every remaining row and OCI object before the delete.
+
+### Security
+
+- **The WASM plugin runtime moves to wasmtime 36.0.25** (#7356, #7357). wasmtime 36.0.24 is affected by 2 RustSec advisories (RUSTSEC-2026-0691 and 0693; 0692 does not affect the 36.x line): a guest can abort the host through a nested Wasm entry on an async fiber, and GC on another thread can corrupt the GC heap. 36.0.25 is the patched release in the same line, no API or behaviour change for plugins.
+
+- **Hosted Debian, RPM and Alpine packages are no longer recorded as scanned clean when nothing graded them** (#7363, #7368, #7375, GHSA-x3mh-8r9w-7f29). These packages were scanned with no distribution release, so the scan matched no advisories and read complete with zero findings, scan policies, quality gates and promotion passed them, and a proxy rescan could replace a stored blocking verdict with such a clean; a package is now graded on the release its own metadata names or on a new per-repository distribution setting, a scan with no usable release reads partial and `block_unscanned` refuses it, and a proxy rescan grades on the stored release or leaves the stored verdict in place. A migration marks existing zero-finding scans of these packages partial; see docs/security/scan-on-proxy.md for the rollout.
+
+- **SBOM, CVE, license and scan policy, approval and promotion routes now hold a credential to its token scope and repository restriction** (#7364, #7369, #7375, GHSA-gj2p-hv3v-g2cr). These routes reached beyond what a credential was granted: any signed-in user could read every repository's license and scan policies and scan configuration, a token's action scope did not limit SBOM writes, a token minted naming a repository its owner could not read listed that repository and its packages, promotion, artifact rejection and approval requests ignored a token's repository restriction, and a public repository passed as a promotion target without a grant. Each of these now checks the token's scope and repository list together with its owner's grants, and a public promotion target, the review of an approval into one and the rejection of an artifact in a public staging repository take the same grant a private repository does, for admins as for everyone else. What to check before upgrading: tokens that generate or convert SBOMs need `write:artifacts` and tokens that delete them `delete:artifacts`; approval requests need `write:artifacts` or `promote:artifacts` and read access to the target; a repository-restricted token no longer checks license compliance against the global policy, so give its repository a policy of its own; and any account or token that promotes into, rejects in, or reviews approvals for a repository it did not create, public or private, including the built-in and SSO admins, needs a permission rule on that repository or its project. Also reported by KaloyanNaumov.
+
+- **Repository-scoped credentials can no longer manage groups** (#7365, #7370, #7375, GHSA-xv72-69q2-vg45). An API token or CI OIDC session restricted to some repositories could still create, rename and delete groups and change group membership through its owner's group or system administration rights, reaching beyond the repositories it was limited to; group management now requires an unrestricted credential, as project administration already did.
+
 ## [1.12.8] - 2026-12-15
 
 **1.12.8 is a security patch release on 1.12: fixes for twelve security advisories, released together with 1.13.2 and 1.11.16, plus the security and S1/S2 fixes backported from 1.13.2 under the three-supported-lines policy (#6951). Two online migrations (479 and 480), no API removals.** Upgrade from 1.12.7 directly; no configuration change is needed. **Read the behaviour changes below**: three of the advisory fixes refuse downloads, versions or packages that 1.12.7 served. Two of the other fixes need a one-time action after the upgrade (re-push a moved-back OCI tag, rescan images whose scan was reused).
