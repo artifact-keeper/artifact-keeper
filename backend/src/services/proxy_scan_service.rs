@@ -1316,19 +1316,38 @@ impl ProxyScanService {
             .map_err(|e| AppError::Database(e.to_string()))
     }
 
-    /// The stored verdict for `(checksum_sha256, scan_type)`, the number of
-    /// components it was graded on (`components_cataloged`, `None` when not
-    /// recorded), the coordinate it was graded as (`pin_identity`) and its
-    /// `max_severity` (#5628), for the rescan's replacement rule (#3396).
-    /// Runtime query (no macro) so this adds no offline sqlx data.
+    /// The stored verdict for `(checksum_sha256, scan_type)`, the largest
+    /// component catalog ANY recorded scan of this digest has reported (`None`
+    /// when none was recorded), the coordinate it was graded as
+    /// (`pin_identity`) and its `max_severity` (#5628), for the rescan's
+    /// replacement rule (#3396).
+    ///
+    /// The catalog is the high-water mark, not the count the current verdict
+    /// was graded on: a rescan that sees fewer components than an earlier scan
+    /// saw less of the same bytes, whatever was recorded in between.
+    ///
+    /// The last field is the row's `scanned_at`: the caller hands it back to
+    /// [`Self::record_verdict_if_unchanged`], so a verdict another scan wrote
+    /// between this read and the rescan's write is not overwritten on the
+    /// strength of a comparison with the row it replaced. Runtime query (no
+    /// macro) so this adds no offline sqlx data.
     #[allow(clippy::type_complexity)]
     pub async fn lookup_verdict_catalog(
         &self,
         checksum_sha256: &str,
         scan_type: &str,
-    ) -> Result<Option<(String, Option<i32>, Option<String>, Option<String>)>> {
-        sqlx::query_as::<_, (String, Option<i32>, Option<String>, Option<String>)>(
-            "SELECT verdict, components_cataloged, pin_identity, max_severity \
+    ) -> Result<
+        Option<(
+            String,
+            Option<i32>,
+            Option<String>,
+            Option<String>,
+            Option<DateTime<Utc>>,
+        )>,
+    > {
+        sqlx::query_as(
+            "SELECT verdict, GREATEST(components_cataloged_max, components_cataloged), \
+             pin_identity, max_severity, scanned_at \
              FROM proxy_scan_results \
              WHERE checksum_sha256 = $1 AND scan_type = $2",
         )
@@ -1665,9 +1684,9 @@ impl ProxyScanService {
                 checksum_sha256, scan_type, verdict,
                 findings_count, critical_count, high_count, medium_count, low_count,
                 max_severity, scanner_version, repository_id, components_cataloged,
-                pin_identity, scanned_at
+                components_cataloged_max, pin_identity, scanned_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, now())
             ON CONFLICT (checksum_sha256, scan_type) DO UPDATE SET
                 verdict = EXCLUDED.verdict,
                 findings_count = EXCLUDED.findings_count,
@@ -1679,6 +1698,13 @@ impl ProxyScanService {
                 scanner_version = EXCLUDED.scanner_version,
                 repository_id = EXCLUDED.repository_id,
                 components_cataloged = EXCLUDED.components_cataloged,
+                -- Only ever grows (migration 471). The row's own count is
+                -- included for rows written before the column existed.
+                components_cataloged_max = GREATEST(
+                    proxy_scan_results.components_cataloged_max,
+                    proxy_scan_results.components_cataloged,
+                    EXCLUDED.components_cataloged
+                ),
                 pin_identity = EXCLUDED.pin_identity,
                 scanned_at = now()
             WHERE NOT $14 OR proxy_scan_results.scanned_at IS NOT DISTINCT FROM $15
@@ -3485,6 +3511,115 @@ mod tests {
         sqlx::query("DELETE FROM proxy_scan_db_versions WHERE starts_with(scanner_version, $1)")
             .bind(&cli)
             .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+
+    /// GHSA-59r3-w7wc-7j42: the bar a `clean` rescan must reach is the largest
+    /// catalog any scan of the digest recorded, not whatever the last write
+    /// stored. The displayed count still follows the current verdict.
+    #[tokio::test]
+    async fn catalog_high_water_mark_survives_a_smaller_scan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let svc = ProxyScanService::new(pool.clone());
+        let digest = format!("{:0>64}", uuid::Uuid::new_v4().simple());
+        let record = |verdict: &'static str, findings: i32, cataloged: Option<i32>| {
+            let svc = &svc;
+            let digest = digest.clone();
+            async move {
+                svc.record_verdict_with_catalog(
+                    &digest, "grype", verdict, findings, 0, findings, 0, 0, None, None, None,
+                    cataloged, None,
+                )
+                .await
+                .expect("record verdict");
+            }
+        };
+        let bar = || async {
+            let (verdict, cataloged, _pin, _severity, _scanned_at) = svc
+                .lookup_verdict_catalog(&digest, "grype")
+                .await
+                .expect("lookup")
+                .expect("row");
+            (verdict, cataloged)
+        };
+        let shown = || async {
+            sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT components_cataloged FROM proxy_scan_results \
+                 WHERE checksum_sha256 = $1 AND scan_type = 'grype'",
+            )
+            .bind(&digest)
+            .fetch_one(&pool)
+            .await
+            .expect("select")
+        };
+
+        record("vulnerable", 1, Some(100)).await;
+        assert_eq!(bar().await, ("vulnerable".to_string(), Some(100)));
+
+        // A partial scan that still reports a finding replaces the verdict
+        // and the displayed count, but not the bar.
+        record("vulnerable", 1, Some(5)).await;
+        assert_eq!(bar().await, ("vulnerable".to_string(), Some(100)));
+        assert_eq!(shown().await, Some(5));
+
+        // A scan that reports no catalog does not lower it either.
+        record("vulnerable", 1, None).await;
+        assert_eq!(bar().await, ("vulnerable".to_string(), Some(100)));
+        assert_eq!(shown().await, None);
+
+        // A larger scan raises it.
+        record("clean", 0, Some(120)).await;
+        assert_eq!(bar().await, ("clean".to_string(), Some(120)));
+
+        // A row written before the column existed: the bar is its own count.
+        sqlx::query(
+            "UPDATE proxy_scan_results SET components_cataloged = 7, components_cataloged_max = NULL \
+             WHERE checksum_sha256 = $1",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .expect("simulate a pre-migration row");
+        assert_eq!(bar().await, ("clean".to_string(), Some(7)));
+        record("vulnerable", 1, Some(3)).await;
+        assert_eq!(bar().await, ("vulnerable".to_string(), Some(7)));
+
+        // The rescan writes only over the row it compared with: a verdict
+        // recorded since the read is left alone.
+        let read_at = svc
+            .lookup_verdict_catalog(&digest, "grype")
+            .await
+            .expect("lookup")
+            .expect("row")
+            .4;
+        record("vulnerable", 2, Some(50)).await;
+        let stale_write = svc
+            .record_verdict_if_unchanged(
+                &digest,
+                "grype",
+                "clean",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                Some(50),
+                None,
+                Some(read_at),
+            )
+            .await
+            .expect("conditional write");
+        assert!(!stale_write, "the row changed after it was read");
+        assert_eq!(bar().await, ("vulnerable".to_string(), Some(50)));
+
+        svc.delete_verdicts_for_digest(&digest)
             .await
             .expect("cleanup");
     }

@@ -1752,8 +1752,11 @@ pub(crate) mod test_support {
         gz.finish().unwrap()
     }
 
-    /// One gzip member holding a tar segment of `entries`.
-    fn gz_tar_segment(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    /// One gzip member holding a tar segment of `entries`. `cut` drops the
+    /// end-of-archive blocks, as `abuild-tar --cut` does for the signature
+    /// and control segments, so the members read as one tar the way
+    /// apk-tools reads them.
+    fn gz_tar_segment(entries: &[(&str, &[u8])], cut: bool) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (path, body) in entries {
             let mut header = tar::Header::new_gnu();
@@ -1762,7 +1765,10 @@ pub(crate) mod test_support {
             header.set_cksum();
             builder.append_data(&mut header, path, *body).unwrap();
         }
-        let tar = builder.into_inner().unwrap();
+        let mut tar = builder.into_inner().unwrap();
+        if cut {
+            tar.truncate(tar.len() - 1024);
+        }
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut gz, &tar).unwrap();
         gz.finish().unwrap()
@@ -1771,13 +1777,13 @@ pub(crate) mod test_support {
     /// A minimal `.apk`: a signature segment, a control segment holding each
     /// of `pkginfos` as a `.PKGINFO` entry, and a data segment.
     pub(crate) fn apk_with_pkginfos(pkginfos: &[&str]) -> Vec<u8> {
-        let mut apk = gz_tar_segment(&[(".SIGN.RSA.dtf.rsa.pub", b"sig")]);
+        let mut apk = gz_tar_segment(&[(".SIGN.RSA.dtf.rsa.pub", b"sig")], true);
         let control: Vec<(&str, &[u8])> = pkginfos
             .iter()
             .map(|p| (".PKGINFO", p.as_bytes()))
             .collect();
-        apk.extend(gz_tar_segment(&control));
-        apk.extend(gz_tar_segment(&[("usr/bin/dtf", b"#!/bin/sh\n")]));
+        apk.extend(gz_tar_segment(&control, true));
+        apk.extend(gz_tar_segment(&[("usr/bin/dtf", b"#!/bin/sh\n")], false));
         apk
     }
 

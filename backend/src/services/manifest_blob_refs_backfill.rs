@@ -30,14 +30,17 @@
 //! repository id — carries no such risk and IS backfilled (#3285); see
 //! [`LIVE_IMAGE_MANIFEST_SET_SQL`].
 //!
-//! Called once from `main.rs` after migrations run. On the next restart
-//! the same query returns zero rows and the backfill is effectively a
-//! no-op SQL query. This reconstructs blob references for the existing
+//! Called once from `main.rs` after migrations run, and again by the blob-GC
+//! tick while the readiness gate finds a live manifest without refs, so a
+//! transient read failure at startup does not keep blob GC off until the next
+//! restart (#6970). Once every candidate has its refs the same query returns
+//! zero rows and the backfill is effectively a no-op SQL query. This reconstructs blob references for the existing
 //! corpus so a future blob GC can judge `oci_blobs` orphanhood safely.
 //!
 //! ADDITIVE ONLY (#1635): this backfill only makes blob references
 //! KNOWABLE. It performs no deletion of any kind.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use sqlx::{PgPool, Row};
@@ -56,7 +59,8 @@ pub struct BackfillStats {
     pub edges_inserted: usize,
     /// Number of candidates we could not process (manifest missing from
     /// storage, malformed JSON, DB write failure). These are logged at
-    /// WARN level but otherwise ignored; the next restart re-tries.
+    /// WARN level, and the blob-GC tick retries them while the readiness gate
+    /// is closed (#6970).
     pub candidates_failed: usize,
 }
 
@@ -83,6 +87,33 @@ impl BackfillStats {
             Err(_) => self.candidates_failed += 1,
         }
     }
+}
+
+/// Set while a backfill pass started through [`run_backfill_exclusive`] runs.
+static BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`BACKFILL_RUNNING`] when the pass ends, even on a panic.
+struct BackfillRunning;
+
+impl Drop for BackfillRunning {
+    fn drop(&mut self) {
+        BACKFILL_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// [`run_backfill`], unless another pass from this function is still running
+/// in this process (`None` then). The startup pass and the blob-GC tick's
+/// retry (#6970) both go through it, so a tick never repeats a large startup
+/// pass that is still reading bodies.
+pub async fn run_backfill_exclusive(
+    db: &PgPool,
+    registry: Arc<StorageRegistry>,
+) -> Option<BackfillStats> {
+    if BACKFILL_RUNNING.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let _running = BackfillRunning;
+    Some(run_backfill(db, registry).await)
 }
 
 /// Run the one-shot backfill. Returns a stats struct; never errors at the

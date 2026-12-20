@@ -5587,7 +5587,15 @@ pub async fn create_repository(
         payload.allow_public_with_upstream_credentials == Some(true),
     )?;
 
-    let repo = service
+    // The key may still have cached content under it, from a repository that
+    // held it before (renamed or deleted). Purge it before the repository
+    // exists, with the key locked, so the new repository can never serve it.
+    let claim = crate::services::proxy_cache_rekey::claim_for_create(
+        state.proxy_service.as_ref(),
+        &payload.key,
+    )
+    .await?;
+    let created = service
         .create_with_options(
             ServiceCreateRepoReq {
                 key: payload.key,
@@ -5621,7 +5629,9 @@ pub async fn create_repository(
             payload.repodata_mode,
             provisioner,
         )
-        .await?;
+        .await;
+    claim.release().await;
+    let repo = created?;
 
     // Provision the hex registry signing key (#2641). A hosted hex repository is
     // unusable by a real `mix` client until its registry resources are signed,
@@ -7307,7 +7317,25 @@ pub async fn update_repository(
         .await?;
     }
 
-    let repo = service
+    // A rename moves the repository's proxy cache to the new key (and purges
+    // what is left under the new key first). A cache that cannot be moved
+    // refuses the rename before anything is written.
+    let pending_rename = match (
+        state.proxy_service.as_ref(),
+        payload.key.as_deref().filter(|_| key_changed),
+    ) {
+        (Some(proxy), Some(new_key)) => Some(
+            crate::services::proxy_cache_rekey::prepare_rename(
+                proxy,
+                existing.id,
+                &existing.key,
+                new_key,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    let updated = service
         .update_with_repodata_depth(
             existing.id,
             ServiceUpdateRepoReq {
@@ -7340,7 +7368,20 @@ pub async fn update_repository(
             payload.repodata_depth,
             payload.repodata_mode,
         )
-        .await?;
+        .await;
+    let repo = match (updated, pending_rename) {
+        (Ok(repo), Some(pending)) => {
+            pending.commit().await;
+            repo
+        }
+        (Ok(repo), None) => repo,
+        (Err(e), pending) => {
+            if let Some(pending) = pending {
+                pending.abort().await;
+            }
+            return Err(e);
+        }
+    };
 
     // #2473: project-inherited grants on this repository just changed, so
     // drop cached resolutions now instead of serving the source project's
@@ -11589,6 +11630,9 @@ async fn count_docker_tag_rows(
 /// pick up every (parent, child) edge in one round trip. Children
 /// without a matching artifact row contribute zero, which mirrors the
 /// `download_blob` fallback behavior for missing children.
+///
+/// Each child counts once per parent (#6845), however many image names or
+/// Virtual members hold a row with its checksum.
 async fn fetch_index_child_sizes(
     db: &sqlx::PgPool,
     repository_ids: &[Uuid],
@@ -11598,16 +11642,20 @@ async fn fetch_index_child_sizes(
 
     let rows = sqlx::query(
         r#"SELECT
-                r.parent_digest AS parent_digest,
-                COALESCE(SUM(a.size_bytes), 0)::BIGINT AS child_total
-            FROM oci_manifest_refs r
-            LEFT JOIN artifacts a
-              ON a.repository_id = r.repository_id
-             AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-             AND a.is_deleted = false
-            WHERE r.repository_id = ANY($1)
-              AND r.parent_digest = ANY($2)
-            GROUP BY r.parent_digest"#,
+                c.parent_digest AS parent_digest,
+                COALESCE(SUM(c.size_bytes), 0)::BIGINT AS child_total
+            FROM (
+                SELECT r.parent_digest, MAX(a.size_bytes) AS size_bytes
+                FROM oci_manifest_refs r
+                LEFT JOIN artifacts a
+                  ON a.repository_id = r.repository_id
+                 AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                 AND a.is_deleted = false
+                WHERE r.repository_id = ANY($1)
+                  AND r.parent_digest = ANY($2)
+                GROUP BY r.parent_digest, r.child_digest
+            ) c
+            GROUP BY c.parent_digest"#,
     )
     .bind(repository_ids)
     .bind(index_digests)
@@ -13284,7 +13332,6 @@ async fn persist_generic_staged_upload(
     let commit_document = if let Some(native) = &native {
         let context = super::upload::format_finalize::FinalizeContext {
             repository_id: repo.id,
-            repository_key: &key,
             artifact_path: &path,
             size_bytes,
             checksum_sha256: &checksum_sha256,
@@ -13350,7 +13397,6 @@ async fn persist_generic_staged_upload(
     audit_generic_mcp_publish(&state.db, repo, auth.user_id, artifact.id, &artifact.path);
     let context = super::upload::format_finalize::FinalizeContext {
         repository_id: repo.id,
-        repository_key: &key,
         artifact_path: &artifact.path,
         size_bytes: artifact.size_bytes,
         checksum_sha256: &artifact.checksum_sha256,
@@ -14262,6 +14308,108 @@ pub(crate) fn ranged_stream_response_verified(
     Ok(response)
 }
 
+/// Gate a `?version=` download (GHSA-38rx-4226-p94m).
+///
+/// A stored revision carries no quarantine or scan state of its own. The only
+/// record of a hold, a rejection or a scan is the `artifacts` row at the same
+/// coordinate (`UNIQUE(repository_id, path)`), which keeps its state after a
+/// soft delete and whose scans are of its CURRENT bytes. So a revision is
+/// served only when that row vouches for it:
+///
+/// * The row exists, live or soft-deleted, and passes the download gate. The
+///   gate above this in the handler looks only at a live row, so without this
+///   a rejected artifact became downloadable by revision once it was deleted.
+/// * The revision is not older than the row. A revision that predates the row
+///   belongs to an artifact that was purged; the row now at the coordinate is
+///   a later upload and says nothing about it.
+/// * When the repository decides downloads on scans (a scan policy applies to
+///   it, or it holds uploads until they are scanned), the revision holds the
+///   row's current bytes. Those decisions are taken on the row's scans, which
+///   are of its current bytes: a superseded revision has no evaluation of its
+///   own, and a clean upload over refused bytes, or over bytes whose scan has
+///   not reported yet, must not make them downloadable by number.
+///
+/// A revision the selector does not name is left to the caller's not-found.
+async fn enforce_revision_download_gate(
+    db: &sqlx::PgPool,
+    artifact_service: &ArtifactService,
+    repo_id: Uuid,
+    path: &str,
+    selector: &str,
+) -> Result<()> {
+    type Coordinate = (
+        Uuid,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    );
+    let coordinate: Option<Coordinate> = sqlx::query_as(
+        "SELECT id, quarantine_status, quarantine_until, checksum_sha256::text, created_at \
+         FROM artifacts WHERE repository_id = $1 AND path = $2",
+    )
+    .bind(repo_id)
+    .bind(path)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((artifact_id, status, until, row_checksum, row_created_at)) = coordinate else {
+        return Err(AppError::NotFound("Artifact not found".to_string()));
+    };
+    // The two halves of `enforce_download_gate`, applied by hand: that
+    // function looks the row up with `is_deleted = false` and passes an absent
+    // one, which is exactly the row this has to decide on.
+    crate::services::quarantine_service::check_download_allowed(
+        status.as_deref(),
+        until,
+        chrono::Utc::now(),
+    )?;
+    crate::services::quarantine_service::enforce_scan_policy_gate(db, artifact_id, repo_id).await?;
+
+    let Some(revision) = artifact_service
+        .get_version(repo_id, path, Some(selector))
+        .await?
+    else {
+        return Ok(());
+    };
+    let holds_current_bytes = revision
+        .checksum_sha256
+        .trim()
+        .eq_ignore_ascii_case(row_checksum.trim());
+    let decided_on_scans = if holds_current_bytes {
+        false
+    } else {
+        use crate::services::quarantine_service as qs;
+        qs::scan_policy_applies(db, repo_id).await?
+            || qs::should_quarantine(&qs::resolve_config(db, repo_id).await)
+    };
+    revision_is_vouched_for(
+        revision.created_at >= row_created_at,
+        holds_current_bytes,
+        decided_on_scans,
+    )
+}
+
+/// The part of [`enforce_revision_download_gate`] that is about the revision
+/// and not the row: see there.
+fn revision_is_vouched_for(
+    as_recent_as_the_row: bool,
+    holds_current_bytes: bool,
+    decided_on_scans: bool,
+) -> Result<()> {
+    if !as_recent_as_the_row {
+        return Err(AppError::NotFound("Artifact version not found".to_string()));
+    }
+    if !holds_current_bytes && decided_on_scans {
+        return Err(AppError::Authorization(
+            "This revision has been superseded and is not served by a repository that \
+             decides downloads on scans"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Serve one immutable stored revision of a versioned artifact (#2367).
 ///
 /// Streams the revision's bytes from content-addressed storage. No download
@@ -14666,8 +14814,8 @@ pub async fn download_artifact(
     // after the HEAD was overwritten or deleted). `latest` / absent falls
     // through to the normal HEAD path; the parameter is ignored on
     // non-versioned repositories so existing clients are unaffected. The
-    // quarantine check above still ran against the coordinate's HEAD row, so
-    // a quarantine hold cannot be bypassed via a historical revision.
+    // gate above looked only at a live HEAD row; what vouches for a stored
+    // revision is decided by `enforce_revision_download_gate`.
     if crate::services::artifact_service::versioning_applies(&repo.format, repo.versioning_enabled)
     {
         let selector = version_query
@@ -14678,6 +14826,8 @@ pub async fn download_artifact(
         if let Some(selector) = selector {
             let storage = state.storage_for_repo(&repo.storage_location())?;
             let artifact_service = ArtifactService::new(state.db.clone(), storage);
+            enforce_revision_download_gate(&state.db, &artifact_service, repo.id, &path, selector)
+                .await?;
             let range_header = request
                 .headers()
                 .get(header::RANGE)
@@ -15467,7 +15617,6 @@ pub async fn delete_artifact(
             &state.db,
             &state.index_cache,
             repo.id,
-            &repo.key,
             std::slice::from_ref(&artifact.name),
         )
         .await;
@@ -15481,10 +15630,7 @@ pub async fn delete_artifact(
     if is_npm_family_format(&repo.format) {
         if let Some(package) = crate::api::handlers::npm::npm_package_name_from_artifact_path(&path)
         {
-            crate::api::handlers::npm::invalidate_packument_caches(
-                &state, repo.id, &repo.key, package,
-            )
-            .await;
+            crate::api::handlers::npm::invalidate_packument_caches(&state, repo.id, package).await;
         }
     }
 
@@ -47102,5 +47248,252 @@ mod artifact_sort_5040_tests {
         .await;
         statuses_400(&results);
         fx.teardown().await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod revision_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    fn artifact_service(fx: &tdh::Fixture) -> ArtifactService {
+        let location = crate::storage::StorageLocation {
+            backend: "filesystem".to_string(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        fx.state.create_artifact_service(storage)
+    }
+
+    async fn versioned_upload(fx: &tdh::Fixture, path: &str) -> (ArtifactService, Uuid) {
+        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("enable versioning");
+        let artifacts = artifact_service(fx);
+        let uploaded = artifacts
+            .upload(
+                fx.repo_id,
+                path,
+                "model.bin",
+                Some("1"),
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"revision one"),
+                Some(fx.user_id),
+            )
+            .await
+            .expect("upload");
+        (artifacts, uploaded.id)
+    }
+
+    /// A rejected artifact stays refused by revision after it is deleted: the
+    /// soft-deleted row still records the rejection.
+    #[tokio::test]
+    async fn rejected_revision_is_refused_after_the_artifact_is_deleted() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("reject");
+        artifacts.delete(id).await.expect("delete");
+
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        fx.teardown().await;
+        assert!(
+            matches!(gate, Err(AppError::Authorization(_))),
+            "a deleted, rejected artifact must not be served by revision: {gate:?}"
+        );
+    }
+
+    /// The feature the gate must not break (#2367): a clean artifact's
+    /// revisions stay addressable after a delete.
+    #[tokio::test]
+    async fn clean_revision_is_still_served_after_the_artifact_is_deleted() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        artifacts.delete(id).await.expect("delete");
+
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        let served =
+            download_artifact_version(&artifacts, fx.repo_id, path, "1", None, false, false).await;
+        fx.teardown().await;
+        assert!(gate.is_ok(), "{gate:?}");
+        assert_eq!(served.expect("served").status(), StatusCode::OK);
+    }
+
+    /// No row at the coordinate means nothing vouches for a revision.
+    #[tokio::test]
+    async fn revision_without_a_coordinate_row_is_not_found() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifacts = artifact_service(&fx);
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, "pkg/absent.bin", "1")
+                .await;
+        fx.teardown().await;
+        assert!(matches!(gate, Err(AppError::NotFound(_))), "{gate:?}");
+    }
+
+    async fn upload_revision(artifacts: &ArtifactService, fx: &tdh::Fixture, path: &str) {
+        artifacts
+            .upload(
+                fx.repo_id,
+                path,
+                "model.bin",
+                Some("2"),
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"revision two"),
+                Some(fx.user_id),
+            )
+            .await
+            .expect("upload revision two");
+    }
+
+    /// A clean upload over other bytes must not make those bytes downloadable
+    /// by number when a scan policy governs the repository: the policy is
+    /// evaluated on the row's current scans, which say nothing about a
+    /// superseded revision. The current revision is still served by number,
+    /// and without a policy so is the old one (#2367).
+    #[tokio::test]
+    async fn superseded_revision_is_not_served_under_a_scan_policy() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, _id) = versioned_upload(&fx, path).await;
+        upload_revision(&artifacts, &fx, path).await;
+        let gate = |selector: &'static str| {
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, selector)
+        };
+
+        let old_without_policy = gate("1").await;
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', false, false, true)",
+        )
+        .bind(format!("revision-gate-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert scan policy");
+        let old_with_policy = gate("1").await;
+        let current_with_policy = gate("2").await;
+        let unknown = gate("7").await;
+        fx.teardown().await;
+
+        assert!(old_without_policy.is_ok(), "{old_without_policy:?}");
+        assert!(
+            matches!(old_with_policy, Err(AppError::Authorization(_))),
+            "a superseded revision under a scan policy: {old_with_policy:?}"
+        );
+        assert!(current_with_policy.is_ok(), "{current_with_policy:?}");
+        assert!(unknown.is_ok(), "an unknown revision is the caller's 404");
+    }
+
+    /// The same holds for a repository that holds uploads until they are
+    /// scanned, with no scan policy at all: a clean overwrite whose scan
+    /// reports first releases the hold, and the bytes it replaced must not
+    /// then be downloadable by number.
+    #[tokio::test]
+    async fn superseded_revision_is_not_served_when_uploads_are_held_for_scanning() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, _id) = versioned_upload(&fx, path).await;
+        upload_revision(&artifacts, &fx, path).await;
+        let old_without_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable upload quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        // The row itself is released, as after a clean scan of revision two.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL \
+             WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("release the row");
+        let old_with_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        let current_with_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "2").await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+
+        assert!(old_without_hold.is_ok(), "{old_without_hold:?}");
+        assert!(
+            matches!(old_with_hold, Err(AppError::Authorization(_))),
+            "{old_with_hold:?}"
+        );
+        assert!(current_with_hold.is_ok(), "{current_with_hold:?}");
+    }
+
+    /// A revision older than the row at its coordinate belongs to an artifact
+    /// that was purged: the row now there is a later upload and does not vouch
+    /// for it, whatever that row's status.
+    #[tokio::test]
+    async fn revision_older_than_the_coordinate_row_is_not_found() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        let before =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        // What a purge and a later upload leave behind: the old revision row,
+        // and a coordinate row created after it.
+        sqlx::query(
+            "UPDATE artifacts SET created_at = created_at + INTERVAL '1 day' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("age the revision relative to the row");
+        let after =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        fx.teardown().await;
+
+        assert!(before.is_ok(), "{before:?}");
+        assert!(matches!(after, Err(AppError::NotFound(_))), "{after:?}");
+    }
+
+    #[test]
+    fn a_revision_is_vouched_for_only_by_a_row_that_covers_it() {
+        assert!(revision_is_vouched_for(true, true, false).is_ok());
+        assert!(revision_is_vouched_for(true, true, true).is_ok());
+        assert!(revision_is_vouched_for(true, false, false).is_ok());
+        assert!(matches!(
+            revision_is_vouched_for(true, false, true),
+            Err(AppError::Authorization(_))
+        ));
+        for (current, policy) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(matches!(
+                revision_is_vouched_for(false, current, policy),
+                Err(AppError::NotFound(_))
+            ));
+        }
     }
 }
