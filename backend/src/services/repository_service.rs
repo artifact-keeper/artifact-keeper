@@ -357,8 +357,10 @@ pub enum RepoVisibility {
     /// Repo-scoped API token: visibility is restricted to exactly the set of
     /// repository IDs the token is allowed to access. Unlike [`Self::User`],
     /// this does NOT widen to public repos or to all of the owner's grants —
-    /// the listing must reflect only the token's scope. The IDs were already
-    /// validated against the owner's access when the token was minted.
+    /// the listing must reflect only the token's scope. The IDs are NOT
+    /// validated against the owner's access when the token is minted (a
+    /// selector may name any repository), so `list_repositories` narrows
+    /// them to what the owner lists first (GHSA-gj2p-hv3v-g2cr).
     Ids(Vec<Uuid>),
 }
 

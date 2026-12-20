@@ -41,6 +41,24 @@ use crate::services::scan_result_service::ScanResultService;
 /// absent id. (#2439 residual.)
 const SCAN_NOT_FOUND_MSG: &str = "Scan result not found";
 
+/// The 404 of `PolicyService::get_policy` for an id that does not exist, also
+/// given for a scan policy the caller may not read (GHSA-gj2p-hv3v-g2cr).
+const POLICY_NOT_FOUND_MSG: &str = "Policy not found";
+
+/// A readable-repository scope as a set, for filtering a listing row by row.
+/// `None` is every repository.
+fn repo_id_set(
+    scope: &crate::models::access_scope::AccessScope,
+) -> Option<std::collections::HashSet<Uuid>> {
+    scope
+        .as_allowed_repo_ids()
+        .map(|ids| ids.iter().copied().collect())
+}
+
+fn in_repo_set(set: &Option<std::collections::HashSet<Uuid>>, repo_id: Uuid) -> bool {
+    set.as_ref().is_none_or(|ids| ids.contains(&repo_id))
+}
+
 /// Normalize a cross-repo-visibility `NotFound` (which carries an
 /// artifact-flavored message) to the canonical scan-not-found body, so a
 /// no-access scan is indistinguishable from an absent one.
@@ -1260,7 +1278,7 @@ impl From<UpsertScanConfigRequest> for UpdateRepoSecurityRequest {
     ),
     security(("bearer_auth" = []))
 )]
-async fn get_dashboard(
+pub(crate) async fn get_dashboard(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<DashboardResponse>> {
@@ -1508,7 +1526,7 @@ async fn list_proxy_blocked(
     ),
     security(("bearer_auth" = []))
 )]
-async fn get_all_scores(
+pub(crate) async fn get_all_scores(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<ScoreResponse>>> {
@@ -1534,12 +1552,20 @@ async fn get_all_scores(
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_scan_configs(
+pub(crate) async fn list_scan_configs(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<ScanConfigResponse>>> {
     let svc = ScanConfigService::new(state.db.clone());
-    let configs = svc.list_configs().await?;
+    // GHSA-gj2p-hv3v-g2cr: every repository's config used to be listed to any
+    // signed-in caller. A config is listed to those who can read its
+    // repository, by the set form of the `require_visible` that
+    // `GET /repositories/{key}/security` applies to the same record: a token
+    // needs a scope that reads artifacts, a repositories scope is not enough.
+    let readable = crate::api::handlers::sbom::readable_repo_scope(&state.db, &auth).await?;
+    let readable = repo_id_set(&readable);
+    let mut configs = svc.list_configs().await?;
+    configs.retain(|c| in_repo_set(&readable, c.repository_id));
     let locked = svc.instance_locked_repositories().await?;
     let response: Vec<ScanConfigResponse> = configs
         .into_iter()
@@ -1602,7 +1628,7 @@ async fn enqueue_hosted_scan(
     ),
     security(("bearer_auth" = []))
 )]
-async fn trigger_scan(
+pub(crate) async fn trigger_scan(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<TriggerScanRequest>,
@@ -1772,7 +1798,7 @@ async fn trigger_scan(
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_scans(
+pub(crate) async fn list_scans(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Query(query): Query<ListScansQuery>,
@@ -2564,12 +2590,23 @@ async fn revoke_acknowledgement_by_id(
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_policies(
+pub(crate) async fn list_policies(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<PolicyResponse>>> {
     let svc = PolicyService::new(state.db.clone());
-    let policies = svc.list_policies().await?;
+    // GHSA-gj2p-hv3v-g2cr: every repository's policy used to be listed to any
+    // signed-in caller. As for license policies: a repository's policy follows
+    // the repository, and a global one is not for a credential restricted to
+    // some repositories.
+    let readable = crate::api::handlers::sbom::config_readable_repo_scope(&state.db, &auth).await?;
+    let global = crate::api::handlers::sbom::reads_global_policy(&auth);
+    let mut policies = svc.list_policies().await?;
+    let readable = repo_id_set(&readable);
+    policies.retain(|p| match p.repository_id {
+        Some(id) => in_repo_set(&readable, id),
+        None => global,
+    });
     let response: Vec<PolicyResponse> = policies.into_iter().map(PolicyResponse::from).collect();
     Ok(Json(response))
 }
@@ -2588,7 +2625,7 @@ async fn list_policies(
     ),
     security(("bearer_auth" = []))
 )]
-async fn create_policy(
+pub(crate) async fn create_policy(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<CreatePolicyRequest>,
@@ -2629,13 +2666,30 @@ async fn create_policy(
     ),
     security(("bearer_auth" = []))
 )]
-async fn get_policy(
+pub(crate) async fn get_policy(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<PolicyResponse>> {
     let svc = PolicyService::new(state.db.clone());
     let p = svc.get_policy(id).await?;
+    // GHSA-gj2p-hv3v-g2cr: as the listing decides, with the answer
+    // `PolicyService::get_policy` gives for an id that does not exist.
+    match p.repository_id {
+        Some(repo_id) => {
+            crate::api::handlers::repositories::require_repo_id_config_visible(
+                &state.db,
+                &auth,
+                repo_id,
+                POLICY_NOT_FOUND_MSG,
+            )
+            .await?
+        }
+        None if !crate::api::handlers::sbom::reads_global_policy(&auth) => {
+            return Err(AppError::NotFound(POLICY_NOT_FOUND_MSG.to_string()));
+        }
+        None => {}
+    }
 
     Ok(Json(PolicyResponse::from(p)))
 }
@@ -2655,7 +2709,7 @@ async fn get_policy(
     ),
     security(("bearer_auth" = []))
 )]
-async fn update_policy(
+pub(crate) async fn update_policy(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
@@ -2700,7 +2754,7 @@ async fn update_policy(
     ),
     security(("bearer_auth" = []))
 )]
-async fn delete_policy(
+pub(crate) async fn delete_policy(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
