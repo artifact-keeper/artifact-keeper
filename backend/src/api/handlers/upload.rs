@@ -891,8 +891,26 @@ async fn complete_session_commit(
     // decision, not a fault, and stays terminal, as does anything after the
     // commit (or an ambiguous commit error): a retry would then hit the
     // immutability gate on the path this session already wrote.
-    let mut tx = match state.db.begin().await {
-        Ok(tx) => tx,
+    //
+    // The transaction opens behind the content-addressed key lock, so a
+    // repository delete cannot remove the object written or deduplicated
+    // above before this row commits without the commit seeing it gone. That
+    // refusal is retryable: the lease is released and a retried completion
+    // writes the object again from the staged chunks.
+    let guarded = crate::services::artifact_service::begin_guarded_cas_commit(
+        &state.db,
+        storage.as_ref(),
+        &storage_key,
+    )
+    .await;
+    let mut tx = match guarded {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            UploadService::release_commit_lease(&state.db, &session).await;
+            return Err(
+                crate::services::artifact_service::cas_object_removed_error().into_response(),
+            );
+        }
         Err(e) => return Err(release_after_precommit_failure(&state.db, &session, e).await),
     };
     // Only a TRUSTED replication session keeps the exemption from the
