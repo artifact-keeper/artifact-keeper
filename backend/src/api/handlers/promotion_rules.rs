@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
+use crate::api::handlers::promotion::require_token_scope_for_pair;
 use crate::api::handlers::repositories::{require_repo_id_config_visible, require_repo_id_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -214,7 +215,7 @@ fn eval_to_response(eval: &RuleEvaluationResult) -> RuleEvaluationResponse {
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_rules(
+pub(crate) async fn list_rules(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Query(query): Query<ListRulesQuery>,
@@ -229,7 +230,9 @@ async fn list_rules(
             require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found")
                 .await?
         }
-        None => auth.require_admin()?,
+        // A repository-scoped token is refused the unfiltered form (#4273,
+        // GHSA-v5vh-rj82-h9p9).
+        None => auth.require_unscoped_admin("promotion rules across all repositories")?,
     }
     let service = PromotionRuleService::new(state.db.clone());
     let rules = service.list(query.source_repo_id).await?;
@@ -252,12 +255,16 @@ async fn list_rules(
     ),
     security(("bearer_auth" = []))
 )]
-async fn create_rule(
+pub(crate) async fn create_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<CreateRuleRequest>,
 ) -> Result<Json<PromotionRuleResponse>> {
     ensure_rule_management_authorized(auth.is_admin)?;
+    // A rule (an `auto_promote` one above all) governs promotion between its
+    // two repositories, so a restricted token must name both
+    // (GHSA-v5vh-rj82-h9p9).
+    require_token_scope_for_pair(&auth, body.source_repo_id, body.target_repo_id)?;
     let service = PromotionRuleService::new(state.db.clone());
     let input = CreatePromotionRuleInput {
         name: body.name,
@@ -327,7 +334,7 @@ async fn get_rule(
     ),
     security(("bearer_auth" = []))
 )]
-async fn update_rule(
+pub(crate) async fn update_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
@@ -335,6 +342,8 @@ async fn update_rule(
 ) -> Result<Json<PromotionRuleResponse>> {
     ensure_rule_management_authorized(auth.is_admin)?;
     let service = PromotionRuleService::new(state.db.clone());
+    let existing = service.get(id).await?;
+    require_token_scope_for_pair(&auth, existing.source_repo_id, existing.target_repo_id)?;
     let input = UpdatePromotionRuleInput {
         name: body.name,
         is_enabled: body.is_enabled,
@@ -365,13 +374,15 @@ async fn update_rule(
     ),
     security(("bearer_auth" = []))
 )]
-async fn delete_rule(
+pub(crate) async fn delete_rule(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>> {
     ensure_rule_management_authorized(auth.is_admin)?;
     let service = PromotionRuleService::new(state.db.clone());
+    let existing = service.get(id).await?;
+    require_token_scope_for_pair(&auth, existing.source_repo_id, existing.target_repo_id)?;
     service.delete(id).await?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
@@ -873,5 +884,113 @@ mod tests {
 
         tdh::cleanup(&pool, src, member).await;
         tdh::cleanup(&pool, tgt, member).await;
+    }
+
+    // GHSA-v5vh-rj82-h9p9: an admin token restricted to an unrelated
+    // repository must not create, edit, delete or list rules for a pair
+    // outside its allowlist; an unscoped admin and an allowlisted token can.
+    #[tokio::test]
+    async fn test_rule_management_honours_token_allowlist_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        use crate::models::access_scope::AccessScope;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (src, _sk, _sd) = tdh::create_repo(&pool, "local", "rpm").await;
+        let (tgt, _tk, _td) = tdh::create_repo(&pool, "local", "rpm").await;
+        let (other, _ok, _od) = tdh::create_repo(&pool, "local", "rpm").await;
+        let rule = seed_rule(&pool, src, tgt).await;
+        // The column defaults to true; start from false so a refused update
+        // that set it would show.
+        sqlx::query("UPDATE promotion_rules SET auto_promote = false WHERE id = $1")
+            .bind(rule)
+            .execute(&pool)
+            .await
+            .expect("reset auto_promote");
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let token = |allowed: Vec<Uuid>| {
+            let mut auth = tdh::make_auth(admin, &aname);
+            auth.is_admin = true;
+            auth.is_api_token = true;
+            auth.scopes = Some(vec!["admin".to_string()]);
+            auth.allowed_repo_ids = AccessScope::Restricted(allowed);
+            auth
+        };
+        let create_body = || {
+            serde_json::from_value::<CreateRuleRequest>(serde_json::json!({
+                "name": "v5vh-rule",
+                "source_repo_id": src,
+                "target_repo_id": tgt,
+                "auto_promote": true,
+            }))
+            .expect("create body")
+        };
+        let update_body = || {
+            serde_json::from_value::<UpdateRuleRequest>(serde_json::json!({ "auto_promote": true }))
+                .expect("update body")
+        };
+
+        let created = super::create_rule(
+            State(state.clone()),
+            Extension(token(vec![other])),
+            Json(create_body()),
+        )
+        .await;
+        let updated = super::update_rule(
+            State(state.clone()),
+            Extension(token(vec![other])),
+            Path(rule),
+            Json(update_body()),
+        )
+        .await;
+        let deleted = super::delete_rule(
+            State(state.clone()),
+            Extension(token(vec![other])),
+            Path(rule),
+        )
+        .await;
+        let listed = super::list_rules(
+            State(state.clone()),
+            Extension(token(vec![other])),
+            Query(ListRulesQuery {
+                source_repo_id: None,
+            }),
+        )
+        .await;
+        let auto: bool =
+            sqlx::query_scalar("SELECT auto_promote FROM promotion_rules WHERE id = $1")
+                .bind(rule)
+                .fetch_one(&pool)
+                .await
+                .expect("rule survives");
+        let allowed = super::update_rule(
+            State(state.clone()),
+            Extension(token(vec![src, tgt])),
+            Path(rule),
+            Json(update_body()),
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM promotion_rules WHERE source_repo_id = $1")
+            .bind(src)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, src, admin).await;
+        tdh::cleanup(&pool, tgt, admin).await;
+        tdh::cleanup(&pool, other, admin).await;
+
+        let denial =
+            |r: &std::result::Result<(), AppError>| matches!(r, Err(AppError::Authorization(_)));
+        assert!(denial(&created.map(|_| ())), "create outside the allowlist");
+        assert!(denial(&updated.map(|_| ())), "update outside the allowlist");
+        assert!(denial(&deleted.map(|_| ())), "delete outside the allowlist");
+        assert!(
+            denial(&listed.map(|_| ())),
+            "unfiltered list with a scoped token"
+        );
+        assert!(!auto, "a refused update must not change the rule");
+        assert!(allowed.is_ok(), "allowlisted update: {:?}", allowed.err());
     }
 }

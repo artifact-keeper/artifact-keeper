@@ -367,6 +367,18 @@ pub mod metadata_epoch;
 #[cfg(test)]
 pub(crate) mod test_db_helpers;
 
+/// GHSA-gj2p-hv3v-g2cr: credential scope across the routes that feed the
+/// promotion and security gates, handler by handler. Declared without a
+/// gate on purpose: the file is one `#[cfg(test)] mod` block that carries its
+/// own shard gate, and a second gate here could drift from it.
+mod credential_scope_tests;
+
+/// GHSA-gj2p-hv3v-g2cr: the same through the production router, with really
+/// minted tokens and sessions.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod credential_scope_router_tests;
+
 /// #4559: router-level tests for tokens scoped to a virtual repository.
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
