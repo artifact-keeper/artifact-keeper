@@ -12079,31 +12079,38 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 
 /// [`proxy_scan_and_record`] for the on-demand rescan of cached bytes (#3396).
 ///
-/// A rescan has no request coordinate, so it never pins. It records its
-/// verdict exactly as an inline scan would, except where it would overrule a
-/// stored blocking verdict it graded less of (see [`rescan_replacement`]):
+/// A rescan has no request coordinate, so it pins only an operating-system
+/// package, on the release `expected` carries (the one its stored verdict was
+/// graded on, else the one its own metadata names; see
+/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)).
+/// It records its verdict exactly as an inline scan would, except where it
+/// would overrule a stored blocking verdict it graded less of (see
+/// [`rescan_replacement`]):
 ///
 /// * one graded as a request-pinned coordinate (a `.deb`, `.rpm` or `.apk`
 ///   of a release, a Go, Composer or Conan coordinate, #5628) is replaced
-///   only by a blocking result at least as severe, under the stored pin;
-///   otherwise the rescan is [`ProxyScanInconclusive::RequestPinned`];
+///   by a rescan that graded that same coordinate, and otherwise only by a
+///   blocking result at least as severe, under the stored pin; anything else
+///   is [`ProxyScanInconclusive::RequestPinned`];
 /// * any other one is not replaced by a `clean` result that cataloged fewer
 ///   components ([`ProxyScanInconclusive::ScanFailed`]).
 ///
 /// An inconclusive rescan leaves the stored verdict, inventory and findings
 /// as they are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_rescan_and_record(
     state: &crate::api::SharedState,
     repo_id: Uuid,
     digest: &str,
     synthetic: &crate::models::artifact::Artifact,
     bytes: &Bytes,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, None, mode, budget, true,
+        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
     )
     .await
 }
@@ -12120,7 +12127,8 @@ pub(crate) struct StoredRescanRow<'a> {
 /// What a rescan may do with the stored verdict for the same digest.
 #[derive(Debug, Clone)]
 pub(crate) enum RescanReplacement {
-    /// Record the rescan's verdict as an unpinned one.
+    /// Record the rescan's verdict under the pin the rescan graded as, which
+    /// is none unless it pinned an operating-system package on its release.
     Replace,
     /// Record the rescan's verdict under the stored pin (#5628): the stored
     /// verdict was graded as a request-pinned coordinate and the rescan finds
@@ -12138,12 +12146,15 @@ pub(crate) enum RescanReplacement {
 ///   ([`ExpectedComponent::pin_identity_is_request_pinned`](crate::services::scanner_service::ExpectedComponent::pin_identity_is_request_pinned),
 ///   #5628). An OS package is graded against the release its request names
 ///   (`rpm|openssl-libs|…|rhel:9`), and a Go, Composer or Conan archive as
-///   the coordinate its request names. The rescan has no request, so it
-///   grades the bytes as no release and no coordinate: a `.rpm` still
-///   catalogs its own header and finds nothing without a release feed. Such
-///   a rescan replaces the verdict only when it is blocking too and at least
-///   as severe, and the stored pin is kept. Anything less (a `clean`, or a
-///   lower severity that an opted-in severity threshold would serve) is
+///   the coordinate its request names. A rescan that graded that same
+///   coordinate (`rescan_pin`: an OS package pinned on its stored release)
+///   graded the same thing, so its verdict replaces the stored one in either
+///   direction. Any other rescan has no request, so it grades the bytes as
+///   no release and no coordinate: a `.rpm` still catalogs its own header
+///   and finds nothing without a release feed. Such a rescan replaces the
+///   verdict only when it is blocking too and at least as severe, and the
+///   stored pin is kept. Anything less (a `clean`, or a lower severity that
+///   an opted-in severity threshold would serve) is
 ///   [`ProxyScanInconclusive::RequestPinned`].
 /// * **Any other blocking verdict** is replaced by a `clean` one only when
 ///   the rescan cataloged at least as many components as the largest catalog
@@ -12163,6 +12174,7 @@ pub(crate) enum RescanReplacement {
 pub(crate) fn rescan_replacement(
     stored: Option<StoredRescanRow<'_>>,
     new: &crate::services::scanner_service::ProxyScanVerdict,
+    rescan_pin: Option<&str>,
 ) -> RescanReplacement {
     use crate::services::proxy_scan_service::verdict_blocks;
     use crate::services::scanner_service::ExpectedComponent;
@@ -12174,6 +12186,11 @@ pub(crate) fn rescan_replacement(
         .pin_identity
         .filter(|p| ExpectedComponent::pin_identity_is_request_pinned(p))
     {
+        // Graded as the coordinate the stored verdict was graded as: the
+        // caller records it under that same pin.
+        if rescan_pin == Some(pin) {
+            return RescanReplacement::Replace;
+        }
         // `Severity` orders Critical first; `None` ranks above all of it.
         let rank = |s: Option<crate::models::security::Severity>| s.map_or(-1, |s| s as i32);
         let stored_severity = stored
@@ -12237,7 +12254,8 @@ async fn scan_and_record(
             pin_identity: p.as_deref(),
             max_severity: sev.as_deref(),
         });
-        match rescan_replacement(stored_row, &verdict) {
+        match rescan_replacement(stored_row, &verdict, pin.as_deref()) {
+            // Under the rescan's own pin, if it had one.
             RescanReplacement::Replace => {}
             RescanReplacement::ReplaceKeepingPin(stored_pin) => pin = Some(stored_pin),
             RescanReplacement::Refuse(reason) => {
@@ -15840,7 +15858,16 @@ mod tests {
         stored: Option<StoredRescanRow<'_>>,
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
-        format!("{:?}", rescan_replacement(stored, new))
+        format!("{:?}", rescan_replacement(stored, new, None))
+    }
+
+    /// [`decide`] for a rescan that graded the bytes as `rescan_pin`.
+    fn decide_pinned(
+        stored: Option<StoredRescanRow<'_>>,
+        new: &crate::services::scanner_service::ProxyScanVerdict,
+        rescan_pin: &str,
+    ) -> String {
+        format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
     }
 
     /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
@@ -15900,7 +15927,7 @@ mod tests {
                         max_severity: Some("high"),
                     };
                     if matches!(
-                        rescan_replacement(Some(stored), &new),
+                        rescan_replacement(Some(stored), &new, None),
                         RescanReplacement::Refuse(_)
                     ) {
                         continue; // inconclusive: the stored row is untouched
@@ -16085,6 +16112,71 @@ mod tests {
         );
         assert_eq!(
             decide(npm_row(), &rescan_verdict(Some(Severity::Low), Some(1))),
+            "Replace"
+        );
+    }
+
+    /// GHSA-x3mh-8r9w-7f29: a rescan that pinned an operating-system package
+    /// on the release its stored verdict was graded on graded the same
+    /// coordinate, so it replaces that verdict in either direction. A rescan
+    /// pinned as anything else is held to the #5628 rule, like an unpinned one.
+    #[test]
+    fn rescan_pinned_as_the_stored_coordinate_replaces_its_verdict() {
+        use crate::models::security::Severity;
+        let deb12 = "debian|openssl|3.0.11-1~deb12u2|debian:12";
+        let deb11 = "debian|openssl|3.0.11-1~deb12u2|debian:11";
+        let sev = Some("critical");
+        let critical = |pin| Some(stored_row("vulnerable", Some(1), Some(pin), sev));
+        for new in [
+            rescan_verdict(None, Some(1)),
+            rescan_verdict(None, None),
+            rescan_verdict(Some(Severity::Low), Some(1)),
+            rescan_verdict(Some(Severity::Critical), Some(1)),
+        ] {
+            assert_eq!(decide_pinned(critical(deb12), &new, deb12), "Replace");
+        }
+        // Graded on another release: not the stored coordinate.
+        assert_eq!(
+            decide_pinned(critical(deb12), &rescan_verdict(None, Some(1)), deb11),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Low), Some(1)),
+                deb11
+            ),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Critical), Some(1)),
+                deb11
+            ),
+            format!("ReplaceKeepingPin({deb12:?})")
+        );
+        // A stored blocking verdict with no pin keeps the catalog-size rule.
+        let unpinned = |cataloged| Some(stored_row("vulnerable", cataloged, None, Some("high")));
+        assert_eq!(
+            decide_pinned(unpinned(Some(1)), &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(unpinned(Some(3)), &rescan_verdict(None, Some(1)), deb12),
+            "Refuse(ScanFailed)"
+        );
+        // Nothing stored, or a stored clean: recorded.
+        assert_eq!(
+            decide_pinned(None, &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(
+                Some(stored_row("clean", Some(1), Some(deb11), None)),
+                &rescan_verdict(None, Some(1)),
+                deb12
+            ),
             "Replace"
         );
     }

@@ -701,6 +701,167 @@ determined) never inherits a `clean` verdict graded as another coordinate or
 graded without one, and is still refused by a stored `vulnerable` one
 (#4952).
 
+The rescan endpoint grades a Debian, RPM or Alpine package on the release its
+stored verdict was graded on, else the release its own metadata names (the Debian
+version marker, the RPM dist tag) or, for Alpine, the branch in its cache path.
+With no release it is inconclusive (`RESCAN_REQUEST_PINNED`): the engine is not run
+and the stored verdict, if there is one, stands. That covers every `.deb`, `.udeb`,
+`.ddeb`, `.rpm` and `.apk` path in a Debian, RPM or Alpine Remote, and in a Remote of
+another format the files that really are such a package (verdicts are shared by
+digest); an Android `.apk` in a `generic` or Maven Remote is rescanned as any other
+file. An unpinned `clean` never replaces a blocking verdict graded as a request-pinned
+coordinate: an operating-system package of a release, or a Go, Composer or Conan
+coordinate. For the other formats (npm, PyPI, Cargo and the rest) a rescan's `clean`
+replaces a blocking verdict when it cataloged at least as many components as any
+earlier scan of the same bytes.
+
+**Hosted operating-system packages.** An upload to a hosted Debian, RPM or Alpine
+repository is graded on a release from one of these, in this order:
+
+1. What the package names: a Debian version marker at the very end of the revision
+   (`+deb12u1`, `~bpo12+1`, not when the version or control file names another
+   distribution), or the RPM dist tag. For Alpine, the branch the upload named with
+   `X-Alpine-Branch`. `edge` names nothing here, since an upload with no branch
+   lands on it.
+2. The repository's distribution setting:
+   `PUT /api/v1/repositories/{key}/security/os-release`
+   `{"os_release": "debian:12"}`. It is audited, and limited to releases the bundled
+   scanner has a feed for (`ubuntu:24.04`, `rhel:9`, `alpine:3.22`, `alpine:edge`, and
+   so on). A repository administrator can set it, except while the repository's scan
+   policy is instance-locked, or to a release past its end of ordinary support or not
+   yet released (Debian 11 and Debian 14, for example, on the release's published end
+   dates): those need an instance administrator whose token is not restricted to
+   particular repositories.
+
+Where both exist and differ, or a Debian setting meets a package naming another
+distribution, the package is not graded. An Ubuntu setting is more trusting, because
+Ubuntu carries versions it synced from Debian: a Debian marker does not disagree with
+it, so a Debian package in such a repository is graded on the Ubuntu feed. Only a
+version naming another Ubuntu release (`ubuntu0.22.04.1`, `~22.04.1`) disagrees.
+
+A package with no release at all is not graded either. Its scan is recorded `partial`
+with a reason that names the setting to fix, the repository's grade status shows it,
+and a policy with `block_unscanned` refuses the download with `403`, saying the
+package has no usable distribution release. A promotion rule with `max_cve_severity`
+refuses it the same way. A rescan that fails does not lift the refusal: it stands
+until a scan by the same scanner completes and grades the package. The record of a graded package says where
+its release came from (`scan_completeness_reason`). That source is the uploader's
+claim or an administrator's setting, not something the scanner can check. A repository
+holding two suites has one setting, so an unmarked package from the other suite is
+graded on the wrong release without warning: keep suites in separate repositories.
+
+A promoted package carries a scan only if that scan graded it and, when the target
+repository has a distribution setting, graded it on that release. Otherwise the target
+sees it as unscanned.
+
+Most Debian packages carry no release marker (about 92% of bookworm main), so a
+hosted Debian repository needs the setting. To roll this out on an existing
+repository:
+
+1. Set the distribution with the `PUT` above.
+2. Turn `block_unscanned` off, and rescan: `POST /api/v1/security/scan` with
+   `{"repository_id": "...", "bypass_dedup": true}` (instance administrators only, with
+   a token not restricted to particular repositories). The rescan runs in the
+   background. Without `bypass_dedup` a package can stay "no usable release": the
+   rescan may reuse another artifact's scan of the same bytes, and the copy keeps
+   that scan's completion time, which can be older than the row it should replace.
+   The refusal is per scanner: a package stays refused while any scanner's last
+   completed scan could not grade it, including a scanner since removed from the
+   configuration or one a database-update rescan does not run. A full rescan with
+   `bypass_dedup` clears it once every scanner that left such a row has graded the
+   package; for a scanner that no longer runs, upload the package again.
+3. Read `GET /api/v1/repositories/{key}/security/os-release` until `rescan_pending`
+   and `scans_running` are both 0. `rescan_pending` counts the artifacts that rescan has
+   not finished, including those it has not reached; it stays above 0 if the rescan died,
+   so ask for another. Only then read the rest: `would_refuse` is everything
+   `block_unscanned` would refuse, `os_release_unusable` (no usable release) plus
+   `not_scanned` (no completed scan). `not_regraded` counts packages whose latest scan
+   predates grading, and `graded_on_another_release` those graded on a release other
+   than the setting. Both clear with a rescan.
+4. When `would_refuse` is what you expect, turn `block_unscanned` back on. The
+   rescan also grades these packages, so `max_severity` may now refuse ones with
+   real findings.
+
+**What the upgrade changes before anyone rescans.** Migration 483 marks the existing
+zero-finding scans of these files `partial`. The marked rows are refused by no download
+policy, but three things change without a rescan:
+
+- A quality gate with `min_security_score` refuses the promotion of a marked package
+  that has a health score, from the moment of upgrade: a security score only subtracts
+  for findings, so an ungraded package would otherwise read 100. Its health score
+  stops counting the repository's security score the next time it is recalculated
+  (a rescan, or a quality check), not at upgrade. RPM and Alpine uploads
+  run no quality checks, so they have no health score and a quality gate has nothing to
+  evaluate for them; `block_unscanned` and `max_severity` still apply.
+- The repository's stored score is left as it is, and is recalculated after the next
+  scan in the repository (any scanned upload, or the rescan above). One `partial`
+  artifact then makes the whole repository `incomplete`, and every quality gate or
+  promotion rule with `accepted_grade_status: rated` (the default for ones created on
+  1.12 or later) refuses promotions from it, unrelated artifacts included, until the
+  packages are graded.
+- With `block_unscanned` already on, a new upload that names no release, into a
+  repository with no distribution setting, is refused as soon as it is scanned. Set the
+  distribution before the upgrade's first uploads. Rescanning with `block_unscanned` on
+  refuses every package with no release straight away for the same reason.
+
+With `SCAN_RESCAN_MAX_PER_DAY` above 0 (off by default) the marked rows are rescanned
+without anyone asking, after the next vulnerability-database update: in a repository
+with no distribution setting they then read "no usable release", and `block_unscanned`
+refuses them.
+
+A `.deb`, `.rpm` or `.apk` in a repository of any other format is not graded and
+not refused by a download policy for that: such a repository has no distribution.
+Its scan is recorded `partial` and says so. In a `generic`, `github`, `mise` or
+`aqua` repository the file is matched by its extension, so an Android `.apk` is
+included. In every other format (Maven, PyPI and the rest) the scan reads the
+bytes: only a file that is such a package is recorded `partial`, and one that only
+has the name, or whose bytes do not read as a package, is scanned as any other
+file. For a real package this does not clear with a rescan: the repository stays
+`incomplete` and a `min_security_score` gate keeps refusing the file's promotion.
+Set `accepted_grade_status: incomplete` on the gates and rules that should accept
+such a repository, or move the file to a Debian, RPM or Alpine repository. The
+Debian reader accepts a control member that is uncompressed or compressed with
+gzip, xz or zstd; a `.deb` it cannot read is treated as an ordinary file outside
+Debian repositories.
+
+The upgrade marks `.deb`, `.udeb`, `.ddeb` and `.rpm` files by extension in every
+format. It marks `.apk` files only in Alpine repositories and in `generic`,
+`github`, `mise` and `aqua` ones, because an `.apk` anywhere else is nearly always
+an Android package. An Alpine package stored in a repository of another format is
+therefore regraded at its next scan, not at upgrade: until then its old scan still
+reads complete. Rescan such a repository with `bypass_dedup` if it may hold one.
+A Maven repository holding a stray `.deb` sees this:
+
+- At upgrade the file's zero-finding scan reads `partial`. No download is refused.
+  A quality gate with `min_security_score` refuses that file's promotion if it has
+  a health score.
+- After the next scan in the repository its score is recalculated and its grade
+  status is `incomplete`: gates and rules with `accepted_grade_status: rated` refuse
+  promotions from the whole repository.
+- A rescan of the repository with `bypass_dedup` reads the bytes. A file that only
+  has the name is recorded complete again, and the repository returns to `rated`
+  if nothing else is incomplete. A real package stays `partial`, as above.
+
+**What this does not cover.**
+
+- A repository administrator can set any maintained release of the family while the
+  scan policy is not instance-locked. A wrong one grades against the wrong fixed
+  versions: `debian:12` on unmarked trixie builds grades them against bookworm's.
+  Changing the setting does not invalidate verdicts already recorded; rescan with
+  `bypass_dedup` after a change.
+- A quality gate's or promotion rule's `min_health_score` reads the stored health
+  score. For an ungraded package that score leaves security out once recalculated,
+  but nothing refuses the package for being ungraded as `min_security_score` does,
+  and a health score stored before the upgrade still counts security as 100 until
+  it is recalculated. An ungraded package with no quality or metadata score either
+  has a health score of 0 once recalculated, which a `min_health_score` gate refuses.
+- On the rescan endpoint, a stored blocking verdict recorded with no pin can still
+  be replaced by a `clean` from a rescan of a package that names its own release,
+  when that rescan cataloged at least as many components. An operating-system
+  package cached under a path without a `.deb`, `.udeb`, `.ddeb`, `.rpm` or `.apk`
+  extension is not recognised as one: with no release it gets the rule for the
+  other formats.
+
 Each verdict also records `components_cataloged`: how many distinct
 components the scanner cataloged when it graded the bytes (migration 287).
 `GET /api/v1/repositories/{key}/security/proxy-scans` returns it on every

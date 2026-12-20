@@ -1352,7 +1352,7 @@ pub async fn refine_hold_refusal(
     };
     match classify_hold_source(source.as_deref(), until) {
         HoldAnswer::Quarantine => refusal,
-        HoldAnswer::ScanPolicy => scan_policy_refusal(),
+        HoldAnswer::ScanPolicy => scan_policy_hold_refusal(db, artifact_id, repository_id).await,
         HoldAnswer::AskPolicy => {
             match crate::services::policy_service::PolicyService::new(db.clone())
                 .evaluate_artifact(artifact_id, repository_id)
@@ -1430,7 +1430,40 @@ pub async fn enforce_scan_policy_gate(
     let policy_result = crate::services::policy_service::PolicyService::new(db.clone())
         .evaluate_artifact(artifact_id, repository_id)
         .await?;
-    policy_gate_result(policy_result.allowed)
+    policy_gate_refusal(&policy_result.violations, policy_result.allowed)
+}
+
+/// [`policy_gate_result`], saying why when the only thing wrong is that nobody
+/// could grade the package. That names no policy and no finding, and what it
+/// says (fix the repository's distribution) is what a client needs to report.
+fn policy_gate_refusal(violations: &[String], allowed: bool) -> Result<()> {
+    if !allowed
+        && !violations.is_empty()
+        && violations.iter().all(|v| v.contains("os_release_unknown"))
+    {
+        return Err(AppError::Authorization(OS_RELEASE_REFUSAL.to_string()));
+    }
+    policy_gate_result(allowed)
+}
+
+/// The download refusal for an operating-system package with no release.
+pub(crate) const OS_RELEASE_REFUSAL: &str =
+    "Artifact download is blocked by the repository's scan policy: \
+     this operating-system package has no usable distribution release, so it was not graded; \
+     a repository administrator can set the repository's distribution";
+
+/// The refusal for a scan-policy hold: the policy's own, when it still refuses.
+async fn scan_policy_hold_refusal(db: &PgPool, artifact_id: Uuid, repository_id: Uuid) -> AppError {
+    match crate::services::policy_service::PolicyService::new(db.clone())
+        .evaluate_artifact(artifact_id, repository_id)
+        .await
+    {
+        Ok(result) => match policy_gate_refusal(&result.violations, result.allowed) {
+            Err(refusal) => refusal,
+            Ok(()) => scan_policy_refusal(),
+        },
+        Err(_) => scan_policy_refusal(),
+    }
 }
 
 /// Map a scan-policy `allowed` decision onto the download gate result (#2954).
@@ -1651,6 +1684,33 @@ pub fn validate_duration(minutes: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why, when nobody could grade the package; never a policy name or a finding.
+    #[test]
+    fn test_policy_gate_refusal_says_why_only_for_an_unknown_release() {
+        let unknown = "Policy 'secret-name': artifact has not been scanned (os_release_unknown)";
+        let message = |violations: &[String]| match policy_gate_refusal(violations, false) {
+            Err(AppError::Authorization(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        let why = message(&[unknown.to_string()]);
+        assert_eq!(why, OS_RELEASE_REFUSAL);
+        assert!(!why.contains("secret-name"));
+        let neutral = "Artifact download is blocked by the repository's scan policy";
+        assert_eq!(
+            message(&["Policy 'p': 3 findings at or above high".to_string()]),
+            neutral
+        );
+        assert_eq!(
+            message(&[
+                unknown.to_string(),
+                "Policy 'p': latest scan failed".to_string()
+            ]),
+            neutral
+        );
+        assert_eq!(message(&[]), neutral);
+        assert!(policy_gate_refusal(&[], true).is_ok());
+    }
 
     /// A literal row's label and whether each status-write guard admits it.
     type StatusGuardRow = (String, bool, bool, bool, bool, bool);
