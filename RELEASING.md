@@ -230,7 +230,7 @@ names the same commit.
    ```bash
    scripts/release/assemble-changelog.sh --check   # preview the section; changes nothing
    scripts/release/assemble-changelog.sh           # write it
-   git add CHANGELOG.md changes/unreleased
+   git add CHANGELOG.md changes/unreleased .github/release-notes
    ```
 
    It renders every fragment into a new `## [X.Y.Z] - <date>` section
@@ -239,7 +239,18 @@ names the same commit.
    file name), merges in any bullets still written under `## [Unreleased]`
    (PRs opened before fragments existed), carries any other `### ` heading
    there through verbatim, leaves `## [Unreleased]` holding only its pointer
-   line, and deletes the fragments it rendered. Then add the Sponsors and
+   line, and deletes the fragments it rendered. It also writes
+   `.github/release-notes/<version>.changes.json`, the machine-readable
+   upgrade-risk sidecar the website's "Should I Upgrade" page reads: one
+   entry per fragment with its `section`, `lead` sentence, `issues` and the
+   four upgrade-risk fields (`risk`, `migration`, `affects`,
+   `action_required`; see [changes/README.md](changes/README.md),
+   "Upgrade-risk fields", and the schema in
+   `scripts/ci/changelog-fragments.py`). Commit it with the section; it sits
+   beside the curated notes so it is inside the release-prep path set and
+   travels with them to a certified candidate, and the bookkeeping check only
+   reads `*.md` there. Bullets still under `## [Unreleased]` carry no fields
+   and are not in it. Then add the Sponsors and
    Thank You recognition sections to the new section per the "Changelog and
    Release Notes" policy in [CLAUDE.md](CLAUDE.md) (`scripts/release/sponsors.sh`
    prints the Sponsors block from the active GitHub sponsorships, and
@@ -251,7 +262,8 @@ names the same commit.
    If PRs merge after the prep and before the tag, their fragments are not in
    the section; preflight check 5 says so. Fold them in with
    `scripts/release/assemble-changelog.sh --append` in a
-   `docs(changelog):` commit (exempt, see the table above). That commit is
+   `docs(changelog):` commit (exempt, see the table above); `--append`
+   merges their entries into the sidecar too. That commit is
    its own PR, opened after the fragment is on `main`: the CHANGELOG
    placement gate (`check-changelog-placement.sh`) recognises a fold-in by
    the fragment the diff deletes and the section's version having no tag

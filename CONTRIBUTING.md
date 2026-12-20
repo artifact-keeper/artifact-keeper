@@ -22,6 +22,9 @@ The backend is being split into layered crates (#6736). Until then,
 from gaining references to higher ones (`api`, `grpc`, `cli`, `main`). If it
 fails on your change, move the item you need down a layer or pass it in as an
 argument; do not raise `scripts/ci/layering-baseline.json` to make it pass.
+When your change removes an upward reference, `check` fails until you lock the
+decrease in with `python3 scripts/ci/layering.py write` (it only lowers
+entries) and commit the baseline.
 The one sanctioned raise is absorbing a merged `pending` delta when `check`
 asks for it (`python3 scripts/ci/layering.py write`, never deleting the entry
 by hand); `pending` is otherwise frozen. CLAUDE.md, "Layering ratchet", has
@@ -127,13 +130,25 @@ merging one PR does not put every other open PR into conflict:
 ---
 section: Fixed
 issues: [#1234]
+risk: low
+migration: none
+affects: [maven]
+action_required: false
 ---
 - **What changed, in one bold sentence** (#1234). Why it was wrong and what the fix does.
 ```
 
 `section` is one of `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`. The
 body is exactly the bullet as it would read in `CHANGELOG.md`, and it must cite the issues
-listed in `issues`. Full rules: [changes/README.md](changes/README.md). The maintainers
+listed in `issues`.
+
+The four upgrade-risk fields feed the website's "Should I Upgrade" page:
+`risk` (`none`, `low`, `behavior-change`, `breaking`), `migration` (`none`, `online`,
+`one-way`), `affects` (format and feature keys from
+[`scripts/ci/fragment-affects-keys.txt`](scripts/ci/fragment-affects-keys.txt), or `[]`) and
+`action_required` (`true`, `false`). They are required in `Changed`, `Removed`, `Security` and
+`Deprecated` fragments and default to `none`, `none`, `[]`, `false` elsewhere. CI rejects an
+unknown value or key and lists the valid ones. Full rules: [changes/README.md](changes/README.md). The maintainers
 assemble the fragments into `CHANGELOG.md` when a release is cut. CI-only changes need no
 fragment.
 
@@ -158,6 +173,13 @@ cargo run
 # Run the tests of what you changed (one shard; see TESTING.md, "The local test loop")
 scripts/dev/t
 ```
+
+## Getting Help
+
+- **Quick questions and setup help**: the `#help` forum on [Discord](https://discord.gg/8T7NW2PeS2)
+- **Working on a contribution**: say hello in `#contributing` on Discord, or comment on the issue you are picking up
+- **Ideas and design proposals**: [GitHub Discussions](https://github.com/artifact-keeper/artifact-keeper/discussions)
+- **Security issues**: report privately as described in [SECURITY.md](SECURITY.md)
 
 ## What to Contribute
 

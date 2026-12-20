@@ -107,6 +107,58 @@ impl Drop for SilentUpstream {
     }
 }
 
+pub struct NoProxyGuard {
+    previous_upper: Option<String>,
+    previous_lower: Option<String>,
+}
+
+impl Drop for NoProxyGuard {
+    fn drop(&mut self) {
+        match &self.previous_upper {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        match &self.previous_lower {
+            Some(v) => std::env::set_var("no_proxy", v),
+            None => std::env::remove_var("no_proxy"),
+        }
+    }
+}
+
+/// Keep HTTP(S)_PROXY from swallowing the wiremock listener. Restored on
+/// drop (including panic) so it shares the same restore discipline as
+/// [`non_loopback_mock_server`].
+pub fn pin_no_proxy(server: &wiremock::MockServer) -> NoProxyGuard {
+    let host = server
+        .uri()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let previous_upper = std::env::var("NO_PROXY").ok();
+    let previous_lower = std::env::var("no_proxy").ok();
+    if !host.is_empty() {
+        let mut no_proxy = previous_upper.clone().unwrap_or_default();
+        if !no_proxy
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
+        {
+            if !no_proxy.is_empty() && !no_proxy.ends_with(',') {
+                no_proxy.push(',');
+            }
+            no_proxy.push_str(&host);
+            std::env::set_var("NO_PROXY", &no_proxy);
+            std::env::set_var("no_proxy", &no_proxy);
+        }
+    }
+    NoProxyGuard {
+        previous_upper,
+        previous_lower,
+    }
+}
+
 /// Start wiremock on a non-loopback interface accepted by the upstream SSRF
 /// policy, returning a guard that restores the process environment on drop.
 pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTestAllowlistGuard) {
@@ -3849,6 +3901,64 @@ pub(crate) async fn enable_proxy_quarantine(pool: &PgPool, repo_id: Uuid, minute
     .await
     .expect("enable quarantine config");
     crate::services::quarantine_service::invalidate_config_cache(repo_id);
+}
+
+/// An upstream file for [`assert_age_policy_statuses`]: its path, body, and
+/// whether upstream dates it now (`young`) or in 2015.
+pub(crate) struct DatedFile {
+    pub path: &'static str,
+    pub body: Vec<u8>,
+    pub young: bool,
+}
+
+/// #7237: GET each request path (relative to the repository) in order from a
+/// public Remote of `format` under a one day Package Age Policy, proxying an
+/// upstream that serves `files` with their dates, and assert its status.
+pub(crate) async fn assert_age_policy_statuses(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    files: Vec<DatedFile>,
+    expected: &[(&str, StatusCode)],
+) {
+    use wiremock::matchers::{method, path};
+    let Some(fx) = Fixture::setup("remote", format).await else {
+        return;
+    };
+    publish_repo(&fx.pool, fx.repo_id).await;
+    let upstream = wiremock::MockServer::start().await;
+    let date = |young: bool| {
+        let at = if young {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::from_timestamp(1_445_412_480, 0).expect("2015")
+        };
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    };
+    for file in files {
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{}", file.path)))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", date(file.young).as_str())
+                    .set_body_bytes(file.body),
+            )
+            .mount(&upstream)
+            .await;
+    }
+    let (state, _cache) = rewire_remote_proxy(&fx, &upstream.uri()).await;
+    enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+    let mut got = Vec::new();
+    for (request, _) in expected {
+        let app = router_anon(router(), state.clone());
+        let (status, _) = send(app, get(format!("/{}/{request}", fx.repo_key))).await;
+        got.push((*request, status));
+    }
+    crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    fx.teardown().await;
+    assert_eq!(
+        got, expected,
+        "{format} Remote under the Package Age Policy"
+    );
 }
 
 /// Build a state whose scanner service holds exactly the given mock leaf

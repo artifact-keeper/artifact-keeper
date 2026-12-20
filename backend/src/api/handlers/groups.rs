@@ -2519,6 +2519,109 @@ mod tests {
         );
     }
 
+    /// #7217: deleting a group through `DELETE /api/v1/groups/{id}` removes
+    /// the rules that target it (`target_type = 'group'`), which grant
+    /// visibility and mutation of the group. Pre-fix they stayed listed in
+    /// `GET /api/v1/permissions` with `target_name: null`. A rule on another
+    /// group and the user principal stay.
+    #[tokio::test]
+    async fn test_delete_group_removes_rules_targeting_it_7217() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ph-grp-target-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (holder_id, _) = tdh::create_user(&pool).await;
+        let (doomed, _) = tdh::create_group(&pool).await;
+        let (kept, _) = tdh::create_group(&pool).await;
+        let admin = tdh::admin_auth(admin_id, &admin_name);
+        let permissions = || {
+            tdh::router_with_auth_ext(
+                crate::api::handlers::permissions::router(),
+                state.clone(),
+                admin.clone(),
+            )
+        };
+        let mut rules = Vec::new();
+        for target in [doomed, kept] {
+            let body = serde_json::json!({
+                "principal_type": "user",
+                "principal_id": holder_id,
+                "target_type": "group",
+                "target_id": target,
+                "actions": ["admin"],
+            });
+            let (status, body) = tdh::send(
+                permissions(),
+                tdh::post(
+                    "/".to_string(),
+                    "application/json",
+                    bytes::Bytes::from(body.to_string()),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            rules.push(created["id"].as_str().unwrap().to_string());
+        }
+
+        let (status, _) = tdh::send(
+            tdh::router_with_auth_ext(router(), state.clone(), admin.clone()),
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/{doomed}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (_, body) = tdh::send(
+            permissions(),
+            tdh::get(format!("/?principal_id={holder_id}&per_page=100")),
+        )
+        .await;
+        let listed: Vec<String> = serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            ["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect();
+        let holder_kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(holder_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(holder_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+            .bind(vec![doomed, kept])
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, holder_id).await;
+        tdh::cleanup_user(&pool, admin_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(status.is_success(), "delete_group answered {status}");
+        assert_eq!(
+            listed,
+            vec![rules[1].clone()],
+            "only the rule on the remaining group may stay"
+        );
+        assert!(holder_kept, "the user principal is not deleted");
+    }
+
     /// Router-level (#4027): `GET /{id}/members` dispatches to the list handler
     /// instead of answering 405, also for an LDAP-synced group whose membership
     /// is read-only locally, and pages walk the whole group in a stable order

@@ -80,6 +80,14 @@ is no relaxed validation and no partially-applied state: the code path that
 would have compared the ledger simply does not run. Nothing is skipped except
 the comparison that was wrong to make.
 
+From 1.14.0 a start with the flag makes one check of its own, in the other
+direction: every migration the binary embeds must be recorded as applied in
+`_sqlx_migrations`. Newer rows, which is what a rollback leaves behind, are
+fine. A missing or failed one means the database is behind the image (a
+migration Job that failed or never ran), and the backend refuses to start,
+naming the versions (#6591). A checksum that differs from the binary's is only
+logged.
+
 The data survives because Artifact Keeper's migrations are **additive**. New
 migrations add tables, add columns that are nullable or carry a default, and add
 indexes. They do not drop, rename, or retype anything that an older binary

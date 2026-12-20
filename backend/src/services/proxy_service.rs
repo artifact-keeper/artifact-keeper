@@ -214,6 +214,57 @@ async fn invalidate_proxy_metadata_lru(metadata_key: &str) {
     proxy_metadata_lru().await.invalidate(metadata_key).await;
 }
 
+/// Single-flight lease of a buffered fill of `cache_key` for repository
+/// `repo_id`. The repository id is part of the lease: the cache key names the
+/// repository by its key, which a rename or a delete frees for another
+/// repository, and a request for the new holder must never wait on (and then
+/// take the bytes of) a fill the previous holder started.
+fn hydration_lease_key(repo_id: Uuid, cache_key: &str) -> String {
+    format!("proxy-cache:{repo_id}:{cache_key}")
+}
+
+/// Streaming counterpart of [`hydration_lease_key`]: a follower attaches to
+/// the leader's upstream body, so it must be the same repository's leader.
+fn stream_lease_key(repo_id: Uuid, cache_key: &str) -> String {
+    format!("proxy-stream:{repo_id}:{cache_key}")
+}
+
+/// How long [`repo_identity_by_key`](ProxyService) trusts a key lookup.
+const REPO_IDENTITY_TTL: Duration = Duration::from_secs(30);
+
+/// `(id, format)` of the repository holding a key, memoized for the key-only
+/// cache read paths. Process-wide so a repository rename or delete, here or on
+/// another replica (`cache_invalidation`), can evict it through
+/// [`forget_repository_keys`].
+static REPO_IDENTITY_BY_KEY: once_cell::sync::Lazy<
+    Cache<String, Option<(Uuid, RepositoryFormat)>>,
+> = once_cell::sync::Lazy::new(|| {
+    Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(REPO_IDENTITY_TTL)
+        .build()
+});
+
+/// Forget what this process memoized about the repositories holding `keys`:
+/// the key-to-repository lookup and the cache-sidecar LRU (whose entries are
+/// keyed by storage keys that embed a repository key). Called when a key
+/// changes hands: a rename, a delete, a create. The sidecar LRU is flushed
+/// whole because it cannot be filtered by repository; those events are rare
+/// and the LRU refills from storage within one read per entry.
+pub async fn forget_repository_keys(keys: &[&str]) {
+    for key in keys {
+        REPO_IDENTITY_BY_KEY.invalidate(*key).await;
+    }
+    proxy_metadata_lru().await.invalidate_all();
+}
+
+/// [`forget_repository_keys`] for every key, when key changes may have been
+/// missed (the invalidation listener's start and reconnect).
+pub async fn forget_all_repository_keys() {
+    REPO_IDENTITY_BY_KEY.invalidate_all();
+    proxy_metadata_lru().await.invalidate_all();
+}
+
 /// Evict a proxy-cache entry whose body failed verification on a hit
 /// (#4323), if its sidecar still records `failed_digest`: a sidecar naming
 /// another digest belongs to a refill that landed after the failed read, and
@@ -2192,15 +2243,28 @@ enum StreamWriteOutcome {
     /// stream was truncated/interrupted mid-body. Committing it would poison
     /// the cache and serve a corrupt archive (#1912).
     RejectTruncated { expected: u64, actual: u64 },
+    /// The tee went away before the upstream body was complete (a cancelled
+    /// fill), so the bytes written are a prefix of unknown length (#7212).
+    RejectIncomplete { actual: u64 },
 }
 
 /// Classify a completed streaming cache write. `expected_len` is the upstream
 /// `Content-Length` when known; truncation is only enforced when it is present
 /// (a chunked/auto-decompressed response strips it, so we cannot validate and
-/// must not falsely reject).
-fn classify_stream_write(bytes_written: u64, expected_len: Option<u64>) -> StreamWriteOutcome {
+/// must not falsely reject). `upstream_complete` says the tee saw the end of
+/// the upstream body, the only signal a body without a length has (#7212).
+fn classify_stream_write(
+    bytes_written: u64,
+    expected_len: Option<u64>,
+    upstream_complete: bool,
+) -> StreamWriteOutcome {
     if bytes_written == 0 {
         return StreamWriteOutcome::RejectEmpty;
+    }
+    if !upstream_complete {
+        return StreamWriteOutcome::RejectIncomplete {
+            actual: bytes_written,
+        };
     }
     match expected_len {
         Some(expected) if bytes_written != expected => StreamWriteOutcome::RejectTruncated {
@@ -3035,6 +3099,68 @@ async fn attribute_fill_downloads(
             "could not attribute the downloads a proxy-cache fill served to its digest"
         );
     }
+}
+
+/// Longest a [`FillEnd`] waits on its placeholder delete before it lets the
+/// publish go. The sweep removes a placeholder a timeout left.
+const FILL_END_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// End of a streaming fill's writer task (#6648). Unless the writer cleared
+/// `placeholder` after committing the catalog row, dropping it removes the
+/// placeholder the serve recorded, whichever arm the writer left through
+/// (client gone, upstream error, short body, over the object ceiling, digest
+/// mismatch, failed storage or sidecar write, or a panic). The publish is
+/// deregistered only after that, so a reader woken by its end sees the
+/// catalog without the placeholder. A placeholder touched after the fill
+/// ended belongs to another fill of the path and is kept. Best-effort: a
+/// placeholder left behind is removed by the periodic sweep once it is older
+/// than the fill timeout.
+struct FillEnd {
+    publish_guard: Option<TeePublishGuard>,
+    placeholder: Option<(PgPool, Uuid, String)>,
+}
+
+impl Drop for FillEnd {
+    fn drop(&mut self) {
+        let publish_guard = self.publish_guard.take();
+        let Some((db, repository_id, path)) = self.placeholder.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ended = Utc::now();
+        runtime.spawn(async move {
+            // Bounded so a saturated pool cannot hold the publish, and the
+            // #5702 catalog readers waiting on it, for long.
+            match tokio::time::timeout(
+                FILL_END_CLEANUP_TIMEOUT,
+                proxy_catalog::drop_unfilled_placeholder(&db, repository_id, &path, ended),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::debug!(
+                    repository_id = %repository_id,
+                    error = %e,
+                    "could not remove the catalog placeholder of a proxy-cache fill that did not \
+                     commit"
+                ),
+                Err(_) => tracing::debug!(
+                    repository_id = %repository_id,
+                    "removing the catalog placeholder of a proxy-cache fill timed out"
+                ),
+            }
+            drop(publish_guard);
+        });
+    }
+}
+
+/// The longest a proxy-cache fill runs once its client has gone (#6648): the
+/// upstream fetch deadline plus the commit allowance. The placeholder sweep
+/// leaves younger placeholders to the fills that made them.
+pub(crate) fn fill_timeout(settings: &crate::config::ProxyUpstreamSettings) -> Duration {
+    Duration::from_secs(settings.fetch_deadline_secs) + DETACHED_FILL_COMMIT_ALLOWANCE
 }
 
 /// The client-facing error for an upstream body that ended short (#4759):
@@ -3997,6 +4123,9 @@ pub(crate) struct CachePersister {
     /// Per-Remote cache cap (#4660): a commit schedules an eviction run.
     /// `None` in the unit tests that build a persister on its own.
     cap: Option<Arc<ProxyCacheCap>>,
+    /// The deployment's cache scope, for [`Self::still_holds_key`]. `None` in
+    /// the unit tests that build a persister on its own, which skips the check.
+    scope: Option<ProxyCacheScope>,
 }
 
 impl CachePersister {
@@ -4006,6 +4135,65 @@ impl CachePersister {
             db,
             storage,
             cap: None,
+            scope: None,
+        }
+    }
+
+    /// Check, before each commit, that the repository still holds the key
+    /// its cache key was built from ([`Self::still_holds_key`]).
+    pub(crate) fn with_scope(mut self, scope: ProxyCacheScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Whether repository `repository_id` still holds the repository key that
+    /// `cache_key` was built from.
+    ///
+    /// A fill resolves its repository when the request starts and commits
+    /// when the upstream body is complete, which for a large download can be
+    /// minutes later. If the repository was renamed or deleted meanwhile, the
+    /// key it wrote under may already belong to another repository, which
+    /// would then serve these bytes as its own; the key's new holder purged the
+    /// prefix when it claimed the key, so nothing else removes them. Such a
+    /// fill is not committed. A repository row that is gone entirely (the end
+    /// of a delete job, which renamed the row away from its key first) is not
+    /// treated as a change of hands, and neither is a failed lookup: the
+    /// purge every claim runs covers what either leaves behind.
+    async fn still_holds_key(
+        db: &PgPool,
+        scope: Option<&ProxyCacheScope>,
+        repository_id: Uuid,
+        cache_key: &str,
+    ) -> bool {
+        let Some(scope) = scope else {
+            return true;
+        };
+        match sqlx::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(db)
+            .await
+        {
+            Ok(Some(key)) => {
+                let holds = cache_key.starts_with(&scope.repo_root(&key));
+                if !holds {
+                    tracing::info!(
+                        repository_id = %repository_id,
+                        repo_key = %key,
+                        cache_key = %cache_key,
+                        "repository key changed while the proxy fill ran; not caching it"
+                    );
+                }
+                holds
+            }
+            Ok(None) => true,
+            Err(e) => {
+                tracing::debug!(
+                    repository_id = %repository_id,
+                    error = %e,
+                    "repository key lookup before a proxy-cache commit failed; committing"
+                );
+                true
+            }
         }
     }
 
@@ -4060,6 +4248,10 @@ impl CachePersister {
 
         // Calculate checksum
         let checksum = StorageService::calculate_hash(content);
+
+        if !Self::still_holds_key(&self.db, self.scope.as_ref(), repository_id, cache_key).await {
+            return Ok(());
+        }
 
         // #1618 S9: body → sidecar write ordering. Store content first so we
         // can read the backend's ETag back for the integrity-revalidation
@@ -4254,6 +4446,7 @@ impl CachePersister {
         // upsert the persisted proxy-cache catalog row (#2218/#2270) with the
         // TRUE `bytes_written`/checksum, once the tee has fully written the body.
         let catalog_db = self.db.clone();
+        let scope = self.scope.clone();
         // #4542: serves recorded from here on were fed by this fill.
         let fill_started = Utc::now();
         let cap = self.cap.clone();
@@ -4299,6 +4492,12 @@ impl CachePersister {
         }
         let tee_digest_slot = Arc::new(std::sync::Mutex::new(None::<String>));
         let tee_digest_slot_writer = Arc::clone(&tee_digest_slot);
+        // #7212: set at upstream EOF, or at the last advertised byte, before
+        // `tx` is dropped. A tee dropped earlier (its fill cancelled) closes
+        // the channel the same way a finished body does, so without this a
+        // body with no `Content-Length` committed whatever prefix it had.
+        let upstream_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_complete_writer = Arc::clone(&upstream_complete);
 
         // Spawn the storage writer. It consumes the channel as a stream
         // and calls put_stream against a private staging key, never
@@ -4320,10 +4519,16 @@ impl CachePersister {
         let publish_guard =
             TeePublishGuard::register_fill(&metadata_key, template.repository_id, &template.path);
         let publish_entry = publish_guard.entry_handle();
+        let fill_repository_id = template.repository_id;
+        let fill_path = template.path.clone();
         tokio::spawn(async move {
             // Deregisters the publish + wakes waiters when this task ends,
-            // whichever arm it exits through.
-            let _publish_guard = publish_guard;
+            // whichever arm it exits through, after removing the catalog
+            // placeholder of a fill that did not commit (#6648).
+            let mut fill_end = FillEnd {
+                publish_guard: Some(publish_guard),
+                placeholder: Some((catalog_db.clone(), fill_repository_id, fill_path)),
+            };
             // Adapter: receiver -> futures::Stream<Result<Bytes>>.
             let rx_stream = futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
@@ -4334,7 +4539,11 @@ impl CachePersister {
                 .await;
 
             match put_result {
-                Ok(result) => match classify_stream_write(result.bytes_written, expected_len) {
+                Ok(result) => match classify_stream_write(
+                    result.bytes_written,
+                    expected_len,
+                    upstream_complete_writer.load(std::sync::atomic::Ordering::Acquire),
+                ) {
                     StreamWriteOutcome::Commit => {
                         // #2274 digest-gated commit: when the caller pinned an
                         // expected content-addressable digest (the OCI
@@ -4392,6 +4601,17 @@ impl CachePersister {
                                 discard_staging(&storage_clone, &staging_key).await;
                                 return;
                             }
+                        }
+                        if !CachePersister::still_holds_key(
+                            &catalog_db,
+                            scope.as_ref(),
+                            template.repository_id,
+                            &cache_key_for_writer,
+                        )
+                        .await
+                        {
+                            discard_staging(&storage_clone, &staging_key).await;
+                            return;
                         }
                         // Publish: copy the validated staging object onto the
                         // live key via the backend's native copy (atomic —
@@ -4660,6 +4880,7 @@ impl CachePersister {
                                              until re-cache or lazy backfill"
                                         );
                                     } else {
+                                        fill_end.placeholder = None;
                                         // #5223: released while this fill ran;
                                         // the sidecar just written still holds.
                                         if upserted.unwrap_or(false)
@@ -4696,8 +4917,8 @@ impl CachePersister {
                         }
                     }
                     rejected => {
-                        // Reject path for both guards (#1365 empty, #1912
-                        // truncated): writing a sidecar would mark a corrupt
+                        // Reject path for every guard (#1365 empty, #1912
+                        // truncated, #7212 incomplete): writing a sidecar would mark a corrupt
                         // object as a fresh cache hit. An empty body (a 204, a
                         // 200 with `Content-Length: 0`, or a HEAD-style probe
                         // reaching the download path) would serve
@@ -4716,6 +4937,14 @@ impl CachePersister {
                         // serving rejected bytes from this key, because none
                         // were ever written there.
                         match rejected {
+                            StreamWriteOutcome::RejectIncomplete { actual } => {
+                                tracing::debug!(
+                                    cache_key = %cache_key_for_writer,
+                                    written_bytes = actual,
+                                    "proxy cache fill ended before the upstream body did; not \
+                                     caching the partial object (#7212)"
+                                );
+                            }
                             StreamWriteOutcome::RejectTruncated { expected, actual } => {
                                 tracing::warn!(
                                     cache_key = %cache_key_for_writer,
@@ -4845,6 +5074,8 @@ impl CachePersister {
                                     publish_entry
                                         .tail
                                         .store(true, std::sync::atomic::Ordering::Release);
+                                    upstream_complete
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     if let Some(hasher) = tee_hasher.take() {
                                         if let Ok(mut slot) = tee_digest_slot.lock() {
                                             *slot = Some(hasher.finalize_hex());
@@ -4899,6 +5130,7 @@ impl CachePersister {
             publish_entry
                 .tail
                 .store(true, std::sync::atomic::Ordering::Release);
+            upstream_complete.store(true, std::sync::atomic::Ordering::Release);
             // upstream EOF: publish the tee-computed digest (when a
             // non-SHA-256 commit gate is in play and no `Content-Length` was
             // advertised, #3487) BEFORE dropping tx, so the writer's
@@ -6899,8 +7131,9 @@ const LAST_STALE_SERVED_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Short-TTL memo of the repository facts every mutable-path freshness gate
 /// consults (#3832, #4640, #4581): the `cache_ttl_secs` override by repository
 /// id, the `on_upstream_not_found` policy by repository id, the
-/// `stale_if_error_grace_secs` override by repository id, and the
-/// `(id, format)` of a repository by key for the key-only read paths. Without
+/// `stale_if_error_grace_secs` override by repository id. (The `(id, format)`
+/// of a repository by key, for the key-only read paths, is the process-wide
+/// [`REPO_IDENTITY_BY_KEY`], so a key change can evict it.) Without
 /// it the read-time TTL clamp, the 404/410 keep policy and the grace lookup
 /// would each add a database round trip to a mutable-path read.
 #[derive(Clone)]
@@ -6909,7 +7142,6 @@ struct TtlPolicyCache {
     /// #4640: `on_upstream_not_found` per repository, memoized so a stale entry
     /// revalidated repeatedly does not re-read `repository_config` every time.
     upstream_not_found: Cache<Uuid, OnUpstreamNotFound>,
-    repo_by_key: Cache<String, Option<(Uuid, RepositoryFormat)>>,
     /// Per-repository `stale_if_error_grace_secs` override (#4581), same
     /// short-TTL memoization as `overrides`. `None` means "no override".
     stale_grace: Cache<Uuid, Option<i64>>,
@@ -6928,10 +7160,6 @@ impl TtlPolicyCache {
                 .time_to_live(TTL_POLICY_CACHE_TTL)
                 .build(),
             upstream_not_found: Cache::builder()
-                .max_capacity(Self::CAPACITY)
-                .time_to_live(TTL_POLICY_CACHE_TTL)
-                .build(),
-            repo_by_key: Cache::builder()
                 .max_capacity(Self::CAPACITY)
                 .time_to_live(TTL_POLICY_CACHE_TTL)
                 .build(),
@@ -7002,8 +7230,9 @@ impl ProxyService {
 
         let cache_store = CacheStore::new(Arc::clone(&storage), cache_scope.clone());
         let cache_cap = ProxyCacheCap::new(db.clone(), Arc::clone(&storage), cache_scope.clone());
-        let cache_persister =
-            CachePersister::new(db.clone(), Arc::clone(&storage)).with_cap(Arc::clone(&cache_cap));
+        let cache_persister = CachePersister::new(db.clone(), Arc::clone(&storage))
+            .with_cap(Arc::clone(&cache_cap))
+            .with_scope(cache_scope.clone());
         let upstream_client = Arc::new(UpstreamClient::new(db.clone(), http_client));
         // #1631 layer 1/3: select the single-flight coordinator from config.
         // Defaults to the in-process buffered coordinator; multi-replica
@@ -7050,6 +7279,10 @@ impl ProxyService {
         mut self,
         timeouts: crate::config::ProxyUpstreamSettings,
     ) -> Self {
+        crate::services::env_proxy_guard::warn_if_connect_timeout_cuts_lookup(
+            "PROXY_UPSTREAM_CONNECT_TIMEOUT_SECS",
+            timeouts.connect(),
+        );
         self.upstream_client = Arc::new(
             UpstreamClient::new(self.db.clone(), build_upstream_http_client(&timeouts))
                 .with_timeouts(timeouts)
@@ -7114,6 +7347,12 @@ impl ProxyService {
     /// Remote member's winning serve through it (#3844).
     pub(crate) fn db(&self) -> &PgPool {
         &self.db
+    }
+
+    /// The storage the proxy cache is kept on, for the key-change handling in
+    /// [`crate::services::proxy_cache_rekey`].
+    pub(crate) fn cache_storage(&self) -> &Arc<StorageService> {
+        &self.storage
     }
 
     /// The upstream client's read timeout (`PROXY_UPSTREAM_READ_TIMEOUT_SECS`,
@@ -8210,7 +8449,7 @@ impl ProxyService {
         // the single-flight lease, without contacting upstream.
         let full_url = self.gated_upstream_url(repo, fetch_path).await?;
 
-        let hydration_lease_key = format!("proxy-cache:{}", cache_key);
+        let hydration_lease_key = hydration_lease_key(repo.id, &cache_key);
         // #1631 layer 1: buffered single-flight via the injected coordinator
         // seam (was a direct `coordinate_proxy_hydration` call). The streaming
         // path below (`fetch_artifact_streaming`) is the layer-2 plug-in point.
@@ -9156,7 +9395,7 @@ impl ProxyService {
         // Cache miss: elect a single streaming leader. The leader opens
         // upstream once and tees to client + cache; followers subscribe to its
         // broadcast. `Ok(None)` means fall back / re-enter.
-        let stream_lease_key = format!("proxy-stream:{cache_key}");
+        let stream_lease_key = stream_lease_key(repo.id, &cache_key);
         let handle = self
             .coordinator
             .coordinate_stream(&stream_lease_key, || {
@@ -11435,7 +11674,7 @@ impl ProxyService {
     /// in-process cache so a key-only cache read does not query the database
     /// per request. A lookup error is not cached.
     async fn repo_identity_by_key(&self, repo_key: &str) -> Option<(Uuid, RepositoryFormat)> {
-        if let Some(hit) = self.ttl_policy_cache.repo_by_key.get(repo_key).await {
+        if let Some(hit) = REPO_IDENTITY_BY_KEY.get(repo_key).await {
             return hit;
         }
         let found = sqlx::query_as::<_, (Uuid, RepositoryFormat)>(
@@ -11445,8 +11684,7 @@ impl ProxyService {
         .fetch_optional(&self.db)
         .await
         .ok()?;
-        self.ttl_policy_cache
-            .repo_by_key
+        REPO_IDENTITY_BY_KEY
             .insert(repo_key.to_string(), found.clone())
             .await;
         found
@@ -13027,6 +13265,35 @@ impl ProxyService {
             .await
     }
 
+    /// Cache `body` at `path` for repository `repository_id` holding
+    /// `repo_key`, through the same buffered write a fill commits with.
+    #[cfg(test)]
+    pub(crate) async fn cache_bytes_for_test(
+        &self,
+        repository_id: Uuid,
+        repo_key: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let cache_key = Self::cache_storage_key(&self.cache_scope, repo_key, path)?;
+        let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        self.cache_artifact(
+            &cache_key,
+            &metadata_key,
+            &Bytes::copy_from_slice(body),
+            Some("application/octet-stream".to_string()),
+            None,
+            None,
+            None,
+            None,
+            86_400,
+            repository_id,
+            path,
+            None,
+        )
+        .await
+    }
+
     /// Resolve the Package Age Policy hold window for a newly cached proxy
     /// entry (#1770). Returns `None` when the repository's quarantine policy
     /// is disabled. The window is measured from the upstream release date
@@ -13040,6 +13307,8 @@ impl ProxyService {
     /// `Last-Modified` on every publish, so one young release used to hold the
     /// whole listing and every older version with it. The young version's
     /// file is still held when it is fetched.
+    /// A repository index (Debian, RPM, Alpine, Conda, Helm) is never held
+    /// either (#7237): upstream re-dates it on every sync.
     async fn quarantine_until_for_new_entry(
         &self,
         repo: &Repository,
@@ -17499,20 +17768,28 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_empty() {
         assert_eq!(
-            classify_stream_write(0, None),
+            classify_stream_write(0, None, true),
             StreamWriteOutcome::RejectEmpty
         );
         assert_eq!(
-            classify_stream_write(0, Some(10)),
+            classify_stream_write(0, Some(10), true),
+            StreamWriteOutcome::RejectEmpty
+        );
+        // A tee dropped before its first byte (a HEAD) still reads as empty
+        assert_eq!(
+            classify_stream_write(0, None, false),
             StreamWriteOutcome::RejectEmpty
         );
     }
 
     #[test]
     fn test_classify_stream_write_commits_when_length_unknown_or_matching() {
-        assert_eq!(classify_stream_write(11, None), StreamWriteOutcome::Commit);
         assert_eq!(
-            classify_stream_write(11, Some(11)),
+            classify_stream_write(11, None, true),
+            StreamWriteOutcome::Commit
+        );
+        assert_eq!(
+            classify_stream_write(11, Some(11), true),
             StreamWriteOutcome::Commit
         );
     }
@@ -17520,7 +17797,7 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_size_mismatch() {
         assert_eq!(
-            classify_stream_write(11, Some(100)),
+            classify_stream_write(11, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 11,
@@ -17528,12 +17805,24 @@ mod tests {
         );
         // A body longer than advertised is equally corrupt; reject it too.
         assert_eq!(
-            classify_stream_write(120, Some(100)),
+            classify_stream_write(120, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 120,
             }
         );
+    }
+
+    /// #7212: a tee dropped before the upstream body ended never commits,
+    /// whatever it wrote and whether or not a length was advertised.
+    #[test]
+    fn test_classify_stream_write_rejects_an_incomplete_body_7212() {
+        for expected_len in [None, Some(11), Some(100)] {
+            assert_eq!(
+                classify_stream_write(11, expected_len, false),
+                StreamWriteOutcome::RejectIncomplete { actual: 11 }
+            );
+        }
     }
 
     /// #1912 regression: a truncated upstream body (bytes written < the
@@ -24427,7 +24716,7 @@ mod tests {
             Box::pin(futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|i| (i, rx))
             }));
-        let leader = coordinate_stream_fanout(&format!("proxy-stream:{cache_key}"), || async {
+        let leader = coordinate_stream_fanout(&stream_lease_key(repo.id, &cache_key), || async {
             Ok(StreamHandle {
                 body: leader_body,
                 headers: Default::default(),
@@ -24488,6 +24777,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// #6648: the placeholder sweep waits out the fetch deadline plus the
+    /// commit allowance, 11 minutes by default.
+    #[test]
+    fn fill_timeout_is_the_fetch_deadline_plus_the_commit_allowance_6648() {
+        let mut settings = crate::config::ProxyUpstreamSettings::default();
+        assert_eq!(fill_timeout(&settings), Duration::from_secs(660));
+        settings.fetch_deadline_secs = 30;
+        assert_eq!(fill_timeout(&settings), Duration::from_secs(90));
+    }
+
+    /// #6580/#6648 through the real serve path: a cold fill whose upstream body
+    /// ends before its `Content-Length` never commits, so the placeholder its
+    /// serve recorded is removed when the fill ends. The serve stays in the
+    /// download history, and the Remote's `proxy_artifact_count` is back to
+    /// zero. On main the placeholder stayed for good.
+    #[tokio::test]
+    async fn test_fill_that_never_commits_leaves_no_catalog_placeholder_6648() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let jar_path = "org/example/cut/1.0/cut-1.0.jar";
+        let (upstream, _hits) = spawn_short_body_upstream(4096, 1024).await;
+        let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        let tmp = std::env::temp_dir().join(format!("ak-6648-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+        let mut repo = remote_repo_for(&repo_key, &upstream, tmp.to_str().unwrap());
+        repo.id = repo_id;
+        let ctx = crate::api::middleware::download_telemetry::DownloadContext {
+            client_ip: None,
+            user_id: None,
+            user_agent: None,
+            is_head: false,
+        };
+
+        let handle = proxy
+            .fetch_artifact_streaming(&repo, jar_path)
+            .await
+            .expect("the first bytes arrived, so the response starts");
+        let metadata_key =
+            ProxyService::cache_metadata_key(proxy.cache_scope(), &repo_key, jar_path)
+                .expect("metadata key");
+        let mut fill_done = tee_publish_done(&metadata_key).expect("a cold fill tees");
+        // The handler records the serve before the body streams.
+        crate::api::handlers::proxy_helpers::record_proxy_download_via(
+            &pool, &proxy, repo_id, &repo_key, jar_path, &ctx,
+        )
+        .await;
+        let placeholder_while_filling: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count catalog rows");
+        let mut body = handle.body;
+        while let Some(chunk) = body.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(10), fill_done.wait_for(|done| *done))
+            .await
+            .expect("the fill ends")
+            .expect("publish signal");
+
+        let catalog_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count catalog rows");
+        let breakdown = crate::services::analytics_service::AnalyticsService::new(pool.clone())
+            .get_storage_breakdown()
+            .await
+            .expect("storage breakdown")
+            .into_iter()
+            .find(|r| r.repository_id == repo_id)
+            .map(|r| (r.proxy_artifact_count, r.proxy_download_count));
+
+        tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+
+        assert_eq!(
+            placeholder_while_filling, 1,
+            "the serve recorded its placeholder"
+        );
+        assert_eq!(
+            catalog_rows, 0,
+            "the placeholder of a fill that did not commit is removed"
+        );
+        assert_eq!(
+            breakdown,
+            Some((0, 1)),
+            "no cached object is counted, the serve still is"
+        );
+    }
+
     /// An upstream that answers `200` with `Content-Length: declared`, writes
     /// `sent` bytes of body and closes the connection (#4759). wiremock cannot
     /// model this: its server derives `Content-Length` from the body it sends.
@@ -24523,6 +24915,141 @@ mod tests {
                     let _ = socket.write_all(&vec![b'p'; sent]).await;
                     let _ = socket.flush().await;
                     let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// #7212 through the real serve path: a cold fill over an upstream that
+    /// sends its body chunked (no `Content-Length`) and is cancelled with its
+    /// client commits nothing, with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`
+    /// off and with no detached-fill permit free. On main the prefix got a
+    /// sidecar and a catalog row, and the next request was served it from the
+    /// cache as the whole object.
+    #[tokio::test]
+    async fn test_cancelled_chunked_fill_commits_nothing_7212() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let path = "big.bin";
+        for (label, settings) in [
+            (
+                "finish fill off",
+                crate::config::ProxyUpstreamSettings {
+                    finish_fill_on_disconnect: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "no detached permit",
+                crate::config::ProxyUpstreamSettings {
+                    max_detached_fills: 0,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (upstream, hits) = spawn_stalled_chunked_upstream(65536).await;
+            let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "generic").await;
+            let tmp = std::env::temp_dir().join(format!("ak-7212-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("create tmp dir");
+            let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                pool.clone(),
+                tmp.to_str().unwrap(),
+            ))
+            .with_upstream_settings(settings);
+            let mut repo = wiremock_remote_repo(&repo_key, &upstream, tmp.to_str().unwrap());
+            repo.id = repo_id;
+
+            let handle = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the first fetch starts");
+            assert_eq!(
+                handle.content_length, None,
+                "{label}: the upstream is chunked"
+            );
+            let metadata_key =
+                ProxyService::cache_metadata_key(proxy.cache_scope(), &repo_key, path)
+                    .expect("metadata key");
+            let mut fill_done = tee_publish_done(&metadata_key).expect("a cold fill tees");
+            let mut body = handle.body;
+            let first = body.next().await.expect("a first chunk").expect("chunk ok");
+            assert!(!first.is_empty());
+            drop(body);
+            tokio::time::timeout(Duration::from_secs(10), fill_done.wait_for(|done| *done))
+                .await
+                .expect("the fill ends")
+                .expect("publish signal");
+
+            let sidecar = proxy.load_cache_metadata_pub(&metadata_key).await;
+            let catalog_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count catalog rows");
+            let again = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the second fetch starts");
+            drop(again);
+            let upstream_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+
+            tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&repo_dir);
+
+            assert!(
+                sidecar.is_none(),
+                "{label}: no sidecar vouches for the prefix, got {:?}",
+                sidecar.map(|m| m.size_bytes)
+            );
+            assert_eq!(catalog_rows, 0, "{label}: no catalog row for the prefix");
+            assert_eq!(
+                upstream_hits, 2,
+                "{label}: the next request goes upstream again"
+            );
+        }
+    }
+
+    /// An upstream that answers `200` with a chunked body, sends one chunk of
+    /// `sent` bytes and then stalls with the connection open (#7212). Returns
+    /// the base URL and a counter of the requests it answered.
+    async fn spawn_stalled_chunked_upstream(
+        sent: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{sent:x}\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&vec![b'c'; sent]).await;
+                    let _ = socket.write_all(b"\r\n").await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut buf).await;
                 });
             }
         });

@@ -683,6 +683,10 @@ pub(crate) const CAS_COMMIT_GC_WAIT: std::time::Duration = std::time::Duration::
 /// 15 minutes the OCI blob sweep's delete claim lasts.
 const GC_DELETE_LEASE_SQL: &str = "INTERVAL '15 minutes'";
 
+/// [`GC_DELETE_LEASE_SQL`] in seconds, for the deletes that must finish
+/// within it (`storage_gc_service::delete_within_lease`, #6968).
+pub(crate) const GC_DELETE_LEASE_SECS: f64 = 900.0;
+
 /// Make an upload's commit visible to storage GC before it trusts the bytes
 /// under `storage_key` (#4980). Call it first in the transaction that inserts
 /// the `artifacts` row, and commit that transaction only on
@@ -1859,12 +1863,13 @@ impl ArtifactService {
 
         // Atomic quota admission (#2523). The authoritative quota check runs
         // here, in the same transaction as the artifact INSERT, holding a
-        // `FOR UPDATE` lock on the repository's usage-ledger row. This closes
-        // the over-admission race: the preflight `check_quota` above is an
+        // transaction advisory lock keyed by repository id. This closes the
+        // over-admission race: the preflight `check_quota` above is an
         // unlocked best-effort early reject, so two concurrent near-limit
         // uploads can both pass it; here the second admission blocks on the
-        // first's lock and, once the first's INSERT commits, observes those
-        // bytes and is rejected when the quota would be exceeded.
+        // first's lock and, once the first commits, observes the charged bytes
+        // and is rejected when the quota would be exceeded (#6745 avoids
+        // taking a ledger row lock that would deadlock with commit flush).
         //
         // #4980: the transaction opens with the storage GC commit guard, so
         // the bytes under `storage_key` cannot be collected between the write

@@ -244,18 +244,22 @@ python3 - "$RELEASE_YML" "$WORK/resolve-notes.sh" <<'PY'
 import sys, yaml
 doc = yaml.safe_load(open(sys.argv[1]))
 body = None
+env = {}
 for job in doc["jobs"].values():
     for step in job.get("steps", []) or []:
         if step.get("name") == "Resolve release notes":
             body = step["run"]
+            env = step.get("env") or {}
 if body is None:
     # NON-VACUITY: a test that silently passes because its subject moved is
     # the defect this file exists to prevent.
     sys.exit("release.yml has no 'Resolve release notes' step -- this test has lost its subject")
 token = "${{ steps.version.outputs.version }}"
-if token not in body:
-    sys.exit("'Resolve release notes' no longer reads the resolved version -- test subject changed")
-open(sys.argv[2], "w").write(body.replace(token, '"$TEST_VER"'))
+if env.get("VER") != token:
+    sys.exit("'Resolve release notes' no longer reads the resolved version through env VER -- test subject changed")
+if "${{" in body:
+    sys.exit("'Resolve release notes' expands an expression in its run body, pass it through env (#6765)")
+open(sys.argv[2], "w").write(body)
 PY
 [ -s "$WORK/resolve-notes.sh" ] || { echo "  could not extract the step body" >&2; exit 1; }
 
@@ -263,7 +267,7 @@ run_resolve() { # <version> <create notes file? yes/no>
   local ver="$1" create="$2"
   rm -rf "$WORK/relyml"; mkdir -p "$WORK/relyml/.github/release-notes"
   [ "$create" = yes ] && printf 'body\n' > "$WORK/relyml/.github/release-notes/${ver}.md"
-  ( cd "$WORK/relyml" && TEST_VER="$ver" GITHUB_OUTPUT="$WORK/gh_output" \
+  ( cd "$WORK/relyml" && VER="$ver" GITHUB_OUTPUT="$WORK/gh_output" \
       bash "$WORK/resolve-notes.sh" >"$WORK/out.txt" 2>&1 )
 }
 

@@ -472,25 +472,13 @@ fn evaluate_license_policy(
     let mut unknown_found = Vec::new();
 
     for license in &summary.licenses_found {
-        let normalized = license.to_uppercase();
-
-        if policy
-            .denied_licenses
-            .iter()
-            .any(|d| d.to_uppercase() == normalized)
-        {
-            denied_found.push(license.clone());
-            continue;
-        }
-
-        if !policy.allowed_licenses.is_empty()
-            && !policy
-                .allowed_licenses
-                .iter()
-                .any(|a| a.to_uppercase() == normalized)
-            && !policy.allow_unknown
-        {
-            unknown_found.push(license.clone());
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        match license_standing(license, &policy.denied_licenses, &policy.allowed_licenses) {
+            LicenseStanding::Denied => denied_found.push(license.clone()),
+            LicenseStanding::Unlisted if !policy.allow_unknown => {
+                unknown_found.push(license.clone())
+            }
+            LicenseStanding::Unlisted | LicenseStanding::Accepted => {}
         }
     }
 
@@ -3246,5 +3234,30 @@ mod tests {
             .find(|g| g.rule == "require-signature")
             .expect("require-signature reported");
         assert!(!sig.passed, "{sig:?}");
+    }
+}
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod compound_license_tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_license_inside_a_compound_expression_is_a_violation() {
+        let summary = LicenseSummary {
+            licenses_found: vec!["GPL-3.0-only AND MIT".to_string()],
+            denied_licenses: vec![],
+            unknown_licenses: vec![],
+        };
+        let policy = LicensePolicyConfig {
+            name: "no-gpl".to_string(),
+            allowed_licenses: vec![],
+            denied_licenses: vec!["GPL-3.0-only".to_string()],
+            allow_unknown: false,
+            action: PolicyAction::Block,
+        };
+        let violations = evaluate_license_policy(&summary, &policy);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("denied"));
     }
 }
