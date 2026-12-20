@@ -40,6 +40,11 @@ const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 /// not inherit the 2 GB object ceiling before `Bytes` buffers it.
 const BATCH_BODY_MAX_BYTES: usize = 1024 * 1024;
 
+/// Objects per batch request. Each one costs a database lookup and the body
+/// cap alone still lets an anonymous caller name about ten thousand. Ten times
+/// git-lfs's default `lfs.transfer.batchSize`, the batch answers 413 above it.
+const BATCH_MAX_OBJECTS: usize = 1000;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -327,6 +332,17 @@ async fn batch(
     let request: BatchRequest = serde_json::from_slice(&body).map_err(|e| {
         lfs_error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {}", e))
     })?;
+
+    if request.objects.len() > BATCH_MAX_OBJECTS {
+        return Err(lfs_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "Too many objects in batch: {} (max {})",
+                request.objects.len(),
+                BATCH_MAX_OBJECTS
+            ),
+        ));
+    }
 
     if request.operation != "download" && request.operation != "upload" {
         return Err(lfs_error_response(
