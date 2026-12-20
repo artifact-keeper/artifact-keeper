@@ -6060,28 +6060,132 @@ async fn purge_storage_object_keys(
 
     let total = keys.len();
     let mut failed = 0usize;
+    let mut kept = 0usize;
     for key in keys {
-        match storage.delete(&key).await {
-            Ok(()) | Err(AppError::NotFound(_)) => {}
+        match purge_key_unless_referenced(&state.db, storage.as_ref(), location, repo_id, &key)
+            .await
+        {
+            PurgeOutcome::Deleted => {}
+            PurgeOutcome::Kept => kept += 1,
+            PurgeOutcome::Failed => failed += 1,
+        }
+    }
+    if total > 0 {
+        tracing::info!(
+            repo_id = %repo_id,
+            purged = total - failed - kept,
+            kept,
+            failed,
+            "Purged artifact storage objects for deleted repository"
+        );
+    }
+}
+
+/// What [`purge_key_unless_referenced`] did with one key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurgeOutcome {
+    /// The object was deleted (or was already gone).
+    Deleted,
+    /// Another repository references the key now; the object stays.
+    Kept,
+    /// The re-check or the delete failed; the object stays.
+    Failed,
+}
+
+/// Delete the object at `key`, collected for the delete of repository
+/// `repo_id`, unless another repository references it by now.
+///
+/// The keys are collected before the repository's rows are deleted and purged
+/// afterwards in the background, so an upload of identical content into
+/// another repository can commit a row naming the same object in between. The
+/// reference check therefore runs again immediately before each delete, in one
+/// transaction that holds the key's content-addressed lock
+/// (`artifact_service::lock_content_addressed_key`) through the delete. Every
+/// upload commit takes that lock before inserting its row and then confirms its
+/// object is still stored, so an upload either commits first and keeps the
+/// object here, or finds it gone and refuses to commit.
+async fn purge_key_unless_referenced(
+    db: &sqlx::PgPool,
+    storage: &dyn crate::storage::StorageBackend,
+    location: &crate::storage::StorageLocation,
+    repo_id: Uuid,
+    key: &str,
+) -> PurgeOutcome {
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let checked = async {
+        let mut tx = db.begin().await.map_err(db_err)?;
+        crate::services::artifact_service::lock_content_addressed_key(&mut tx, key)
+            .await
+            .map_err(db_err)?;
+        let sql = format!(
+            "SELECT {}",
+            key_held_by_another_repository_sql("$1", "$2", "$3", "$4")
+        );
+        let referenced: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+            .bind(key)
+            .bind(&location.backend)
+            .bind(&location.path)
+            .bind(repo_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        Result::Ok((tx, referenced))
+    }
+    .await;
+    let (tx, referenced) = match checked {
+        Ok(checked) => checked,
+        Err(e) => {
+            tracing::warn!(
+                repo_id = %repo_id,
+                storage_key = %key,
+                error = %e,
+                "Could not re-check an object's references for repository-delete purge; keeping it"
+            );
+            return PurgeOutcome::Failed;
+        }
+    };
+    let outcome = if referenced {
+        PurgeOutcome::Kept
+    } else {
+        match storage.delete(key).await {
+            Ok(()) | Err(AppError::NotFound(_)) => PurgeOutcome::Deleted,
             Err(e) => {
-                failed += 1;
                 tracing::warn!(
                     repo_id = %repo_id,
                     storage_key = %key,
                     error = %e,
                     "Failed to purge artifact object for repository delete"
                 );
+                PurgeOutcome::Failed
             }
         }
-    }
-    if total > 0 {
-        tracing::info!(
-            repo_id = %repo_id,
-            purged = total - failed,
-            failed,
-            "Purged artifact storage objects for deleted repository"
-        );
-    }
+    };
+    // Ends the transaction and releases the key lock only after the delete.
+    let _ = tx.rollback().await;
+    outcome
+}
+
+/// SQL boolean: a repository other than `repo` references the object at `key`
+/// on the storage `(backend, path)` (#4833 scope: any repository on the same
+/// cloud backend, one rooted at the same `storage_path` on filesystem), as a
+/// live or trashed artifact, an older revision, or a Maven row-less object it
+/// owns. [`purge_key_unless_referenced`] re-applies it to each collected key
+/// right before its delete.
+fn key_held_by_another_repository_sql(key: &str, backend: &str, path: &str, repo: &str) -> String {
+    let arm = |table: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM {table} t JOIN repositories r ON r.id = t.repository_id \
+              WHERE t.storage_key = {key} AND t.repository_id <> {repo} \
+                AND r.storage_backend = {backend} \
+                AND (r.storage_backend <> 'filesystem' OR r.storage_path = {path}))"
+        )
+    };
+    format!(
+        "({} OR {} OR {})",
+        arm("artifacts"),
+        arm("artifact_versions"),
+        arm("maven_flat_object_owner")
+    )
 }
 
 /// Storage keys of this repository's *row-less* Maven flat objects — checksum
@@ -27065,6 +27169,201 @@ mod tests {
             b"same bytes",
             "repo B's copy must be untouched"
         );
+    }
+
+    /// Two repositories on one storage namespace (the shape of every cloud
+    /// backend) for the repository-delete purge race tests: the fixture's
+    /// repository, which is deleted, and a second one sharing its root.
+    async fn shared_namespace_pair(
+        fx: &tdh::Fixture,
+    ) -> (
+        SharedState,
+        crate::storage::StorageLocation,
+        std::sync::Arc<dyn crate::storage::StorageBackend>,
+        Uuid,
+    ) {
+        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let location = crate::storage::StorageLocation {
+            backend: "filesystem".to_string(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let storage = state.storage_for_repo(&location).expect("resolve storage");
+        let (other_repo_id, _key, other_dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let _ = std::fs::remove_dir_all(&other_dir);
+        sqlx::query("UPDATE repositories SET storage_path = $1 WHERE id = $2")
+            .bind(&location.path)
+            .bind(other_repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("share the storage root");
+        (state, location, storage, other_repo_id)
+    }
+
+    /// The repository delete collects its unshared keys, deletes its rows and
+    /// purges the objects afterwards in the background. An upload of identical
+    /// content into another repository on the same storage that commits in
+    /// between must keep its object: the purge re-checks references right
+    /// before each delete.
+    #[tokio::test]
+    async fn delete_purge_keeps_object_another_repository_committed_after_collection() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (state, location, storage, other_repo_id) = shared_namespace_pair(&fx).await;
+        let svc = ArtifactService::new(fx.pool.clone(), storage.clone());
+        let payload = bytes::Bytes::from(format!("identical content {}", Uuid::new_v4()));
+
+        let doomed = svc
+            .upload_with_sync_options(
+                fx.repo_id,
+                "race/doomed.bin",
+                "doomed.bin",
+                None,
+                "application/octet-stream",
+                payload.clone(),
+                Some(fx.user_id),
+                false,
+            )
+            .await
+            .expect("upload into the repository being deleted");
+        let key = doomed.storage_key.clone();
+
+        // The delete: collect, then drop the rows (the purge runs later).
+        let collected = collect_repo_artifact_object_keys(&state, fx.repo_id, &location).await;
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("delete the repository rows");
+
+        // Identical content lands in the other repository before the purge.
+        let survivor = svc
+            .upload_with_sync_options(
+                other_repo_id,
+                "race/survivor.bin",
+                "survivor.bin",
+                None,
+                "application/octet-stream",
+                payload.clone(),
+                Some(fx.user_id),
+                false,
+            )
+            .await
+            .expect("upload into the surviving repository");
+
+        purge_storage_object_keys(&state, fx.repo_id, &location, collected.clone()).await;
+
+        let stored = storage.get(&key).await;
+        let served = svc
+            .download(other_repo_id, "race/survivor.bin", None, None, None)
+            .await
+            .map(|(_, bytes)| bytes);
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other_repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("delete the other repository");
+        fx.teardown().await;
+
+        assert!(
+            collected.contains(&key),
+            "the key was unshared when collected"
+        );
+        assert_eq!(survivor.storage_key, key);
+        assert_eq!(
+            stored.expect("the surviving repository's object must still be stored"),
+            payload
+        );
+        assert_eq!(
+            served.expect("the surviving artifact must still download"),
+            payload
+        );
+    }
+
+    /// The other half of the race: the purge re-checked and deleted the object
+    /// after an upload deduplicated against it but before the upload's row
+    /// committed. The upload must not commit a row naming a missing object; it
+    /// answers a retryable 503 instead.
+    #[tokio::test]
+    async fn upload_refuses_to_commit_when_its_deduplicated_object_was_purged() {
+        /// Reports every object as already stored to the deduplication probe,
+        /// as it was when the upload probed, while the purge has removed it
+        /// since.
+        struct ProbedBeforePurge(std::sync::Arc<dyn crate::storage::StorageBackend>);
+
+        #[async_trait::async_trait]
+        impl crate::storage::StorageBackend for ProbedBeforePurge {
+            async fn put(&self, key: &str, content: bytes::Bytes) -> Result<()> {
+                self.0.put(key, content).await
+            }
+            async fn get(&self, key: &str) -> Result<bytes::Bytes> {
+                self.0.get(key).await
+            }
+            async fn exists(&self, key: &str) -> Result<bool> {
+                self.0.exists(key).await
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                self.0.delete(key).await
+            }
+            async fn put_stream(
+                &self,
+                key: &str,
+                stream: futures::stream::BoxStream<'static, Result<bytes::Bytes>>,
+            ) -> Result<crate::storage::PutStreamResult> {
+                self.0.put_stream(key, stream).await
+            }
+            async fn content_already_stored(&self, _key: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (_state, _location, storage, other_repo_id) = shared_namespace_pair(&fx).await;
+        let payload = bytes::Bytes::from(format!("purged content {}", Uuid::new_v4()));
+        let key = ArtifactService::storage_key_from_checksum(&ArtifactService::calculate_sha256(
+            &payload,
+        ));
+        let svc = ArtifactService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(ProbedBeforePurge(storage.clone())),
+        );
+
+        let refused = svc
+            .upload_with_sync_options(
+                other_repo_id,
+                "race/late.bin",
+                "late.bin",
+                None,
+                "application/octet-stream",
+                payload.clone(),
+                Some(fx.user_id),
+                false,
+            )
+            .await;
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND storage_key = $2",
+        )
+        .bind(other_repo_id)
+        .bind(&key)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count rows");
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other_repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("delete the other repository");
+        fx.teardown().await;
+
+        assert!(
+            matches!(refused, Err(AppError::ServiceUnavailable(_))),
+            "an upload whose object is gone must be refused retryably: {refused:?}"
+        );
+        assert_eq!(rows, 0, "no row may name an object that is not stored");
     }
 
     /// #4833: a key the delete spares because another repository on the same

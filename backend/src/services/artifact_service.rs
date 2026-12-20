@@ -385,6 +385,81 @@ async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
     }
 }
 
+/// Advisory-lock seed namespacing [`lock_content_addressed_key`]'s key hash.
+const CONTENT_ADDRESSED_KEY_LOCK_SEED: i64 = 4311;
+
+/// Serialize, for the rest of the caller's transaction, everything that
+/// commits a reference to the object at `storage_key` against a repository
+/// delete purging that object.
+///
+/// The purge takes this lock, re-checks the key's references and deletes the
+/// object while still holding it
+/// (`repositories::purge_key_unless_referenced`). An upload takes it first in
+/// the transaction that inserts its `artifacts` row
+/// ([`begin_guarded_cas_commit`]), so either its row commits before the
+/// purge's re-check, which then keeps the object, or the purge's delete has
+/// finished before the upload checks that its object is still there.
+pub(crate) async fn lock_content_addressed_key(
+    conn: &mut sqlx::PgConnection,
+    storage_key: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+        .bind(storage_key)
+        .bind(CONTENT_ADDRESSED_KEY_LOCK_SEED)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The retryable answer when an upload's object was removed by a repository
+/// delete between the upload's write (or deduplication) and its commit. A
+/// retry writes the bytes again, because its deduplication probe misses.
+pub(crate) fn cas_object_removed_error() -> AppError {
+    AppError::ServiceUnavailable(
+        "Identical content was removed by a repository delete while this upload committed; \
+         retry the upload"
+            .to_string(),
+    )
+}
+
+/// Open the transaction that commits an upload's `artifacts` row for the
+/// content-addressed object at `storage_key`, holding
+/// [`lock_content_addressed_key`] until it ends, and confirm the object is
+/// still stored. Returns `None`, with nothing held, when the object is gone:
+/// the caller must not commit a row that names it.
+///
+/// A failed presence check is treated as present, as the deduplication probe
+/// does (#3517): a backend that throttles HEADs must not fail every upload.
+pub(crate) async fn begin_guarded_cas_commit(
+    db: &PgPool,
+    storage: &dyn StorageBackend,
+    storage_key: &str,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let mut tx = db.begin().await.map_err(db_err)?;
+    lock_content_addressed_key(&mut tx, storage_key)
+        .await
+        .map_err(db_err)?;
+    match storage.exists(storage_key).await {
+        Ok(true) => Ok(Some(tx)),
+        Ok(false) => {
+            tracing::warn!(
+                storage_key,
+                "Upload's object was removed before its row committed; refusing the commit"
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            tracing::warn!(
+                storage_key,
+                error = %e,
+                "Upload commit guard could not confirm its object is stored; committing"
+            );
+            Ok(Some(tx))
+        }
+    }
+}
+
 /// Artifact service
 pub struct ArtifactService {
     db: PgPool,
@@ -897,11 +972,16 @@ impl ArtifactService {
         // uploads can both pass it; here the second admission blocks on the
         // first's lock and, once the first's INSERT commits, observes those
         // bytes and is rejected when the quota would be exceeded.
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        //
+        // The transaction opens behind the content-addressed key lock, so a
+        // repository delete cannot remove the object stored or deduplicated
+        // above between that point and this commit without the commit seeing
+        // it gone (`begin_guarded_cas_commit`).
+        let Some(mut tx) =
+            begin_guarded_cas_commit(&self.db, self.storage.as_ref(), storage_key).await?
+        else {
+            return Err(cas_object_removed_error());
+        };
         let admission = self
             .repo_service
             .check_quota_locked(&mut tx, repository_id, path, size_bytes)
