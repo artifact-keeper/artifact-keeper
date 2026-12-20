@@ -604,6 +604,8 @@ route POST /api/v1/repositories/:key/rpm/repodata/rebuild write
 route GET /api/v1/repositories/:key/security metadata-only
 route PUT /api/v1/repositories/:key/security write
 route GET /api/v1/repositories/:key/security/coverage/artifacts metadata-only
+route GET /api/v1/repositories/:key/security/os-release metadata-only
+route PUT /api/v1/repositories/:key/security/os-release write
 route GET /api/v1/repositories/:key/security/proxy-sbom metadata-only
 route GET /api/v1/repositories/:key/security/proxy-scans metadata-only
 route POST /api/v1/repositories/:key/security/proxy-scans/rescan write
