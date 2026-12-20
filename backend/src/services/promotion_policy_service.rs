@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
 use crate::services::policy_service::PolicyService;
-use crate::services::scan_state::{classify_scan_state, ScanState, ScanStateRow, SCAN_STATE_SQL};
+use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyViolation {
@@ -783,8 +783,16 @@ impl PromotionPolicyService {
             .bind(artifact_id)
             .fetch_all(&self.db)
             .await?;
+        // What each scanner last concluded, not its latest row: a rescan that
+        // crashed has not graded a package the scan before it could not grade.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
 
-        Ok(classify_scan_state(&rows))
+        Ok(crate::services::scan_state::classify_gated_scan_state(
+            &rows,
+            &latest_completed,
+        ))
     }
 
     async fn get_cve_summary(&self, artifact_id: Uuid) -> Result<Option<CveSummary>> {
@@ -2594,6 +2602,131 @@ mod tests {
             .bind(repo)
             .execute(&pool)
             .await;
+    }
+
+    /// GHSA-x3mh-8r9w-7f29: a completed scan that could not grade an
+    /// operating-system package is no scan to `block_unscanned`, so the
+    /// promotion is refused. The same row without the reason is a scan.
+    #[tokio::test]
+    async fn block_unscanned_refuses_an_os_package_no_scan_graded() {
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', true, false, true, false)",
+        )
+        .bind(format!("x3mh-unscanned-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_unscanned policy");
+
+        let mut refused = Vec::new();
+        for reason in [Some(OS_RELEASE_UNKNOWN_REASON), None] {
+            let artifact = seed_artifact(&pool, repo).await;
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, started_at, completed_at) \
+                 VALUES ($1, $2, 'grype', 'completed', 'partial', $3, NOW(), NOW())",
+            )
+            .bind(artifact)
+            .bind(repo)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .expect("seed scan");
+            let result = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("evaluate");
+            let unscanned = result
+                .violations
+                .iter()
+                .find(|v| v.rule == "block-unscanned")
+                .and_then(|v| v.details.as_ref())
+                .map(|d| d["scan_state"].clone());
+            refused.push(unscanned);
+        }
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            refused,
+            [Some(serde_json::json!("os_release_unknown")), None]
+        );
+    }
+
+    /// A rescan that fails after a scan that could not grade the package does
+    /// not make it a scanned one: `block_unscanned` still refuses the promotion.
+    #[tokio::test]
+    async fn block_unscanned_still_refuses_after_a_failed_rescan() {
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', true, false, true, false)",
+        )
+        .bind(format!("x3mh-failed-rescan-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_unscanned policy");
+        let artifact = seed_artifact(&pool, repo).await;
+        // (status, reason, age in seconds): could not grade, then the rescan failed.
+        let scans: [(&str, Option<&str>, f64); 2] = [
+            ("completed", Some(OS_RELEASE_UNKNOWN_REASON), 60.0),
+            ("failed", None, 0.0),
+        ];
+        for (status, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, started_at, completed_at, \
+                     created_at) \
+                 VALUES ($1, $2, 'grype', $3, 'partial', $4, \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision))",
+            )
+            .bind(artifact)
+            .bind(repo)
+            .bind(status)
+            .bind(reason)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("seed scan");
+        }
+        let result = svc
+            .evaluate_artifact(artifact, repo)
+            .await
+            .expect("evaluate");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        let unscanned = result
+            .violations
+            .iter()
+            .find(|v| v.rule == "block-unscanned")
+            .and_then(|v| v.details.as_ref())
+            .map(|d| d["scan_state"].clone());
+        assert_eq!(unscanned, Some(serde_json::json!("os_release_unknown")));
     }
 
     /// Insert a minimal signing_keys row (no real key material is needed: the

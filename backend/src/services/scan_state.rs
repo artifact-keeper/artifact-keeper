@@ -27,9 +27,46 @@ const NOT_APPLICABLE_STATUS: &str = "not_applicable";
 /// "not applicable" rather than as genuine crashes.
 pub(crate) const NOT_APPLICABLE_MARKER: &str = "does not apply";
 
+/// `scan_results.scan_completeness_reason` on a scan of an operating-system
+/// package whose distribution release could not be established.
+///
+/// The CVE engine grades a Debian, RPM or Alpine package only against a
+/// release, so such a scan assessed nothing however many components it
+/// cataloged. The exact string is the signal: [`ScanStateRow::is_inconclusive`]
+/// compares it, so no other format's `partial` or `not_cataloged` row, each of
+/// which carries its own reason, changes how it is gated.
+///
+/// The text is the one 1.12 writes, endpoint included, although this line has
+/// no distribution setting: a database upgraded from here keeps refusing these
+/// rows, and there the setting it names exists.
+pub(crate) const OS_RELEASE_UNKNOWN_REASON: &str = "the distribution release of this operating-system package could not be established, so it was not graded; set the repository's distribution: PUT /api/v1/repositories/{key}/security/os-release";
+
+/// What the reasons `block_unscanned` refuses start with. The scan-reuse query
+/// excludes rows by it.
+#[cfg(test)]
+pub(crate) const OS_RELEASE_REASON_PREFIX: &str =
+    "the distribution release of this operating-system package";
+
+/// A file named as an operating-system package in a repository of a format with
+/// no distribution (`generic` and every format but Debian, RPM and Alpine):
+/// never graded, and never refused for that, since such a repository holds any
+/// bytes under any name.
+pub(crate) const OS_PACKAGE_IN_GENERIC_REASON: &str = "named as an operating-system package in a repository with no distribution release, so it was not graded";
+
+/// What the upgrade migration marks an existing ungraded row with. Not refused,
+/// so the upgrade takes nothing offline.
+pub(crate) const OS_PACKAGE_NOT_REGRADED_REASON: &str = "scanned before operating-system packages were graded against a distribution release; rescan to grade it";
+
+/// The reason a NEW scan of a hosted Debian, RPM or Alpine package is recorded
+/// with. This line cannot grade such a package at all, so every one of them
+/// gets it. The one place that decides whether those scans are refused:
+/// [`OS_RELEASE_UNKNOWN_REASON`] is refused by `block_unscanned`,
+/// [`OS_PACKAGE_NOT_REGRADED_REASON`] is not.
+pub(crate) const HOSTED_OS_PACKAGE_UNGRADED_REASON: &str = OS_RELEASE_UNKNOWN_REASON;
+
 /// All `scan_results` statuses for an artifact, used to classify scan state.
 pub(crate) const SCAN_STATE_SQL: &str = r#"
-    SELECT status, error_message
+    SELECT status, error_message, scan_completeness_reason
     FROM scan_results
     WHERE artifact_id = $1
 "#;
@@ -48,11 +85,83 @@ pub(crate) const SCAN_STATE_SQL: &str = r#"
 /// scanner that is merely re-running therefore does not erase its previous
 /// terminal verdict — the fail-closed direction.
 pub(crate) const LATEST_PER_SCAN_TYPE_SQL: &str = r#"
-    SELECT DISTINCT ON (scan_type) status, error_message
+    SELECT DISTINCT ON (scan_type) status, error_message, scan_completeness_reason
     FROM scan_results
     WHERE artifact_id = $1
     ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC
 "#;
+
+/// The latest COMPLETED `scan_results` row per `scan_type` for an artifact: what
+/// each scanner last concluded about it.
+///
+/// Not [`LATEST_PER_SCAN_TYPE_SQL`], where a `failed` row is the latest as soon
+/// as a rescan crashes (`fail_scan` stamps `completed_at` too). A scanner that
+/// could not grade an operating-system package and then crashed on the rescan
+/// has still graded nothing, so its last conclusion has to outlive the crash.
+/// Only a later scan by the same scanner that completes replaces it.
+pub(crate) const LATEST_COMPLETED_PER_SCAN_TYPE_SQL: &str = r#"
+    SELECT DISTINCT ON (scan_type) status, error_message, scan_completeness_reason
+    FROM scan_results
+    WHERE artifact_id = $1 AND status = 'completed'
+    ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC
+"#;
+
+/// Run [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`] for one artifact.
+pub(crate) async fn latest_completed_per_scan_type(
+    db: &sqlx::PgPool,
+    artifact_id: uuid::Uuid,
+) -> crate::error::Result<Vec<ScanStateRow>> {
+    sqlx::query_as(LATEST_COMPLETED_PER_SCAN_TYPE_SQL)
+        .bind(artifact_id)
+        .fetch_all(db)
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))
+}
+
+/// Whether ANY scanner's last completed scan could not grade an
+/// operating-system package. Input must be the rows returned by
+/// [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`]: a later scan that failed does not
+/// clear this.
+pub(crate) fn any_scanner_inconclusive(latest_completed_per_scan_type: &[ScanStateRow]) -> bool {
+    latest_completed_per_scan_type
+        .iter()
+        .any(ScanStateRow::is_inconclusive)
+}
+
+/// Whether ANY scanner's last completed scan left an operating-system package
+/// ungraded, refused by `block_unscanned` or not: such a package has no security
+/// score worth the name. Input must be the rows of
+/// [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`].
+pub(crate) fn any_scanner_left_os_package_ungraded(
+    latest_completed_per_scan_type: &[ScanStateRow],
+) -> bool {
+    latest_completed_per_scan_type.iter().any(|row| {
+        row.status == "completed"
+            && matches!(
+                row.scan_completeness_reason.as_deref(),
+                Some(
+                    OS_RELEASE_UNKNOWN_REASON
+                        | OS_PACKAGE_IN_GENERIC_REASON
+                        | OS_PACKAGE_NOT_REGRADED_REASON
+                )
+            )
+    })
+}
+
+/// [`classify_scan_state`], except that an artifact some scanner's last completed
+/// scan could not grade is [`ScanState::Inconclusive`] whatever else completed
+/// and whatever failed since: any-completed-wins would otherwise call it
+/// scanned. Every gate that honours `block_unscanned` classifies through this.
+/// The second argument is the rows of [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`].
+pub(crate) fn classify_gated_scan_state(
+    rows: &[ScanStateRow],
+    latest_completed_per_scan_type: &[ScanStateRow],
+) -> ScanState {
+    if any_scanner_inconclusive(latest_completed_per_scan_type) {
+        return ScanState::Inconclusive;
+    }
+    classify_scan_state(rows)
+}
 
 /// Whether ANY scanner's latest row is a genuine failure (#3142).
 ///
@@ -83,9 +192,17 @@ pub(crate) fn any_scanner_failed(latest_per_scan_type: &[ScanStateRow]) -> bool 
 pub(crate) struct ScanStateRow {
     pub(crate) status: String,
     pub(crate) error_message: Option<String>,
+    pub(crate) scan_completeness_reason: Option<String>,
 }
 
 impl ScanStateRow {
+    /// A completed scan of an operating-system package that graded nothing:
+    /// see [`OS_RELEASE_UNKNOWN_REASON`].
+    fn is_inconclusive(&self) -> bool {
+        self.status == "completed"
+            && self.scan_completeness_reason.as_deref() == Some(OS_RELEASE_UNKNOWN_REASON)
+    }
+
     /// A row is "not applicable" (the scanner does not apply to this format,
     /// rather than a genuine crash) when:
     ///
@@ -129,6 +246,9 @@ pub(crate) enum ScanState {
     /// scanner produced a result. Scanning genuinely does not apply to this
     /// artifact's format, so this is treated as scanned-OK (pass), never block.
     NotApplicable,
+    /// A scan completed but could not grade the artifact: an operating-system
+    /// package, which is graded only against a distribution release.
+    Inconclusive,
 }
 
 impl ScanState {
@@ -139,7 +259,10 @@ impl ScanState {
     pub(crate) fn is_unscanned(self) -> bool {
         matches!(
             self,
-            ScanState::InProgress | ScanState::Failed | ScanState::NeverScanned
+            ScanState::InProgress
+                | ScanState::Failed
+                | ScanState::NeverScanned
+                | ScanState::Inconclusive
         )
     }
 
@@ -152,6 +275,7 @@ impl ScanState {
             ScanState::Failed => "scan_failed",
             ScanState::NeverScanned => "never_scanned",
             ScanState::NotApplicable => "not_applicable",
+            ScanState::Inconclusive => "os_release_unknown",
         }
     }
 }
@@ -201,6 +325,109 @@ mod tests {
         ScanStateRow {
             status: status.to_string(),
             error_message: error_message.map(|s| s.to_string()),
+            scan_completeness_reason: None,
+        }
+    }
+
+    fn completed_with_reason(reason: &str) -> ScanStateRow {
+        ScanStateRow {
+            scan_completeness_reason: Some(reason.to_string()),
+            ..row("completed", None)
+        }
+    }
+
+    /// An operating-system package no scan graded is refused by every gate
+    /// that honours `block_unscanned`, even though its scans completed.
+    #[test]
+    fn test_os_release_unknown_is_inconclusive_and_unscanned() {
+        let unknown = completed_with_reason(OS_RELEASE_UNKNOWN_REASON);
+        let state = classify_gated_scan_state(
+            &[unknown.clone(), row("completed", None)],
+            &[unknown, row("completed", None)],
+        );
+        assert_eq!(state, ScanState::Inconclusive);
+        assert!(state.is_unscanned());
+        assert_eq!(state.reason_token(), "os_release_unknown");
+    }
+
+    /// The rows the upgrade or a repository with no distribution writes are
+    /// not refused. A new scan of a hosted package is, through the one
+    /// constant that decides it.
+    #[test]
+    fn test_which_os_reasons_are_refused() {
+        for reason in [OS_PACKAGE_IN_GENERIC_REASON, OS_PACKAGE_NOT_REGRADED_REASON] {
+            let rows = [completed_with_reason(reason)];
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                ScanState::Completed
+            );
+            assert!(any_scanner_left_os_package_ungraded(&rows));
+        }
+        let hosted = [completed_with_reason(HOSTED_OS_PACKAGE_UNGRADED_REASON)];
+        assert_eq!(
+            classify_gated_scan_state(&hosted, &hosted),
+            ScanState::Inconclusive
+        );
+        assert!(any_scanner_left_os_package_ungraded(&hosted));
+        assert!(OS_RELEASE_UNKNOWN_REASON.starts_with(OS_RELEASE_REASON_PREFIX));
+        // The reuse query excludes these by this prefix, as a literal.
+        assert!(crate::services::scan_result_service::FIND_REUSABLE_SCAN_SQL
+            .contains(&format!("NOT LIKE '{}", &OS_RELEASE_REASON_PREFIX[..32])));
+    }
+
+    /// A rescan that fails is not the scanner's last conclusion: the rows of
+    /// the latest-completed query still hold the ungraded scan.
+    #[test]
+    fn test_a_failed_rescan_is_not_a_conclusion() {
+        let ungraded = completed_with_reason(OS_RELEASE_UNKNOWN_REASON);
+        let history = [ungraded.clone(), row("failed", Some("boom"))];
+        assert_eq!(
+            classify_gated_scan_state(&history, &[ungraded]),
+            ScanState::Inconclusive
+        );
+        // The any-status read would hand the failed row in, and any completed
+        // row would then make the artifact a scanned one.
+        assert_eq!(
+            classify_gated_scan_state(&history, &[row("failed", Some("boom"))]),
+            ScanState::Completed
+        );
+    }
+
+    /// `classify_scan_state` stays any-completed-wins, and no other format's
+    /// incomplete row is inconclusive: only the exact reason counts.
+    #[test]
+    fn test_other_incomplete_scans_keep_their_gating() {
+        let others = [
+            completed_with_reason(
+                "Grype cataloged no components; artifact contents were not recognized",
+            ),
+            completed_with_reason("partial rootfs extraction"),
+            row("completed", None),
+        ];
+        for other in &others {
+            let rows = [other.clone()];
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                ScanState::Completed
+            );
+            assert!(!any_scanner_inconclusive(&rows));
+            assert!(!any_scanner_left_os_package_ungraded(&rows));
+        }
+        assert_eq!(
+            classify_scan_state(&[completed_with_reason(OS_RELEASE_UNKNOWN_REASON)]),
+            ScanState::Completed,
+            "the shared classifier itself is unchanged"
+        );
+        for rows in [
+            vec![row("failed", Some("boom"))],
+            vec![row("running", None)],
+            vec![not_applicable_row()],
+            vec![],
+        ] {
+            assert_eq!(
+                classify_gated_scan_state(&rows, &rows),
+                classify_scan_state(&rows)
+            );
         }
     }
 

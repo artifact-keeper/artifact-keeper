@@ -2717,6 +2717,88 @@ pub(crate) fn format_expects_catalog(repository_format: &str, filename: &str) ->
     }
 }
 
+/// Why a hosted file cannot be graded as the operating-system package its
+/// name says it is. The CVE engine grades a Debian, RPM or Alpine package only
+/// against a distribution release, and this release line has no way to
+/// establish one, so a scan of such a file assessed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OsPackageUngraded {
+    /// A package of the repository's own format: `.deb` in a Debian repository,
+    /// `.rpm` in an RPM one, `.apk` in an Alpine one.
+    Hosted,
+    /// A file named as a package in a repository whose format has no
+    /// distribution: `generic` and its aliases, or any other format.
+    NoDistribution,
+}
+
+impl OsPackageUngraded {
+    /// The `scan_completeness_reason` the scan is recorded with. Whether
+    /// `block_unscanned` refuses it is decided by the reason alone, in
+    /// `scan_state`.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Hosted => crate::services::scan_state::HOSTED_OS_PACKAGE_UNGRADED_REASON,
+            Self::NoDistribution => crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON,
+        }
+    }
+}
+
+/// Whether `filename`, hosted in a `repository_format` repository, is named as
+/// an operating-system package. By name only: this line has no reader for the
+/// packages themselves. The extensions are the ones migration 483 marks, and
+/// as there an `.apk` counts only in Alpine repositories and the generic
+/// family, since elsewhere it is nearly always an Android package.
+pub(crate) fn os_package_ungraded(
+    repository_format: &str,
+    filename: &str,
+) -> Option<OsPackageUngraded> {
+    let handler = crate::models::repository::RepositoryFormat::ALL
+        .iter()
+        .find(|f| f.as_key() == repository_format)?
+        .handler_key();
+    let lower = filename.to_ascii_lowercase();
+    let deb = [".deb", ".udeb", ".ddeb"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    let rpm = lower.ends_with(".rpm");
+    let apk = lower.ends_with(".apk");
+    let own = match handler {
+        "debian" => deb,
+        "rpm" => rpm,
+        "alpine" => apk,
+        _ => false,
+    };
+    if own {
+        Some(OsPackageUngraded::Hosted)
+    } else if deb || rpm || (apk && handler == "generic") {
+        Some(OsPackageUngraded::NoDistribution)
+    } else {
+        None
+    }
+}
+
+/// Whether a proxy-cached object at `path`, in a repository whose format has
+/// `handler_key`, is named as an operating-system package no rescan here can
+/// grade: the format's own package in a Debian, RPM or Alpine repository, and a
+/// `.deb`, `.udeb`, `.ddeb` or `.rpm` in the generic family. Narrower than
+/// [`os_package_ungraded`]: an `.apk` in a generic repository is nearly always
+/// an Android package the engine can catalog, and in any other format the name
+/// alone holds nothing back.
+pub(crate) fn proxy_rescan_names_os_package(handler_key: &str, path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let deb = [".deb", ".udeb", ".ddeb"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    let rpm = lower.ends_with(".rpm");
+    match handler_key {
+        "debian" => deb,
+        "rpm" => rpm,
+        "alpine" => lower.ends_with(".apk"),
+        "generic" => deb || rpm,
+        _ => false,
+    }
+}
+
 /// Whether an archive in a GENERIC repository expects a catalog (#4154, grace
 /// A3). It is exactly as inventoriable as one in a typed repository -- the
 /// scan workspace extracts it -- so an empty result means "nothing was
@@ -8912,6 +8994,10 @@ impl ScannerService {
         };
         let mut catalog_set = CatalogSetTally::default();
         let expects_catalog = format_expects_catalog(&repository_format, upload_filename);
+        // An operating-system package is graded only against a distribution
+        // release, which nothing here establishes: its scan is never recorded
+        // as a complete one (GHSA-x3mh-8r9w-7f29).
+        let os_ungraded = os_package_ungraded(&repository_format, upload_filename);
 
         // One quarantine decision context for the whole scanner set, so the
         // outcome does not depend on which scanner reports last.
@@ -8994,7 +9080,9 @@ impl ScannerService {
             // The bypass_dedup flag (#1469) short-circuits this so the explicit
             // "rescan now" path cannot be silently fed a cached result that was
             // exactly what the caller was trying to escape from.
-            let reusable = if bypass_dedup {
+            // A scan recorded for these bytes under another name is no answer
+            // for an operating-system package, which no scan here can grade.
+            let reusable = if bypass_dedup || os_ungraded.is_some() {
                 None
             } else {
                 self.scan_result_service
@@ -9254,6 +9342,10 @@ impl ScannerService {
                         && matches!(&cataloged, Some(c) if c.is_empty())
                         && findings.is_empty()
                         && packages.is_empty();
+                    // A file named as a package where there is no distribution
+                    // keeps a scan that found something as it is.
+                    let no_distribution = os_ungraded == Some(OsPackageUngraded::NoDistribution);
+                    let no_distribution_ungraded = no_distribution && findings.is_empty();
                     // #4154: what this scanner contributed to the set-level
                     // tally, captured before dedup/persistence consume the vecs.
                     let contributed = !findings.is_empty()
@@ -9541,19 +9633,39 @@ impl ScannerService {
                     // PARTIAL — a pin-downgraded scan still graded cataloged
                     // content and stays gradeable, while a scan that cataloged
                     // nothing graded nothing and must fail closed.
-                    let (effective_completeness, completeness_reason) = if uncataloged {
-                        (
-                            ScanCompleteness::NotCataloged,
-                            Some(format!(
+                    //
+                    // An operating-system package was graded against no release,
+                    // so whatever it cataloged it is at best PARTIAL, with the
+                    // reason the gates read. One that cataloged nothing keeps the
+                    // `not_cataloged` floor on the grade (#4036).
+                    let (effective_completeness, completeness_reason) =
+                        if os_ungraded == Some(OsPackageUngraded::Hosted) {
+                            (
+                                if uncataloged {
+                                    ScanCompleteness::NotCataloged
+                                } else {
+                                    ScanCompleteness::Partial
+                                },
+                                Some(OsPackageUngraded::Hosted.reason().to_string()),
+                            )
+                        } else if no_distribution_ungraded {
+                            (
+                                ScanCompleteness::Partial,
+                                Some(OsPackageUngraded::NoDistribution.reason().to_string()),
+                            )
+                        } else if uncataloged {
+                            (
+                                ScanCompleteness::NotCataloged,
+                                Some(format!(
                                 "{} cataloged no components; artifact contents were not recognized",
                                 scanner.name()
                             )),
-                        )
-                    } else if pin_downgraded {
-                        (ScanCompleteness::Partial, None)
-                    } else {
-                        (scan_completeness, None)
-                    };
+                            )
+                        } else if pin_downgraded {
+                            (ScanCompleteness::Partial, None)
+                        } else {
+                            (scan_completeness, None)
+                        };
                     // #4154: provisional pessimistic write, see CatalogSetTally.
                     let provisional = CatalogSetTally::is_provisional(
                         expects_catalog,
@@ -9719,6 +9831,19 @@ impl ScannerService {
         self.scan_result_service
             .recalculate_score(artifact.repository_id)
             .await?;
+
+        // A scan changes what an operating-system package's stored health says,
+        // and nothing else would recalculate it: a quality gate reads that row.
+        // A package with no row gets none here.
+        if os_ungraded.is_some() {
+            if let Err(e) =
+                crate::services::quality_check_service::QualityCheckService::new(self.db.clone())
+                    .refresh_existing_health(artifact_id)
+                    .await
+            {
+                warn!(artifact_id = %artifact_id, error = %e, "could not refresh the artifact's health score");
+            }
+        }
 
         // Submit SBOM to Dependency-Track if integration is configured.
         // Generates a CycloneDX SBOM from the scan_packages inventory
@@ -14486,6 +14611,81 @@ mod tests {
     /// `.deb` or `.rpm`; conda's #4039 pin is an identity only that writes
     /// nothing the engine catalogs), which is why this predicate exists
     /// separately.
+    #[test]
+    fn test_proxy_rescan_names_os_package() {
+        let cases = [
+            ("debian", "pool/main/c/curl/curl_1.0-1_amd64.deb", true),
+            (
+                "debian",
+                "pool/main/c/curl/curl-udeb_1.0-1_amd64.UDEB",
+                true,
+            ),
+            (
+                "debian",
+                "pool/main/c/curl/curl-dbgsym_1.0-1_amd64.ddeb",
+                true,
+            ),
+            ("rpm", "Packages/c/curl-1.0-1.x86_64.rpm", true),
+            ("alpine", "v3.22/main/x86_64/curl-1.0-r0.apk", true),
+            ("generic", "files/curl_1.0-1_amd64.deb", true),
+            ("generic", "files/curl-1.0-1.x86_64.rpm", true),
+            ("generic", "files/app-release.apk", false),
+            ("debian", "dists/stable/Release", false),
+            ("debian", "pool/main/c/curl/curl-1.0-1.x86_64.rpm", false),
+            ("maven", "com/example/curl/1.0/curl-1.0.deb", false),
+            ("npm", "curl/-/curl-1.0.0.tgz", false),
+        ];
+        for (handler, path, expected) in cases {
+            assert_eq!(
+                proxy_rescan_names_os_package(handler, path),
+                expected,
+                "{handler} {path}"
+            );
+        }
+    }
+
+    /// By name: a format's own package is `Hosted`, a package named where
+    /// there is no distribution is `NoDistribution`, and an `.apk` counts only
+    /// in Alpine repositories and the generic family.
+    #[test]
+    fn test_os_package_ungraded_goes_by_name() {
+        use OsPackageUngraded::{Hosted, NoDistribution};
+        let cases: [(&str, &str, Option<OsPackageUngraded>); 16] = [
+            ("debian", "curl_1.0-1_amd64.deb", Some(Hosted)),
+            ("debian", "curl-udeb_1.0-1_amd64.UDEB", Some(Hosted)),
+            ("debian", "curl-dbgsym_1.0-1_amd64.ddeb", Some(Hosted)),
+            ("rpm", "curl-1.0-1.x86_64.rpm", Some(Hosted)),
+            ("alpine", "curl-1.0-r0.apk", Some(Hosted)),
+            ("debian", "curl-1.0-1.x86_64.rpm", Some(NoDistribution)),
+            ("rpm", "curl_1.0-1_amd64.deb", Some(NoDistribution)),
+            ("generic", "curl_1.0-1_amd64.deb", Some(NoDistribution)),
+            ("generic", "curl-1.0-1.x86_64.rpm", Some(NoDistribution)),
+            ("generic", "curl-1.0-r0.apk", Some(NoDistribution)),
+            ("maven", "curl-1.0.deb", Some(NoDistribution)),
+            ("pypi", "curl-1.0-1.x86_64.rpm", Some(NoDistribution)),
+            ("maven", "app-1.0.apk", None),
+            ("debian", "curl-1.0-r0.apk", None),
+            ("debian", "Release", None),
+            ("no-such-format", "curl_1.0-1_amd64.deb", None),
+        ];
+        for (format, filename, expected) in cases {
+            assert_eq!(
+                os_package_ungraded(format, filename),
+                expected,
+                "{format} {filename}"
+            );
+        }
+        // The reason is the single place that decides the refusal.
+        assert_eq!(
+            Hosted.reason(),
+            crate::services::scan_state::HOSTED_OS_PACKAGE_UNGRADED_REASON
+        );
+        assert_eq!(
+            NoDistribution.reason(),
+            crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON
+        );
+    }
+
     #[test]
     fn test_format_expects_catalog_covers_package_archive_formats() {
         for (f, filename) in [
@@ -29734,6 +29934,282 @@ tonic-build = "0.12"
             .await
             .expect("insert versioned scannable artifact");
             artifact_id
+        }
+
+        /// A hosted artifact at `path` holding `content`, recorded under
+        /// `checksum`, so two artifacts can share bytes for the reuse path.
+        async fn seed_os_artifact(
+            fx: &tdh::Fixture,
+            path: &str,
+            checksum: &str,
+            content: Bytes,
+        ) -> Uuid {
+            let artifact_id = Uuid::new_v4();
+            let storage_key = format!("os/{artifact_id}/blob");
+            fx.state
+                .storage
+                .put(&storage_key, content.clone())
+                .await
+                .expect("store artifact bytes");
+            sqlx::query(
+                r#"
+                INSERT INTO artifacts (
+                    id, repository_id, name, version, path, size_bytes, checksum_sha256,
+                    content_type, storage_key, is_deleted
+                )
+                VALUES ($1, $2, 'pkg', '1.0', $3, $4, $5,
+                        'application/octet-stream', $6, false)
+                "#,
+            )
+            .bind(artifact_id)
+            .bind(fx.repo_id)
+            .bind(path)
+            .bind(content.len() as i64)
+            .bind(checksum)
+            .bind(&storage_key)
+            .execute(&fx.pool)
+            .await
+            .expect("insert artifact");
+            artifact_id
+        }
+
+        /// A scanner that cataloged the package and found nothing: what the
+        /// engine reports for an operating-system package with no release.
+        fn clean_scanner(fx: &tdh::Fixture) -> ScannerService {
+            let packages = vec![raw_package("curl", "1.0-1")];
+            let scanner = FakeScanner::completed("grype", vec![], packages);
+            make_scanner_service_with(fx, vec![scanner], None)
+        }
+
+        /// (is_reused, completeness, reason) of an artifact's completed scans.
+        async fn completed_rows(
+            pool: &PgPool,
+            artifact_id: Uuid,
+        ) -> Vec<(bool, String, Option<String>)> {
+            sqlx::query_as(
+                "SELECT is_reused, scan_completeness, scan_completeness_reason \
+                 FROM scan_results WHERE artifact_id = $1 AND status = 'completed' \
+                 ORDER BY created_at",
+            )
+            .bind(artifact_id)
+            .fetch_all(pool)
+            .await
+            .expect("completed rows")
+        }
+
+        /// A hosted operating-system package is graded against no distribution
+        /// release here, so a scan that cataloged it and found nothing is
+        /// `partial` with a reason, never a complete clean
+        /// (GHSA-x3mh-8r9w-7f29). By name: the format's own package gets the
+        /// reason `block_unscanned` refuses, a package named in a format with no
+        /// distribution gets the one it does not, and other files are untouched.
+        #[tokio::test]
+        async fn test_a_hosted_os_package_is_never_recorded_complete() {
+            use crate::services::scan_state::{
+                HOSTED_OS_PACKAGE_UNGRADED_REASON as HOSTED, OS_PACKAGE_IN_GENERIC_REASON as NAMED,
+            };
+            // (format, path, completeness, reason)
+            let cases: [(&str, &str, &str, Option<&str>); 10] = [
+                (
+                    "debian",
+                    "pool/main/c/curl/curl_1.0-1_amd64.deb",
+                    "partial",
+                    Some(HOSTED),
+                ),
+                (
+                    "debian",
+                    "pool/main/c/curl/curl-udeb_1.0-1_amd64.udeb",
+                    "partial",
+                    Some(HOSTED),
+                ),
+                (
+                    "rpm",
+                    "Packages/c/curl-1.0-1.x86_64.rpm",
+                    "partial",
+                    Some(HOSTED),
+                ),
+                (
+                    "alpine",
+                    "v3.22/main/x86_64/curl-1.0-r0.apk",
+                    "partial",
+                    Some(HOSTED),
+                ),
+                (
+                    "generic",
+                    "files/curl_1.0-1_amd64.deb",
+                    "partial",
+                    Some(NAMED),
+                ),
+                ("generic", "files/curl-1.0-r0.apk", "partial", Some(NAMED)),
+                (
+                    "maven",
+                    "com/example/curl/1.0/curl-1.0.rpm",
+                    "partial",
+                    Some(NAMED),
+                ),
+                (
+                    "debian",
+                    "pool/main/c/curl/curl-1.0-1.x86_64.rpm",
+                    "partial",
+                    Some(NAMED),
+                ),
+                ("maven", "com/example/app/1.0/app-1.0.apk", "complete", None),
+                ("debian", "dists/stable/Release", "complete", None),
+            ];
+            let mut seen = Vec::new();
+            for (format, path, _, _) in &cases {
+                let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                    return;
+                };
+                let content = Bytes::from(format!("bytes of {path}"));
+                let artifact = seed_os_artifact(&fx, path, &fresh_checksum(), content).await;
+                clean_scanner(&fx)
+                    .scan_artifact_with_options(artifact, true, true)
+                    .await
+                    .expect("scan");
+                let row = latest_scan_row(&fx.pool, artifact, "grype").await;
+                finish(fx).await;
+                seen.push((
+                    row.status,
+                    row.scan_completeness,
+                    row.scan_completeness_reason,
+                ));
+            }
+            for ((format, path, completeness, reason), row) in cases.iter().zip(seen) {
+                let (status, got, why) = row;
+                assert_eq!(status, "completed", "{format} {path}");
+                assert_eq!(got, *completeness, "{format} {path}");
+                assert_eq!(why.as_deref(), *reason, "{format} {path}");
+            }
+        }
+
+        /// A package that cataloged nothing keeps the `not_cataloged` floor, with
+        /// the reason the gates read rather than the catalog's own.
+        #[tokio::test]
+        async fn test_an_os_package_that_cataloged_nothing_stays_not_cataloged() {
+            use crate::services::scan_state::HOSTED_OS_PACKAGE_UNGRADED_REASON;
+            let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+                return;
+            };
+            let path = "pool/main/c/curl/curl_1.0-1_amd64.deb";
+            let content = Bytes::from_static(b"not a package");
+            let artifact = seed_os_artifact(&fx, path, &fresh_checksum(), content).await;
+            let empty = FakeScanner::completed_with_catalog("grype", vec![], vec![], Some(vec![]));
+            make_scanner_service_with(&fx, vec![empty], None)
+                .scan_artifact_with_options(artifact, true, true)
+                .await
+                .expect("scan");
+            let row = latest_scan_row(&fx.pool, artifact, "grype").await;
+            finish(fx).await;
+            assert_eq!(row.scan_completeness, "not_cataloged");
+            assert_eq!(
+                row.scan_completeness_reason.as_deref(),
+                Some(HOSTED_OS_PACKAGE_UNGRADED_REASON)
+            );
+        }
+
+        /// A rescan of an ungraded package cannot grade it either: forced or
+        /// not, it runs again and records another `partial` row with the reason.
+        /// No scan of it ever reads complete. The scan also refreshes a stored
+        /// health score, which stops counting the repository's security score.
+        #[tokio::test]
+        async fn test_a_rescan_of_an_ungraded_os_package_stays_ungraded() {
+            use crate::services::scan_state::HOSTED_OS_PACKAGE_UNGRADED_REASON;
+            let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+                return;
+            };
+            let path = "pool/main/c/curl/curl_1.0-1_amd64.deb";
+            let content = Bytes::from_static(b"a package");
+            let artifact = seed_os_artifact(&fx, path, &fresh_checksum(), content).await;
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                     security_score, calculated_at, last_checked_at) \
+                 VALUES ($1, 55, 'D', 55, NOW(), NOW())",
+            )
+            .bind(artifact)
+            .execute(&fx.pool)
+            .await
+            .expect("health");
+            let scanner = clean_scanner(&fx);
+            for bypass_dedup in [true, false, true] {
+                scanner
+                    .scan_artifact_with_options(artifact, true, bypass_dedup)
+                    .await
+                    .expect("scan");
+            }
+            let rows = completed_rows(&fx.pool, artifact).await;
+            let security: Option<i32> = sqlx::query_scalar(
+                "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("health row");
+            finish(fx).await;
+
+            let ungraded = (
+                false,
+                "partial".to_string(),
+                Some(HOSTED_OS_PACKAGE_UNGRADED_REASON.to_string()),
+            );
+            assert_eq!(rows.len(), 3, "each rescan ran and recorded its own row");
+            for row in rows {
+                assert_eq!(row, ungraded);
+            }
+            assert_eq!(security, None, "the scan must refresh the health score");
+        }
+
+        /// An operating-system package never takes over another artifact's scan
+        /// of the same bytes, which may be a complete one recorded under a name
+        /// that is not a package's. In a Debian repository and in a generic one.
+        /// A plain file with the same bytes is the control: it does reuse it.
+        #[tokio::test]
+        async fn test_an_ungraded_os_package_does_not_reuse_another_scan() {
+            use crate::services::scan_state::{
+                HOSTED_OS_PACKAGE_UNGRADED_REASON, OS_PACKAGE_IN_GENERIC_REASON,
+            };
+            let _serial = tdh::scan_dedup_serial_lock().await;
+            let cases = [
+                ("debian", HOSTED_OS_PACKAGE_UNGRADED_REASON),
+                ("generic", OS_PACKAGE_IN_GENERIC_REASON),
+            ];
+            for (format, reason) in cases {
+                let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                    return;
+                };
+                let scanner = clean_scanner(&fx);
+                let checksum = fresh_checksum();
+                let content = Bytes::from_static(b"the same bytes");
+                let source =
+                    seed_os_artifact(&fx, "docs/source.txt", &checksum, content.clone()).await;
+                let deb_path = "files/curl_1.0-1_amd64.deb";
+                let package = seed_os_artifact(&fx, deb_path, &checksum, content.clone()).await;
+                let control = seed_os_artifact(&fx, "docs/control.txt", &checksum, content).await;
+                // The control first, so the only scan it can reuse is the source's.
+                for artifact in [source, control, package] {
+                    scanner
+                        .scan_artifact_with_options(artifact, true, false)
+                        .await
+                        .expect("scan");
+                }
+                let source_rows = completed_rows(&fx.pool, source).await;
+                let package_rows = completed_rows(&fx.pool, package).await;
+                let control_rows = completed_rows(&fx.pool, control).await;
+                finish(fx).await;
+
+                let complete = "complete".to_string();
+                assert_eq!(source_rows, [(false, complete.clone(), None)], "{format}");
+                assert_eq!(
+                    package_rows,
+                    [(false, "partial".to_string(), Some(reason.to_string()))],
+                    "{format}: the package was scanned itself and is ungraded"
+                );
+                assert_eq!(
+                    control_rows,
+                    [(true, complete, None)],
+                    "{format}: a plain file reuses the scan of the same bytes"
+                );
+            }
         }
 
         /// THE #4036 regression test: a hosted package archive (conda

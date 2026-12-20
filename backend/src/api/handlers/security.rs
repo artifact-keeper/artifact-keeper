@@ -2965,8 +2965,10 @@ pub struct ProxyRescanResponse {
         (status = 503, description = "Rescan could not produce a verdict: \
             `NO_SCANNER_CONFIGURED` (no scanner is configured for this instance), \
             `RESCAN_SCAN_FAILED` (the scan ran and errored, cataloged nothing \
-            gradeable in an object it could not pin, or cataloged fewer \
-            components than a stored vulnerable verdict was graded on), or \
+            gradeable in an object it could not pin, cataloged fewer \
+            components than a stored vulnerable verdict was graded on, or the \
+            object is a Debian, RPM or Alpine package, which this release \
+            cannot grade and does not scan), or \
             `RESCAN_BUDGET_EXCEEDED` (the scan did not finish inside its budget). \
             `Retry-After` is set only when cooldown time actually remains. \
             The stored verdict is unchanged in every case.", body = crate::api::openapi::ErrorResponse),
@@ -3015,6 +3017,23 @@ async fn rescan_proxy_cached_path(
             entry.size_bytes,
             crate::services::scanner_service::PROXY_SCAN_MAX_BYTES
         )));
+    }
+
+    // An operating-system package is graded only against a distribution
+    // release, and nothing on this release line establishes one: a rescan
+    // would run the engine with none and record `clean` for a package it did
+    // not grade (GHSA-x3mh-8r9w-7f29). Decided by repository format and name,
+    // before the throttle slot is claimed or a byte is read: no scan runs and
+    // the stored verdict stands.
+    if crate::services::scanner_service::proxy_rescan_names_os_package(
+        repo.format.handler_key(),
+        &path,
+    ) {
+        let budget = crate::services::scanner_service::proxy_rescan_budget(
+            state.config.global_request_timeout_secs,
+        );
+        let reason = crate::api::handlers::proxy_helpers::ProxyScanInconclusive::ScanFailed;
+        return Ok(rescan_inconclusive_response(reason, None, budget));
     }
 
     // Claim BEFORE reading a byte (#3455 review, F1). This claim is the only
@@ -4642,6 +4661,126 @@ mod tests {
             "{body}"
         );
         assert_eq!(body["code"], serde_json::json!("RESCAN_SCAN_FAILED"));
+    }
+
+    /// A rescan of a cached operating-system package is inconclusive: the
+    /// engine is not run, nothing is read, the cooldown is not spent and the
+    /// stored verdict stands, whichever it is. Same for a package named in a
+    /// `generic` Remote (GHSA-x3mh-8r9w-7f29).
+    #[tokio::test]
+    async fn rescan_of_an_os_package_is_inconclusive() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cases = [
+            (
+                "debian",
+                "pool/main/a/a/a_1.0-1_amd64.deb",
+                PROXY_STATE_VULNERABLE,
+            ),
+            (
+                "debian",
+                "pool/main/a/a/a_1.0-1_amd64.deb",
+                PROXY_STATE_CLEAN,
+            ),
+            (
+                "rpm",
+                "Packages/a/a-1.0-1.x86_64.rpm",
+                PROXY_STATE_VULNERABLE,
+            ),
+            (
+                "alpine",
+                "v3.22/main/x86_64/a-1.0-r0.apk",
+                PROXY_STATE_VULNERABLE,
+            ),
+            ("generic", "files/a_1.0-1_amd64.deb", PROXY_STATE_VULNERABLE),
+        ];
+        for (format, path, stored_state) in cases {
+            let fx = ProxyScanFixture::with_format(pool.clone(), format).await;
+            let content = bytes::Bytes::from(format!("package {}", Uuid::new_v4()));
+            let content_type = Some("application/octet-stream");
+            let digest =
+                seed_cached_verdict_3396(&fx, path, &content, content_type, stored_state, Some(1))
+                    .await;
+            // A scanner that would overrule the stored verdict either way.
+            let rescan = if stored_state == PROXY_STATE_CLEAN {
+                MockCveRescan::Vulnerable
+            } else {
+                MockCveRescan::Clean
+            };
+            let (scanner, scans) = VersionedCveScanner::counting(Some("grype-test"), rescan);
+            let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+                std::sync::Arc::new(scanner);
+            let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+            let resp = call_rescan(state.clone(), &fx, path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            let retry_after = resp.headers().contains_key(axum::http::header::RETRY_AFTER);
+            let body = json_body(resp).await;
+            let stored = stored_verdict_3396(&pool, &digest).await;
+            let slot_free = claim_rescan_slot(fx.repo_id).is_ok();
+            release_rescan_slot(fx.repo_id);
+            fx.cleanup(&[digest]).await;
+            let ran = scans.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(ran, 0, "{format}: the engine must not run");
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{format}"
+            );
+            assert_eq!(
+                body["code"],
+                serde_json::json!("RESCAN_SCAN_FAILED"),
+                "{format}"
+            );
+            assert_eq!(
+                stored, stored_state,
+                "{format}: the stored verdict must stand"
+            );
+            assert!(slot_free && !retry_after, "{format}: no cooldown was spent");
+        }
+    }
+
+    /// A name alone holds nothing back outside those repositories: an Android
+    /// `.apk` in a `generic` Remote and a `.deb`-named file in a Maven one are
+    /// rescanned as before.
+    #[tokio::test]
+    async fn rescan_of_a_non_os_file_named_like_an_os_package_runs_the_engine() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cases = [
+            ("generic", "files/app-release.apk"),
+            ("maven", "com/example/a/1.0/a-1.0.deb"),
+        ];
+        for (format, path) in cases {
+            let fx = ProxyScanFixture::with_format(pool.clone(), format).await;
+            let content = bytes::Bytes::from(format!("PK\u{3}\u{4} file {}", Uuid::new_v4()));
+            let content_type = Some("application/octet-stream");
+            let stored_state = PROXY_STATE_VULNERABLE;
+            let digest =
+                seed_cached_verdict_3396(&fx, path, &content, content_type, stored_state, Some(1))
+                    .await;
+            let rescan = MockCveRescan::Vulnerable;
+            let (scanner, scans) = VersionedCveScanner::counting(Some("grype-test"), rescan);
+            let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+                std::sync::Arc::new(scanner);
+            let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+            let resp = call_rescan(state.clone(), &fx, path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            release_rescan_slot(fx.repo_id);
+            fx.cleanup(&[digest]).await;
+            let ran = scans.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(ran, 1, "{format}: the engine must run");
+            assert_eq!(status, axum::http::StatusCode::OK, "{format}");
+        }
     }
 
     /// #3396, for an object outside the catalog-requiring set (a wheel): a
