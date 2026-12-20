@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::api::dto::Pagination;
 use crate::api::handlers::repositories::{
-    require_config_visible, require_repo_admin, require_repo_write_access, require_visible,
-    require_visible_for_action,
+    require_config_visible, require_repo_access, require_repo_admin, require_repo_write_access,
+    require_visible, require_visible_for_action,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -515,22 +515,60 @@ async fn resolve_effective_target(
 /// linked release target, if one is configured.
 ///
 /// When a staging repository has a linked release repository, promotions to any
-/// other repository are rejected.
+/// other repository are rejected. The refusal names the linked repository only
+/// to a caller who could read it, as `GET .../release-target` does
+/// (GHSA-v5vh-rj82-h9p9).
 async fn enforce_release_target_link(
     db: &sqlx::PgPool,
+    auth: &AuthExtension,
     staging_repo_id: Uuid,
     actual_target_key: &str,
 ) -> Result<()> {
     if let Some(linked_key) = resolve_release_target_key(db, staging_repo_id).await? {
         if linked_key != actual_target_key {
-            return Err(AppError::Validation(format!(
-                "This staging repository is linked to release repository '{}'. \
-                 Promotion to '{}' is not allowed.",
-                linked_key, actual_target_key,
+            let linked: Option<(Uuid, RepositoryVisibility)> =
+                sqlx::query_as("SELECT id, visibility FROM repositories WHERE key = $1")
+                    .bind(&linked_key)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            let nameable = match linked {
+                Some((id, visibility)) => {
+                    auth.can_access_repo(id)
+                        && super::last_promotion::readable_repo_ids(
+                            db,
+                            [(id, visibility)],
+                            Some(auth),
+                        )
+                        .await
+                        .contains(&id)
+                }
+                None => false,
+            };
+            return Err(AppError::Validation(release_link_mismatch(
+                nameable.then_some(linked_key.as_str()),
+                actual_target_key,
             )));
         }
     }
     Ok(())
+}
+
+/// The refusal for a promotion that names a target other than the linked
+/// release repository. `linked_key` is `None` when the caller may not learn it.
+fn release_link_mismatch(linked_key: Option<&str>, actual_target_key: &str) -> String {
+    match linked_key {
+        Some(linked) => format!(
+            "This staging repository is linked to release repository '{}'. \
+             Promotion to '{}' is not allowed.",
+            linked, actual_target_key,
+        ),
+        None => format!(
+            "This staging repository is linked to a release repository. \
+             Promotion to '{}' is not allowed.",
+            actual_target_key,
+        ),
+    }
 }
 
 /// Authorize a direct promotion request.
@@ -601,8 +639,20 @@ fn ensure_skip_policy_check_authorized(is_admin: bool, skip_policy_check: bool) 
 /// genuine super-admin still passes via their NULL-scoped grant, while a
 /// tenant-scoped admin is rejected for a repository in a tenant they do not own.
 ///
-/// Public repositories carry no tenant boundary, so they always pass — mirroring
-/// the public-repo short-circuit in `require_repo_write_access` / `require_visible`.
+/// A public repository can be read by anyone, so it passes as a SOURCE. It does
+/// not pass as a target (GHSA-gj2p-hv3v-g2cr): the promotion writes into it,
+/// and being public says who may read a repository, not who may publish to it.
+/// Callers pass `repo_is_public` as `true` only for a public source.
+///
+/// A public target therefore takes exactly the check a private one does, and
+/// nothing beyond it. That holds for an admin too: an unrestricted admin
+/// (session or token) passes into a public target exactly where it would pass
+/// into a private one, that is with a grant on it (creating a repository gives
+/// its creator one) or a global role assignment. The bootstrap and SSO admins
+/// hold no global role assignment, so they need such a grant on a target they
+/// did not create, public or private alike. A tenant-bound admin cannot be told
+/// apart from them by anything but its grants, which is why no admin bypass
+/// exists here.
 ///
 /// Split out as a pure boolean so the allow/deny decision is unit-testable
 /// without a database; the DB lookup lives in [`require_promotion_tenant_access`].
@@ -628,7 +678,7 @@ pub(crate) async fn require_promotion_tenant_access(
     source: &crate::models::repository::Repository,
     target: &crate::models::repository::Repository,
 ) -> Result<()> {
-    for repo in [source, target] {
+    for (repo, is_target) in [(source, false), (target, true)] {
         // TENANT-GATE-ONLY (#3331). The question here is literally tenant
         // OWNERSHIP — "is this repository in a tenant this principal holds" —
         // asked of the source and target of a promotion, and deliberately
@@ -643,7 +693,11 @@ pub(crate) async fn require_promotion_tenant_access(
                 crate::services::repository_service::RepoAccess::TenantOnly,
             )
             .await?;
-        if !promotion_tenant_access_allowed(repo.is_public, has_grant) {
+        // GHSA-gj2p-hv3v-g2cr: a public TARGET still takes a grant. It used
+        // to pass like a public source, so an admin-capable principal bound to
+        // one tenant's staging repository could publish into any public
+        // repository of the instance.
+        if !promotion_tenant_access_allowed(repo.is_public && !is_target, has_grant) {
             return Err(AppError::Authorization(format!(
                 "You are not authorized to promote into the '{}' repository's tenant",
                 repo.key
@@ -661,6 +715,67 @@ struct PromotionEndpoints {
     source_repo: crate::models::repository::Repository,
     target_key: String,
     target_repo: crate::models::repository::Repository,
+}
+
+/// The token-scope half of every promotion decision (GHSA-v5vh-rj82-h9p9).
+///
+/// A promotion reads from one repository and writes into another, so a
+/// repository-restricted credential must name BOTH. The capability check and
+/// the tenant gate ([`require_promotion_tenant_access`]) answer what the
+/// token's OWNER may do, and pass a public repository outright; neither looks
+/// at the credential's allowlist. Unrestricted tokens and sessions pass.
+pub(crate) fn require_token_scope_for_pair(
+    auth: &AuthExtension,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    require_repo_access(auth, source_repo_id)?;
+    require_repo_access(auth, target_repo_id)
+}
+
+/// The token-scope check for a repository the caller named BY KEY
+/// (GHSA-v5vh-rj82-h9p9): outside a restricted token's allowlist it answers
+/// exactly like a key that does not exist, so the token cannot test which
+/// keys exist. The id-addressed routes (approvals, rules) keep the 403 of
+/// [`require_token_scope_for_pair`].
+pub(crate) fn require_repo_in_scope_or_missing(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
+    if auth.can_access_repo(repo_id) {
+        Ok(())
+    } else {
+        Err(AppError::NotFound(
+            crate::api::handlers::repositories::REPOSITORY_NOT_FOUND.to_string(),
+        ))
+    }
+}
+
+/// Resolve the release repository a staging repository is being linked to,
+/// for `PUT /promotion/repositories/{key}/release-target` and
+/// `PATCH /repositories/{key}` (`release_repository_key`). A key that does
+/// not exist, one the caller cannot read, and one outside a restricted
+/// token's allowlist all give the same answer, so the link cannot probe for
+/// keys (GHSA-v5vh-rj82-h9p9).
+pub(crate) async fn resolve_linkable_release_repo(
+    repo_service: &RepositoryService,
+    auth: &AuthExtension,
+    release_key: &str,
+) -> Result<crate::models::repository::Repository> {
+    let not_found =
+        || AppError::Validation(format!("Release repository '{}' not found", release_key));
+    let release_repo = repo_service
+        .get_by_key(release_key)
+        .await
+        .map_err(|_| not_found())?;
+    require_config_visible(&release_repo, &Some(auth.clone()), repo_service)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => not_found(),
+            other => other,
+        })?;
+    // The visibility check passes a public repository for any token.
+    if !auth.can_access_repo(release_repo.id) {
+        return Err(not_found());
+    }
+    Ok(release_repo)
 }
 
 /// Authorize the caller and resolve the source/target repositories for a
@@ -694,14 +809,31 @@ async fn authorize_and_resolve_promotion(
     let repo_service = RepositoryService::new(state.db.clone());
 
     let source_repo = repo_service.get_by_key(repo_key).await?;
+    // Before the release link is read, so neither its target nor the 400 of
+    // `enforce_release_target_link` can describe an out-of-scope source.
+    require_repo_in_scope_or_missing(auth, source_repo.id)?;
+    // GHSA-gj2p-hv3v-g2cr: a promotion copies the source's bytes out, so the
+    // caller must be able to read it, and one who cannot gets the missing-key
+    // 404 before anything below describes the repository (the release-link
+    // 400s, the shape check's 400, the tenant gate's 403 naming the key).
+    // `promote:artifacts` stands in for `read:artifacts`, as on rejection.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
 
     // Resolve the target: explicit request field, or linked release repo from config.
     let target_key = resolve_effective_target(&state.db, requested_target, source_repo.id).await?;
 
     // When a release link is configured, reject promotions to any other repo.
-    enforce_release_target_link(&state.db, source_repo.id, &target_key).await?;
+    enforce_release_target_link(&state.db, auth, source_repo.id, &target_key).await?;
 
     let target_repo = repo_service.get_by_key(&target_key).await?;
+    // Explicit or release-linked, before anything is read or written.
+    require_repo_in_scope_or_missing(auth, target_repo.id)?;
 
     Ok(PromotionEndpoints {
         repo_service,
@@ -2021,16 +2153,21 @@ pub async fn promote_artifacts_bulk(
             "skip_policy_check admin override used for bulk promotion"
         );
     }
-    // Unlike the single route (gate before shape, #1376), the shape check runs
-    // first here: it is batch-wide and the gate is per item, so a mis-shaped
-    // batch is refused with 400 before any item's gate is evaluated.
-    validate_promotion_repos(&source_repo, &target_repo)?;
-
     // Tenant-ownership gate (campaign-#4 systemic authz). Enforced once for the
     // whole batch since source/target are fixed across all items; rejects a
     // cross-tenant bulk promotion (corp artifacts -> globex repo) with 403.
+    //
+    // GHSA-gj2p-hv3v-g2cr: ahead of the shape check, as on the single route.
+    // The shape check's 400 says what type and format a repository has, and
+    // used to say it of a target the caller holds no grant on.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &target_repo)
         .await?;
+
+    // Unlike the single route (gate before shape, #1376), the shape check runs
+    // before the quality gate here: it is batch-wide and the gate is per item,
+    // so a mis-shaped batch is refused with 400 before any item's gate is
+    // evaluated.
+    validate_promotion_repos(&source_repo, &target_repo)?;
 
     // Approval gate (promotion-approval-gate-bypass). When the source requires
     // approval, each artifact must independently consume its own APPROVED +
@@ -2559,10 +2696,22 @@ pub async fn reject_artifact(
         "promote:artifacts",
     )
     .await?;
+    // The visibility check returns early for a public repository, so the
+    // token allowlist is applied here as well (GHSA-v5vh-rj82-h9p9).
+    require_repo_in_scope_or_missing(&auth, source_repo.id)?;
     let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
     ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    // The shared gate words its refusal for a promotion; say what was refused
+    // here.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AppError::Authorization(_) => AppError::Authorization(format!(
+                "You are not authorized to reject artifacts in the '{}' repository's tenant",
+                source_repo.key
+            )),
+            other => other,
+        })?;
 
     if source_repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -2985,20 +3134,9 @@ pub async fn set_release_target(
 
     match req.release_repository_key {
         Some(release_key) => {
-            let not_found =
-                || AppError::Validation(format!("Release repository '{}' not found", release_key));
-            let release_repo = repo_service
-                .get_by_key(&release_key)
-                .await
-                .map_err(|_| not_found())?;
-            // A release repository the caller cannot read answers exactly
-            // like a missing one, so the link cannot probe for private keys.
-            require_config_visible(&release_repo, &caller, &repo_service)
-                .await
-                .map_err(|e| match e {
-                    AppError::NotFound(_) => not_found(),
-                    other => other,
-                })?;
+            // Missing, unreadable and out-of-scope keys answer alike.
+            let release_repo =
+                resolve_linkable_release_repo(&repo_service, &auth, &release_key).await?;
 
             validate_release_target_link(&staging_repo, &release_repo)?;
 
@@ -3565,8 +3703,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_tenant_access_public_repo_always_allowed() {
-        // Public repos carry no tenant boundary, so they pass even without a grant.
+    fn test_tenant_access_open_source_repo_allowed() {
+        // A public source passes without a grant. Callers never pass a target
+        // as open (GHSA-gj2p-hv3v-g2cr).
         assert!(promotion_tenant_access_allowed(true, false));
         assert!(promotion_tenant_access_allowed(true, true));
     }
@@ -6541,6 +6680,8 @@ mod tests {
             let admin = make_admin(&pool, "b5153a").await;
             let tenant_admin = make_tenant_admin(&pool, "b5153t").await;
             grant_repo(&pool, tenant_admin, src).await;
+            // GHSA-gj2p-hv3v-g2cr: a public target takes a grant like any other.
+            grant_repo(&pool, tenant_admin, tgt).await;
             tdh::publish_repo(&pool, tgt).await;
             sqlx::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
@@ -6747,6 +6888,80 @@ mod tests {
             assert!(target_has_artifact(&pool, tgt, "st").await);
 
             cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        /// GHSA-gj2p-hv3v-g2cr: a public target carries no tenant, but writing
+        /// into it is still a write: an admin bound to the source has no
+        /// standing in the target until it holds a grant there.
+        #[tokio::test]
+        async fn test_promote_into_public_target_takes_a_grant() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-pub-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-pub-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "pub-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "pub-open-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            tdh::publish_repo(&pool, tgt).await;
+            let corp_admin = make_tenant_admin(&pool, "pub-corp").await;
+            grant_repo(&pool, corp_admin, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pub").await;
+
+            let single = || {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(corp_admin)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+            };
+            let refused_single = single().await;
+            let refused_bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copied_when_refused = target_has_artifact(&pool, tgt, "pub").await;
+            // Control: the grant is the only thing missing.
+            grant_repo(&pool, corp_admin, tgt).await;
+            let granted = single().await;
+            let copied_when_granted = target_has_artifact(&pool, tgt, "pub").await;
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+
+            assert!(
+                matches!(refused_single, Err(AppError::Authorization(_))),
+                "single: {:?}",
+                refused_single.map(|r| r.0.promoted)
+            );
+            assert!(
+                matches!(refused_bulk, Err(AppError::Authorization(_))),
+                "bulk: {:?}",
+                refused_bulk.map(|_| ())
+            );
+            assert!(
+                !copied_when_refused,
+                "the artifact must not reach the public repository"
+            );
+            assert!(
+                granted.is_ok_and(|r| r.0.promoted),
+                "a grant on the public target promotes"
+            );
+            assert!(copied_when_granted);
         }
 
         // ---- #2042: grantable promote:artifacts scope on service-account tokens
@@ -7868,6 +8083,897 @@ mod tests {
             cleanup(&pool, &[src, tgt], user).await;
             let _ = std::fs::remove_dir_all(&sdir);
             let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        // ---- GHSA-v5vh-rj82-h9p9: repository-restricted tokens -----------
+        //
+        // A token restricted to repository A must not promote, reject, file,
+        // approve or reject approvals for a pair outside its allowlist, even
+        // when its owner holds grants on both repositories or the repository
+        // is public. Each denial case fails on the unpatched handlers; the
+        // allowlisted cases pass on both.
+        mod ghsa_v5vh {
+            use super::*;
+            use crate::api::handlers::approval;
+            use crate::models::access_scope::AccessScope;
+
+            struct World {
+                pool: PgPool,
+                state: SharedState,
+                a_key: String,
+                b_key: String,
+                pub_key: String,
+                a: Uuid,
+                b: Uuid,
+                c: Uuid,
+                public: Uuid,
+                owner: Uuid,
+                admin: Uuid,
+                approver: Uuid,
+                storage: Arc<dyn crate::storage::StorageBackend>,
+                pub_storage: Arc<dyn crate::storage::StorageBackend>,
+            }
+
+            async fn set_staging(pool: &PgPool, id: Uuid) {
+                sqlx::query("UPDATE repositories SET repo_type = 'staging' WHERE id = $1")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .expect("make staging");
+            }
+
+            /// staging-a (private staging), release-b and release-c (private
+            /// local), staging-pub (public staging). `owner` holds grants on
+            /// A and B; `admin` and `approver` are global admins.
+            async fn world() -> Option<World> {
+                let pool = tdh::try_pool().await?;
+                let dir =
+                    |t: &str| std::env::temp_dir().join(format!("v5vh-{t}-{}", Uuid::new_v4()));
+                let (ad, bd, cd, pd) = (dir("a"), dir("b"), dir("c"), dir("p"));
+                let a_key = make_repo_key(&pool, "v5vh-a", &ad).await;
+                let b_key = make_repo_key(&pool, "v5vh-b", &bd).await;
+                let c_key = make_repo_key(&pool, "v5vh-c", &cd).await;
+                let pub_key = make_repo_key(&pool, "v5vh-p", &pd).await;
+                let a = repo_id_for_key(&pool, &a_key).await;
+                let b = repo_id_for_key(&pool, &b_key).await;
+                let c = repo_id_for_key(&pool, &c_key).await;
+                let public = repo_id_for_key(&pool, &pub_key).await;
+                set_staging(&pool, a).await;
+                set_staging(&pool, public).await;
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(public)
+                    .execute(&pool)
+                    .await
+                    .expect("make public");
+                let owner = make_tenant_admin(&pool, "v5vh-ci").await;
+                grant_repo(&pool, owner, a).await;
+                grant_repo(&pool, owner, b).await;
+                let admin = make_admin(&pool, "v5vh-adm").await;
+                let approver = make_admin(&pool, "v5vh-apr").await;
+                let state = tdh::build_state(pool.clone(), ad.to_str().unwrap());
+                let storage = storage_for(&state, &pool, a).await;
+                let pub_storage = storage_for(&state, &pool, public).await;
+                Some(World {
+                    pool,
+                    state,
+                    a_key,
+                    b_key,
+                    pub_key,
+                    a,
+                    b,
+                    c,
+                    public,
+                    owner,
+                    admin,
+                    approver,
+                    storage,
+                    pub_storage,
+                })
+            }
+
+            impl World {
+                async fn teardown(self) {
+                    cleanup(
+                        &self.pool,
+                        &[self.a, self.b, self.c, self.public],
+                        self.owner,
+                    )
+                    .await;
+                    cleanup(&self.pool, &[], self.admin).await;
+                    cleanup(&self.pool, &[], self.approver).await;
+                }
+            }
+
+            /// The `ci` token: non-admin, `promote:artifacts`, restricted.
+            fn ci_token(user: Uuid, allowed: Vec<Uuid>) -> AuthExtension {
+                let mut ext = scoped_token_ext(user, &["promote:artifacts"]);
+                ext.allowed_repo_ids = AccessScope::Restricted(allowed);
+                ext
+            }
+
+            /// The `approver` token: admin with the `admin` scope, restricted.
+            fn admin_token(user: Uuid, allowed: Vec<Uuid>) -> AuthExtension {
+                let mut ext = admin_ext(user);
+                ext.is_api_token = true;
+                ext.scopes = Some(vec!["admin".to_string()]);
+                ext.allowed_repo_ids = AccessScope::Restricted(allowed);
+                ext
+            }
+
+            /// The error of a request the test expects to be refused.
+            fn denied<T>(res: Result<T>, what: &str) -> AppError {
+                match res {
+                    Err(e) => e,
+                    Ok(_) => panic!("{what}"),
+                }
+            }
+
+            /// Out of scope by key answers like a key that does not exist.
+            fn is_missing_key(err: &AppError) -> bool {
+                matches!(err, AppError::NotFound(m) if m == "Repository not found")
+            }
+
+            fn is_missing_release_key(err: &AppError) -> bool {
+                matches!(err, AppError::Validation(m) if m.starts_with("Release repository") && m.ends_with("not found"))
+            }
+
+            fn is_token_scope_denial(err: &AppError) -> bool {
+                matches!(err, AppError::Authorization(m) if m.contains("Token does not have access"))
+            }
+
+            fn review() -> approval::ReviewRequest {
+                approval::ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }
+            }
+
+            async fn file_approval(w: &World, artifact: Uuid) -> Uuid {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                     requested_by, status, skip_policy_check) \
+                     VALUES ($1, $2, $3, $4, $5, 'pending', false)",
+                )
+                .bind(id)
+                .bind(artifact)
+                .bind(w.a)
+                .bind(w.b)
+                .bind(w.admin)
+                .execute(&w.pool)
+                .await
+                .expect("file approval");
+                id
+            }
+
+            async fn approval_status(pool: &PgPool, id: Uuid) -> String {
+                sqlx::query_scalar("SELECT status FROM promotion_approvals WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("approval status")
+            }
+
+            fn promote_req(target: &str) -> PromoteArtifactRequest {
+                PromoteArtifactRequest {
+                    target_repository: Some(target.to_string()),
+                    skip_policy_check: false,
+                    notes: None,
+                }
+            }
+
+            /// A promotion decision needs BOTH repositories in the token:
+            /// either one alone is refused. No database.
+            #[test]
+            fn pair_check_needs_source_and_target() {
+                let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+                let user = Uuid::new_v4();
+                let pair = |allowed: Vec<Uuid>| {
+                    require_token_scope_for_pair(&ci_token(user, allowed), a, b)
+                };
+                assert!(pair(vec![a, b]).is_ok(), "both named");
+                let source_only = denied(pair(vec![a]), "source only");
+                assert!(is_token_scope_denial(&source_only), "{source_only:?}");
+                let target_only = denied(pair(vec![b]), "target only");
+                assert!(is_token_scope_denial(&target_only), "{target_only:?}");
+                assert!(pair(vec![]).is_err(), "empty allowlist");
+                assert!(
+                    require_token_scope_for_pair(&scoped_token_ext(user, &[]), a, b).is_ok(),
+                    "an unrestricted token passes"
+                );
+            }
+
+            /// Approve and reject with a token naming only one end.
+            #[tokio::test]
+            async fn approve_and_reject_naming_one_end_denied() {
+                let Some(w) = world().await else { return };
+                let a10 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a10").await;
+                let ap = file_approval(&w, a10).await;
+                let mut results = Vec::new();
+                for allowed in [vec![w.a], vec![w.b]] {
+                    results.push(
+                        approval::approve_promotion(
+                            State(w.state.clone()),
+                            Extension(admin_token(w.approver, allowed.clone())),
+                            Path(ap),
+                            Json(review()),
+                        )
+                        .await
+                        .map(|_| ()),
+                    );
+                    results.push(
+                        approval::reject_promotion(
+                            State(w.state.clone()),
+                            Extension(admin_token(w.approver, allowed)),
+                            Path(ap),
+                            Json(review()),
+                        )
+                        .await
+                        .map(|_| ()),
+                    );
+                }
+                let status = approval_status(&w.pool, ap).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a10").await;
+                w.teardown().await;
+                for (i, res) in results.into_iter().enumerate() {
+                    let err = denied(res, "one end outside the allowlist");
+                    assert!(is_token_scope_denial(&err), "case {i}: {err:?}");
+                }
+                assert_eq!(status, "pending");
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            /// A public source passes the visibility check for any token, so
+            /// only the allowlist keeps an approval request out of it.
+            #[tokio::test]
+            async fn approval_request_from_public_source_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let p2 = make_artifact(&w.pool, w.public, &w.pub_storage, "v5vh-p2").await;
+                let res = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Json(approval::ApprovalRequest {
+                        source_repository: w.pub_key.clone(),
+                        target_repository: w.b_key.clone(),
+                        artifact_id: p2,
+                        notes: None,
+                        skip_policy_check: false,
+                    }),
+                )
+                .await;
+                let filed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM promotion_approvals WHERE artifact_id = $1",
+                )
+                .bind(p2)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+                w.teardown().await;
+                let err = denied(res, "request from a public source outside the allowlist");
+                assert!(is_missing_key(&err), "request: {err:?}");
+                assert_eq!(filed, 0, "no approval row may be written");
+            }
+
+            /// Bulk promotion from a source the token does not name.
+            #[tokio::test]
+            async fn bulk_promote_from_out_of_scope_source_hidden() {
+                let Some(w) = world().await else { return };
+                let a11 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a11").await;
+                let res = promote_artifacts_bulk(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Path(w.a_key.clone()),
+                    Json(BulkPromoteRequest {
+                        target_repository: Some(w.b_key.clone()),
+                        artifact_ids: vec![a11],
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a11").await;
+                w.teardown().await;
+                let err = denied(res, "bulk promote from an out-of-scope source");
+                assert!(is_missing_key(&err), "bulk: {err:?}");
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            /// The refusal for a target other than the linked release
+            /// repository names that repository only to a caller who can
+            /// read it.
+            #[tokio::test]
+            async fn release_link_refusal_names_the_link_only_to_a_reader() {
+                let Some(w) = world().await else { return };
+                let a12 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a12").await;
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) \
+                     VALUES ($1, 'release_repository_id', $2)",
+                )
+                .bind(w.a)
+                .bind(w.c.to_string())
+                .execute(&w.pool)
+                .await
+                .expect("link staging-a to release-c");
+                let promote = |auth: AuthExtension| {
+                    promote_artifact(
+                        State(w.state.clone()),
+                        Extension(auth),
+                        Path((w.a_key.clone(), a12)),
+                        Json(promote_req(&w.b_key)),
+                    )
+                };
+                let scoped = promote(ci_token(w.owner, vec![w.a, w.b])).await;
+                let admin = promote(admin_ext(w.admin)).await;
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let scoped = denied(scoped, "a target other than the link");
+                assert!(
+                    matches!(&scoped, AppError::Validation(m)
+                        if m.contains("linked to a release repository") && !m.contains(&c_key)),
+                    "the link must not be named: {scoped:?}"
+                );
+                let admin = denied(admin, "a target other than the link");
+                assert!(
+                    matches!(&admin, AppError::Validation(m) if m.contains(&c_key)),
+                    "an admin is still told the link: {admin:?}"
+                );
+            }
+
+            /// Through the production router with a real API token pinned to
+            /// staging-a: the credential the middleware actually builds.
+            #[tokio::test]
+            async fn real_restricted_token_through_the_router() {
+                let Some(w) = world().await else { return };
+                let a13 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a13").await;
+                let auth_service = crate::services::auth_service::AuthService::new(
+                    w.state.db.clone(),
+                    Arc::new(w.state.config.clone()),
+                );
+                let mut tokens = Vec::new();
+                for repos in [vec![w.a], vec![w.a, w.b]] {
+                    let (token, token_id) = auth_service
+                        .generate_api_token(
+                            w.owner,
+                            "v5vh-router",
+                            vec!["promote:artifacts".to_string()],
+                            None,
+                        )
+                        .await
+                        .expect("mint API token");
+                    for repo in repos {
+                        sqlx::query(
+                            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+                        )
+                        .bind(token_id)
+                        .bind(repo)
+                        .execute(&w.pool)
+                        .await
+                        .expect("pin token to repo");
+                    }
+                    tokens.push(token);
+                }
+                let app = crate::api::routes::create_router(w.state.clone());
+                let send = |token: String| {
+                    let req = axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/v1/promotion/repositories/{}/artifacts/{a13}/promote",
+                            w.a_key
+                        ))
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "target_repository": w.b_key }).to_string(),
+                        ))
+                        .expect("request");
+                    tdh::send(app.clone(), req)
+                };
+                let (refused, refused_body) = send(tokens[0].clone()).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a13").await;
+                let (allowed, allowed_body) = send(tokens[1].clone()).await;
+                let landed = target_has_artifact(&w.pool, w.b, "v5vh-a13").await;
+                w.teardown().await;
+                assert_eq!(
+                    refused,
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{}",
+                    String::from_utf8_lossy(&refused_body)
+                );
+                assert!(!leaked, "nothing may land in release-b");
+                assert_eq!(
+                    allowed,
+                    axum::http::StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&allowed_body)
+                );
+                assert!(landed, "a token naming both repositories promotes");
+            }
+
+            #[tokio::test]
+            async fn single_and_bulk_promote_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a1 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a1").await;
+                let a3 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a3").await;
+
+                let single = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.a_key.clone(), a1)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                let bulk = promote_artifacts_bulk(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path(w.a_key.clone()),
+                    Json(BulkPromoteRequest {
+                        target_repository: Some(w.b_key.clone()),
+                        artifact_ids: vec![a3],
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked_1 = target_has_artifact(&w.pool, w.b, "v5vh-a1").await;
+                let leaked_3 = target_has_artifact(&w.pool, w.b, "v5vh-a3").await;
+                // Allowlisted control: the same token naming both repositories.
+                let allowed = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.b])),
+                    Path((w.a_key.clone(), a1)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                w.teardown().await;
+
+                let single = denied(single, "single promote A->B must be refused");
+                assert!(is_missing_key(&single), "single: {single:?}");
+                let bulk = denied(bulk, "bulk promote A->B must be refused");
+                assert!(is_missing_key(&bulk), "bulk: {bulk:?}");
+                assert!(!leaked_1 && !leaked_3, "nothing may land in release-b");
+                assert!(
+                    allowed.map(|r| r.0.promoted).unwrap_or(false),
+                    "a token naming both repositories still promotes"
+                );
+            }
+
+            #[tokio::test]
+            async fn reject_in_public_staging_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let p1 = make_artifact(&w.pool, w.public, &w.pub_storage, "v5vh-p1").await;
+                // Rejecting writes to the repository, and a public repository
+                // is open to read only (GHSA-gj2p-hv3v-g2cr), so the owner
+                // holds a grant here: what differs between the two calls is
+                // the token's allowlist alone.
+                grant_repo(&w.pool, w.owner, w.public).await;
+                let req = || RejectArtifactRequest {
+                    reason: "x".to_string(),
+                    notes: None,
+                };
+                let res = reject_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.pub_key.clone(), p1)),
+                    Json(req()),
+                )
+                .await;
+                let allowed = reject_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.public])),
+                    Path((w.pub_key.clone(), p1)),
+                    Json(req()),
+                )
+                .await;
+                w.teardown().await;
+                let err = denied(res, "reject in a public repo outside the allowlist");
+                assert!(is_missing_key(&err), "reject: {err:?}");
+                assert!(allowed.is_ok(), "allowlisted reject: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn approval_request_naming_target_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a2 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a2").await;
+                let req = || approval::ApprovalRequest {
+                    source_repository: w.a_key.clone(),
+                    target_repository: w.b_key.clone(),
+                    artifact_id: a2,
+                    notes: None,
+                    skip_policy_check: false,
+                };
+                let res = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Json(req()),
+                )
+                .await;
+                let filed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM promotion_approvals WHERE artifact_id = $1",
+                )
+                .bind(a2)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+                let allowed = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.b])),
+                    Json(req()),
+                )
+                .await;
+                w.teardown().await;
+                let err = denied(res, "request naming release-b must be refused");
+                assert!(is_missing_key(&err), "request: {err:?}");
+                assert_eq!(filed, 0, "no approval row may be written");
+                assert!(allowed.is_ok(), "allowlisted request: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn approve_and_reject_with_admin_token_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a4 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a4").await;
+                let a5 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a5").await;
+                let ap4 = file_approval(&w, a4).await;
+                let ap5 = file_approval(&w, a5).await;
+
+                let approve = approval::approve_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    Path(ap4),
+                    Json(review()),
+                )
+                .await;
+                let reject = approval::reject_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    Path(ap5),
+                    Json(review()),
+                )
+                .await;
+                let s4 = approval_status(&w.pool, ap4).await;
+                let s5 = approval_status(&w.pool, ap5).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a4").await;
+                let allowed = approval::reject_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.a, w.b])),
+                    Path(ap5),
+                    Json(review()),
+                )
+                .await;
+                w.teardown().await;
+
+                let approve = denied(approve, "approve outside the allowlist");
+                assert!(is_token_scope_denial(&approve), "approve: {approve:?}");
+                let reject = denied(reject, "reject outside the allowlist");
+                assert!(is_token_scope_denial(&reject), "reject: {reject:?}");
+                assert_eq!((s4.as_str(), s5.as_str()), ("pending", "pending"));
+                assert!(!leaked, "a refused approve must not copy the artifact");
+                assert!(allowed.is_ok(), "allowlisted reject: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn unfiltered_approval_listings_refuse_scoped_admin_token() {
+                let Some(w) = world().await else { return };
+                let pending_q = || approval::PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: None,
+                };
+                let pending = approval::list_pending_approvals(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    axum::extract::Query(pending_q()),
+                )
+                .await;
+                let history = approval::list_approval_history(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    axum::extract::Query(approval::ApprovalHistoryQuery {
+                        page: None,
+                        per_page: None,
+                        status: None,
+                        source_repository: None,
+                    }),
+                )
+                .await;
+                let unscoped = approval::list_pending_approvals(
+                    State(w.state.clone()),
+                    Extension(admin_ext(w.approver)),
+                    axum::extract::Query(pending_q()),
+                )
+                .await;
+                w.teardown().await;
+                assert!(
+                    matches!(pending, Err(AppError::Authorization(_))),
+                    "pending"
+                );
+                assert!(
+                    matches!(history, Err(AppError::Authorization(_))),
+                    "history"
+                );
+                assert!(unscoped.is_ok(), "an unscoped admin still lists approvals");
+            }
+
+            #[tokio::test]
+            async fn release_link_to_public_repo_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                // A public LOCAL release repository outside the allowlist.
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c public");
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                let mut token = admin_token(w.admin, vec![w.a]);
+                token.scopes = Some(vec!["admin".to_string(), "write:repositories".to_string()]);
+                let res = set_release_target(
+                    State(w.state.clone()),
+                    Extension(token),
+                    Path(w.a_key.clone()),
+                    Json(SetReleaseTargetRequest {
+                        release_repository_key: Some(c_key),
+                    }),
+                )
+                .await;
+                let linked: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM repository_config \
+                     WHERE repository_id = $1 AND key = 'release_repository_id'",
+                )
+                .bind(w.a)
+                .fetch_optional(&w.pool)
+                .await
+                .expect("read link");
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let err = denied(res, "link to a repo outside the allowlist");
+                assert!(is_missing_release_key(&err), "release link: {err:?}");
+                assert!(linked.is_none(), "no link may be stored");
+            }
+
+            #[tokio::test]
+            async fn promote_from_out_of_scope_source_and_empty_allowlist_hidden() {
+                let Some(w) = world().await else { return };
+                let a6 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a6").await;
+                // Token names only the target.
+                let source_out = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                // An empty allowlist denies everything.
+                let empty = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                let empty_request = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![])),
+                    Json(approval::ApprovalRequest {
+                        source_repository: w.a_key.clone(),
+                        target_repository: w.b_key.clone(),
+                        artifact_id: a6,
+                        notes: None,
+                        skip_policy_check: false,
+                    }),
+                )
+                .await;
+                // A key that does not exist answers the same.
+                let missing = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req("v5vh-no-such-repo")),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a6").await;
+                w.teardown().await;
+                let source_out = denied(source_out, "out-of-scope source");
+                assert!(is_missing_key(&source_out), "source: {source_out:?}");
+                let empty = denied(empty, "empty allowlist promote");
+                assert!(is_missing_key(&empty), "empty: {empty:?}");
+                let empty_request = denied(empty_request, "empty allowlist request");
+                assert!(is_missing_key(&empty_request), "request: {empty_request:?}");
+                let missing = denied(missing, "missing target");
+                assert!(
+                    is_missing_key(&missing),
+                    "out of scope must look like missing: {missing:?}"
+                );
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            #[tokio::test]
+            async fn promote_to_release_linked_target_outside_allowlist_hidden() {
+                let Some(w) = world().await else { return };
+                // staging-a is linked to release-c; the token names only A.
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) \
+                     VALUES ($1, 'release_repository_id', $2)",
+                )
+                .bind(w.a)
+                .bind(w.c.to_string())
+                .execute(&w.pool)
+                .await
+                .expect("link release-c");
+                let a7 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a7").await;
+                let res = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.admin, vec![w.a])),
+                    Path((w.a_key.clone(), a7)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: None,
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.c, "v5vh-a7").await;
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let err = denied(res, "implicit release-linked target outside the allowlist");
+                assert!(is_missing_key(&err), "linked: {err:?}");
+                assert!(!leaked, "nothing may land in release-c");
+            }
+
+            /// Review fix 1: `PATCH /repositories/{key}` with
+            /// `release_repository_key` is the twin of the release-target
+            /// route. Out of scope, unreadable and missing answer alike.
+            #[tokio::test]
+            async fn patch_release_link_outside_allowlist_or_unreadable_hidden() {
+                let Some(w) = world().await else { return };
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                let patch = |auth: AuthExtension, release_key: &str| {
+                    let payload: crate::api::handlers::repositories::UpdateRepositoryRequest =
+                        serde_json::from_value(
+                            serde_json::json!({ "release_repository_key": release_key }),
+                        )
+                        .expect("payload");
+                    crate::api::handlers::repositories::update_repository(
+                        State(w.state.clone()),
+                        Extension(Some(auth)),
+                        Path(w.a_key.clone()),
+                        crate::api::extractors::Json(payload),
+                    )
+                };
+                let mut scoped = admin_token(w.admin, vec![w.a]);
+                scoped.scopes = Some(vec!["admin".to_string(), "write:repositories".to_string()]);
+                // Public release repository outside the allowlist.
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c public");
+                let out_of_scope = patch(scoped.clone(), &c_key).await;
+                let missing = patch(scoped, "v5vh-no-such-release").await;
+                // Private release repository the owner cannot read: owner
+                // holds grants on A and B only.
+                sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c private");
+                // Repository admin on staging-a, so the PATCH reaches the link.
+                sqlx::query(
+                    "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                     SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'admin' \
+                     ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
+                )
+                .bind(w.owner)
+                .bind(w.a)
+                .execute(&w.pool)
+                .await
+                .expect("grant repo admin on staging-a");
+                let mut owner = scoped_token_ext(w.owner, &["write:repositories"]);
+                owner.allowed_repo_ids = AccessScope::Restricted(vec![w.a, w.c]);
+                let unreadable = patch(owner, &c_key).await;
+                let linked: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM repository_config \
+                     WHERE repository_id = $1 AND key = 'release_repository_id'",
+                )
+                .bind(w.a)
+                .fetch_optional(&w.pool)
+                .await
+                .expect("read link");
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let out_of_scope = denied(out_of_scope, "link outside the allowlist");
+                assert!(
+                    is_missing_release_key(&out_of_scope),
+                    "scope: {out_of_scope:?}"
+                );
+                let missing = denied(missing, "link to a missing key");
+                assert!(is_missing_release_key(&missing), "missing: {missing:?}");
+                let unreadable = denied(unreadable, "link to an unreadable repo");
+                assert!(
+                    is_missing_release_key(&unreadable),
+                    "unreadable: {unreadable:?}"
+                );
+                assert!(linked.is_none(), "no link may be stored");
+            }
+
+            /// Review nit: a tenant-scoped admin rejecting another tenant's
+            /// approval gets the same 404 as a nonexistent approval, whether
+            /// it is pending or already decided, and nothing changes.
+            #[tokio::test]
+            async fn reject_approval_cross_tenant_answers_like_missing() {
+                let Some(w) = world().await else { return };
+                let a8 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a8").await;
+                let a9 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a9").await;
+                let pending = file_approval(&w, a8).await;
+                let decided = file_approval(&w, a9).await;
+                sqlx::query("UPDATE promotion_approvals SET status = 'rejected' WHERE id = $1")
+                    .bind(decided)
+                    .execute(&w.pool)
+                    .await
+                    .expect("decide approval");
+                // Admin-capable, but holds grants only on release-c.
+                let other_tenant = make_tenant_admin(&w.pool, "v5vh-xt").await;
+                grant_repo(&w.pool, other_tenant, w.c).await;
+                let reject = |id: Uuid| {
+                    approval::reject_promotion(
+                        State(w.state.clone()),
+                        Extension(admin_ext(other_tenant)),
+                        Path(id),
+                        Json(review()),
+                    )
+                };
+                let on_pending = reject(pending).await;
+                let on_decided = reject(decided).await;
+                let on_missing = reject(Uuid::new_v4()).await;
+                let status = approval_status(&w.pool, pending).await;
+                cleanup(&w.pool, &[], other_tenant).await;
+                w.teardown().await;
+                let msg = |r: Result<Json<approval::ApprovalResponse>>| match denied(
+                    r,
+                    "cross-tenant reject",
+                ) {
+                    AppError::NotFound(m) => m,
+                    other => panic!("expected the missing-approval 404, got {other:?}"),
+                };
+                let missing = msg(on_missing);
+                assert_eq!(
+                    msg(on_pending),
+                    missing,
+                    "pending approval of another tenant"
+                );
+                assert_eq!(
+                    msg(on_decided),
+                    missing,
+                    "decided approval of another tenant"
+                );
+                assert_eq!(status, "pending", "a refused reject changes nothing");
+            }
         }
     }
 

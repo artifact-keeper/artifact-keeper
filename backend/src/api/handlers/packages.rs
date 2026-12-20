@@ -93,11 +93,40 @@ impl ResolvedRepoFilter {
         }
     }
 
-    fn visibility(&self, auth: Option<&AuthExtension>) -> RepoVisibility {
+    /// The repositories whose packages this caller is shown.
+    ///
+    /// GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not a
+    /// grant. A selector may name any repository when the token is minted, so
+    /// the list alone used to show a restricted token the packages (names,
+    /// versions, metadata, checksums) of private repositories its owner cannot
+    /// read. It is narrowed here to the repositories the owner READS: the
+    /// action-carrying set `sbom::readable_repo_scope` decides, not the
+    /// listing predicate, because this is content metadata. A virtual's
+    /// members were authorized one by one in `resolve_package_filter`.
+    async fn visibility(
+        &self,
+        db: &sqlx::PgPool,
+        auth: Option<&AuthExtension>,
+    ) -> Result<RepoVisibility> {
         if self.report_key.is_some() {
-            RepoVisibility::Ids(self.repo_ids.clone().unwrap_or_default())
-        } else {
-            repo_visibility_for(auth)
+            return Ok(RepoVisibility::Ids(
+                self.repo_ids.clone().unwrap_or_default(),
+            ));
+        }
+        match (repo_visibility_for(auth), auth) {
+            (RepoVisibility::Ids(_), Some(a)) => {
+                let readable = super::sbom::readable_repo_scope(db, a).await?;
+                // `readable` is already within the token's list; an
+                // unrestricted answer cannot come back for a restricted
+                // credential, and reads as nothing if it ever did.
+                Ok(RepoVisibility::Ids(
+                    readable
+                        .as_allowed_repo_ids()
+                        .map(<[Uuid]>::to_vec)
+                        .unwrap_or_default(),
+                ))
+            }
+            (visibility, _) => Ok(visibility),
         }
     }
 }
@@ -302,7 +331,7 @@ pub async fn list_packages(
     // owns. `None` means "no repository filter".
     let filter =
         resolve_package_filter(&state.db, query.repository_key.as_deref(), auth.as_ref()).await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
 
     // Per-user repository visibility. The page query binds the visibility
     // parameter at $6 (after repo ids/format/search/offset/limit); the
@@ -502,7 +531,7 @@ pub async fn get_package(
         auth.as_ref(),
     )
     .await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
 
     // The visibility parameter is bound at $3, after the package id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
@@ -629,7 +658,7 @@ pub async fn get_package_versions(
 
     let filter =
         resolve_package_filter(&state.db, context.repository_key.as_deref(), auth.as_ref()).await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
     // Verify the package exists and belongs to a repository visible to the
     // caller. The visibility parameter is bound at $3, after id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
@@ -1868,6 +1897,36 @@ mod tests {
                 StatusCode::OK
             );
             f.teardown().await;
+        }
+
+        /// GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not
+        /// a grant. A token naming a private repository its owner holds no
+        /// grant on (a selector may name any repository) shows none of its
+        /// packages, on the listing, by id, or by version.
+        #[tokio::test]
+        async fn test_repo_scoped_token_shows_only_what_its_owner_reads() {
+            let Some(f) = tdh::Fixture::setup("local", "npm").await else {
+                return;
+            };
+            let pkg = seed_package(&f.pool, f.repo_id).await;
+            let (outsider, _) = tdh::create_user(&f.pool).await;
+            let token = |user: Uuid| Some(make_auth(user, false, Some(vec![f.repo_id])));
+
+            let listed_to_outsider = visible_total(&f, token(outsider)).await;
+            let by_id = status_of(&f, token(outsider), format!("/{pkg}")).await;
+            let versions = status_of(&f, token(outsider), format!("/{pkg}/versions")).await;
+            // Control: the same token shape for the fixture's user, who
+            // holds a grant.
+            let listed_to_member = visible_total(&f, token(f.user_id)).await;
+            let member_versions = status_of(&f, token(f.user_id), format!("/{pkg}/versions")).await;
+            tdh::cleanup_user(&f.pool, outsider).await;
+            f.teardown().await;
+
+            assert_eq!(listed_to_outsider, 0, "the listing");
+            assert_eq!(by_id, StatusCode::NOT_FOUND, "by id");
+            assert_eq!(versions, StatusCode::NOT_FOUND, "versions");
+            assert_eq!(listed_to_member, 1, "a member's token still lists it");
+            assert_eq!(member_versions, StatusCode::OK);
         }
 
         // -------------------------------------------------------------------
