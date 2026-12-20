@@ -1409,6 +1409,14 @@ async fn oci_write_decision(
 /// middleware asks.
 const OCI_READ_ACTION: &str = "read";
 
+/// Actions accepted for an artifact read on `/v2`. A `download` grant is
+/// read-like on content routes but must not make the repository discoverable.
+const OCI_ARTIFACT_ACTIONS: &[&str] = &[OCI_READ_ACTION, "download"];
+
+/// Actions accepted for repository enumeration. `_catalog` is a listing, so a
+/// `download` grant must not put the repository in it.
+const OCI_LIST_ACTIONS: &[&str] = &[OCI_READ_ACTION];
+
 /// 503 for an authorization lookup that could not be completed. Reads fail
 /// CLOSED: an unreachable permission store must not serve a private image.
 fn oci_authorization_unavailable() -> Response {
@@ -1434,8 +1442,9 @@ fn oci_authorization_unavailable() -> Response {
 /// ceiling (`AccessScope::Admin => true`), never a visibility check.
 ///
 /// This routes the read decision through the SAME choke-point the OCI write
-/// gate uses — [`PermissionService::check_repository_action`] with the `read`
-/// action — so a pull and a push cannot answer from different predicates:
+/// gate uses — [`PermissionService::check_repository_action`] with `read`, or
+/// with `download` for callers holding the content-only grant (#7259) — so a
+/// pull and a push cannot answer from different predicates:
 ///
 /// * a global admin bypasses (as the middleware's `!ext.is_admin` guard does);
 /// * a scanner-scoped pull token bypasses — see below;
@@ -1518,21 +1527,13 @@ async fn require_oci_repo_read_access(
     repo: &OciRepoInfo,
     image_name: &str,
 ) -> Result<(), Response> {
-    oci_read_permitted(
-        state,
-        claims,
-        repo.id,
-        &repo.key,
-        requested_repo_key(image_name),
-        repo.visibility,
-    )
-    .await
+    oci_artifact_access_permitted(state, claims, repo, image_name).await
 }
 
-/// Decision core of [`require_oci_repo_read_access`], extracted so the
-/// `_catalog` listing (#3269) can ask THE SAME "may this caller read this
-/// repository" question per candidate row without constructing a throwaway
-/// [`OciRepoInfo`]. The gate only ever consults `repo.{id,key,is_public}` plus
+/// Read-only decision for repository enumeration (`_catalog`, #3269) and for
+/// the "can this caller read before a write denial" check. Artifact reads go
+/// through [`oci_artifact_access_permitted`], which also accepts `download`.
+/// The gate only ever consults `repo.{id,key,is_public}` plus
 /// the client's requested key (the string its 404 echoes,
 /// [`requested_repo_key`]), so taking those fields is behavior-preserving.
 /// Callers that only need
@@ -1548,6 +1549,47 @@ async fn oci_read_permitted(
     repo_key: &str,
     requested_key: &str,
     visibility: crate::models::repository::RepositoryVisibility,
+) -> Result<(), Response> {
+    oci_action_permitted(
+        state,
+        claims,
+        repo_id,
+        repo_key,
+        requested_key,
+        visibility,
+        OCI_LIST_ACTIONS,
+    )
+    .await
+}
+
+/// [`oci_read_permitted`] for content and per-repository metadata reads.
+/// A `download` grant is accepted here, but never by the catalog filter.
+async fn oci_artifact_access_permitted(
+    state: &SharedState,
+    claims: &crate::services::auth_service::Claims,
+    repo: &OciRepoInfo,
+    image_name: &str,
+) -> Result<(), Response> {
+    oci_action_permitted(
+        state,
+        claims,
+        repo.id,
+        &repo.key,
+        requested_repo_key(image_name),
+        repo.visibility,
+        OCI_ARTIFACT_ACTIONS,
+    )
+    .await
+}
+
+async fn oci_action_permitted(
+    state: &SharedState,
+    claims: &crate::services::auth_service::Claims,
+    repo_id: Uuid,
+    repo_key: &str,
+    requested_key: &str,
+    visibility: crate::models::repository::RepositoryVisibility,
+    actions: &[&str],
 ) -> Result<(), Response> {
     // Scope ceilings first — before the admin and scanner bypasses, matching
     // the write gate, where `enforce_token_repo_scope` applies even to admins.
@@ -1574,21 +1616,18 @@ async fn oci_read_permitted(
     // authoritative for the principals it names, everyone else keeps their
     // `role_assignments` capabilities, and a role carrying `admin` (the
     // `repository-owner` row repository creation seeds) always wins.
-    match state
-        .permission_service
-        .check_repository_action(
-            claims.sub,
-            repo_id,
-            OCI_READ_ACTION,
-            oci_effective_admin(claims),
-        )
-        .await
-    {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
-        Err(e) => {
-            tracing::error!("OCI repository read authorization lookup failed: {}", e);
-            return Err(oci_authorization_unavailable());
+    for action in actions {
+        match state
+            .permission_service
+            .check_repository_action(claims.sub, repo_id, action, oci_effective_admin(claims))
+            .await
+        {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!("OCI repository read authorization lookup failed: {}", e);
+                return Err(oci_authorization_unavailable());
+            }
         }
     }
 
@@ -52567,6 +52606,46 @@ mod oci_read_authz_tests {
         );
     }
 
+    /// #7259: a `download` grant admits OCI pulls without making the
+    /// repository discoverable. `/v2` has no visibility middleware, so this
+    /// exercises the read gate inside the handler itself.
+    #[tokio::test]
+    async fn download_grant_allows_oci_pulls() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let downloader = f.add_user(false).await;
+        tdh::grant_repo_actions(&f.pool, f.repo_id, downloader, &["download"]).await;
+        let bearer = f.bearer(downloader).await;
+
+        let (manifest, manifest_body) = f.call("GET", f.manifest_path(), &bearer).await;
+        let (blob, blob_body) = f.call("GET", f.blob_path(), &bearer).await;
+        let tags = f.call("GET", f.tags_path(), &bearer).await.0;
+
+        f.teardown().await;
+
+        assert_eq!(manifest, StatusCode::OK, "download grant must admit a pull");
+        assert!(
+            String::from_utf8_lossy(&manifest_body).contains(MANIFEST_MARKER),
+            "the download grant's 200 must carry the real manifest"
+        );
+        assert_eq!(
+            blob,
+            StatusCode::OK,
+            "download grant must admit a blob pull"
+        );
+        assert_eq!(
+            blob_body.as_ref(),
+            LAYER_BODY,
+            "layer bytes must be verbatim"
+        );
+        assert_eq!(
+            tags,
+            StatusCode::OK,
+            "per-repository OCI metadata is a format-route read"
+        );
+    }
+
     /// The public-repository contract is unchanged: the anonymous pull token a
     /// logged-out Docker client presents still gets 200, and an authenticated
     /// principal with no grant is never left BELOW that anonymous baseline
@@ -55801,6 +55880,34 @@ mod oci_catalog_read_scope_tests {
         );
         assert!(empty.is_empty(), "an empty allow-list yields an empty page");
         assert!(!more_empty);
+    }
+
+    /// #7259: a `download` grant is not a listing grant. The same principal
+    /// holds `read` on repo A and `download` on repo B, so a positive control
+    /// keeps the catalog assertion from passing on an empty result.
+    #[tokio::test]
+    async fn download_grant_does_not_put_repository_in_catalog() {
+        let Some(mut f) = CatalogFixture::setup().await else {
+            return;
+        };
+        let principal = f.add_user(false).await;
+        tdh::grant_repo_actions(&f.pool, f.repo_a, principal, &["read"]).await;
+        tdh::grant_repo_actions(&f.pool, f.repo_b, principal, &["download"]).await;
+        let bearer = f.bearer(principal).await;
+
+        let catalog = f.catalog("?n=100", Some(&bearer)).await;
+        f.teardown().await;
+
+        assert_eq!(catalog.0, StatusCode::OK, "the bearer reads _catalog");
+        let listed = repo_list(&catalog.1);
+        assert!(
+            listed.contains(&f.key_a),
+            "POSITIVE CONTROL: the read-granted repo must be listed: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&f.key_b),
+            "a download-only repo must stay out of the OCI catalog: {listed:?}"
+        );
     }
 }
 

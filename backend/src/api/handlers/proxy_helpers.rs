@@ -7522,7 +7522,11 @@ pub async fn try_authorize_virtual_members(
                 .check_repository_action(principal.user_id, member.id, "read", false)
                 .await
             {
-                Ok(allowed) => allowed,
+                Ok(true) => true,
+                Ok(false) => permission_service
+                    .check_repository_action(principal.user_id, member.id, "download", false)
+                    .await
+                    .unwrap_or(false),
                 // Fail closed for this member: a flaky lookup must not widen
                 // the member set. Dropping one member (rather than all) keeps a
                 // transient error from emptying a walk the caller is entitled

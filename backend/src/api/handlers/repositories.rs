@@ -618,6 +618,18 @@ pub(crate) async fn require_visible(
     require_visible_with(repo, auth, repo_service, reads).await
 }
 
+/// Like [`require_visible`], but for artifact byte/download endpoints.
+/// A `download` grant allows content download but does not make the repo
+/// discoverable through list/search/catalog/detail endpoints.
+pub(crate) async fn require_download_visible(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+) -> Result<()> {
+    let reads = auth.as_ref().is_some_and(AuthExtension::reads_artifacts);
+    require_download_visible_with(repo, auth, repo_service, reads).await
+}
+
 /// [`require_visible`] for the routes that read or administer a repository's
 /// own CONFIGURATION rather than its artifacts: the repository record and its
 /// settings, virtual membership, routing rules, the release link, the
@@ -728,6 +740,25 @@ async fn require_visible_with(
     repo_service: &RepositoryService,
     reads: bool,
 ) -> Result<()> {
+    require_visible_with_actions(repo, auth, repo_service, reads, &["read"]).await
+}
+
+async fn require_download_visible_with(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    reads: bool,
+) -> Result<()> {
+    require_visible_with_actions(repo, auth, repo_service, reads, &["read", "download"]).await
+}
+
+async fn require_visible_with_actions(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    reads: bool,
+    actions: &[&str],
+) -> Result<()> {
     // #4498: the SAME body `RepositoryService::get_by_key` answers for a key
     // that names no repository. Naming the key here made the two 404s
     // distinguishable, so a caller who may not read a repository could still
@@ -742,43 +773,45 @@ async fn require_visible_with(
         (ReadBaseline::Allow, _) => Ok(()),
         (ReadBaseline::Hidden, _) | (ReadBaseline::IfGranted, None) => Err(not_found()),
         // Per-repo authorization: a grant on this repo (or a global
-        // assignment) that carries `read`.
+        // assignment) that carries one of the allowed actions.
         (ReadBaseline::IfGranted, Some(a)) => {
-            if repo_service
-                .user_can_access_repo(
-                    repo.id,
-                    a.user_id,
-                    // CONTENT (#3331). Every production caller of
-                    // `require_visible` is a read of the repository's
-                    // contents, metadata or configuration (see the
-                    // classification in this function's doc comment), so the
-                    // action is fixed here rather than threaded through 23
-                    // call sites that would all pass the same value. A caller
-                    // that wants to MUTATE uses `require_repo_write_access` +
-                    // `require_repo_action` instead; that split is what keeps
-                    // this one constant.
-                    crate::services::repository_service::RepoAccess::READ,
-                )
-                .await?
-            {
+            let mut allowed = false;
+            for action in actions {
+                let access = match *action {
+                    "read" => crate::services::repository_service::RepoAccess::READ,
+                    "download" => crate::services::repository_service::RepoAccess::DOWNLOAD,
+                    _ => continue,
+                };
+                if repo_service
+                    .user_can_access_repo(repo.id, a.user_id, access)
+                    .await?
+                {
+                    allowed = true;
+                    break;
+                }
+            }
+            if allowed {
                 Ok(())
             } else {
                 Err(not_found())
             }
         }
-        // #1849: an anonymous caller may hold an anonymous read rule on this
-        // non-public repository — the IP-restricted CI download grant —
-        // evaluated against the in-flight request's client IP. A denial
-        // collapses to the same existence-hiding 404 as before, so a caller
-        // outside the CIDRs cannot tell a conditioned repo from a rules-less
-        // or nonexistent one; a lookup error fails CLOSED (denied, not
-        // served), matching the anonymous arms in the native-format
-        // middleware and the OCI read resolver.
+        // #1849 / #7259: an anonymous caller may hold an anonymous read/download
+        // rule on this non-public repository — evaluated against the in-flight
+        // request's client IP. A denial collapses to the same existence-hiding
+        // 404 as before.
         (ReadBaseline::IfAnonymousRule, _) => {
-            let granted = repo_service
-                .anonymous_can_read_repo(repo.id)
-                .await
-                .unwrap_or(false);
+            let mut granted = false;
+            for action in actions {
+                if repo_service
+                    .anonymous_can_access_repo(repo.id, action)
+                    .await
+                    .unwrap_or(false)
+                {
+                    granted = true;
+                    break;
+                }
+            }
             if granted {
                 Ok(())
             } else {
@@ -14688,7 +14721,7 @@ pub async fn download_artifact(
 
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &repo_service).await?;
+    require_download_visible(&repo, &auth, &repo_service).await?;
 
     // #3873: a Galaxy API read addressed through this route is answered by the
     // Galaxy handler, not by streaming the upstream's JSON -- whose pagination
@@ -47495,5 +47528,305 @@ mod revision_gate_tests {
                 Err(AppError::NotFound(_))
             ));
         }
+    }
+
+    /// #7259: a `download` grant allows artifact bytes to be downloaded but does
+    /// not make the private repository discoverable through listing/detail or
+    /// artifact metadata/list endpoints.
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test-only assertion buffers a 21-byte body; no artifact path (#1608)
+    #[tokio::test]
+    async fn download_permission_allows_download_but_hides_repository_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (downloader_id, downloader_name) = tdh::create_user(&pool).await;
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        tdh::grant_repo_actions(&pool, repo_id, owner_id, &["read", "write", "delete"]).await;
+        tdh::grant_permission(
+            &pool,
+            "user",
+            downloader_id,
+            "repository",
+            repo_id,
+            &["download"],
+        )
+        .await;
+
+        let state = tdh::build_state(pool.clone(), dir.as_path().to_str().unwrap());
+        let owner = Some(tdh::make_auth(owner_id, &owner_name));
+        let downloader = Some(tdh::make_auth(downloader_id, &downloader_name));
+
+        let request = || {
+            axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/")
+                .body(axum::body::Body::empty())
+                .expect("request")
+        };
+
+        let body = Bytes::from_static(b"download-only payload");
+        tdh::seed_artifact_with_checksum(
+            &state,
+            &pool,
+            &tdh::make_repo_info(repo_id, &key, dir.as_path(), "local", None),
+            "download-only.bin",
+            "download-only.bin",
+            "download-only.bin",
+            "1.0.0",
+            "application/octet-stream",
+            body.clone(),
+            owner_id,
+            "test-seed",
+        )
+        .await;
+
+        let dl = download_artifact(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Path((key.clone(), "download-only.bin".to_string())),
+            Query(ArtifactVersionQuery { version: None }),
+            crate::api::middleware::download_telemetry::DownloadContext::default(),
+            request(),
+        )
+        .await
+        .expect("download-only grant must allow artifact download")
+        .into_response();
+        assert_eq!(dl.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(dl.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes, body);
+
+        // A `download` grant never overrides the token's own ceilings.
+        let out_of_scope =
+            crate::models::access_scope::AccessScope::Restricted(vec![uuid::Uuid::new_v4()]);
+        let scoped = crate::api::middleware::auth::AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["read:artifacts".to_string()]),
+            allowed_repo_ids: out_of_scope,
+            ..tdh::make_auth(downloader_id, &downloader_name)
+        };
+        let denied = download_artifact(
+            State(state.clone()),
+            Extension(Some(scoped)),
+            Path((key.clone(), "download-only.bin".to_string())),
+            Query(ArtifactVersionQuery { version: None }),
+            crate::api::middleware::download_telemetry::DownloadContext::default(),
+            request(),
+        )
+        .await;
+        assert!(
+            matches!(denied, Err(AppError::NotFound(_))),
+            "a repo-scoped token must not download outside its scope even with a download grant: {denied:?}"
+        );
+
+        let no_read_scope = crate::api::middleware::auth::AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["trigger:sync".to_string()]),
+            ..tdh::make_auth(downloader_id, &downloader_name)
+        };
+        let denied = download_artifact(
+            State(state.clone()),
+            Extension(Some(no_read_scope)),
+            Path((key.clone(), "download-only.bin".to_string())),
+            Query(ArtifactVersionQuery { version: None }),
+            crate::api::middleware::download_telemetry::DownloadContext::default(),
+            request(),
+        )
+        .await;
+        assert!(
+            matches!(denied, Err(AppError::NotFound(_))),
+            "a token without an artifact-read scope must not download: {denied:?}"
+        );
+
+        let detail = get_repository(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Path(key.clone()),
+        )
+        .await;
+        assert!(
+            matches!(detail, Err(AppError::NotFound(_))),
+            "download-only grant must not expose repository detail: {detail:?}"
+        );
+
+        let listed = list_repositories(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Query(ListRepositoriesQuery {
+                page: Some(1),
+                per_page: Some(100),
+                format: None,
+                repo_type: None,
+                q: None,
+                project: None,
+            }),
+        )
+        .await
+        .expect("list repositories")
+        .0;
+        assert!(
+            listed.items.iter().all(|repo| repo.key != key),
+            "download-only repo must not appear in repository listing"
+        );
+
+        let artifacts = list_artifacts(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Path(key.clone()),
+            Query(ListArtifactsQuery {
+                page: Some(1),
+                per_page: Some(100),
+                q: None,
+                path_prefix: None,
+                group_by: None,
+                cursor: None,
+                count: None,
+                sort_by: None,
+                sort_order: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(artifacts, Err(AppError::NotFound(_))),
+            "download-only grant must not expose artifact listing: {artifacts:?}"
+        );
+
+        // Search and the Packages catalog are discovery surfaces too (#7259).
+        let package_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO packages (repository_id, name, version, size_bytes) \
+             VALUES ($1, 'download-only.bin', '1.0.0', 21) \
+             ON CONFLICT (repository_id, name) DO UPDATE SET version = EXCLUDED.version \
+             RETURNING id",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seed package");
+        sqlx::query(
+            "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
+             VALUES ($1, '1.0.0', 21, 'test-seed') \
+             ON CONFLICT (package_id, version) DO NOTHING",
+        )
+        .bind(package_id)
+        .execute(&pool)
+        .await
+        .expect("seed package version");
+
+        let quick = crate::api::handlers::search::quick_search(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Query(crate::api::handlers::search::QuickSearchQuery {
+                q: Some("download".to_string()),
+                limit: Some(10),
+                types: None,
+            }),
+        )
+        .await
+        .expect("quick search")
+        .0;
+        assert!(
+            quick.results.iter().all(|hit| hit.repository_key != key),
+            "download-only repo must not appear in search: {:?}",
+            quick.results
+        );
+
+        let packages = crate::api::handlers::packages::list_packages(
+            State(state.clone()),
+            Extension(downloader.clone()),
+            Query(crate::api::handlers::packages::ListPackagesQuery {
+                page: Some(1),
+                per_page: Some(100),
+                repository_key: None,
+                format: None,
+                search: Some("download-only".to_string()),
+            }),
+        )
+        .await
+        .expect("list packages")
+        .0;
+        assert!(
+            packages.items.iter().all(|pkg| pkg.repository_key != key),
+            "download-only repo must not appear in the Packages catalog: {:?}",
+            packages.items
+        );
+
+        // Control: the same search/catalog DO show the repo to a read grant.
+        let owner_quick = crate::api::handlers::search::quick_search(
+            State(state.clone()),
+            Extension(owner.clone()),
+            Query(crate::api::handlers::search::QuickSearchQuery {
+                q: Some("download".to_string()),
+                limit: Some(10),
+                types: None,
+            }),
+        )
+        .await
+        .expect("owner quick search")
+        .0;
+        assert!(
+            owner_quick
+                .results
+                .iter()
+                .any(|hit| hit.repository_key == key),
+            "POSITIVE CONTROL: a read grant must still see the repo in search"
+        );
+
+        let owner_packages = crate::api::handlers::packages::list_packages(
+            State(state.clone()),
+            Extension(owner.clone()),
+            Query(crate::api::handlers::packages::ListPackagesQuery {
+                page: Some(1),
+                per_page: Some(100),
+                repository_key: None,
+                format: None,
+                search: Some("download-only".to_string()),
+            }),
+        )
+        .await
+        .expect("owner list packages")
+        .0;
+        assert!(
+            owner_packages
+                .items
+                .iter()
+                .any(|pkg| pkg.repository_key == key),
+            "POSITIVE CONTROL: a read grant must still see the repo in Packages"
+        );
+
+        // Control: a real read grant can see the repository.
+        let owner_detail = get_repository(
+            State(state.clone()),
+            Extension(owner.clone()),
+            Path(key.clone()),
+        )
+        .await
+        .expect("read grant should see repository");
+        assert_eq!(owner_detail.0.key, key);
+
+        // Control: owner listing still includes the repo.
+        let owner_list = list_repositories(
+            State(state.clone()),
+            Extension(owner),
+            Query(ListRepositoriesQuery {
+                page: Some(1),
+                per_page: Some(100),
+                format: None,
+                repo_type: None,
+                q: Some(key.clone()),
+                project: None,
+            }),
+        )
+        .await
+        .expect("owner list")
+        .0;
+        assert!(owner_list.items.iter().any(|repo| repo.key == key));
+
+        tdh::cleanup(&pool, repo_id, owner_id).await;
+        tdh::cleanup_user(&pool, downloader_id).await;
     }
 }

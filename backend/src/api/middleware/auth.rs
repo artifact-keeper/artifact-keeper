@@ -2756,8 +2756,8 @@ pub async fn repository_download_auth_middleware(
 }
 
 /// Whether an anonymous caller may read `repo_key` on the download route:
-/// the repository exists and is public, or an anonymous read rule (#1849)
-/// admits this request's client IP. A key that names no repository, and a
+/// the repository exists and is public, or an anonymous `read`/`download` rule
+/// (#1849, #7259) admits this request's client IP. A key that names no repository, and a
 /// lookup error, both answer `false`: fail closed, and byte-identical to the
 /// private case so the resulting 401 is not an existence oracle (#1808).
 /// `None` means the database could not answer: a retryable 503, not a 401
@@ -2772,7 +2772,18 @@ async fn download_anonymously_readable(db: &sqlx::PgPool, repo_key: &str) -> Opt
     if repo.visibility.allows_anonymous_read() {
         return Some(true);
     }
-    match repo_service.anonymous_can_read_repo(repo.id).await {
+    let read = match repo_service.anonymous_can_read_repo(repo.id).await {
+        Ok(readable) => readable,
+        Err(e) if e.is_db_unavailable() => return None,
+        Err(_) => false,
+    };
+    if read {
+        return Some(true);
+    }
+    match repo_service
+        .anonymous_can_access_repo(repo.id, "download")
+        .await
+    {
         Ok(readable) => Some(readable),
         Err(e) if e.is_db_unavailable() => None,
         Err(_) => Some(false),
@@ -4208,11 +4219,16 @@ pub async fn repo_visibility_middleware(
         // cannot tell a conditioned repo from a rules-less one; a lookup
         // error fails closed (denied, not served).
         let anonymous_read_granted = auth_ext.is_none()
-            && vis_state
+            && (vis_state
                 .permission_service
                 .check_anonymous_repository_action(repo.id, "read")
                 .await
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || vis_state
+                    .permission_service
+                    .check_anonymous_repository_action(repo.id, "download")
+                    .await
+                    .unwrap_or(false));
         if !anonymous_read_granted {
             return unauthorized_response();
         }
@@ -4327,6 +4343,7 @@ pub async fn repo_visibility_middleware(
             } else {
                 action_for_method(request.method())
             };
+            let read_like = action == "read";
 
             if is_write && !non_mutating_post {
                 // #2603 G1: writes and deletes route through the single
@@ -4407,6 +4424,12 @@ pub async fn repo_visibility_middleware(
                             .check_permission(ext.user_id, "repository", repo.id, action, false)
                             .await
                             .unwrap_or(false)
+                            || (read_like
+                                && vis_state
+                                    .permission_service
+                                    .check_permission(ext.user_id, "repository", repo.id, "download", false)
+                                    .await
+                                    .unwrap_or(false))
                             || vis_state
                                 .permission_service
                                 .check_permission(
@@ -4487,7 +4510,13 @@ pub async fn repo_visibility_middleware(
                                 .permission_service
                                 .check_repository_action(ext.user_id, repo.id, action, false)
                                 .await
-                                .unwrap_or(false);
+                                .unwrap_or(false)
+                            || (read_like
+                                && vis_state
+                                    .permission_service
+                                    .check_repository_action(ext.user_id, repo.id, "download", false)
+                                    .await
+                                    .unwrap_or(false));
 
                         if !allowed {
                             tracing::info!(
@@ -13508,6 +13537,8 @@ mod tests {
         owner_user: Uuid,
         /// No rule, no role.
         bare_user: Uuid,
+        /// A `{download}` fine-grained rule, no role assignment (#7259).
+        download_user: Uuid,
     }
 
     async fn role_assignment_read_fixture(repo_key: &str) -> Option<RoleGateFixture> {
@@ -13547,6 +13578,9 @@ mod tests {
 
         let (bare_user, _n4) = tdh::create_user(&pool).await;
 
+        let (download_user, _) = tdh::create_user(&pool).await;
+        tdh::grant_repo_actions(&pool, repo_id, download_user, &["download"]).await;
+
         let config = std::sync::Arc::new(crate::config::Config {
             jwt_secret: ROLE_GATE_SECRET.to_string(),
             ..crate::config::Config::default()
@@ -13578,6 +13612,7 @@ mod tests {
             ruled_user,
             owner_user,
             bare_user,
+            download_user,
         })
     }
 
@@ -13656,6 +13691,48 @@ mod tests {
             StatusCode::OK,
             "#3387: the gate is the shared middleware, so the same principal must read through \
              every native format mount, not just the one the fix was tested against"
+        );
+    }
+
+    /// #7259: a `download` grant admits artifact reads on native format
+    /// routes even when the repository carries no `read` grant for this
+    /// principal. REST listing/detail stay gated by `read` (pinned in
+    /// `repositories.rs`), so this only exercises the format-route half.
+    #[tokio::test]
+    async fn download_grant_satisfies_native_format_read_gate() {
+        let Some(fx) = role_assignment_read_fixture("download-gate").await else {
+            return;
+        };
+
+        let maven = role_gate_status(
+            &fx.state,
+            "/maven/download-gate/com/example/demo/1.0.0/demo-1.0.0.pom",
+            fx.download_user,
+        )
+        .await;
+        let npm =
+            role_gate_status(&fx.state, "/npm/download-gate/demo-pkg", fx.download_user).await;
+        // A principal with no grant at all must still be refused, so the
+        // positive result is not an open gate.
+        let bare = role_gate_status(&fx.state, "/npm/download-gate/demo-pkg", fx.bare_user).await;
+
+        crate::api::handlers::test_db_helpers::cleanup(&fx.pool, fx.repo_id, fx.role_user).await;
+        crate::api::handlers::test_db_helpers::cleanup_user(&fx.pool, fx.download_user).await;
+
+        assert_eq!(
+            maven,
+            StatusCode::OK,
+            "a download-only grant must admit a Maven artifact read (#7259)"
+        );
+        assert_eq!(
+            npm,
+            StatusCode::OK,
+            "the download grant is honoured on every native format mount (#7259)"
+        );
+        assert_eq!(
+            bare,
+            StatusCode::NOT_FOUND,
+            "a principal with no grant must stay hidden from format routes"
         );
     }
 
