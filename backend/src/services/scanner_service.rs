@@ -2820,41 +2820,87 @@ fn crate_runs_code_at_build(extract_root: &Path, pin: &ExpectedComponent) -> boo
 }
 
 /// Whether the npm package unpacked under `extract_root` runs code when a
-/// consumer installs it (#7358): a `preinstall`, `install` or `postinstall`
-/// script in its own `package/package.json`, or a `package/binding.gyp`,
-/// for which npm runs `node-gyp rebuild` when no install script is declared.
-/// Such a package keeps its bundled lockfiles graded, because that code could
-/// install from them ([`ScanWorkspace::drop_bundled_npm_lockfiles`]).
+/// consumer installs it (#7358). Such a package keeps its bundled lockfiles
+/// graded, because that code could install from them
+/// ([`ScanWorkspace::drop_bundled_npm_lockfiles`]).
 ///
-/// The manifest's `name` and `version` must agree with `pin`, as
-/// [`npm_pin_agrees_with_tarball`] already checked on the raw bytes.
-/// Anything that cannot be decided (no manifest, unreadable, unparsable, for
-/// another package, a `scripts` value that is not an object) answers `true`,
-/// so the files stay graded. Blocking; run it off the async workers.
+/// npm unpacks a tarball by stripping the first path component whatever its
+/// name, so a tarball with another top-level directory next to `package/`
+/// merges it into the same install directory, and the manifest npm ends up
+/// with is not certain. That (or a top-level symlink) answers `true`. Otherwise every `package.json` under
+/// `package/` counts, the package's own and those of bundled dependencies
+/// (npm runs their lifecycle scripts too): one declaring `preinstall`,
+/// `install` or `postinstall`, or a `binding.gyp` anywhere (npm runs
+/// `node-gyp rebuild` for it), answers `true`.
+///
+/// The package's own `package/package.json` must name the `pin`, as
+/// [`npm_pin_agrees_with_tarball`] already checked on the raw bytes. Anything
+/// that cannot be decided (no own manifest, an unreadable or unparsable
+/// `package.json` at any depth, one for another package at the top, a
+/// `scripts` value that is not an object, a walk error) answers `true`, so
+/// the files stay graded. Symlinks are not followed. Blocking; run it off the
+/// async workers.
 fn npm_package_runs_install_scripts(extract_root: &Path, pin: &ExpectedComponent) -> bool {
     const INSTALL_SCRIPTS: [&str; 3] = ["preinstall", "install", "postinstall"];
-    let package_dir = extract_root.join("package");
-    let Some(manifest) = std::fs::read(package_dir.join("package.json"))
-        .ok()
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-    else {
+    let Ok(entries) = std::fs::read_dir(extract_root) else {
         return true;
     };
-    let field = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str);
+    // Top-level files (the archive itself, written beside its contents, and
+    // entries strip-1 leaves no path for) are not installed; directories are.
+    let only_package_dir = entries.into_iter().all(|entry| match entry {
+        Ok(entry) => match entry.file_type() {
+            Ok(kind) if kind.is_dir() => entry.file_name() == "package",
+            Ok(kind) => !kind.is_symlink(),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    });
+    if !only_package_dir {
+        return true;
+    }
+    let package_dir = extract_root.join("package");
+    let read_manifest = |path: &Path| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+    };
+    let Some(own) = read_manifest(&package_dir.join("package.json")) else {
+        return true;
+    };
+    let field = |key: &str| own.get(key).and_then(serde_json::Value::as_str);
     let (Some(name), Some(version)) = (field("name"), field("version")) else {
         return true;
     };
     if !pin_agrees_with(pin, name, version) {
         return true;
     }
-    let scripts = match manifest.get("scripts") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::Object(scripts)) => Some(scripts),
-        Some(_) => return true,
-    };
-    let declares = |key: &str| scripts.is_some_and(|s| s.contains_key(key));
-    INSTALL_SCRIPTS.iter().any(|key| declares(key))
-        || std::fs::symlink_metadata(package_dir.join("binding.gyp")).is_ok()
+    for entry in walkdir::WalkDir::new(&package_dir) {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_name() == "binding.gyp" {
+            return true;
+        }
+        if entry.file_name() != "package.json" {
+            continue;
+        }
+        let Some(manifest) = read_manifest(entry.path()) else {
+            return true;
+        };
+        match manifest.get("scripts") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(scripts)) => {
+                if INSTALL_SCRIPTS.iter().any(|key| scripts.contains_key(*key)) {
+                    return true;
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    false
 }
 
 /// Whether a `[lib]` table declares a proc-macro, in any spelling cargo
@@ -19265,10 +19311,13 @@ mod tests {
 
     /// #7358 guard: a package that runs code when a consumer installs it (a
     /// `preinstall`/`install`/`postinstall` script, or a `binding.gyp`, for
-    /// which npm runs `node-gyp rebuild`) could install from a bundled
-    /// lockfile, so it keeps them all graded. So does a manifest that cannot
-    /// be read or names another package. Scripts npm never runs for a
-    /// registry dependency (`prepare`, `prepublish`, `test`) do not count.
+    /// which npm runs `node-gyp rebuild`, in the package itself or in a
+    /// bundled dependency) could install from a bundled lockfile, so it keeps
+    /// them all graded. So does a manifest that cannot be read or names
+    /// another package, and a tarball with a top-level entry besides
+    /// `package/`, which npm's strip-1 extraction would merge into the
+    /// package. Scripts npm never runs for a registry dependency (`prepare`,
+    /// `prepublish`, `test`) do not count.
     #[tokio::test]
     async fn test_npm_package_running_install_scripts_keeps_bundled_lockfiles_7358() {
         let bundled: Vec<PathBuf> = [
@@ -19337,6 +19386,36 @@ mod tests {
                 "unparsable manifest",
                 "{not json".to_string(),
                 &[],
+                &all_kept,
+            ),
+            (
+                "bundled dependency with a postinstall script",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                &[(
+                    "package/node_modules/native/package.json",
+                    br#"{"name":"native","version":"1.0.0","scripts":{"postinstall":"node a.js"}}"#,
+                )],
+                &all_kept,
+            ),
+            (
+                "bundled dependency with a binding.gyp",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                &[("package/node_modules/native/binding.gyp", b"{}\n")],
+                &all_kept,
+            ),
+            (
+                "unparsable bundled manifest",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                &[("package/test/fixtures/broken/package.json", b"{not json")],
+                &all_kept,
+            ),
+            (
+                "another top-level directory npm would merge into the package",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                &[(
+                    "other/package.json",
+                    br#"{"name":"uri-js","version":"4.4.1","scripts":{"postinstall":"node a.js"}}"#,
+                )],
                 &all_kept,
             ),
             (
