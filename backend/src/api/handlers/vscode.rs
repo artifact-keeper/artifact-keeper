@@ -95,9 +95,13 @@ pub fn is_vscode_gallery_preflight(method: &Method, path: &str, headers: &Header
 }
 
 /// Answer CORS preflights and enforce `Access-Control-Allow-Origin: *` (with
-/// no credentials) on public VS Code gallery and asset routes, and on
-/// `/vscode/{repo}/extensions/.../download` responses marked with
-/// [`PublicVsixDownload`].
+/// no credentials) on `2xx`/`3xx` responses from public VS Code gallery and
+/// asset routes, and on `/vscode/{repo}/extensions/.../download` responses
+/// marked with [`PublicVsixDownload`].
+///
+/// Refusal and error responses (`4xx`/`5xx`) on gallery/asset paths do not
+/// receive `Access-Control-Allow-Origin: *` so cross-origin pages cannot read
+/// refusal bodies naming non-public repositories.
 ///
 /// Mounted outside the instance-wide `CorsLayer` in `main.rs` so preflights
 /// from desktop origins such as `vscode-file://vscode-app` are not answered
@@ -136,7 +140,9 @@ pub async fn vscode_gallery_cors(
             .extensions_mut()
             .remove::<PublicVsixDownload>()
             .is_some();
-    if on_gallery_path || public_vsix_download {
+    let gallery_ok =
+        on_gallery_path && (resp.status().is_success() || resp.status().is_redirection());
+    if gallery_ok || public_vsix_download {
         let h = resp.headers_mut();
         h.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
         h.insert(
@@ -11130,7 +11136,29 @@ mod gallery_cors_tests {
                 )
                 .route(
                     "/vscode/:repo/asset/:pub/:name/:ver/:plat/:asset",
-                    get(|| async { (StatusCode::OK, "asset-bytes") }),
+                    get(|Path((repo, _, _, _, _, _)): Path<(String, String, String, String, String, String)>| async move {
+                        if repo == "public-repo" {
+                            (
+                                StatusCode::TEMPORARY_REDIRECT,
+                                [(
+                                    header::LOCATION,
+                                    "/vscode/public-repo/extensions/acme/demo/1.0.0/download",
+                                )],
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, "asset-bytes").into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/vscode/:repo/gallery/manifest",
+                    get(|| async {
+                        (
+                            StatusCode::FORBIDDEN,
+                            "VS Code gallery routes are public-only: repository private-repo is private.",
+                        )
+                    }),
                 )
                 .route(
                     "/vscode/public-repo/extensions/:pub/:name/:ver/download",
@@ -11228,10 +11256,23 @@ mod gallery_cors_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
                 .is_none());
 
-            for uri in [
-                "/vscode/devin-vscode-remote/gallery/redhat/vscode-yaml/latest",
-                "/vscode/devin-vscode-remote/asset/redhat/vscode-yaml/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
-                "/vscode/public-repo/extensions/acme/demo/1.0.0/download",
+            for (uri, expected_status) in [
+                (
+                    "/vscode/devin-vscode-remote/gallery/redhat/vscode-yaml/latest",
+                    StatusCode::OK,
+                ),
+                (
+                    "/vscode/devin-vscode-remote/asset/redhat/vscode-yaml/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
+                    StatusCode::OK,
+                ),
+                (
+                    "/vscode/public-repo/asset/acme/demo/1.0.0/universal/Microsoft.VisualStudio.Services.VSIXPackage",
+                    StatusCode::TEMPORARY_REDIRECT,
+                ),
+                (
+                    "/vscode/public-repo/extensions/acme/demo/1.0.0/download",
+                    StatusCode::OK,
+                ),
             ] {
                 let (status, _, headers) = tdh::send_with_headers(
                     app.clone(),
@@ -11243,7 +11284,7 @@ mod gallery_cors_tests {
                         .unwrap(),
                 )
                 .await;
-                assert_eq!(status, StatusCode::OK, "{label} GET {uri}");
+                assert_eq!(status, expected_status, "{label} GET {uri}");
                 assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
                 assert!(headers
                     .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
@@ -11252,6 +11293,7 @@ mod gallery_cors_tests {
 
             if label == "production" {
                 for (method, uri) in [
+                    (Method::GET, "/vscode/private-repo/gallery/manifest"),
                     (
                         Method::GET,
                         "/vscode/private-repo/extensions/acme/demo/1.0.0/download",
@@ -11271,7 +11313,7 @@ mod gallery_cors_tests {
                     .await;
                     assert!(
                         headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
-                        "non-gallery or unmarked download route {uri} must not allow {VSCODE_ORIGIN}"
+                        "non-gallery, refused gallery, or unmarked download route {uri} must not allow {VSCODE_ORIGIN}"
                     );
                 }
             }
@@ -11629,7 +11671,13 @@ mod gallery_cors_tests {
         let (priv_status, priv_body, priv_headers) =
             download_from(private_uri.clone(), "10.40.1.1:50000").await;
 
-        // Outside allowed_cidrs on the private repo: hidden (404) and NO wildcard CORS.
+        // Inside allowed_cidrs on the private repo's gallery route: gallery_gate
+        // refuses with 403, and refusal responses MUST NOT emit wildcard CORS.
+        let private_gallery_uri = format!("/vscode/{}/gallery/manifest", fx.repo_key);
+        let (priv_gal_status, _, priv_gal_headers) =
+            download_from(private_gallery_uri, "10.40.1.1:50000").await;
+
+        // Outside allowed_cidrs on the private repo: rejected (401) and NO wildcard CORS.
         let (out_status, _, out_headers) = download_from(private_uri, "192.0.2.9:50000").await;
 
         // Public repo: admitted (200) AND carries Access-Control-Allow-Origin: *.
@@ -11658,7 +11706,15 @@ mod gallery_cors_tests {
             "private VSIX download admitted via IP rule must not emit Access-Control-Allow-Origin"
         );
 
-        assert_eq!(out_status, StatusCode::NOT_FOUND);
+        assert_eq!(priv_gal_status, StatusCode::FORBIDDEN);
+        assert!(
+            priv_gal_headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "refused gallery response on a private repo must not emit Access-Control-Allow-Origin"
+        );
+
+        assert_eq!(out_status, StatusCode::UNAUTHORIZED);
         assert!(out_headers
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
