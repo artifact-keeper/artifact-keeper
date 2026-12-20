@@ -35,7 +35,7 @@ use crate::formats::debian::{DebianConfigPatch, DebianRepositoryConfig, DEBIAN_C
 use crate::formats::maven::MavenHandler;
 use crate::models::access_scope::AccessScope;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
-use crate::services::artifact_service::ArtifactService;
+use crate::services::artifact_service::{ArtifactService, ArtifactSort};
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
@@ -2949,7 +2949,7 @@ fn validate_trusted_gpg_key(key: &str) -> Result<()> {
 /// `builtin_key` (#3070): the stored key only when it names a different
 /// handler, i.e. a WASM plugin. A NULL, blank, or redundant (equal to the
 /// built-in) stored key yields `None` so plain repositories omit the field.
-fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
+pub(super) fn custom_format_key(builtin_key: &str, stored: Option<String>) -> Option<String> {
     stored.filter(|k| {
         let k = k.trim();
         !k.is_empty() && !k.eq_ignore_ascii_case(builtin_key)
@@ -5196,8 +5196,10 @@ fn versioning_noop_warning(format_key: &str, versioning_requested: bool) -> Opti
 }
 
 /// Wraps a create/update result with the [`versioning_noop_warning`] header
-/// and log line. The body and status are unchanged.
+/// and log line. The status, headers and body are unchanged.
 fn respond_with_versioning_warning(
+    status: StatusCode,
+    headers: HeaderMap,
     repo: RepositoryResponse,
     versioning_requested: bool,
 ) -> Response {
@@ -5210,7 +5212,7 @@ fn respond_with_versioning_warning(
              only generic and mlmodel uploads are versioned (#6063)"
         );
     }
-    let mut response = Json(repo).into_response();
+    let mut response = (status, headers, Json(repo)).into_response();
     if let Some(value) = warning.and_then(|v| header::HeaderValue::from_str(&v).ok()) {
         response.headers_mut().append(header::WARNING, value);
     }
@@ -5226,11 +5228,13 @@ async fn create_repository_route(
     auth: Extension<Option<AuthExtension>>,
     body: Bytes,
 ) -> Result<Response> {
-    let Json(repo) = create_repository(state, auth, body).await?;
+    let (status, headers, Json(repo)) = create_repository(state, auth, body).await?;
     // Create stores exactly what was sent (default false), so the echoed
     // value is the requested one.
     let requested = repo.versioning_enabled;
-    Ok(respond_with_versioning_warning(repo, requested))
+    Ok(respond_with_versioning_warning(
+        status, headers, repo, requested,
+    ))
 }
 
 /// HTTP route for [`update_repository`]; see [`create_repository_route`]. Only
@@ -5244,7 +5248,12 @@ async fn update_repository_route(
 ) -> Result<Response> {
     let requested = payload.versioning_enabled == Some(true);
     let Json(repo) = update_repository(state, auth, key, Json(payload)).await?;
-    Ok(respond_with_versioning_warning(repo, requested))
+    Ok(respond_with_versioning_warning(
+        StatusCode::OK,
+        HeaderMap::new(),
+        repo,
+        requested,
+    ))
 }
 
 /// Create a new repository
@@ -5256,7 +5265,7 @@ async fn update_repository_route(
     request_body = CreateRepositoryRequest,
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Repository created", body = RepositoryResponse),
+        (status = 201, description = "Repository created", body = RepositoryResponse),
         (status = 400, description = "Invalid repository configuration, repodata_depth outside 0..1023, or a key using another project's `<project.key>-` prefix"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Insufficient permissions: needs global admin, system repository admin, or project admin of the requested project_id"),
@@ -5268,7 +5277,7 @@ pub async fn create_repository(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     body: Bytes,
-) -> Result<Json<RepositoryResponse>> {
+) -> Result<(StatusCode, HeaderMap, Json<RepositoryResponse>)> {
     // #1438 (1b): authenticate BEFORE deserializing the body. The previous
     // `Json<CreateRepositoryRequest>` extractor ran first and rejected
     // unauth requests carrying a payload the schema didn't recognize with
@@ -5578,7 +5587,15 @@ pub async fn create_repository(
         payload.allow_public_with_upstream_credentials == Some(true),
     )?;
 
-    let repo = service
+    // The key may still have cached content under it, from a repository that
+    // held it before (renamed or deleted). Purge it before the repository
+    // exists, with the key locked, so the new repository can never serve it.
+    let claim = crate::services::proxy_cache_rekey::claim_for_create(
+        state.proxy_service.as_ref(),
+        &payload.key,
+    )
+    .await?;
+    let created = service
         .create_with_options(
             ServiceCreateRepoReq {
                 key: payload.key,
@@ -5612,14 +5629,16 @@ pub async fn create_repository(
             payload.repodata_mode,
             provisioner,
         )
-        .await?;
+        .await;
+    claim.release().await;
+    let repo = created?;
 
     // Provision the hex registry signing key (#2641). A hosted hex repository is
     // unusable by a real `mix` client until its registry resources are signed,
     // so — unlike Debian's optional Release.gpg — there is no unsigned-but-
     // working mode and the key is not optional. Doing it here, at creation, is
     // what keeps it off the read path: registry fetches are anonymous on a
-    // public repo, and an RSA-2048 keygen is the kind of work that must never be
+    // public repo, and an RSA-4096 keygen is the kind of work that must never be
     // reachable by an unauthenticated GET. This is authenticated, happens once,
     // and races with nothing.
     //
@@ -5875,6 +5894,10 @@ pub async fn create_repository(
     } else {
         new_repository_storage(&repo_type_out)
     };
+    // Capture the `Location` target before `repo` is consumed by
+    // `repo_to_display_response` below. A create answers 201 and points clients
+    // at the new repository's GET endpoint (#5744).
+    let location = format!("/api/v1/repositories/{}", repo.key);
     let response = repo_to_display_response(repo, storage);
     // Echo the stored quarantine settings (#5324), read back exactly as GET
     // and PATCH do.
@@ -5921,7 +5944,11 @@ pub async fn create_repository(
     let response = with_repodata_depth(&state.db, response).await?;
     let repo_admin = mcp_caller_is_repo_admin(&state, Some(&auth), repo_id, &response.format).await;
     let response = with_mcp_caller(response, auth.is_admin, repo_admin);
-    Ok(Json(response))
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = header::HeaderValue::from_str(&location) {
+        headers.insert(header::LOCATION, value);
+    }
+    Ok((StatusCode::CREATED, headers, Json(response)))
 }
 
 /// Get repository details
@@ -7290,7 +7317,25 @@ pub async fn update_repository(
         .await?;
     }
 
-    let repo = service
+    // A rename moves the repository's proxy cache to the new key (and purges
+    // what is left under the new key first). A cache that cannot be moved
+    // refuses the rename before anything is written.
+    let pending_rename = match (
+        state.proxy_service.as_ref(),
+        payload.key.as_deref().filter(|_| key_changed),
+    ) {
+        (Some(proxy), Some(new_key)) => Some(
+            crate::services::proxy_cache_rekey::prepare_rename(
+                proxy,
+                existing.id,
+                &existing.key,
+                new_key,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    let updated = service
         .update_with_repodata_depth(
             existing.id,
             ServiceUpdateRepoReq {
@@ -7323,7 +7368,20 @@ pub async fn update_repository(
             payload.repodata_depth,
             payload.repodata_mode,
         )
-        .await?;
+        .await;
+    let repo = match (updated, pending_rename) {
+        (Ok(repo), Some(pending)) => {
+            pending.commit().await;
+            repo
+        }
+        (Ok(repo), None) => repo,
+        (Err(e), pending) => {
+            if let Some(pending) = pending {
+                pending.abort().await;
+            }
+            return Err(e);
+        }
+    };
 
     // #2473: project-inherited grants on this repository just changed, so
     // drop cached resolutions now instead of serving the source project's
@@ -8323,6 +8381,41 @@ pub struct ListArtifactsQuery {
     /// the authoritative "is there a next page" signal either way, so walk
     /// pages until it is false rather than up to a lower-bound `total_pages`.
     pub count: Option<String>,
+    /// Order of the flat listing of a hosted repository or a Virtual with one
+    /// member the caller can see (#5040): `path` (the default), `size` or
+    /// `created_at`, ties broken by row id, applied before paging. A
+    /// `next_cursor` is only valid for the order that produced it. Any other
+    /// order answers 400 with `group_by`, on Remote repositories, on a
+    /// Virtual with more than one visible member and on an MCP registry for
+    /// a caller who cannot read all of it, which list by path only. A cursor
+    /// walk is not a snapshot: a row whose size changes mid-walk can repeat
+    /// or be skipped.
+    #[param(value_type = Option<ArtifactSortBy>)]
+    #[schema(value_type = Option<ArtifactSortBy>)]
+    pub sort_by: Option<String>,
+    /// `asc` (the default) or `desc`.
+    #[param(value_type = Option<ArtifactSortOrder>)]
+    #[schema(value_type = Option<ArtifactSortOrder>)]
+    pub sort_order: Option<String>,
+}
+
+/// `sort_by` of the flat artifact listing (#5040), the closed set the
+/// OpenAPI schema advertises. The handler parses the raw string so an
+/// unknown value is the listing's own 400.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortBy {
+    Path,
+    Size,
+    CreatedAt,
+}
+
+/// `sort_order` of the flat artifact listing (#5040).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSortOrder {
+    Asc,
+    Desc,
 }
 
 /// `?version=` selector accepted by the artifact metadata/download routes on
@@ -8684,6 +8777,7 @@ async fn list_artifacts_with_notice(
     ),
     responses(
         (status = 200, description = "List of artifacts. For a virtual repository whose members the caller cannot read although it holds read on the virtual, the `X-AK-Virtual-Members-Notice` header says why (#4690)", body = ArtifactListResponse),
+        (status = 400, description = "Invalid `cursor`, `sort_by` or `sort_order`, a cursor replayed under another order, or a sort other than `path` ascending on a listing that lists by path only (`group_by`, Remote, a Virtual with more than one visible member, an MCP registry for a caller who cannot read all of it)"),
         (status = 404, description = "Repository not found"),
     )
 )]
@@ -8727,8 +8821,25 @@ pub async fn list_artifacts(
         count_param,
         ListingCount::flat_default(query.cursor.is_some()),
     );
+    let sort = ArtifactSort::parse(query.sort_by.as_deref(), query.sort_order.as_deref())
+        .ok_or_else(|| {
+            AppError::Validation(
+                "invalid sort: `sort_by` takes path, size or created_at and `sort_order` asc or desc"
+                    .to_string(),
+            )
+        })?;
+    let path_order_only = |listing: &str| {
+        if sort == ArtifactSort::DEFAULT {
+            Ok(())
+        } else {
+            Err(AppError::Validation(format!(
+                "{listing} is listed by path only, drop `sort_by` / `sort_order`"
+            )))
+        }
+    };
 
     if want_component_grouping {
+        path_order_only("group_by=maven_component")?;
         return list_artifacts_grouped_by_maven_component(
             &artifact_service,
             &state,
@@ -8756,6 +8867,7 @@ pub async fn list_artifacts(
     let want_docker_grouping = query.group_by.as_deref() == Some("docker_tag") && is_docker_format;
 
     if want_docker_grouping {
+        path_order_only("group_by=docker_tag")?;
         return list_artifacts_grouped_by_docker_tag(
             &state,
             &repo,
@@ -8783,6 +8895,7 @@ pub async fn list_artifacts(
     // and its proxy cache holds only upstream listing pages, which are not
     // artifacts of the repository. It takes the flat listing below (#5253).
     if repo.repo_type == RepositoryType::Remote && repo.format != RepositoryFormat::Mcp {
+        path_order_only("A Remote repository")?;
         return list_remote_cached_artifacts(
             &state,
             &repo,
@@ -8807,12 +8920,28 @@ pub async fn list_artifacts(
     // never pays a whole-catalog COUNT by default.
     let keyset = decode_cursor_param(query.cursor.as_deref())?;
     let after_path = keyset.as_ref().map(|(path, _)| path.as_str());
-    let offset = if after_path.is_some() { 0 } else { offset };
+    let after_sorted = match &keyset {
+        Some(cursor) if sort != ArtifactSort::DEFAULT => {
+            Some(sorted_cursor_position(sort, cursor)?)
+        }
+        // A path cursor has an empty second part; a sorted one carries a row
+        // id. Replaying a sorted cursor without its order would page from a
+        // made-up path, so it is refused like the reverse case.
+        Some((_, id)) if !id.is_empty() => {
+            return Err(AppError::Validation(
+                "invalid `cursor` parameter for this `sort_by` / `sort_order`: pass the \
+                 `next_cursor` of a previous response with the same order"
+                    .to_string(),
+            ))
+        }
+        _ => None,
+    };
+    let offset = if keyset.is_some() { 0 } else { offset };
     let fetch = i64::from(per_page) + 1;
     // Where the page landed decides whether it needs the COUNT (#5255).
     let page_at = |rows: usize| ListingPage {
         offset,
-        keyset: after_path.is_some(),
+        keyset: keyset.is_some(),
         returned: rows.min(per_page as usize),
         has_more: rows > per_page as usize,
     };
@@ -8847,6 +8976,13 @@ pub async fn list_artifacts(
             })
             .map(|m| m.id)
             .collect();
+        // Sorting the de-duplicated union of several members reads every
+        // member's rows on every page, no index can serve it. Counted after
+        // the visibility filter so the refusal does not reveal a hidden
+        // member.
+        if member_ids.len() > 1 {
+            path_order_only("A Virtual repository with more than one member")?;
+        }
 
         member_ids
     } else {
@@ -8859,6 +8995,9 @@ pub async fn list_artifacts(
     // is served, on every page.
     let mut mcp_gate = super::mcp::GenericArtifactGate::new(&state, auth.as_ref());
     let mcp_reader = repo.format == RepositoryFormat::Mcp && !mcp_gate.holds_all(&scope_ids).await;
+    if mcp_reader {
+        path_order_only("This MCP registry listing")?;
+    }
 
     let (artifacts, has_more, next_cursor, total, total_is_exact) = if mcp_reader {
         let rows = artifact_service
@@ -8880,63 +9019,60 @@ pub async fn list_artifacts(
             page.exact,
         )
     } else {
-        let (mut artifacts, exact_total) = if repo.repo_type == RepositoryType::Virtual {
-            let page_rows = artifact_service
-                .list_for_repos_page(
-                    &scope_ids,
-                    query.path_prefix.as_deref(),
-                    query.q.as_deref(),
-                    after_path,
-                    offset,
-                    fetch,
-                )
-                .await?;
-            let exact = if page_at(page_rows.len()).needs_count(flat_count_mode) {
-                Some(
+        let is_virtual = repo.repo_type == RepositoryType::Virtual;
+        let prefix = query.path_prefix.as_deref();
+        let q = query.q.as_deref();
+        let mut artifacts = if sort != ArtifactSort::DEFAULT {
+            let after = after_sorted
+                .as_ref()
+                .map(|(value, id)| (value.as_str(), *id));
+            match scope_ids.as_slice() {
+                [] => Vec::new(),
+                [repo_id] => {
                     artifact_service
-                        .count_for_repos(
-                            &scope_ids,
-                            query.path_prefix.as_deref(),
-                            query.q.as_deref(),
-                        )
-                        .await?,
-                )
-            } else {
-                None
-            };
-            (page_rows, exact)
+                        .list_sorted_page(*repo_id, prefix, q, sort, after, offset, fetch)
+                        .await?
+                }
+                // Refused above. Sorting one member of several would drop the
+                // others' rows from the listing.
+                _ => {
+                    path_order_only("A Virtual repository with more than one member")?;
+                    Vec::new()
+                }
+            }
+        } else if is_virtual {
+            artifact_service
+                .list_for_repos_page(&scope_ids, prefix, q, after_path, offset, fetch)
+                .await?
         } else {
-            let page_rows = artifact_service
-                .list_page(
-                    repo.id,
-                    query.path_prefix.as_deref(),
-                    query.q.as_deref(),
-                    after_path,
-                    offset,
-                    fetch,
-                )
-                .await?;
-            let exact = if page_at(page_rows.len()).needs_count(flat_count_mode) {
-                Some(
-                    artifact_service
-                        .count(repo.id, query.path_prefix.as_deref(), query.q.as_deref())
-                        .await?,
-                )
-            } else {
-                None
-            };
-            (page_rows, exact)
+            artifact_service
+                .list_page(repo.id, prefix, q, after_path, offset, fetch)
+                .await?
+        };
+        let exact_total = if !page_at(artifacts.len()).needs_count(flat_count_mode) {
+            None
+        } else if is_virtual {
+            Some(
+                artifact_service
+                    .count_for_repos(&scope_ids, prefix, q)
+                    .await?,
+            )
+        } else {
+            Some(artifact_service.count(repo.id, prefix, q).await?)
         };
         let at = page_at(artifacts.len());
         let has_more = at.has_more;
         artifacts.truncate(per_page as usize);
-        let next_cursor = if has_more {
+        let next_cursor = match artifacts.last() {
+            Some(a) if has_more && sort != ArtifactSort::DEFAULT => Some(encode_keyset_cursor(
+                &format!("{}:{}", sort.tag(), sort.cursor_value(a)),
+                &a.id.to_string(),
+            )),
             // Single-key (`path`) cursor; the shared two-part codec is reused
             // with an empty second component so all listing cursors stay one
             // opaque format (see `list_remote_cached_from_catalog`).
-            artifacts.last().map(|a| encode_keyset_cursor(&a.path, ""))
-        } else {
-            None
+            Some(a) if has_more => Some(encode_keyset_cursor(&a.path, "")),
+            _ => None,
         };
         let (total, total_is_exact) = listing_total(exact_total, at);
         (artifacts, has_more, next_cursor, total, total_is_exact)
@@ -10653,6 +10789,27 @@ fn decode_keyset_cursor(cursor: &str) -> Option<(String, String)> {
     }
 }
 
+/// The `(sort value, id)` a sorted listing continues after, from a decoded
+/// cursor whose first part is `<sort tag>:<value>` and second the row id. A
+/// cursor from another order, or one whose value the order cannot bind, is a
+/// 400 (#5040).
+fn sorted_cursor_position(sort: ArtifactSort, cursor: &(String, String)) -> Result<(String, Uuid)> {
+    let position = cursor
+        .0
+        .strip_prefix(sort.tag())
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|value| sort.cursor_bind_value(value))
+        .zip(Uuid::parse_str(&cursor.1).ok());
+    match position {
+        Some((value, id)) => Ok((value, id)),
+        None => Err(AppError::Validation(
+            "invalid `cursor` parameter for this `sort_by` / `sort_order`: pass the `next_cursor` \
+             of a previous response with the same order"
+                .to_string(),
+        )),
+    }
+}
+
 /// Decode the optional `?cursor=` query parameter, mapping a malformed value
 /// to a 400-class validation error instead of silently restarting the walk
 /// from the beginning.
@@ -11473,6 +11630,9 @@ async fn count_docker_tag_rows(
 /// pick up every (parent, child) edge in one round trip. Children
 /// without a matching artifact row contribute zero, which mirrors the
 /// `download_blob` fallback behavior for missing children.
+///
+/// Each child counts once per parent (#6845), however many image names or
+/// Virtual members hold a row with its checksum.
 async fn fetch_index_child_sizes(
     db: &sqlx::PgPool,
     repository_ids: &[Uuid],
@@ -11482,16 +11642,20 @@ async fn fetch_index_child_sizes(
 
     let rows = sqlx::query(
         r#"SELECT
-                r.parent_digest AS parent_digest,
-                COALESCE(SUM(a.size_bytes), 0)::BIGINT AS child_total
-            FROM oci_manifest_refs r
-            LEFT JOIN artifacts a
-              ON a.repository_id = r.repository_id
-             AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-             AND a.is_deleted = false
-            WHERE r.repository_id = ANY($1)
-              AND r.parent_digest = ANY($2)
-            GROUP BY r.parent_digest"#,
+                c.parent_digest AS parent_digest,
+                COALESCE(SUM(c.size_bytes), 0)::BIGINT AS child_total
+            FROM (
+                SELECT r.parent_digest, MAX(a.size_bytes) AS size_bytes
+                FROM oci_manifest_refs r
+                LEFT JOIN artifacts a
+                  ON a.repository_id = r.repository_id
+                 AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                 AND a.is_deleted = false
+                WHERE r.repository_id = ANY($1)
+                  AND r.parent_digest = ANY($2)
+                GROUP BY r.parent_digest, r.child_digest
+            ) c
+            GROUP BY c.parent_digest"#,
     )
     .bind(repository_ids)
     .bind(index_digests)
@@ -12928,18 +13092,18 @@ fn derive_generic_path_coordinate(
     is_npm_format: bool,
     fallback_name: String,
 ) -> (String, Option<String>) {
-    let segments: Vec<&str> = path.split('/').collect();
-    let npm_scoped = is_npm_format && segments.first().is_some_and(|s| s.starts_with('@'));
-    if npm_scoped && segments.len() >= 4 {
-        (
-            format!("{}/{}", segments[0], segments[1]),
-            Some(segments[2].to_string()),
-        )
-    } else if segments.len() >= 3 {
-        (segments[0].to_string(), Some(segments[1].to_string()))
-    } else {
-        (fallback_name, None)
+    if let Some((scope, rest)) = path
+        .split_once('/')
+        .filter(|(scope, _)| is_npm_format && scope.starts_with('@'))
+    {
+        if let Some((name, version)) = crate::formats::generic::path_coordinates(rest) {
+            return (format!("{scope}/{name}"), Some(version.to_owned()));
+        }
     }
+    crate::formats::generic::path_coordinates(path)
+        .map_or((fallback_name, None), |(name, version)| {
+            (name.to_owned(), Some(version.to_owned()))
+        })
 }
 
 /// After verifying declared checksums and running any WASM format plugin,
@@ -13168,7 +13332,6 @@ async fn persist_generic_staged_upload(
     let commit_document = if let Some(native) = &native {
         let context = super::upload::format_finalize::FinalizeContext {
             repository_id: repo.id,
-            repository_key: &key,
             artifact_path: &path,
             size_bytes,
             checksum_sha256: &checksum_sha256,
@@ -13234,7 +13397,6 @@ async fn persist_generic_staged_upload(
     audit_generic_mcp_publish(&state.db, repo, auth.user_id, artifact.id, &artifact.path);
     let context = super::upload::format_finalize::FinalizeContext {
         repository_id: repo.id,
-        repository_key: &key,
         artifact_path: &artifact.path,
         size_bytes: artifact.size_bytes,
         checksum_sha256: &artifact.checksum_sha256,
@@ -14146,6 +14308,108 @@ pub(crate) fn ranged_stream_response_verified(
     Ok(response)
 }
 
+/// Gate a `?version=` download (GHSA-38rx-4226-p94m).
+///
+/// A stored revision carries no quarantine or scan state of its own. The only
+/// record of a hold, a rejection or a scan is the `artifacts` row at the same
+/// coordinate (`UNIQUE(repository_id, path)`), which keeps its state after a
+/// soft delete and whose scans are of its CURRENT bytes. So a revision is
+/// served only when that row vouches for it:
+///
+/// * The row exists, live or soft-deleted, and passes the download gate. The
+///   gate above this in the handler looks only at a live row, so without this
+///   a rejected artifact became downloadable by revision once it was deleted.
+/// * The revision is not older than the row. A revision that predates the row
+///   belongs to an artifact that was purged; the row now at the coordinate is
+///   a later upload and says nothing about it.
+/// * When the repository decides downloads on scans (a scan policy applies to
+///   it, or it holds uploads until they are scanned), the revision holds the
+///   row's current bytes. Those decisions are taken on the row's scans, which
+///   are of its current bytes: a superseded revision has no evaluation of its
+///   own, and a clean upload over refused bytes, or over bytes whose scan has
+///   not reported yet, must not make them downloadable by number.
+///
+/// A revision the selector does not name is left to the caller's not-found.
+async fn enforce_revision_download_gate(
+    db: &sqlx::PgPool,
+    artifact_service: &ArtifactService,
+    repo_id: Uuid,
+    path: &str,
+    selector: &str,
+) -> Result<()> {
+    type Coordinate = (
+        Uuid,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    );
+    let coordinate: Option<Coordinate> = sqlx::query_as(
+        "SELECT id, quarantine_status, quarantine_until, checksum_sha256::text, created_at \
+         FROM artifacts WHERE repository_id = $1 AND path = $2",
+    )
+    .bind(repo_id)
+    .bind(path)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((artifact_id, status, until, row_checksum, row_created_at)) = coordinate else {
+        return Err(AppError::NotFound("Artifact not found".to_string()));
+    };
+    // The two halves of `enforce_download_gate`, applied by hand: that
+    // function looks the row up with `is_deleted = false` and passes an absent
+    // one, which is exactly the row this has to decide on.
+    crate::services::quarantine_service::check_download_allowed(
+        status.as_deref(),
+        until,
+        chrono::Utc::now(),
+    )?;
+    crate::services::quarantine_service::enforce_scan_policy_gate(db, artifact_id, repo_id).await?;
+
+    let Some(revision) = artifact_service
+        .get_version(repo_id, path, Some(selector))
+        .await?
+    else {
+        return Ok(());
+    };
+    let holds_current_bytes = revision
+        .checksum_sha256
+        .trim()
+        .eq_ignore_ascii_case(row_checksum.trim());
+    let decided_on_scans = if holds_current_bytes {
+        false
+    } else {
+        use crate::services::quarantine_service as qs;
+        qs::scan_policy_applies(db, repo_id).await?
+            || qs::should_quarantine(&qs::resolve_config(db, repo_id).await)
+    };
+    revision_is_vouched_for(
+        revision.created_at >= row_created_at,
+        holds_current_bytes,
+        decided_on_scans,
+    )
+}
+
+/// The part of [`enforce_revision_download_gate`] that is about the revision
+/// and not the row: see there.
+fn revision_is_vouched_for(
+    as_recent_as_the_row: bool,
+    holds_current_bytes: bool,
+    decided_on_scans: bool,
+) -> Result<()> {
+    if !as_recent_as_the_row {
+        return Err(AppError::NotFound("Artifact version not found".to_string()));
+    }
+    if !holds_current_bytes && decided_on_scans {
+        return Err(AppError::Authorization(
+            "This revision has been superseded and is not served by a repository that \
+             decides downloads on scans"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Serve one immutable stored revision of a versioned artifact (#2367).
 ///
 /// Streams the revision's bytes from content-addressed storage. No download
@@ -14550,8 +14814,8 @@ pub async fn download_artifact(
     // after the HEAD was overwritten or deleted). `latest` / absent falls
     // through to the normal HEAD path; the parameter is ignored on
     // non-versioned repositories so existing clients are unaffected. The
-    // quarantine check above still ran against the coordinate's HEAD row, so
-    // a quarantine hold cannot be bypassed via a historical revision.
+    // gate above looked only at a live HEAD row; what vouches for a stored
+    // revision is decided by `enforce_revision_download_gate`.
     if crate::services::artifact_service::versioning_applies(&repo.format, repo.versioning_enabled)
     {
         let selector = version_query
@@ -14562,6 +14826,8 @@ pub async fn download_artifact(
         if let Some(selector) = selector {
             let storage = state.storage_for_repo(&repo.storage_location())?;
             let artifact_service = ArtifactService::new(state.db.clone(), storage);
+            enforce_revision_download_gate(&state.db, &artifact_service, repo.id, &path, selector)
+                .await?;
             let range_header = request
                 .headers()
                 .get(header::RANGE)
@@ -15003,18 +15269,18 @@ pub async fn download_artifact(
                 // #4323: a member whose stored bytes failed verification is
                 // answered as such (502), not as a miss.
                 Err(resp) if crate::storage::verify::is_integrity_failure(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 // #5504: no member served and one could not answer: the
                 // walk's retryable 503, not a 404 the client caches.
                 Err(resp) if proxy_helpers::is_member_unavailable_response(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 // #5619: a member's download gate refused the artifact (a
                 // hold, a rejection, the scan policy): the refusal the hosted
                 // route answers, not a miss.
                 Err(resp) if proxy_helpers::is_member_policy_block_response(&resp) => {
-                    return Ok(resp)
+                    return Ok(resp);
                 }
                 Err(_) => return Err(not_found()),
             };
@@ -15351,7 +15617,6 @@ pub async fn delete_artifact(
             &state.db,
             &state.index_cache,
             repo.id,
-            &repo.key,
             std::slice::from_ref(&artifact.name),
         )
         .await;
@@ -15365,10 +15630,7 @@ pub async fn delete_artifact(
     if is_npm_family_format(&repo.format) {
         if let Some(package) = crate::api::handlers::npm::npm_package_name_from_artifact_path(&path)
         {
-            crate::api::handlers::npm::invalidate_packument_caches(
-                &state, repo.id, &repo.key, package,
-            )
-            .await;
+            crate::api::handlers::npm::invalidate_packument_caches(&state, repo.id, package).await;
         }
     }
 
@@ -17243,6 +17505,8 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         PypiTrackResponse,
         PypiTracksListResponse,
         ListArtifactsQuery,
+        ArtifactSortBy,
+        ArtifactSortOrder,
         ArtifactResponse,
         ArtifactListResponse,
         ArtifactVersionQuery,
@@ -25500,7 +25764,7 @@ mod tests {
         // Omitting the field (web UI, most API clients) must keep working: the
         // repository lands on the backend the proxy cache uses.
         let omitted_key = format!("pypi-remote-default-{}", Uuid::new_v4().simple());
-        let Json(omitted) = create_repository(
+        let (_, _, Json(omitted)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25550,7 +25814,7 @@ mod tests {
         assert_eq!(orphan, 0, "a rejected create must not leave a row behind");
 
         let pinned_key = format!("pypi-remote-fs-{}", Uuid::new_v4().simple());
-        let Json(pinned) = create_repository(
+        let (_, _, Json(pinned)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25570,7 +25834,7 @@ mod tests {
 
         // A hosted repository on the azure default is unaffected.
         let local_key = format!("pypi-local-az-{}", Uuid::new_v4().simple());
-        let Json(local) = create_repository(
+        let (_, _, Json(local)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25621,7 +25885,7 @@ mod tests {
         // 1) The reported payload: untouched scope-policy form on a Virtual
         //    npm create (member_repos omitted = deferred population).
         let virt_key = format!("npm-virt-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25727,7 +25991,7 @@ mod tests {
         //    Remote create still validates AND persists — a fix that accepts
         //    (or skips) everything fails here.
         let remote_key = format!("npm-remote-{}", Uuid::new_v4().simple());
-        let Json(remote) = create_repository(
+        let (_, _, Json(remote)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25832,7 +26096,7 @@ mod tests {
         };
 
         let virt_key = format!("npm-isolate-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25922,7 +26186,7 @@ mod tests {
         // 1) The reported bug: the untouched web-UI form on a LOCAL Debian
         //    create must succeed, and must not leave a dead config row.
         let local_key = format!("deb-local-{}", Uuid::new_v4().simple());
-        let Json(local) = create_repository(
+        let (_, _, Json(local)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -25981,7 +26245,7 @@ mod tests {
         // 3) Positive control: a real filter on a Debian Remote still validates
         //    AND persists.
         let remote_key = format!("deb-remote-{}", Uuid::new_v4().simple());
-        let Json(remote) = create_repository(
+        let (_, _, Json(remote)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -30295,7 +30559,12 @@ mod tests {
     fn versioning_warning_response_keeps_status_and_body() {
         let mut repo = make_repo(false);
         repo.versioning_enabled = true;
-        let warned = respond_with_versioning_warning(repo_to_response(repo.clone(), 0), true);
+        let warned = respond_with_versioning_warning(
+            StatusCode::OK,
+            HeaderMap::new(),
+            repo_to_response(repo.clone(), 0),
+            true,
+        );
         assert_eq!(warned.status(), StatusCode::OK);
         assert_eq!(
             warned.headers().get(header::WARNING).unwrap(),
@@ -30303,13 +30572,48 @@ mod tests {
         );
 
         repo.format = RepositoryFormat::Generic;
-        let control = respond_with_versioning_warning(repo_to_response(repo.clone(), 0), true);
+        let control = respond_with_versioning_warning(
+            StatusCode::OK,
+            HeaderMap::new(),
+            repo_to_response(repo.clone(), 0),
+            true,
+        );
         assert_eq!(control.status(), StatusCode::OK);
         assert!(control.headers().get(header::WARNING).is_none());
 
         repo.format = RepositoryFormat::Pypi;
-        let not_requested = respond_with_versioning_warning(repo_to_response(repo, 0), false);
+        let not_requested = respond_with_versioning_warning(
+            StatusCode::OK,
+            HeaderMap::new(),
+            repo_to_response(repo, 0),
+            false,
+        );
         assert!(not_requested.headers().get(header::WARNING).is_none());
+    }
+
+    #[test]
+    fn versioning_warning_response_keeps_create_status_and_location() {
+        let mut repo = make_repo(false);
+        repo.versioning_enabled = true;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::LOCATION,
+            header::HeaderValue::from_static("/api/v1/repositories/warned"),
+        );
+
+        let response = respond_with_versioning_warning(
+            StatusCode::CREATED,
+            headers,
+            repo_to_response(repo, 0),
+            true,
+        );
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/v1/repositories/warned"
+        );
+        assert!(response.headers().contains_key(header::WARNING));
     }
 
     // -----------------------------------------------------------------------
@@ -35903,7 +36207,7 @@ mod tests {
         // Control: a create that does not ask for public succeeds under the
         // same policy.
         let private_key = format!("ph-3855-priv-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(
@@ -35942,7 +36246,7 @@ mod tests {
 
         // Seed a private repository through the handler-level create.
         let key = format!("ph-3855-upd-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(&key, "repo to flip", "generic", serde_json::json!({})),
@@ -36009,7 +36313,7 @@ mod tests {
         let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
         let admin = admin_auth(user_id, &username);
         let key = format!("ph-5251-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin.clone())),
             make_create_request(&key, "plugins", "agentplugins", serde_json::json!({})),
@@ -36080,7 +36384,7 @@ mod tests {
 
         // Seed a private repository through the handler-level create.
         let key = format!("ph-1849-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin)),
             make_create_request(&key, "ip gated repo", "generic", serde_json::json!({})),
@@ -36191,7 +36495,8 @@ mod tests {
         )
         .await;
 
-        let Json(resp) = result.expect("create_repository with enabled plugin format must succeed");
+        let (_, _, Json(resp)) =
+            result.expect("create_repository with enabled plugin format must succeed");
         assert_eq!(
             resp.format, "generic",
             "plugin-backed repo must be stored as Generic format"
@@ -36200,7 +36505,7 @@ mod tests {
         // A plain generic repository alongside it, to pin that the field is
         // omitted when no plugin key is in play (#3070).
         let plain_key = format!("plain-generic-{}", Uuid::new_v4().simple());
-        let Json(plain_resp) = create_repository(
+        let (_, _, Json(plain_resp)) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(user_id, &username))),
             make_create_request(&plain_key, "plain", "generic", serde_json::json!({})),
@@ -36285,6 +36590,57 @@ mod tests {
             plain_json.get("format_key").is_none(),
             "a plain generic repository must omit format_key entirely"
         );
+    }
+
+    /// `POST /api/v1/repositories` answers `201 Created` and points clients at
+    /// the new repository's GET endpoint via `Location` (#5744). A client that
+    /// checked `status == 200` must be updated before upgrading, so this pins
+    /// the public contract through the real router.
+    #[tokio::test]
+    async fn test_create_repository_answers_201_with_location_5744() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let storage_dir = std::env::temp_dir().join(format!("create-201-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let app = tdh::router_with_auth(router(), state, admin_auth(user_id, &username));
+
+        let repo_key = format!("created-201-{}", Uuid::new_v4().simple());
+        let expected_location = format!("/api/v1/repositories/{repo_key}");
+        let req = tdh::request_from_peer(
+            "/",
+            serde_json::json!({
+                "key": repo_key.clone(), "name": repo_key, "format": "generic", "repo_type": "local"
+            }),
+            "203.0.113.74:5744",
+        );
+        let (status, body, headers) = tdh::send_with_headers(app, req).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            headers
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_location.as_str()),
+            "a create must point at the new repository's GET endpoint"
+        );
+
+        let created: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        let repo_id: Uuid = created["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .expect("created repository id");
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 
     /// When the format string maps to a **disabled** `format_handlers` row,
@@ -36473,7 +36829,7 @@ mod tests {
         );
 
         let repo_key = format!("realm-remote-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             auth(),
             make_create_request(
@@ -36885,7 +37241,7 @@ mod tests {
         assert!(!exists, "a refused create must not leave a row");
 
         // Create with the override: accepted, reported and audited.
-        let Json(accepted) = create_repository(
+        let (_, _, Json(accepted)) = create_repository(
             State(state.clone()),
             auth(),
             remote(
@@ -36909,7 +37265,7 @@ mod tests {
 
         // Toggling is_public on a credentialed private repository is refused.
         let private_key = format!("pub-4662-p-{suffix}");
-        let Json(private) = create_repository(
+        let (_, _, Json(private)) = create_repository(
             State(state.clone()),
             auth(),
             remote(
@@ -36970,7 +37326,7 @@ mod tests {
         // A public repository without credentials: adding them through
         // PUT upstream-auth, or through userinfo in upstream_url, is refused.
         let open_key = format!("pub-4662-o-{suffix}");
-        let Json(open) = create_repository(
+        let (_, _, Json(open)) = create_repository(
             State(state.clone()),
             auth(),
             remote(&open_key, serde_json::json!({ "is_public": true })),
@@ -37164,7 +37520,7 @@ mod tests {
         assert!(!exists(public_key).await);
 
         // Typed, private: created with the credentials stored.
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             auth(),
             remote(
@@ -37249,7 +37605,7 @@ mod tests {
             |r: &RepositoryResponse| (r.upstream_auth_type.clone(), r.upstream_auth_configured);
 
         let basic_key = format!("upauth-4851-b-{suffix}");
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             auth(),
             remote(
@@ -37264,7 +37620,7 @@ mod tests {
         .await
         .expect("create a basic-auth remote");
         let none_key = format!("upauth-4851-n-{suffix}");
-        let Json(plain) = create_repository(
+        let (_, _, Json(plain)) = create_repository(
             State(state.clone()),
             auth(),
             remote(&none_key, serde_json::json!({})),
@@ -37480,7 +37836,7 @@ mod tests {
         };
 
         let repo_key = format!("upstream-4467-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             auth(),
             make_create_request(
@@ -37741,7 +38097,8 @@ mod tests {
             payload,
         )
         .await;
-        let Json(created) = result.expect("remote create with custom_user_agent must succeed");
+        let (_, _, Json(created)) =
+            result.expect("remote create with custom_user_agent must succeed");
         assert_eq!(
             created.custom_user_agent.as_deref(),
             Some("RoundTrip/1.0"),
@@ -38546,7 +38903,7 @@ mod tests {
 
         // Created strict.
         let strict_key = format!("v5810-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             admin(),
             make_create_request(
@@ -38872,7 +39229,7 @@ mod tests {
         let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
 
         let repo_key = format!("q5324-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(user_id, &username))),
             make_create_request(
@@ -39089,7 +39446,7 @@ mod tests {
             .await;
             let case = format!("{field}={value} on {repo_type}");
             match (expect, result) {
-                (Stored(key, want), Ok(Json(created))) => {
+                (Stored(key, want), Ok((_, _, Json(created)))) => {
                     created_ids.push(created.id);
                     let stored: Option<String> = sqlx::query_scalar(
                         "SELECT value FROM repository_config \
@@ -39121,7 +39478,7 @@ mod tests {
                         ));
                     }
                 }
-                (Refused(_), Ok(Json(created))) => {
+                (Refused(_), Ok((_, _, Json(created)))) => {
                     created_ids.push(created.id);
                     failures.push(format!("{case}: accepted, must be refused"));
                 }
@@ -39169,7 +39526,7 @@ mod tests {
             }),
         );
 
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(user_id, &username))),
             payload,
@@ -39939,7 +40296,7 @@ mod tests {
     /// #2641: creating a hosted hex repository provisions its registry signing
     /// key right there, under the creator's authenticated request.
     ///
-    /// This is what keeps RSA-2048 keygen off the anonymous read path. A hex
+    /// This is what keeps RSA-4096 keygen off the anonymous read path. A hex
     /// registry is unusable unsigned (no "unsigned but working" mode, unlike
     /// Debian's optional `Release.gpg`), so the key cannot simply be optional —
     /// it has to be minted somewhere, and the only safe somewhere is an
@@ -39959,7 +40316,7 @@ mod tests {
         let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
 
         let repo_key = format!("hex-2641-{}", Uuid::new_v4().simple());
-        let created = create_repository(
+        let (_, _, created) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(user_id, &username))),
             make_create_request(
@@ -39970,8 +40327,8 @@ mod tests {
             ),
         )
         .await
-        .expect("creating a hosted hex repo must succeed")
-        .0;
+        .expect("creating a hosted hex repo must succeed");
+        let created = created.0;
 
         let key_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM signing_keys \
@@ -39984,7 +40341,7 @@ mod tests {
 
         // A non-hex repo must NOT get one — the hook is format-scoped.
         let other_key = format!("gen-2641-{}", Uuid::new_v4().simple());
-        let other = create_repository(
+        let (_, _, other) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(user_id, &username))),
             make_create_request(
@@ -39995,8 +40352,8 @@ mod tests {
             ),
         )
         .await
-        .expect("creating a generic repo must succeed")
-        .0;
+        .expect("creating a generic repo must succeed");
+        let other = other.0;
         let other_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM signing_keys WHERE repository_id = $1 AND name = 'hex-registry'",
         )
@@ -40542,7 +40899,12 @@ mod tests {
             "203.0.113.61:4762",
         );
         let (status, body) = tdh::send(app, req).await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
         let created: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         let repo_id: Uuid = created["id"]
             .as_str()
@@ -41025,7 +41387,7 @@ mod tests {
         };
 
         let staging_key = format!("s5207-{}", Uuid::new_v4().simple());
-        let Json(created) = create_repository(
+        let (_, _, Json(created)) = create_repository(
             State(state.clone()),
             Extension(Some(admin_auth(admin, &admin_name))),
             make_create_request(
@@ -44120,6 +44482,37 @@ mod virtual_member_visibility_tests {
         );
     }
 
+    /// A sorted listing of a virtual whose second member the caller cannot
+    /// see sorts the one visible member, a 400 would reveal the hidden one.
+    #[tokio::test]
+    async fn sorted_virtual_listing_counts_only_visible_members_5040() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        seed_artifact_row(&pool, fx.private_id, "priv/secret.bin", "secret", "1.0.0").await;
+        seed_artifact_row(&pool, fx.public_id, "pub/open.bin", "open", "1.0.0").await;
+
+        let uri = format!("/{}/artifacts?sort_by=size&sort_order=desc", fx.virt_key);
+        let (viewer_status, viewer_body) = fx.get_as(uri.clone(), fx.session(&fx.viewer)).await;
+        let (insider_status, _) = fx.get_as(uri, fx.session(&fx.insider)).await;
+        fx.cleanup().await;
+
+        assert_eq!(viewer_status, StatusCode::OK, "{viewer_body}");
+        let names: Vec<&str> = viewer_body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(names, ["open"]);
+        assert_eq!(
+            insider_status,
+            StatusCode::BAD_REQUEST,
+            "a caller who sees both members is still refused"
+        );
+    }
+
     /// #3163 site 2 (Maven-grouped): the `group_by=maven_component` variant
     /// resolves member ids through the same unfiltered `fetch_virtual_members`
     /// call and feeds them to the package-catalog keyset query, leaking the
@@ -46449,5 +46842,658 @@ mod replication_peer_identity_5455_tests {
         assert_eq!(audit.details["server"], "com.peer/echo");
         assert_eq!(audit.details["version"], "1.0.0");
         assert_eq!(audit.details["replicated"], true);
+    }
+}
+
+/// #5040: the artifact list sorts the whole listing on the server before
+/// paging. Sorting used to happen in the browser over the current page only,
+/// so "largest first" showed the largest of 20 rows, not of the repository.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod artifact_sort_5040_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    async fn seed(pool: &PgPool, repo: Uuid, path: &str, size: i64, hours_ago: i32) {
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, created_at) \
+             VALUES ($1, $2, $2, $3, repeat('0', 64), 'application/octet-stream', $4, \
+             NOW() - make_interval(hours => $5))",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(size)
+        .bind(format!("k/{}", Uuid::new_v4()))
+        .bind(hours_ago)
+        .execute(pool)
+        .await
+        .expect("seed artifact");
+    }
+
+    async fn list(fx: &tdh::Fixture, key: &str, query: &str) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth(
+            super::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (status, body) = tdh::send(app, tdh::get(format!("/{key}/artifacts?{query}"))).await;
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// Every path of a cursor walk, two rows a page.
+    async fn walk(fx: &tdh::Fixture, key: &str, sort: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let after = cursor.map(|c| format!("&cursor={c}")).unwrap_or_default();
+            let (status, page) = list(fx, key, &format!("per_page=2&{sort}{after}")).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for item in page["items"].as_array().expect("items") {
+                paths.push(item["path"].as_str().unwrap().to_string());
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                return paths;
+            }
+        }
+        panic!("the walk never ended: {paths:?}");
+    }
+
+    /// The rows in `(key, id)` order, the order the listing must produce.
+    async fn expected(pool: &PgPool, repo: Uuid, by_size: bool, descending: bool) -> Vec<String> {
+        let mut rows: Vec<(String, i64, chrono::DateTime<chrono::Utc>, Uuid)> = sqlx::query_as(
+            "SELECT path, size_bytes, created_at, id FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.sort_by(|a, b| {
+            let key = if by_size {
+                a.1.cmp(&b.1)
+            } else {
+                a.2.cmp(&b.2)
+            };
+            key.then(a.3.cmp(&b.3))
+        });
+        if descending {
+            rows.reverse();
+        }
+        rows.into_iter().map(|r| r.0).collect()
+    }
+
+    #[tokio::test]
+    async fn flat_listing_sorts_before_paging_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // path order is the reverse of size order, two sizes tie
+        for (path, size, hours_ago) in [
+            ("a.bin", 50, 3),
+            ("b.bin", 40, 1),
+            ("c.bin", 30, 5),
+            ("d.bin", 30, 2),
+            ("e.bin", 10, 4),
+        ] {
+            seed(&fx.pool, fx.repo_id, path, size, hours_ago).await;
+        }
+        let key = fx.repo_key.clone();
+
+        let (_, first) = list(&fx, &key, "per_page=2&sort_by=size&sort_order=asc").await;
+        let first: Vec<&str> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            first[0], "e.bin",
+            "smallest of the repository, not of the page"
+        );
+
+        for (sort, by_size, descending) in [
+            ("sort_by=size&sort_order=desc", true, true),
+            ("sort_by=size", true, false),
+            ("sort_by=created_at&sort_order=desc", false, true),
+            ("sort_by=created_at", false, false),
+        ] {
+            assert_eq!(
+                walk(&fx, &key, sort).await,
+                expected(&fx.pool, fx.repo_id, by_size, descending).await,
+                "{sort}"
+            );
+        }
+        let mut by_path_desc = walk(&fx, &key, "sort_by=path&sort_order=desc").await;
+        by_path_desc.reverse();
+        assert_eq!(by_path_desc, walk(&fx, &key, "sort_by=path").await);
+        fx.teardown().await;
+    }
+
+    async fn add_member(pool: &PgPool, virtual_repo: Uuid, member: Uuid, priority: i32) {
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(virtual_repo)
+        .bind(member)
+        .bind(priority)
+        .execute(pool)
+        .await
+        .expect("add virtual member");
+    }
+
+    #[tokio::test]
+    async fn one_member_virtual_sorts_its_member_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (member, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, member, 1).await;
+        // path order is the reverse of the expected size order
+        seed(&fx.pool, member, "a-small.bin", 1, 1).await;
+        seed(&fx.pool, member, "b-mid.bin", 50, 1).await;
+        seed(&fx.pool, member, "c-big.bin", 100, 1).await;
+
+        assert_eq!(
+            walk(&fx, &fx.repo_key.clone(), "sort_by=size&sort_order=desc").await,
+            ["c-big.bin", "b-mid.bin", "a-small.bin"]
+        );
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_member_virtual_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, first, 1).await;
+        add_member(&fx.pool, fx.repo_id, second, 2).await;
+        seed(&fx.pool, first, "a.bin", 1, 1).await;
+        seed(&fx.pool, second, "b.bin", 2, 1).await;
+        let key = fx.repo_key.clone();
+
+        for query in ["sort_by=size", "sort_by=created_at&sort_order=desc"] {
+            let (status, body) = list(&fx, &key, query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+        assert_eq!(
+            walk(&fx, &key, "sort_by=path").await,
+            ["a.bin", "b.bin"],
+            "the default order still lists the union"
+        );
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn listings_that_cannot_sort_say_so_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let (_, remote_key, _) = tdh::create_repo(&fx.pool, "remote", "generic").await;
+        seed(&fx.pool, fx.repo_id, "a.bin", 1, 1).await;
+        seed(&fx.pool, fx.repo_id, "b.bin", 2, 1).await;
+        seed(&fx.pool, fx.repo_id, "c.bin", 3, 1).await;
+        let key = fx.repo_key.clone();
+        let (_, by_path) = list(&fx, &key, "per_page=1").await;
+        let path_cursor = by_path["next_cursor"]
+            .as_str()
+            .expect("path cursor")
+            .to_string();
+        let (_, by_size) = list(&fx, &key, "per_page=1&sort_by=size").await;
+        let size_cursor = by_size["next_cursor"]
+            .as_str()
+            .expect("size cursor")
+            .to_string();
+
+        for (repo, query) in [
+            (key.as_str(), "sort_by=name".to_string()),
+            (key.as_str(), "sort_by=size&sort_order=up".to_string()),
+            (
+                key.as_str(),
+                "sort_by=size&group_by=maven_component".to_string(),
+            ),
+            (remote_key.as_str(), "sort_by=created_at".to_string()),
+            (key.as_str(), format!("sort_by=size&cursor={path_cursor}")),
+            (
+                key.as_str(),
+                format!("sort_by=size&sort_order=desc&cursor={size_cursor}"),
+            ),
+            // A sorted cursor replayed under the default path order.
+            (key.as_str(), format!("cursor={size_cursor}")),
+        ] {
+            let (status, body) = list(&fx, repo, &query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+        fx.teardown().await;
+    }
+
+    /// A forged `created_at` cursor chrono reads but Postgres cannot cast
+    /// (year 0) is a 400, not a 500, and the earliest year it can is served.
+    #[tokio::test]
+    async fn forged_created_at_cursor_is_a_400_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        seed(&fx.pool, fx.repo_id, "a.bin", 1, 1).await;
+        let key = fx.repo_key.clone();
+        let id = Uuid::new_v4().to_string();
+        let cursor = |at: &str| super::encode_keyset_cursor(&format!("created_at:asc:{at}"), &id);
+
+        for at in ["0000-01-01T00:00:00Z", "0001-01-01T00:30:00+01:00"] {
+            let (status, body) = list(
+                &fx,
+                &key,
+                &format!("sort_by=created_at&cursor={}", cursor(at)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{at}: {body}");
+        }
+        let (status, body) = list(
+            &fx,
+            &key,
+            &format!(
+                "sort_by=created_at&cursor={}",
+                cursor("0001-01-01T00:00:00Z")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["path"], "a.bin");
+        fx.teardown().await;
+    }
+
+    /// Rows sharing one `created_at` across a page boundary: the
+    /// timestamptz cursor round-trips to the microsecond and the id breaks
+    /// the tie, in both directions.
+    #[tokio::test]
+    async fn created_at_tie_across_a_page_boundary_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        for path in ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin"] {
+            seed(&fx.pool, fx.repo_id, path, 1, 1).await;
+        }
+        sqlx::query(
+            "UPDATE artifacts SET created_at = '2026-01-02 03:04:05.123456+00' \
+             WHERE repository_id = $1 AND path IN ('b.bin', 'c.bin', 'd.bin')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("tie created_at");
+        let key = fx.repo_key.clone();
+        for (sort, descending) in [
+            ("sort_by=created_at", false),
+            ("sort_by=created_at&sort_order=desc", true),
+        ] {
+            let walked = walk(&fx, &key, sort).await;
+            assert_eq!(walked.len(), 5, "{sort}: {walked:?}");
+            assert_eq!(
+                walked,
+                expected(&fx.pool, fx.repo_id, false, descending).await,
+                "{sort}"
+            );
+        }
+        fx.teardown().await;
+    }
+
+    fn statuses_400(results: &[(String, StatusCode, serde_json::Value)]) {
+        for (query, status, body) in results {
+            assert_eq!(*status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+    }
+
+    async fn all(
+        fx: &tdh::Fixture,
+        key: &str,
+        queries: &[String],
+    ) -> Vec<(String, StatusCode, serde_json::Value)> {
+        let mut out = Vec::new();
+        for query in queries {
+            let (status, body) = list(fx, key, query).await;
+            out.push((query.clone(), status, body));
+        }
+        out
+    }
+
+    /// A virtual that gains a second member while a sorted cursor is out
+    /// refuses the next page, and a descending path order or a sorted cursor
+    /// replayed under the default order is refused like `sort_by`.
+    #[tokio::test]
+    async fn multi_member_virtual_refuses_every_sorted_read_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, first, 1).await;
+        for (path, size) in [("a.bin", 3), ("b.bin", 2), ("c.bin", 1)] {
+            seed(&fx.pool, first, path, size, 1).await;
+        }
+        let key = fx.repo_key.clone();
+        let (status, page) = list(&fx, &key, "per_page=1&sort_by=size").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"][0]["path"], "c.bin", "one member sorts");
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("sorted cursor")
+            .to_string();
+
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, fx.repo_id, second, 2).await;
+        seed(&fx.pool, second, "d.bin", 0, 1).await;
+
+        let results = all(
+            &fx,
+            &key,
+            &[
+                format!("per_page=1&sort_by=size&cursor={cursor}"),
+                format!("per_page=1&cursor={cursor}"),
+                "sort_order=desc".to_string(),
+                "sort_by=path&sort_order=desc".to_string(),
+                "sort_by=created_at".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
+    }
+
+    /// A virtual whose only member is a virtual with two leaves reads both
+    /// leaves, so it is refused like a two-member virtual.
+    #[tokio::test]
+    async fn nested_virtual_with_two_leaves_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let (inner, _, _) = tdh::create_repo(&fx.pool, "virtual", "generic").await;
+        let (first, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let (second, _, _) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        add_member(&fx.pool, inner, first, 1).await;
+        add_member(&fx.pool, inner, second, 2).await;
+        add_member(&fx.pool, fx.repo_id, inner, 1).await;
+        seed(&fx.pool, first, "a.bin", 2, 1).await;
+        seed(&fx.pool, second, "b.bin", 1, 1).await;
+
+        let results = all(
+            &fx,
+            &fx.repo_key.clone(),
+            &[
+                "sort_by=size".to_string(),
+                "sort_by=size&sort_order=desc".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn docker_tag_grouping_refuses_a_sort_5040() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let results = all(
+            &fx,
+            &fx.repo_key.clone(),
+            &[
+                "group_by=docker_tag&sort_by=size".to_string(),
+                "group_by=docker_tag&sort_order=desc".to_string(),
+            ],
+        )
+        .await;
+        statuses_400(&results);
+        fx.teardown().await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod revision_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    fn artifact_service(fx: &tdh::Fixture) -> ArtifactService {
+        let location = crate::storage::StorageLocation {
+            backend: "filesystem".to_string(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        fx.state.create_artifact_service(storage)
+    }
+
+    async fn versioned_upload(fx: &tdh::Fixture, path: &str) -> (ArtifactService, Uuid) {
+        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("enable versioning");
+        let artifacts = artifact_service(fx);
+        let uploaded = artifacts
+            .upload(
+                fx.repo_id,
+                path,
+                "model.bin",
+                Some("1"),
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"revision one"),
+                Some(fx.user_id),
+            )
+            .await
+            .expect("upload");
+        (artifacts, uploaded.id)
+    }
+
+    /// A rejected artifact stays refused by revision after it is deleted: the
+    /// soft-deleted row still records the rejection.
+    #[tokio::test]
+    async fn rejected_revision_is_refused_after_the_artifact_is_deleted() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("reject");
+        artifacts.delete(id).await.expect("delete");
+
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        fx.teardown().await;
+        assert!(
+            matches!(gate, Err(AppError::Authorization(_))),
+            "a deleted, rejected artifact must not be served by revision: {gate:?}"
+        );
+    }
+
+    /// The feature the gate must not break (#2367): a clean artifact's
+    /// revisions stay addressable after a delete.
+    #[tokio::test]
+    async fn clean_revision_is_still_served_after_the_artifact_is_deleted() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        artifacts.delete(id).await.expect("delete");
+
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        let served =
+            download_artifact_version(&artifacts, fx.repo_id, path, "1", None, false, false).await;
+        fx.teardown().await;
+        assert!(gate.is_ok(), "{gate:?}");
+        assert_eq!(served.expect("served").status(), StatusCode::OK);
+    }
+
+    /// No row at the coordinate means nothing vouches for a revision.
+    #[tokio::test]
+    async fn revision_without_a_coordinate_row_is_not_found() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifacts = artifact_service(&fx);
+        let gate =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, "pkg/absent.bin", "1")
+                .await;
+        fx.teardown().await;
+        assert!(matches!(gate, Err(AppError::NotFound(_))), "{gate:?}");
+    }
+
+    async fn upload_revision(artifacts: &ArtifactService, fx: &tdh::Fixture, path: &str) {
+        artifacts
+            .upload(
+                fx.repo_id,
+                path,
+                "model.bin",
+                Some("2"),
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"revision two"),
+                Some(fx.user_id),
+            )
+            .await
+            .expect("upload revision two");
+    }
+
+    /// A clean upload over other bytes must not make those bytes downloadable
+    /// by number when a scan policy governs the repository: the policy is
+    /// evaluated on the row's current scans, which say nothing about a
+    /// superseded revision. The current revision is still served by number,
+    /// and without a policy so is the old one (#2367).
+    #[tokio::test]
+    async fn superseded_revision_is_not_served_under_a_scan_policy() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, _id) = versioned_upload(&fx, path).await;
+        upload_revision(&artifacts, &fx, path).await;
+        let gate = |selector: &'static str| {
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, selector)
+        };
+
+        let old_without_policy = gate("1").await;
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', false, false, true)",
+        )
+        .bind(format!("revision-gate-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert scan policy");
+        let old_with_policy = gate("1").await;
+        let current_with_policy = gate("2").await;
+        let unknown = gate("7").await;
+        fx.teardown().await;
+
+        assert!(old_without_policy.is_ok(), "{old_without_policy:?}");
+        assert!(
+            matches!(old_with_policy, Err(AppError::Authorization(_))),
+            "a superseded revision under a scan policy: {old_with_policy:?}"
+        );
+        assert!(current_with_policy.is_ok(), "{current_with_policy:?}");
+        assert!(unknown.is_ok(), "an unknown revision is the caller's 404");
+    }
+
+    /// The same holds for a repository that holds uploads until they are
+    /// scanned, with no scan policy at all: a clean overwrite whose scan
+    /// reports first releases the hold, and the bytes it replaced must not
+    /// then be downloadable by number.
+    #[tokio::test]
+    async fn superseded_revision_is_not_served_when_uploads_are_held_for_scanning() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, _id) = versioned_upload(&fx, path).await;
+        upload_revision(&artifacts, &fx, path).await;
+        let old_without_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable upload quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        // The row itself is released, as after a clean scan of revision two.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL \
+             WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("release the row");
+        let old_with_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        let current_with_hold =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "2").await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+
+        assert!(old_without_hold.is_ok(), "{old_without_hold:?}");
+        assert!(
+            matches!(old_with_hold, Err(AppError::Authorization(_))),
+            "{old_with_hold:?}"
+        );
+        assert!(current_with_hold.is_ok(), "{current_with_hold:?}");
+    }
+
+    /// A revision older than the row at its coordinate belongs to an artifact
+    /// that was purged: the row now there is a later upload and does not vouch
+    /// for it, whatever that row's status.
+    #[tokio::test]
+    async fn revision_older_than_the_coordinate_row_is_not_found() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "pkg/model.bin";
+        let (artifacts, id) = versioned_upload(&fx, path).await;
+        let before =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        // What a purge and a later upload leave behind: the old revision row,
+        // and a coordinate row created after it.
+        sqlx::query(
+            "UPDATE artifacts SET created_at = created_at + INTERVAL '1 day' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("age the revision relative to the row");
+        let after =
+            enforce_revision_download_gate(&fx.pool, &artifacts, fx.repo_id, path, "1").await;
+        fx.teardown().await;
+
+        assert!(before.is_ok(), "{before:?}");
+        assert!(matches!(after, Err(AppError::NotFound(_))), "{after:?}");
+    }
+
+    #[test]
+    fn a_revision_is_vouched_for_only_by_a_row_that_covers_it() {
+        assert!(revision_is_vouched_for(true, true, false).is_ok());
+        assert!(revision_is_vouched_for(true, true, true).is_ok());
+        assert!(revision_is_vouched_for(true, false, false).is_ok());
+        assert!(matches!(
+            revision_is_vouched_for(true, false, true),
+            Err(AppError::Authorization(_))
+        ));
+        for (current, policy) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(matches!(
+                revision_is_vouched_for(false, current, policy),
+                Err(AppError::NotFound(_))
+            ));
+        }
     }
 }

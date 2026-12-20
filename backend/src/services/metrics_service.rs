@@ -786,21 +786,28 @@ pub fn record_security_scan(scanner: &str, success: bool, duration_secs: f64) {
 
 /// Scan queue depth, the worker Deployment's scaling signal. Pair it with
 /// [`record_scan_queue_oldest_pending`]: depth alone cannot tell a draining
-/// queue from a wedged one.
-pub fn record_scan_queue_depth(kind: &str, state: &str, jobs: f64) {
+/// queue from a wedged one. `priority_band` is the claim band
+/// ([`crate::services::scan_queue::priority_band`]), so hosted scans waiting
+/// behind a proxy backfill show up (#6634).
+///
+/// Cluster-wide, read from the queue table by every replica with the queue
+/// on: aggregate across pods with `max()`, never `sum()`.
+pub fn record_scan_queue_depth(kind: &str, priority_band: &str, state: &str, jobs: f64) {
     gauge!(
         "ak_scan_queue_depth",
         "kind" => kind.to_string(),
+        "priority_band" => priority_band.to_string(),
         "state" => state.to_string()
     )
     .set(jobs);
 }
 
-/// Seconds the oldest DUE pending job of this kind has waited.
-pub fn record_scan_queue_oldest_pending(kind: &str, secs: f64) {
+/// Seconds the oldest DUE pending job of this kind and band has waited.
+pub fn record_scan_queue_oldest_pending(kind: &str, priority_band: &str, secs: f64) {
     gauge!(
         "ak_scan_queue_oldest_pending_seconds",
-        "kind" => kind.to_string()
+        "kind" => kind.to_string(),
+        "priority_band" => priority_band.to_string()
     )
     .set(secs);
 }
@@ -812,8 +819,35 @@ pub fn record_scan_queue_oldest_pending(kind: &str, secs: f64) {
 /// backlog age tells you the worst case, this tells you the distribution. A
 /// single poison job stuck behind its backoff pins the gauge high while p50
 /// stays healthy, and only the histogram separates those two situations.
-pub fn record_scan_queue_wait(kind: &str, secs: f64) {
-    histogram!("ak_scan_queue_wait_seconds", "kind" => kind.to_string()).record(secs);
+pub fn record_scan_queue_wait(kind: &str, priority_band: &str, secs: f64) {
+    histogram!(
+        "ak_scan_queue_wait_seconds",
+        "kind" => kind.to_string(),
+        "priority_band" => priority_band.to_string()
+    )
+    .record(secs);
+}
+
+/// One scanner run in flight on this replica, counted in
+/// `ak_scans_in_flight{scanner}` from start to drop (#6634). Every scan path
+/// runs its scanners through the two loops in `scanner_service` that hold
+/// one, so queued, in-process, proxy and rescan scans all count, and a scan
+/// waiting for a scanner adapter to become ready counts while it waits.
+/// `scanner` is the scanner's `scan_type`, a fixed set. Per-pod: `sum()`
+/// across pods.
+pub struct ScanInFlight(String);
+
+impl ScanInFlight {
+    pub fn start(scanner: &str) -> Self {
+        gauge!("ak_scans_in_flight", "scanner" => scanner.to_string()).increment(1.0);
+        Self(scanner.to_string())
+    }
+}
+
+impl Drop for ScanInFlight {
+    fn drop(&mut self) {
+        gauge!("ak_scans_in_flight", "scanner" => std::mem::take(&mut self.0)).decrement(1.0);
+    }
 }
 
 /// Live consumers of the queue: distinct workers currently holding a claim
@@ -1345,6 +1379,105 @@ pub(crate) fn capture_counters_async<F: std::future::Future>(
     })
 }
 
+/// Reads `ak_scans_in_flight` in tests. A `DebuggingRecorder` snapshot resets
+/// every gauge it reads, so each read adds the change since the last one.
+#[cfg(test)]
+pub(crate) mod scans_in_flight_probe {
+    use metrics_util::debugging::{DebugValue, Snapshotter};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    pub(crate) struct InFlightProbe {
+        snapshotter: Snapshotter,
+        totals: Arc<Mutex<HashMap<String, f64>>>,
+    }
+
+    impl InFlightProbe {
+        pub(crate) fn new(snapshotter: Snapshotter) -> Self {
+            Self {
+                snapshotter,
+                totals: Arc::default(),
+            }
+        }
+
+        pub(crate) fn read(&self, scanner: &str) -> f64 {
+            let mut totals = self.totals.lock().unwrap();
+            for (key, _, _, value) in self.snapshotter.snapshot().into_vec() {
+                if key.key().name() != "ak_scans_in_flight" {
+                    continue;
+                }
+                let DebugValue::Gauge(change) = value else {
+                    continue;
+                };
+                let label = key
+                    .key()
+                    .labels()
+                    .find(|l| l.key() == "scanner")
+                    .map(|l| l.value().to_string())
+                    .unwrap_or_default();
+                *totals.entry(label).or_default() += change.into_inner();
+            }
+            totals.get(scanner).copied().unwrap_or(0.0)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Outcome {
+        Clean,
+        Error,
+        Panic,
+    }
+
+    /// A `malware` scanner that records what `ak_scans_in_flight` read while
+    /// it ran, then ends as told.
+    pub(crate) struct ProbeScanner {
+        pub(crate) probe: InFlightProbe,
+        pub(crate) outcome: Outcome,
+        pub(crate) seen: Mutex<Vec<f64>>,
+    }
+
+    impl ProbeScanner {
+        pub(crate) fn new(probe: &InFlightProbe, outcome: Outcome) -> Arc<Self> {
+            Arc::new(Self {
+                probe: probe.clone(),
+                outcome,
+                seen: Mutex::default(),
+            })
+        }
+
+        pub(crate) fn seen(&self) -> Vec<f64> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::scanner_service::Scanner for ProbeScanner {
+        fn name(&self) -> &str {
+            "in-flight-probe"
+        }
+        fn scan_type(&self) -> &str {
+            "malware"
+        }
+        async fn scan(
+            &self,
+            _: &crate::models::artifact::Artifact,
+            _: Option<&crate::models::artifact::ArtifactMetadata>,
+            _: &bytes::Bytes,
+        ) -> crate::error::Result<crate::services::scanner_service::ScanOutput> {
+            let now = self.probe.read("malware");
+            self.seen.lock().unwrap().push(now);
+            match self.outcome {
+                Outcome::Clean => Ok(Default::default()),
+                Outcome::Error => Err(crate::error::AppError::Internal(
+                    "probe scanner failed".to_string(),
+                )),
+                Outcome::Panic => panic!("probe scanner panicked"),
+            }
+        }
+    }
+}
+
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod tests {
@@ -1428,7 +1561,7 @@ mod tests {
     #[test]
     fn test_scan_queue_histograms_export_as_buckets() {
         let rendered = render_with_production_recorder(|| {
-            record_scan_queue_wait("proxy_file", 42.0);
+            record_scan_queue_wait("proxy_file", "backfill", 42.0);
             record_scan_job("proxy_file", "completed", 0.3);
         });
         for name in ["ak_scan_queue_wait_seconds", "ak_scan_job_duration_seconds"] {
@@ -1439,10 +1572,10 @@ mod tests {
         }
         assert!(!rendered.contains("quantile="), "got:\n{rendered}");
         assert!(
-            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",le=\"60\"} 1")
+            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",priority_band=\"backfill\",le=\"60\"} 1")
         );
         assert!(
-            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",le=\"30\"} 0")
+            rendered.contains("ak_scan_queue_wait_seconds_bucket{kind=\"proxy_file\",priority_band=\"backfill\",le=\"30\"} 0")
         );
         assert!(rendered
             .contains("ak_scan_job_duration_seconds_bucket{kind=\"proxy_file\",le=\"0.5\"} 1"));
@@ -1624,8 +1757,8 @@ mod tests {
 
     #[test]
     fn test_scan_queue_scaling_metrics_do_not_panic() {
-        record_scan_queue_wait("proxy_file", 12.5);
-        record_scan_queue_wait("hosted_artifact", 0.0);
+        record_scan_queue_wait("proxy_file", "client_waiting", 12.5);
+        record_scan_queue_wait("hosted_artifact", "hosted", 0.0);
         record_scan_queue_consumers(3.0);
         record_scan_worker_slots(2.0, 4.0);
         // The zero-capacity case a pod reports before it has started: the

@@ -695,6 +695,7 @@ pub mod promotion;
 pub mod promotion_rules;
 pub mod protobuf;
 pub mod protobuf_bsr;
+pub mod protobuf_federation;
 pub mod protobuf_wire;
 pub mod proxy_cache_cap;
 pub mod proxy_helpers;
@@ -1700,10 +1701,16 @@ mod like_pattern_escape_class_tests {
     /// [`escape_like_literal`]; `the_escaper_family_all_routes_through_the_helper`
     /// pins that, so accepting them here cannot become a way in for a helper
     /// that does not actually escape.
+    ///
+    /// `proxy_helpers::reverse_suffix_for_like` is the reverse-then-escape
+    /// form the `reverse(path)` index needs. It is named here because a caller
+    /// in another file (#6989, `pypi::serve_file`) is out of reach of the
+    /// same-file call-following in `escapes_operand`; the same test pins it.
     const ESCAPERS: &[&str] = &[
         "escape_like_literal(",
         "escape_filename_for_like(",
         "escape_path_prefix(",
+        "reverse_suffix_for_like(",
     ];
 
     /// Marker for a site whose operand is escaped by a DIFFERENT function —
@@ -2251,6 +2258,15 @@ mod like_pattern_escape_class_tests {
                  must route through `escape_like_literal`"
             );
         }
+        let helpers = include_str!("proxy_helpers.rs");
+        let at = helpers
+            .find("fn reverse_suffix_for_like(")
+            .expect("reverse_suffix_for_like is defined in proxy_helpers.rs");
+        assert!(
+            enclosing_fn(helpers, at).contains("escape_like_literal("),
+            "#3500: `reverse_suffix_for_like` is accepted as an escaper by the class \
+             gate, so it must route through `escape_like_literal`"
+        );
     }
 
     // -----------------------------------------------------------------------

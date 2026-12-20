@@ -301,20 +301,25 @@ allows, per file: core (config, error, util, telemetry, ...) < migrations <
 domain (models, services, storage, formats) < web (api, grpc) < app (cli,
 main, bin). The coarse crate split (#6741) needs these at zero.
 
-When it fails, move what the lower layer needs down a layer (as
+When it fails on an increase, move what the lower layer needs down a layer (as
 `util::request_context` did for the request task-locals), or pass it in as an
-argument. **Never run `layering.py write` to make an increase pass.** Its only
-sanctioned uses:
+argument. **Never run `layering.py write` to make an increase pass.** `write`
+refuses to write any count above what `check` allows (the baseline plus its
+pending deltas). Its uses:
 
+- a removal: `check` fails while a count is below its entry, so the change
+  that removes a reference runs `write` and commits the lowered baseline
+  (#6804). Two pull requests that lower the same or a neighbouring entry
+  conflict, or the merge queue fails the second one; rebase and run `write`
+  again;
 - absorbing a merged pending delta: when `check` warns that a pull request
   covered by a `pending` entry has merged, a pull request runs `write` to move
   that delta into `files` (never delete the pending entry by hand);
-- a rename or split that does not raise the total.
+- a rename or split that does not raise the total, with
+  `AK_LAYERING_ALLOW_RAISE=1`.
 
-A pull request that runs it says why in its description, and Check Rust shows
-every raised count on the pull request. A removal needs no `write`: the
-"can tighten" notice is enough, and leaving the JSON alone avoids churn across
-open pull requests.
+A pull request that raises an entry says why in its description, and Check
+Rust shows every raised count on the pull request.
 
 `pending` is frozen. Agents never add, widen or extend a pending entry; its
 `expires` date is advisory (past it, the delta still counts and `check` only
@@ -410,12 +415,17 @@ Long-lived `release/X.Y.x` branches exist for shipping bug fixes to older releas
 ---
 section: Fixed            # Added | Changed | Deprecated | Removed | Fixed | Security
 issues: [#4145, #4129]
+risk: low                 # none | low | behavior-change | breaking
+migration: none           # none | online | one-way
+affects: [conda_native]   # keys in scripts/ci/fragment-affects-keys.txt, or []
+action_required: false    # true | false
 ---
 - **Bold lead sentence saying what changed for the user** (#4145, #4129). The why and the what, exactly as the bullet would read in CHANGELOG.md; further paragraphs indented two spaces.
 ```
 
 - Lead with the issue the PR closes: release preflight check 5 reconciles each entry by the first `#N` on its `- ` line.
 - One fragment per user-facing change; CI-only / workflow-only changes need none.
+- `risk`, `migration`, `affects` and `action_required` are required in Changed, Removed, Security and Deprecated fragments (optional elsewhere, defaults `none`, `none`, `[]`, `false`); they feed the website's "Should I Upgrade" page through the `.github/release-notes/X.Y.Z.changes.json` sidecar the release prep writes. Fill them in honestly. (The `#` comments above are for this page only; a fragment's front matter takes bare values.)
 - `python3 scripts/ci/changelog-fragments.py validate` checks every fragment; CI runs it in `check-changelog-unreleased.sh`.
 - The release prep renders the fragments into `## [X.Y.Z] - <date>` with `scripts/release/assemble-changelog.sh` and deletes them (RELEASING.md step 3). A bullet added under `## [Unreleased]` still passes CI during the transition and is merged at the cut, but it conflicts with every other PR doing the same, which is why fragments replaced it.
 

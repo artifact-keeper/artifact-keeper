@@ -660,6 +660,10 @@ pub struct StreamHeaders {
     /// metadata check (which requires an ETag) succeeds. Generic ETag
     /// forwarding on every proxied stream, not HF-specific.
     pub etag: Option<String>,
+    /// Upstream `Last-Modified` (or, for a cache hit, the sidecar's
+    /// `last_modified`), forwarded verbatim next to the `ETag` so every client
+    /// sees the modification date of the bytes it receives.
+    pub last_modified: Option<String>,
     /// Upstream `Content-Encoding` when the streamed bytes are content coded.
     /// Must reach every follower with the body: the proxy no longer decodes
     /// upstream responses, so dropping this serves compressed bytes labelled as
@@ -1961,6 +1965,7 @@ mod tests {
             content_type: Some("application/octet-stream".to_string()),
             content_length: Some(11),
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -2286,6 +2291,7 @@ mod tests {
                     content_type: None,
                     content_length: Some(0),
                     etag: None,
+                    last_modified: None,
                     stale_since: None,
                 },
                 cache_published: None,

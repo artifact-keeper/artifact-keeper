@@ -544,6 +544,11 @@ fn packument_cache_eligible(repo_type: &str, age_gate_bypasses: bool) -> bool {
 /// recompute exactly the document its key names.
 #[derive(Clone)]
 struct PackumentScope {
+    /// The repository the request resolved to. It, not `repo_key`, scopes the
+    /// cache entry: a key can be reused by a different repository (rename, or
+    /// delete and create), and one repository's packument must never answer
+    /// for another's.
+    repo_id: uuid::Uuid,
     repo_key: String,
     package: String,
     base_url: String,
@@ -560,6 +565,7 @@ struct PackumentScope {
 
 impl PackumentScope {
     fn new(
+        repo_id: uuid::Uuid,
         repo_key: &str,
         package: &str,
         base_url: &str,
@@ -572,6 +578,7 @@ impl PackumentScope {
             (Arc::new(members), digest)
         });
         Self {
+            repo_id,
             repo_key: repo_key.to_string(),
             package: package.to_string(),
             base_url: base_url.to_string(),
@@ -600,7 +607,7 @@ impl PackumentScope {
 
     fn cache_key(&self, gzip: bool) -> String {
         packument_cache::member_scoped_cache_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -611,7 +618,7 @@ impl PackumentScope {
 
     fn flight_key(&self) -> String {
         packument_cache::member_scoped_flight_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -665,7 +672,7 @@ async fn get_package_metadata_cached(
     );
     // Server-side caching is safe for Remote AND Virtual, because #2490's
     // LISTEN/NOTIFY fanout (`invalidate_package_and_virtuals`, which explicitly
-    // walks `virtual_repo_keys`) drops the entry on every replica the moment a
+    // walks `virtual_repo_ids`) drops the entry on every replica the moment a
     // member publishes.
     //
     // A CLIENT-side freshness window is only safe for Remote. A Virtual repo may
@@ -716,8 +723,14 @@ async fn get_package_metadata_cached(
     } else {
         None
     };
-    let mut scope =
-        PackumentScope::new(repo_key, package_name, base_url, want_abbreviated, members);
+    let mut scope = PackumentScope::new(
+        repo.id,
+        repo_key,
+        package_name,
+        base_url,
+        want_abbreviated,
+        members,
+    );
     if repo.repo_type == RepositoryType::Virtual {
         // One indexed config read on hits too: the toggle is part of the key.
         let isolate = fetch_npm_virtual_isolate(&state.db, repo.id)
@@ -818,12 +831,12 @@ async fn evict_missing_packument(cache: &NpmPackumentCache, scope: &PackumentSco
     match scope.member_list() {
         Some(list) => {
             cache
-                .invalidate_member_list(&scope.repo_key, &scope.package, list)
+                .invalidate_member_list(scope.repo_id, &scope.package, list)
                 .await
         }
         None => {
             cache
-                .invalidate_package(&scope.repo_key, &scope.package)
+                .invalidate_package(scope.repo_id, &scope.package)
                 .await
         }
     }
@@ -857,7 +870,7 @@ async fn compute_and_store_packument(
 ) -> Result<CachedPackument, Response> {
     // Capture the invalidation generation BEFORE computing, so a publish
     // that lands mid-compute wins over the data computed from before it.
-    let store_guard = cache.begin_store(&scope.repo_key, &scope.package);
+    let store_guard = cache.begin_store(scope.repo_id, &scope.package);
     // No caller is threaded here, deliberately (#3323). This computes a SHARED
     // cache entry — including from the background stale-refresh task, which
     // has no caller at all — so it must not depend on who asked. A Remote
@@ -913,6 +926,16 @@ async fn compute_and_store_packument(
     if !is_cacheable_packument_content_type(&content_type) {
         return Err(response);
     }
+    // A Remote document is computed by resolving `repo_key` again. If that key
+    // stopped naming `scope.repo_id` meanwhile (a rename, or a delete and a
+    // new repository under the key), the body is another repository's, and
+    // storing it under this id would serve it to this repository's readers.
+    // It still answers this request, which addressed the key.
+    let storable = scope.virtual_repo.is_some()
+        || matches!(
+            resolve_npm_repo(&state.db, &scope.repo_key).await,
+            Ok(current) if current.id == scope.repo_id
+        );
 
     // STREAMING-EXEMPT: capped metadata read (a computed npm packument JSON, not an artifact blob); bounded to <=128 MiB via NPM_PACKUMENT_BUFFER_CAP so a hostile/broken upstream cannot OOM us; over-cap is surfaced as an error and left uncached; tracked under #1608
     let body_bytes = axum::body::to_bytes(response.into_body(), NPM_PACKUMENT_BUFFER_CAP)
@@ -932,13 +955,15 @@ async fn compute_and_store_packument(
         content_encoding: None,
         etag: etag.clone(),
     };
-    cache
-        .store_guarded(
-            &store_guard,
-            &scope.cache_key(false),
-            identity_entry.clone(),
-        )
-        .await;
+    if storable {
+        cache
+            .store_guarded(
+                &store_guard,
+                &scope.cache_key(false),
+                identity_entry.clone(),
+            )
+            .await;
+    }
 
     // Encoder failure is not fatal: the identity variant serves this client
     // and later gzip clients recompute.
@@ -950,9 +975,11 @@ async fn compute_and_store_packument(
                 content_encoding: Some("gzip".to_string()),
                 etag,
             };
-            cache
-                .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
-                .await;
+            if storable {
+                cache
+                    .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
+                    .await;
+            }
             Some(entry)
         }
         Err(_) => None,
@@ -998,14 +1025,12 @@ pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
 pub(crate) async fn invalidate_packument_caches(
     state: &SharedState,
     repo_id: uuid::Uuid,
-    repo_key: &str,
     package: &str,
 ) {
     let Some(cache) = state.npm_packument_cache.as_ref() else {
         return;
     };
-    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, repo_key, package)
-        .await;
+    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, package).await;
 }
 
 use crate::api::middleware::auth::require_auth_with_bearer_fallback;
@@ -1591,8 +1616,9 @@ fn normalize_npm_shasum(raw: &str) -> Option<String> {
 
 /// Match a packument's `versions.*.dist` entries to a tarball request by the
 /// tarball URL's FILENAME — never by parsing a version out of the requested
-/// filename (hyphenated names and prerelease tags make that ambiguous; the
-/// curation gate refuses to for the same reason, #2930). `dist.integrity`
+/// filename alone (hyphenated names and prerelease tags make that ambiguous
+/// without knowing the package; the curation gate knows it from the route and
+/// strips it, see `npm_tarball_version`). `dist.integrity`
 /// (SRI) is preferred over the legacy `dist.shasum` (SHA-1 hex).
 #[cfg(test)]
 fn npm_integrity_for_filename(
@@ -3308,6 +3334,7 @@ struct NpmMetadataArtifact {
     path: String,
     version: Option<String>,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     metadata: Option<serde_json::Value>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -3393,6 +3420,7 @@ fn build_npm_metadata_value(
         let version_obj = build_npm_version_entry(&NpmArtifactInfo {
             version: version.clone(),
             checksum_sha256: artifact.checksum_sha256.clone(),
+            checksum_sha1: artifact.checksum_sha1.clone(),
             tarball_url,
             version_metadata,
             package_name: package_name.to_string(),
@@ -3546,11 +3574,13 @@ async fn fetch_npm_artifacts(
     repository_id: uuid::Uuid,
     package_name: &str,
 ) -> Result<Vec<NpmMetadataArtifact>, Response> {
-    let rows = sqlx::query!(
+    use sqlx::Row;
+
+    let rows = sqlx::query(
         r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.storage_key, a.created_at,
-               am.metadata as "metadata?"
+        SELECT a.path, a.version, a.checksum_sha256, a.checksum_sha1,
+               am.metadata,
+               a.created_at
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -3558,21 +3588,22 @@ async fn fetch_npm_artifacts(
           AND a.name = $2
         ORDER BY a.created_at ASC
         "#,
-        repository_id,
-        package_name
     )
+    .bind(repository_id)
+    .bind(package_name)
     .fetch_all(db)
     .await
     .map_err(map_db_err)?;
 
     Ok(rows
         .into_iter()
-        .map(|a| NpmMetadataArtifact {
-            path: a.path,
-            version: a.version,
-            checksum_sha256: a.checksum_sha256,
-            metadata: a.metadata,
-            created_at: a.created_at,
+        .map(|row| NpmMetadataArtifact {
+            path: row.get("path"),
+            version: row.get("version"),
+            checksum_sha256: row.get("checksum_sha256"),
+            checksum_sha1: row.get("checksum_sha1"),
+            metadata: row.get("metadata"),
+            created_at: row.get("created_at"),
         })
         .collect())
 }
@@ -5471,6 +5502,18 @@ fn remote_member_outranked_by_owner(owner_min_priority: i32, remote_priority: Op
     owner_min_priority < remote_priority.unwrap_or(i32::MAX)
 }
 
+/// The version in a registry tarball file name, `<unscoped name>-<version>.tgz`,
+/// for the package the route names. `None` when the file name is not of that
+/// shape or what is left is not a SemVer version.
+fn npm_tarball_version<'a>(package_name: &str, filename: &'a str) -> Option<&'a str> {
+    let unscoped = package_name.rsplit('/').next().unwrap_or(package_name);
+    let version = filename
+        .strip_prefix(unscoped)?
+        .strip_prefix('-')?
+        .strip_suffix(".tgz")?;
+    semver::Version::parse(version).ok().map(|_| version)
+}
+
 async fn serve_tarball(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
@@ -5483,11 +5526,18 @@ async fn serve_tarball(
 
     // Curation enforcement (#2930): a `block` rule on this remote/virtual repo
     // must block the tarball pull, the same way the pypi seam gates simple-index
-    // + download. No-op for hosted repos and when curation is disabled. Version
-    // is not passed: an npm tarball filename (`pkg-1.2.3.tgz`, prerelease
-    // suffixes and hyphenated names included) cannot be split into name/version
-    // unambiguously, so name-pattern rules (the block-a-package case) apply.
-    proxy_helpers::enforce_curation(&state.db, &repo, package_name, None).await?;
+    // + download. No-op for hosted repos and when curation is disabled. The
+    // route names the package, so the version is what is left of the registry
+    // tarball name (`<unscoped name>-<version>.tgz`) and version-constrained
+    // rules apply; a file name of any other shape carries no version and gets
+    // the name-pattern rules only.
+    proxy_helpers::enforce_curation(
+        &state.db,
+        &repo,
+        package_name,
+        npm_tarball_version(package_name, filename),
+    )
+    .await?;
 
     // Tarball URLs keep the scope separator as a literal `/`
     // (`@scope/pkg/-/file.tgz`); only metadata uses `%2F`. Encoding it here
@@ -6129,7 +6179,7 @@ fn npm_identity_metadata_limited(
     use crate::util::bounded_archive as bounded;
     use std::path::{Component, Path};
 
-    let decoded = flate2::read::GzDecoder::new(tarball);
+    let decoded = flate2::read::MultiGzDecoder::new(tarball);
     let mut archive = tar::Archive::new(bounded::budgeted_to(decoded, max_total));
     let invalid = |error: std::io::Error| {
         AppError::Validation(format!("Invalid npm identity archive: {error}"))
@@ -6544,6 +6594,7 @@ struct NpmVersionToPublish {
     tarball_filename: String,
     tarball_bytes: Vec<u8>,
     sha256: String,
+    sha1: String,
 }
 
 /// Parse and validate the raw npm publish JSON body into structured data.
@@ -6660,6 +6711,7 @@ fn extract_version_tarball(
     let mut hasher = Sha256::new();
     hasher.update(&tarball_bytes);
     let sha256 = format!("{:x}", hasher.finalize());
+    let sha1 = compute_npm_sha1(&tarball_bytes);
 
     Ok(NpmVersionToPublish {
         version: version.to_string(),
@@ -6667,6 +6719,7 @@ fn extract_version_tarball(
         tarball_filename,
         tarball_bytes,
         sha256,
+        sha1,
     })
 }
 
@@ -6822,9 +6875,9 @@ async fn store_npm_version(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
-                checksum_sha256, content_type, storage_key, uploaded_by
+                checksum_sha256, checksum_sha1, content_type, storage_key, uploaded_by
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (repository_id, path) DO NOTHING
             RETURNING id
             "#,
@@ -6835,6 +6888,7 @@ async fn store_npm_version(
         .bind(&ver.version)
         .bind(size_bytes)
         .bind(&ver.sha256)
+        .bind(&ver.sha1)
         .bind("application/gzip")
         .bind(&storage_key)
         .bind(user_id)
@@ -7079,7 +7133,7 @@ async fn publish_package(
     .execute(&state.db)
     .await;
 
-    invalidate_packument_caches(state, repo.id, &repo.key, package_name).await;
+    invalidate_packument_caches(state, repo.id, package_name).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7208,7 +7262,7 @@ async fn dist_tags_put(
     .await
     .map_err(map_db_err)?;
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7267,7 +7321,7 @@ async fn dist_tags_delete(
         .into_response());
     }
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7511,7 +7565,7 @@ async fn unpublish_npm_rows(
         .bind(repo.id)
         .execute(&state.db)
         .await;
-    invalidate_packument_caches(state, repo.id, &repo.key, package).await;
+    invalidate_packument_caches(state, repo.id, package).await;
     info!(
         "npm unpublish: {} versions {:?} from repo {}",
         package, removed_versions, repo.key
@@ -7937,6 +7991,12 @@ fn compute_npm_integrity(sha256_hex: &str) -> String {
     )
 }
 
+/// Compute the SHA-1 hex digest used by npm's legacy `dist.shasum` field.
+fn compute_npm_sha1(bytes: &[u8]) -> String {
+    use sha1::Digest;
+    format!("{:x}", sha1::Sha1::digest(bytes))
+}
+
 /// Build the artifact path for an npm tarball.
 fn build_npm_artifact_path(package_name: &str, version: &str, tarball_filename: &str) -> String {
     format!("{}/{}/{}", package_name, version, tarball_filename)
@@ -8011,6 +8071,7 @@ fn build_npm_tarball_url(
 struct NpmArtifactInfo {
     version: String,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     tarball_url: String,
     version_metadata: Option<serde_json::Value>,
     package_name: String,
@@ -8032,13 +8093,14 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
         .or_insert_with(|| serde_json::Value::String(info.package_name.clone()));
     obj.entry("version".to_string())
         .or_insert_with(|| serde_json::Value::String(info.version.clone()));
-    obj.insert(
-        "dist".to_string(),
-        serde_json::json!({
-            "tarball": info.tarball_url,
-            "integrity": integrity,
-        }),
-    );
+    let mut dist = serde_json::json!({
+        "tarball": info.tarball_url,
+        "integrity": integrity,
+    });
+    if let Some(shasum) = info.checksum_sha1.as_deref() {
+        dist["shasum"] = serde_json::Value::String(shasum.to_string());
+    }
+    obj.insert("dist".to_string(), dist);
 
     version_obj
 }
@@ -8050,6 +8112,30 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 mod tests {
     use super::*;
     use axum::http::header::IF_NONE_MATCH;
+
+    /// The version a tarball request carries, for version-constrained
+    /// curation rules (GHSA-mgvw-7cm5-2jcr).
+    #[test]
+    fn tarball_file_name_yields_the_version_for_the_named_package() {
+        for (package, file, version) in [
+            ("left-pad", "left-pad-1.9.0.tgz", Some("1.9.0")),
+            ("@scope/pkg", "pkg-2.0.0-rc.1.tgz", Some("2.0.0-rc.1")),
+            ("my-pkg-2", "my-pkg-2-1.0.0.tgz", Some("1.0.0")),
+            ("a", "a-1.0.0+build.1.tgz", Some("1.0.0+build.1")),
+            // Not this package's tarball name, or no version in it.
+            ("left-pad", "other-1.9.0.tgz", None),
+            ("left-pad", "left-pad-1.9.0.tar.gz", None),
+            ("left-pad", "left-pad.tgz", None),
+            ("left-pad", "left-pad-latest.tgz", None),
+            ("left-pad", "left-pad-1.9.tgz", None),
+        ] {
+            assert_eq!(
+                npm_tarball_version(package, file),
+                version,
+                "{package} {file}"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // npm scope policy (#2327)
@@ -12033,6 +12119,7 @@ mod tests {
         NpmArtifactInfo {
             version: version.to_string(),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             tarball_url,
             version_metadata: metadata,
             package_name: pkg.to_string(),
@@ -12076,6 +12163,35 @@ mod tests {
         ));
         assert_eq!(preserved["name"], "custom-name");
         assert_eq!(preserved["version"], "0.9.0");
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_includes_shasum_when_known() {
+        let mut info = make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None);
+        info.checksum_sha1 = Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string());
+
+        let entry = build_npm_version_entry(&info);
+        assert_eq!(
+            entry["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+        assert!(entry["dist"]["integrity"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-"));
+
+        let abbreviated = abbreviate_version(&entry);
+        assert_eq!(
+            abbreviated["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_omits_shasum_when_unknown() {
+        let entry =
+            build_npm_version_entry(&make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None));
+        assert!(entry["dist"].get("shasum").is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -12303,6 +12419,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(content);
         assert_eq!(ver.sha256, format!("{:x}", hasher.finalize()));
+        assert_eq!(ver.sha1, compute_npm_sha1(content));
     }
 
     // -----------------------------------------------------------------------
@@ -12317,10 +12434,12 @@ mod tests {
             tarball_filename: "pkg-3.0.0.tgz".to_string(),
             tarball_bytes: vec![1, 2, 3],
             sha256: "abc".to_string(),
+            sha1: "def".to_string(),
         };
         assert_eq!(ver.version, "3.0.0");
         assert_eq!(ver.tarball_bytes.len(), 3);
         assert_eq!(ver.version_data["description"], "test");
+        assert_eq!(ver.sha1, "def");
     }
 
     #[test]
@@ -12497,6 +12616,7 @@ mod tests {
             path: path.to_string(),
             version: Some(version.to_string()),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }
@@ -12621,6 +12741,7 @@ mod tests {
             path: "fastlib/2.0.0/fastlib-2.0.0.tgz".to_string(),
             version: Some("2.0.0".to_string()),
             checksum_sha256: SHA256_ZEROS.to_string(),
+            checksum_sha1: None,
             metadata: Some(serde_json::json!({
                 "version_data": {
                     "description": "A fast library",
@@ -12651,6 +12772,7 @@ mod tests {
                 path: "pkg/unknown/pkg-unknown.tgz".to_string(),
                 version: None,
                 checksum_sha256: SHA256_ABCD.to_string(),
+                checksum_sha1: None,
                 metadata: None,
                 created_at: chrono::DateTime::UNIX_EPOCH,
             },
@@ -12917,6 +13039,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
@@ -12925,6 +13048,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
@@ -13466,8 +13590,7 @@ mod tests {
         let count = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(fx.repo_id)
             .bind(TARBALL)
@@ -16897,6 +17020,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|r| panic!("resolve members: HTTP {}", r.status()));
         let warm_key = PackumentScope::new(
+            virtual_id,
             &virtual_key,
             "widget",
             base_url,
@@ -19495,6 +19619,135 @@ mod db_cov_tests {
         // upstream fetch across both requests.
     }
 
+    /// The computed-packument cache belongs to a repository, not to its key. A
+    /// private Remote's cached packument must not be served once a different,
+    /// public repository takes the same key (rename, or delete and create).
+    #[tokio::test]
+    async fn packument_cache_entry_does_not_follow_a_reused_repository_key() {
+        use axum::http::StatusCode;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let packument = |version: &str| {
+            serde_json::json!({
+                "name": "reused-widget",
+                "dist-tags": { "latest": version },
+                "versions": {
+                    version: {
+                        "name": "reused-widget",
+                        "version": version,
+                        "dist": {
+                            "tarball": format!(
+                                "https://registry.example.test/reused-widget/-/reused-widget-{version}.tgz"
+                            )
+                        }
+                    }
+                }
+            })
+        };
+        let private_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("6.6.6-private")))
+            .mount(&private_upstream)
+            .await;
+        let public_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("1.0.0")))
+            .mount(&public_upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2")
+            .bind(private_upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure the private remote");
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        let (warm, _, warmed) = fetch_packument_json(&state, &fx.repo_key, "reused-widget").await;
+
+        // Let the warm request's upstream fetch settle first: the proxy layer
+        // coalesces in-flight fetches by repository key and path, which is a
+        // separate concern from this cache. This read joins that fetch if it
+        // is still running and returns once it is done.
+        let _ = super::get_package_metadata(
+            &state,
+            None,
+            &fx.repo_key,
+            "reused-widget",
+            "http://localhost",
+            false,
+        )
+        .await;
+
+        // The private repository gives up its key, and a public repository
+        // with its own upstream takes it.
+        sqlx::query("UPDATE repositories SET key = key || '-old' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("rename the private repository");
+        let (new_id, _new_key, new_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query(
+            "UPDATE repositories SET key = $1, is_public = true, upstream_url = $2 WHERE id = $3",
+        )
+        .bind(&fx.repo_key)
+        .bind(public_upstream.uri())
+        .bind(new_id)
+        .execute(&fx.pool)
+        .await
+        .expect("a public repository takes the key");
+
+        // Read through a replica sharing only the packument cache (as replicas
+        // share its Redis tier), whose own proxy storage holds nothing for the
+        // key, so only the packument cache can carry the old document over.
+        let replica_dir = std::env::temp_dir().join(format!("npm-key-reuse-{new_id}"));
+        std::fs::create_dir_all(&replica_dir).expect("replica storage dir");
+        let replica_path = replica_dir.to_str().unwrap();
+        let replica_proxy = std::sync::Arc::new(crate::services::proxy_service::ProxyService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(crate::services::storage_service::StorageService::new(
+                std::sync::Arc::new(crate::services::storage_service::FilesystemBackend::new(
+                    replica_dir.clone(),
+                )),
+            )),
+            crate::services::proxy_cache_scope::ProxyCacheScope::from_deployment_id(new_id),
+        ));
+        let mut replica = tdh::build_state_with_proxy(fx.pool.clone(), replica_path, replica_proxy);
+        std::sync::Arc::get_mut(&mut replica)
+            .expect("fresh replica state")
+            .npm_packument_cache = state.npm_packument_cache.clone();
+        let (status, _, served) =
+            fetch_packument_json(&replica, &fx.repo_key, "reused-widget").await;
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(new_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(new_dir);
+        let _ = std::fs::remove_dir_all(&replica_dir);
+        fx.teardown().await;
+
+        assert_eq!(warm, StatusCode::OK, "premise: packument served and cached");
+        assert!(
+            warmed["versions"]["6.6.6-private"].is_object(),
+            "premise: {warmed}"
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            served["versions"]["6.6.6-private"].is_null()
+                && served["versions"]["1.0.0"].is_object(),
+            "the new repository's own upstream must answer, got {served}"
+        );
+    }
+
     /// Regression test for the missing HTTP caching this change adds: on an
     /// unpatched build a packument response carries no `ETag` and no
     /// `Cache-Control`, and a conditional re-request is answered with another
@@ -20166,7 +20419,7 @@ mod db_cov_tests {
             return;
         };
         let package = "trash-restore-5779";
-        let (member_id, member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
+        let (member_id, _member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
 
         // Into the trash behind the handlers' back, then a fresh Virtual entry without it
         let trashed: uuid::Uuid = sqlx::query_scalar(
@@ -20178,7 +20431,7 @@ mod db_cov_tests {
         .fetch_one(&fx.pool)
         .await
         .expect("trash 1.0.0");
-        super::invalidate_packument_caches(&fx.state, member_id, &member_key, package).await;
+        super::invalidate_packument_caches(&fx.state, member_id, package).await;
         let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
         assert!(warm["versions"]["1.0.0"].is_null(), "got {warm:?}");
         assert!(warm["versions"]["2.0.0"].is_object(), "got {warm:?}");
@@ -23942,6 +24195,32 @@ mod duplicate_entry_tests {
         matches!(identity, ProxyScanIdentity::Unestablished)
     }
 
+    /// npm reads on past a single zero block, the reader and the scan
+    /// extractor stop there
+    #[tokio::test]
+    async fn a_tarball_that_goes_on_after_one_zero_block_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut tar = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[0; 512]);
+        tar.extend_from_slice(&tar_with(&[("package/index.js", b"evil();\n")]));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let (own, gate) = identities_for_test(
+            &file,
+            DupFormat::Npm,
+            "left-1.0.0.tgz",
+            &gz.finish().unwrap(),
+        );
+        assert!(established(&own));
+        assert!(unestablished(&gate));
+    }
+
     #[tokio::test]
     async fn a_tarball_with_two_package_json_entries_is_not_established() {
         let (_dir, proxy) = proxy_for_test();
@@ -23968,6 +24247,65 @@ mod duplicate_entry_tests {
         }
         let single = tar_gz_with(&[("package/package.json", good), ("package/index.js", b"1")]);
         assert!(established(&check(&single).1));
+    }
+
+    /// #6918: pnpm packs the `main` file a second time under `./`
+    /// (pnpm/pnpm#6193), byte for byte the same.
+    #[tokio::test]
+    async fn a_tarball_with_identical_copies_of_one_path_is_established_6918() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "agent-base",
+        };
+        let manifest: &[u8] =
+            br#"{"name":"agent-base","version":"7.1.4","main":"./dist/index.js"}"#;
+        let js: &[u8] = b"module.exports = 1;\n";
+        let check = |bytes: &[u8]| {
+            identities_for_test(&file, DupFormat::Npm, "agent-base-7.1.4.tgz", bytes).1
+        };
+        for (first, second) in [
+            ("package/./dist/index.js", "package/dist/index.js"),
+            ("package/package.json", "./package/package.json"),
+        ] {
+            let body = |path: &str| if path.ends_with(".js") { js } else { manifest };
+            let pnpm = tar_gz_with(&[
+                ("package/package.json", manifest),
+                (first, body(first)),
+                (second, body(second)),
+            ]);
+            assert!(established(&check(&pnpm)), "{second}");
+        }
+
+        let differs = tar_gz_with(&[
+            ("package/package.json", manifest),
+            ("package/./dist/index.js", js),
+            ("package/dist/index.js", b"module.exports = 2;\n"),
+        ]);
+        assert!(unestablished(&check(&differs)));
+    }
+
+    /// npm decodes every gzip member, a repeat in the second one is a repeat
+    #[tokio::test]
+    async fn a_repeat_in_a_second_gzip_member_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut first = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut tgz = gz(&first);
+        tgz.extend_from_slice(&gz(&tar_with(&[("package/index.js", b"evil();\n")])));
+        let (own, gate) = identities_for_test(&file, DupFormat::Npm, "left-1.0.0.tgz", &tgz);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
     }
 }
 

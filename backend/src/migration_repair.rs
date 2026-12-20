@@ -607,6 +607,11 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (428, "idx_artifacts_index_pending"),
     (447, "idx_builds_name_owner_created"),
     (457, "idx_sso_sessions_expires_at"),
+    (467, "idx_artifacts_repo_size_id"),
+    (468, "idx_artifacts_repo_created_id"),
+    (478, "idx_proxy_cache_placeholders"),
+    (484, "idx_scan_results_source_scan_id"),
+    (485, "idx_cve_history_scan_result_id"),
 ];
 
 /// The index names from `table` whose migration version is not in
@@ -970,6 +975,26 @@ pub async fn apply_schema_migrations(db: &PgPool) -> Result<()> {
         Box::pin(async move { run_startup_migrations(conn, &crate::MIGRATOR).await })
     })
     .await
+}
+
+/// The schema step of server startup. Without `skip_migrations` it applies
+/// every pending migration ([`apply_schema_migrations`]). With it
+/// (`SKIP_MIGRATIONS=true`, migrations run out of band, e.g. by
+/// `artifact-keeper db-migrate` in a pre-upgrade Job) it repairs the ledger
+/// and applies nothing, but refuses to start when this binary embeds a
+/// migration the database has not applied (#6591). A ledger ahead of the
+/// binary, the rollback case, starts.
+pub async fn prepare_schema(db: &PgPool, skip_migrations: bool) -> Result<()> {
+    if skip_migrations {
+        repair_migration_ledger(db).await?;
+        crate::migration_compat::require_embedded_applied(db, &crate::MIGRATOR).await?;
+        tracing::info!("SKIP_MIGRATIONS=true, skipping automatic database migrations");
+    } else {
+        tracing::info!("Running database migrations...");
+        apply_schema_migrations(db).await?;
+        tracing::info!("Database migrations complete");
+    }
+    Ok(())
 }
 
 #[cfg(ak_test_shard = "services-2")]
@@ -2396,5 +2421,129 @@ mod tests {
             .expect("ledger");
         assert!(!ledger, "repairs must not create the ledger");
         drop_scratch_database(&admin_url, pool, &db).await;
+    }
+
+    /// The newest migration this binary embeds.
+    fn latest_embedded() -> i64 {
+        crate::MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .map(|m| m.version)
+            .max()
+            .expect("migrations")
+    }
+
+    async fn ledger_has(pool: &PgPool, version: i64) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = $1)")
+            .bind(version)
+            .fetch_one(pool)
+            .await
+            .expect("ledger")
+    }
+
+    /// #6591: with `SKIP_MIGRATIONS=true` a binary that embeds a migration
+    /// the database has not applied (its migration Job failed or never ran)
+    /// refuses to start, names the version and the fix, and applies nothing.
+    #[tokio::test]
+    async fn skip_migrations_refuses_a_database_behind_the_binary_6591() {
+        let Some(db) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let latest = latest_embedded();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(latest)
+            .execute(&db.pool)
+            .await
+            .expect("unrecord the latest migration");
+
+        let err = prepare_schema(&db.pool, true)
+            .await
+            .expect_err("a database behind the binary must refuse")
+            .to_string();
+        assert!(err.contains("SKIP_MIGRATIONS=true"), "{err}");
+        assert!(err.contains(&format!("[{latest}]")), "{err}");
+        assert!(err.contains("artifact-keeper db-migrate"), "{err}");
+        assert!(!ledger_has(&db.pool, latest).await, "nothing is applied");
+    }
+
+    /// #6591: a fresh database has no ledger at all, the same refusal, and
+    /// the check does not create the ledger.
+    #[tokio::test]
+    async fn skip_migrations_refuses_a_database_without_a_ledger_6591() {
+        let Some((admin_url, db, pool)) = setup_scratch_database("issue6591_fresh").await else {
+            return;
+        };
+        let err = prepare_schema(&pool, true)
+            .await
+            .expect_err("a fresh database must refuse")
+            .to_string();
+        let ledger: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("ledger");
+        drop_scratch_database(&admin_url, pool, &db).await;
+        assert!(err.contains("no migration ledger"), "{err}");
+        assert!(err.contains("artifact-keeper db-migrate"), "{err}");
+        assert!(!ledger, "the check must not create the ledger");
+    }
+
+    /// #6591: a migration recorded as failed is not applied: refused, named
+    /// as failed.
+    #[tokio::test]
+    async fn skip_migrations_refuses_a_failed_migration_6591() {
+        let Some(db) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let latest = latest_embedded();
+        sqlx::query("UPDATE _sqlx_migrations SET success = false WHERE version = $1")
+            .bind(latest)
+            .execute(&db.pool)
+            .await
+            .expect("mark failed");
+
+        let err = prepare_schema(&db.pool, true)
+            .await
+            .expect_err("a failed migration must refuse")
+            .to_string();
+        assert!(
+            err.contains(&format!("[{latest}] are recorded as failed")),
+            "{err}"
+        );
+    }
+
+    /// #6591: what still starts with `SKIP_MIGRATIONS=true`: a ledger ahead
+    /// of the binary (the rollback case) and an applied migration whose
+    /// checksum differs (the ledger repairs rewrite checksums).
+    #[tokio::test]
+    async fn skip_migrations_starts_on_a_newer_ledger_and_a_changed_checksum_6591() {
+        let Some(db) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let latest = latest_embedded();
+        prepare_schema(&db.pool, true)
+            .await
+            .expect("an up to date database starts");
+
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+             execution_time) VALUES ($1, 'contract of 1 from a newer release', true, \
+             '\\x00'::bytea, 1)",
+        )
+        .bind(latest + 1000)
+        .execute(&db.pool)
+        .await
+        .expect("record a newer migration");
+        prepare_schema(&db.pool, true)
+            .await
+            .expect("a ledger ahead of the binary starts");
+
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00'::bytea WHERE version = $1")
+            .bind(latest)
+            .execute(&db.pool)
+            .await
+            .expect("change a checksum");
+        prepare_schema(&db.pool, true)
+            .await
+            .expect("a changed checksum is logged, not refused");
     }
 }

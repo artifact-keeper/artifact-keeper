@@ -64,8 +64,16 @@ tests for behaviour changes"):
 <!--
 User-facing changes add ONE new file, changes/unreleased/<issue-number>-<slug>.md,
 instead of editing CHANGELOG.md (format: changes/README.md). CI-only changes need none.
+
+Changed, Removed, Security and Deprecated fragments also set the upgrade-risk fields
+the website's "Should I Upgrade" page shows:
+  risk: none | low | behavior-change | breaking
+  migration: none | online | one-way
+  affects: [maven, storage]   (keys: scripts/ci/fragment-affects-keys.txt, or [])
+  action_required: true | false
 -->
 - [ ] Added a fragment under `changes/unreleased/`
+- [ ] Set `risk`, `migration`, `affects` and `action_required` (required for Changed, Removed, Security, Deprecated)
 - [ ] N/A — no user-facing change
 
 ## Test Checklist

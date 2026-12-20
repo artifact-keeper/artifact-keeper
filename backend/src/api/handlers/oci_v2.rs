@@ -2450,10 +2450,14 @@ const OCI_UPLOAD_COMPLETION_LEASE_STALE_SECS: u64 = 5 * OCI_UPLOAD_COMPLETION_HE
 /// `None` when the session is owned by another live completion; the caller
 /// then waits for that completion or answers 409/503
 /// ([`claim_or_await_oci_upload_completion`]).
+///
+/// Only the session's owner can take the lease (#7024): for any other
+/// `user_id` the row does not match, as if the session did not exist.
 async fn claim_oci_upload_session_for_completion(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
     state_token: Uuid,
 ) -> Result<Option<OciUploadSessionRecord>, Response> {
     let row = sqlx::query(
@@ -2462,6 +2466,7 @@ async fn claim_oci_upload_session_for_completion(
         SET state = $4, state_token = $3, updated_at = NOW()
         WHERE id = $1
           AND repository_id = $2
+          AND user_id = $7
           AND (
             state = $5
             OR (state = $4 AND updated_at < NOW() - make_interval(secs => $6))
@@ -2485,6 +2490,7 @@ async fn claim_oci_upload_session_for_completion(
     .bind(UploadSessionState::Committing.as_str())
     .bind(UploadSessionState::Open.as_str())
     .bind(OCI_UPLOAD_COMPLETION_LEASE_STALE_SECS as f64)
+    .bind(user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| oci_db_error(&e))?;
@@ -2626,10 +2632,16 @@ fn completion_lease_lost_response() -> Response {
     upload_session_conflict("upload completion lease was lost")
 }
 
+/// Read an upload session of `repository_id` that `user_id` started.
+///
+/// The session id is scoped to the repository (#1317) and to its owner
+/// (#7024): a session in another repository, or one another user started,
+/// reads as `None`, so the caller answers it exactly as an unknown id.
 async fn fetch_oci_upload_session(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
 ) -> Result<Option<OciUploadSessionRecord>, Response> {
     let row = sqlx::query(
         r#"
@@ -2642,12 +2654,13 @@ async fn fetch_oci_upload_session(
             COALESCE(COUNT(p.id), 0)::BIGINT AS part_count
         FROM oci_upload_sessions s
         LEFT JOIN oci_upload_parts p ON p.upload_session_id = s.id
-        WHERE s.id = $1 AND s.repository_id = $2
+        WHERE s.id = $1 AND s.repository_id = $2 AND s.user_id = $3
         GROUP BY s.id
         "#,
     )
     .bind(session_id)
     .bind(repository_id)
+    .bind(user_id)
     .fetch_optional(db)
     .await
     .map_err(|e| oci_db_error(&e))?;
@@ -3350,6 +3363,152 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     class: &ManifestClass,
     manifest_body: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
+    let written = persist_manifest_in_tx(
+        tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::Upsert,
+    )
+    .await?;
+    Ok(written.moved_from)
+}
+
+/// How [`persist_manifest_in_tx`] writes the `oci_tags` row for `tag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagWrite {
+    /// A push: the tag names this manifest from now on, whatever it named
+    /// before.
+    Upsert,
+    /// A repair (#6805): create the tag only if it does not exist yet. A tag
+    /// that already names another manifest is left alone, and this manifest
+    /// is registered under its digest instead, the way a push by digest
+    /// records it, so it stays pullable by digest under this image.
+    KeepExisting,
+}
+
+/// Result of [`persist_manifest_in_tx`].
+#[derive(Debug, Default)]
+struct PersistedManifest {
+    /// As [`upsert_tag_returning_moved_from`]: the digest the written tag
+    /// named before when the write changed it, `Some("")` for a new tag.
+    moved_from: Option<String>,
+    /// [`TagWrite::KeepExisting`] only: the other digest the tag already
+    /// named, which this write left in place.
+    kept_digest: Option<String>,
+}
+
+/// [`persist_tag_and_refs`] for a repair (#6805): writes the manifest's refs
+/// and records, and creates `tag` only when no `oci_tags` row exists for it.
+/// When the tag already names another manifest (a newer push, or one that
+/// lands while the repair runs), that mapping is kept and this manifest is
+/// registered under its digest instead. Returns the digest the tag kept, or
+/// `None` when this manifest now holds the tag.
+///
+/// The `INSERT ... ON CONFLICT DO NOTHING` serializes against a concurrent
+/// push's upsert on the `oci_tags` unique key, so whichever order they run
+/// in, the push's mapping survives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_tag_if_absent_and_refs(
+    pool: &PgPool,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let written = persist_manifest_in_tx(
+        &mut tx,
+        repo_id,
+        name,
+        tag,
+        manifest_digest,
+        manifest_content_type,
+        class,
+        manifest_body,
+        TagWrite::KeepExisting,
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(previous) = written.moved_from {
+        // The reference actually written: `tag`, or the digest when the tag
+        // was kept.
+        let reference = if written.kept_digest.is_some() {
+            manifest_digest
+        } else {
+            tag
+        };
+        crate::services::mcp_packages::record_pin_drift(
+            pool,
+            repo_id,
+            name,
+            reference,
+            &previous,
+            manifest_digest,
+        )
+        .await;
+    }
+    Ok(written.kept_digest)
+}
+
+/// Create the `oci_tags` row for `tag` unless one exists. Returns `Ok(None)`
+/// when this call created it, `Ok(Some(digest))` with the digest the
+/// existing row names otherwise (empty if it vanished in between).
+async fn insert_tag_if_absent(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let inserted: Option<i32> = sqlx::query_scalar(
+        r#"INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (repository_id, name, tag) DO NOTHING
+           RETURNING 1"#,
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .bind(manifest_digest)
+    .bind(manifest_content_type)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if inserted.is_some() {
+        return Ok(None);
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT manifest_digest FROM oci_tags \
+         WHERE repository_id = $1 AND name = $2 AND tag = $3",
+    )
+    .bind(repo_id)
+    .bind(name)
+    .bind(tag)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(Some(existing.unwrap_or_default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_manifest_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name: &str,
+    tag: &str,
+    manifest_digest: &str,
+    manifest_content_type: &str,
+    class: &ManifestClass,
+    manifest_body: &[u8],
+    tag_write: TagWrite,
+) -> Result<PersistedManifest, sqlx::Error> {
     // 0. #6581: the per-(repository, digest) manifest lock on this manifest
     //    and, for an index, its children, before any index write, so a
     //    lifecycle unwind of the same digests either sees this push's rows
@@ -3364,15 +3523,49 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
     //    returning the digest the tag named before when it moved (#5253: an
     //    MCP server version may have pinned the old digest; the caller audits
     //    the drift after its commit).
-    let moved_from = upsert_tag_returning_moved_from(
-        tx,
-        repo_id,
-        name,
-        tag,
-        manifest_digest,
-        manifest_content_type,
-    )
-    .await?;
+    //    #6805: a repair (`KeepExisting`) never moves an existing tag.
+    let mut written = PersistedManifest::default();
+    match tag_write {
+        TagWrite::Upsert => {
+            written.moved_from = upsert_tag_returning_moved_from(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?;
+        }
+        TagWrite::KeepExisting => {
+            match insert_tag_if_absent(
+                tx,
+                repo_id,
+                name,
+                tag,
+                manifest_digest,
+                manifest_content_type,
+            )
+            .await?
+            {
+                // Created: a new tag, as the upsert reports it.
+                None => written.moved_from = Some(String::new()),
+                Some(existing) if existing == manifest_digest => {}
+                Some(existing) => {
+                    written.moved_from = upsert_tag_returning_moved_from(
+                        tx,
+                        repo_id,
+                        name,
+                        manifest_digest,
+                        manifest_digest,
+                        manifest_content_type,
+                    )
+                    .await?;
+                    written.kept_digest = Some(existing);
+                }
+            }
+        }
+    }
 
     // 2. Reference recording, in the SAME transaction. A failure here rolls
     //    the tag back when `tx` is dropped without a commit.
@@ -3517,7 +3710,7 @@ pub(crate) async fn persist_tag_and_refs_in_tx(
         .await?;
     crate::services::oci_image_scope::mark_if_new_in_tx(tx, repo_id, manifest_digest).await?;
 
-    Ok(moved_from)
+    Ok(written)
 }
 
 /// The `oci_tags` upsert every tag write shares, returning the digest the tag
@@ -3738,6 +3931,179 @@ fn default_docker_mirror_repo() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Read `AK_OCI_NS_MIRROR_ROUTING` once (opt-in: only `true` / `1` enable
+/// it). Cached for the lifetime of the process; changes require a pod
+/// restart.
+///
+/// When set, `ns` decides the registry of a read carrying containerd's
+/// `?ns=<registry>`: an `ns` naming another registry is served only by the
+/// Remote of that registry ([`ns_mirror_repo_key`]), with the whole path as
+/// the image name, and never by a repository of this registry; an `ns` naming
+/// this registry ([`ns_names_this_registry`]), or no `ns`, resolves the
+/// path's first segment as a repository key. So whether a path's first
+/// segment names a local repository never changes the answer to an `ns`
+/// read. Off by default: a path naming no repository is answered from a
+/// Remote, the opt-in carve-out of #3730 (see
+/// [`resolve_repo_for_anonymous_capable_read`]). Off, `ns` routes nothing;
+/// it only keeps another registry's reads off the Docker Hub mirror.
+fn ns_mirror_routing() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let value = std::env::var("AK_OCI_NS_MIRROR_ROUTING").ok();
+        crate::config::parse_opt_in_flag(value.as_deref())
+    })
+}
+
+tokio::task_local! {
+    /// The `ns` query parameter of the `/v2` request being served. containerd's
+    /// registry-mirror protocol sends a pull of `<registry>/<image>` to a mirror
+    /// as `/v2/<image>/...?ns=<registry>`
+    /// (<https://github.com/containerd/containerd/blob/main/docs/hosts.md>).
+    static MIRROR_NAMESPACE: Option<MirrorNamespace>;
+}
+
+/// A non-empty `ns` of the `/v2` request being served.
+#[derive(Clone, Debug)]
+struct MirrorNamespace {
+    /// The registry `ns` names, lowercased.
+    registry: String,
+    /// Whether that registry is this one ([`ns_names_this_registry`]);
+    /// computed only while [`ns_mirror_routing`] is on, `false` otherwise.
+    names_this_registry: bool,
+}
+
+/// `/v2` middleware: expose the request's `ns` to repository resolution.
+async fn scope_mirror_namespace(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ns = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "ns")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .filter(|ns| !ns.is_empty())
+        .map(|registry| MirrorNamespace {
+            // Only routing reads it.
+            names_this_registry: ns_mirror_routing()
+                && ns_names_this_registry(
+                    &registry,
+                    crate::api::extractors::trusted_external_url(),
+                    req.headers(),
+                    req.uri(),
+                ),
+            registry,
+        });
+    MIRROR_NAMESPACE.scope(ns, next.run(req)).await
+}
+
+/// `host[:port]` with the port dropped when it is a scheme default (`:443`,
+/// `:80`), as containerd names a registry with or without it.
+fn strip_default_port(host: &str) -> &str {
+    host.strip_suffix(":443")
+        .or_else(|| host.strip_suffix(":80"))
+        .unwrap_or(host)
+}
+
+/// Whether the `ns` registry is this registry: the host of `AK_EXTERNAL_URL`
+/// (`external_url`), or a host the request was addressed to (`Host`, the
+/// request URI's authority, `X-Forwarded-Host`), compared on `host[:port]`
+/// with a default port dropped. containerd sends `ns` to a mirror endpoint
+/// whose `host[:port]` differs from the registry's, e.g. `https://ak.example:443`
+/// mirroring `ak.example`. The request headers are the client's own, which is
+/// harmless here: an `ns` naming this registry selects only what a request
+/// without `ns` reads (the path's repository key), never a Remote.
+fn ns_names_this_registry(
+    ns: &str,
+    external_url: Option<&str>,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    let ns = strip_default_port(ns);
+    let external = external_url
+        .and_then(|external| url::Url::parse(external).ok())
+        .and_then(|url| {
+            let host = url.host_str()?.to_owned();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        });
+    let addressed = [
+        headers.get(axum::http::header::HOST),
+        headers.get("x-forwarded-host"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| value.to_str().ok())
+    .flat_map(|value| value.split(','))
+    .map(str::to_owned)
+    .chain(
+        uri.authority()
+            .map(|authority| authority.as_str().to_owned()),
+    );
+    external
+        .into_iter()
+        .chain(addressed)
+        .any(|host| strip_default_port(&host.trim().to_ascii_lowercase()) == ns)
+}
+
+/// Whether a Remote whose upstream is `upstream_url` proxies the registry `ns`.
+/// Docker Hub's hosts (`docker.io`, `registry-1.docker.io`, ...) match each
+/// other; any other registry matches on its `host[:port]`, the scheme's
+/// default port matching with or without being spelled out.
+fn upstream_serves_namespace(upstream_url: &str, ns: &str) -> bool {
+    if is_docker_hub(ns) {
+        return is_docker_hub(upstream_url);
+    }
+    url::Url::parse(upstream_url).is_ok_and(|url| {
+        let host = url.host_str().unwrap_or_default();
+        (url.port().is_none() && ns == host)
+            || url
+                .port_or_known_default()
+                .is_some_and(|port| ns == format!("{host}:{port}"))
+    })
+}
+
+/// The repository that serves a read carrying `?ns=<registry>` for another
+/// registry when [`ns_mirror_routing`] is on. Docker Hub under Docker-mirror
+/// mode keeps the configured `AK_DEFAULT_DOCKER_MIRROR_REPO` (a Virtual's
+/// members and access rules included); otherwise it is the one OCI Remote
+/// whose upstream is that registry. `None` (no Remote, or several, for the
+/// registry) is answered as a key naming no repository, so another registry's
+/// image is never served.
+async fn ns_mirror_repo_key(db: &PgPool, ns: &str) -> Result<Option<String>, sqlx::Error> {
+    if is_docker_hub(ns) {
+        if let Some(key) = default_docker_mirror_repo() {
+            return Ok(Some(key.to_owned()));
+        }
+    }
+    // The formats whose handler key is "oci" (`RepositoryFormat::handler_key`).
+    let remotes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, upstream_url FROM repositories \
+         WHERE repo_type = 'remote' AND upstream_url IS NOT NULL \
+         AND format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci') \
+         AND key NOT LIKE '~deleting~%'",
+    )
+    .fetch_all(db)
+    .await?;
+    let keys: Vec<String> = remotes
+        .into_iter()
+        .filter(|(_, upstream_url)| upstream_serves_namespace(upstream_url, ns))
+        .map(|(key, _)| key)
+        .collect();
+    Ok(match keys.as_slice() {
+        [key] => Some(key.clone()),
+        [] => None,
+        _ => {
+            tracing::debug!(
+                ns,
+                repositories = ?keys,
+                "several Remote repositories proxy this registry; refusing `?ns=` reads for it"
+            );
+            None
+        }
+    })
+}
+
 /// Resolve a repository for a READ request (`GET`/`HEAD` manifests, blobs and
 /// tag listings).
 ///
@@ -3785,6 +4151,23 @@ async fn resolve_repo(db: &PgPool, image_name: &str) -> Result<OciRepoInfo, Resp
 /// the challenge -- the discriminator survives in that opt-in, off-by-default
 /// configuration, where the deployment deliberately serves arbitrary keys from
 /// upstream and the key space is no longer this registry's (#3759 review).
+///
+/// containerd mirror routing (`AK_OCI_NS_MIRROR_ROUTING`, [`ns_mirror_routing`])
+/// does not reopen the oracle, flag on or off. With it on, a read carrying an
+/// `ns` that names another registry is resolved by `ns` alone, before and
+/// instead of the path's repository key: an anonymous
+/// `GET /v2/<guess>/x/manifests/latest?ns=<registry>` reaches the Remote of
+/// that registry (or `None`) whether `<guess>` is a private repository, a
+/// public one or no repository at all, so the answer says nothing about this
+/// registry's keys. Answering a path that names no repository from a Remote is
+/// still an opt-in, which is why the flag is off by default. An `ns` naming
+/// this registry resolves the key as a read without `ns` does, minus the
+/// Docker-mirror fallback, so a missing key and a private one meet here as
+/// above. With it off, `ns` re-resolves nothing: a missing key reaches here
+/// as `None` (or, under Docker-mirror mode, as the mirror for a Docker Hub
+/// `ns` exactly as without `ns`; any other registry stays `None` rather than
+/// being served by the Docker Hub mirror), so a missing key and a private one
+/// keep answering the identical challenge whatever `ns` says.
 async fn resolve_repo_for_anonymous_capable_read(
     state: &SharedState,
     is_anon: bool,
@@ -3909,7 +4292,6 @@ async fn resolve_repo_inner_with(
     image_name: &str,
     mirror_fallback: bool,
 ) -> Result<Option<(OciRepoInfo, String)>, Response> {
-    use sqlx::Row;
     // Split: "test/python" → repo_key="test", image="python"
     // Or:    "myrepo/org/image" → repo_key="myrepo", image="org/image"
     let repo_key = requested_repo_key(image_name);
@@ -3952,6 +4334,32 @@ async fn resolve_repo_inner_with(
         .await
     };
 
+    // Reads only: writes ([`resolve_repo_for_write`]) are never routed by
+    // `ns`. The `from` source of a cross-repository blob mount is resolved as
+    // a read; a source resolved elsewhere just declines the mount.
+    let ns = if mirror_fallback {
+        MIRROR_NAMESPACE.try_with(Clone::clone).ok().flatten()
+    } else {
+        None
+    };
+    let routing = ns_mirror_routing();
+
+    // 0. `ns` first ([`ns_mirror_routing`]): an `ns` naming another registry
+    //    is served by that registry's Remote alone, with the whole path as
+    //    the image name, and the path's first segment is never looked up as
+    //    a repository key of this registry. Either way the answer does not
+    //    depend on which repositories this registry has (#3730).
+    if let Some(ns) = ns.as_ref().filter(|ns| routing && !ns.names_this_registry) {
+        let repo = match ns_mirror_repo_key(db, &ns.registry)
+            .await
+            .map_err(map_db_err)?
+        {
+            Some(key) => select_repo_by_key(key).await.map_err(map_db_err)?,
+            None => None,
+        };
+        return resolved_repo(repo, image_name.to_string(), map_db_err);
+    }
+
     // 1. Try the literal repo_key first (existing behavior preserved).
     let mut repo = select_repo_by_key(repo_key.to_string())
         .await
@@ -3967,16 +4375,21 @@ async fn resolve_repo_inner_with(
     //    misses, fallback re-resolves the configured proxy repo (e.g.
     //    `docker-hub-cache`), and the proxy code path (`is_docker_hub`,
     //    `normalize_docker_image`, blob/manifest cache) takes over with
-    //    image="library/postgres".
+    //    image="library/postgres". A containerd mirror request names its
+    //    registry in `?ns=`: with `AK_OCI_NS_MIRROR_ROUTING` on, an `ns`
+    //    reaching here names this registry and its keys are not re-resolved
+    //    elsewhere; with it off, a registry other than Docker Hub is a miss,
+    //    never the Docker Hub mirror.
     if repo.is_none() && mirror_fallback {
-        if let Some(mirror_key) = default_docker_mirror_repo() {
+        let mirror_key = match &ns {
+            Some(ns) if routing || !is_docker_hub(&ns.registry) => None,
+            _ => default_docker_mirror_repo().map(str::to_owned),
+        };
+        if let Some(mirror_key) = mirror_key {
             // Don't infinitely recurse: only attempt the fallback when the
             // miss was on a different key than the mirror itself.
             if mirror_key != repo_key {
-                if let Some(row) = select_repo_by_key(mirror_key.to_string())
-                    .await
-                    .map_err(map_db_err)?
-                {
+                if let Some(row) = select_repo_by_key(mirror_key).await.map_err(map_db_err)? {
                     repo = Some(row);
                     effective_image = image_name.to_string();
                 }
@@ -3984,6 +4397,16 @@ async fn resolve_repo_inner_with(
         }
     }
 
+    resolved_repo(repo, effective_image, map_db_err)
+}
+
+/// The descriptor of the repository row [`resolve_repo_inner_with`] resolved,
+/// serving `effective_image`.
+fn resolved_repo(
+    repo: Option<PgRow>,
+    effective_image: String,
+    map_db_err: impl Fn(sqlx::Error) -> Response,
+) -> Result<Option<(OciRepoInfo, String)>, Response> {
     // `None` = the key names no repository. The caller decides how to answer
     // that: the existence-hiding 404 for a credentialed caller, or -- for an
     // anonymous one -- the same challenge a private repository gives (#3730).
@@ -3991,39 +4414,42 @@ async fn resolve_repo_inner_with(
         return Ok(None);
     };
 
-    let resolved_key: String = repo.try_get("key").map_err(map_db_err)?;
+    let resolved_key: String = repo.try_get("key").map_err(&map_db_err)?;
     // `/v2` does not pass through the repository-visibility middleware, so
     // the resolved repository is recorded on the request span here (#4455).
     crate::api::middleware::request_span::record_repository_key(&resolved_key);
-    let format: String = repo.try_get("format").map_err(map_db_err)?;
+    let format: String = repo.try_get("format").map_err(&map_db_err)?;
 
     let location = crate::storage::StorageLocation {
-        backend: repo.try_get("storage_backend").map_err(map_db_err)?,
-        path: repo.try_get("storage_path").map_err(map_db_err)?,
+        backend: repo.try_get("storage_backend").map_err(&map_db_err)?,
+        path: repo.try_get("storage_path").map_err(&map_db_err)?,
     };
 
     Ok(Some((
         OciRepoInfo {
-            id: repo.try_get("id").map_err(map_db_err)?,
+            id: repo.try_get("id").map_err(&map_db_err)?,
             key: resolved_key,
             location,
-            repo_type: repo.try_get("repo_type").map_err(map_db_err)?,
-            upstream_url: repo.try_get("upstream_url").map_err(map_db_err)?,
-            visibility: repo.try_get("visibility").map_err(map_db_err)?,
+            repo_type: repo.try_get("repo_type").map_err(&map_db_err)?,
+            upstream_url: repo.try_get("upstream_url").map_err(&map_db_err)?,
+            visibility: repo.try_get("visibility").map_err(&map_db_err)?,
             image: effective_image,
         },
         format,
     )))
 }
 
-/// Check whether an upstream URL points to Docker Hub.
+/// Check whether an upstream URL, or a registry `host[:port]` such as `ns`,
+/// points to Docker Hub. A default port (`:443`, `:80`) is ignored.
 fn is_docker_hub(upstream_url: &str) -> bool {
-    let host = upstream_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("");
+    let host = strip_default_port(
+        upstream_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(""),
+    );
     host == "docker.io" || host.ends_with(".docker.io")
 }
 
@@ -4111,6 +4537,9 @@ pub enum VirtualBlobResolution {
     RemoteStream {
         result: crate::services::proxy_service::StreamingFetchResult,
     },
+    /// #7234: a Remote member's fresh proxy-cache copy, answered with the
+    /// presigned `307` a direct pull of the member gets. Never built for HEAD
+    Redirect(Response),
 }
 
 /// Pure constructor for the `Local` arm of [`VirtualBlobResolution`].
@@ -4549,6 +4978,19 @@ async fn try_resolve_virtual_blob(
                 let mut timed_out = false;
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
+                    // #7234: the same redirect as a direct pull of the member
+                    if !is_head {
+                        if let Some(redirect) = oci_blob_redirect::try_proxy_cached_blob_redirect(
+                            state,
+                            &member.key,
+                            &upstream_path,
+                            digest,
+                        )
+                        .await
+                        {
+                            return Ok(Some((VirtualBlobResolution::Redirect(redirect), None)));
+                        }
+                    }
                     // A member without the blob (404) or any upstream error
                     // maps to `Err`; skip it and try the next candidate /
                     // member, preserving the existing member-selection walk.
@@ -7065,6 +7507,9 @@ async fn enforce_blob_scan_reblock(
     // image the manifest gate serves?" release below.
     let mut gated_scope: Vec<Uuid> = Vec::new();
     let mut scope_gate = crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny;
+    // `(member, nested virtual)` for every virtual between the requested one
+    // and a gated member (GHSA-cfmw-q8vq-q4gv).
+    let mut nested_on_path: Vec<(Uuid, Uuid)> = Vec::new();
     let status = if repo.repo_type == RepositoryType::Virtual {
         // UNFILTERED-ENFORCEMENT (#3323): this walk computes a DENY-set (the
         // scan-verdict blocklist), not a response body. Narrowing it by caller
@@ -7095,13 +7540,64 @@ async fn enforce_blob_scan_reblock(
             .is_proxy_scan_enabled(repo.id)
             .await
             .unwrap_or(true);
+        // A virtual nested between this one and a member is a pane an
+        // operator configures like any other: its `scan_on_proxy` keeps the
+        // gate on for the members under it, and it is an owner for the
+        // severity gate and the staleness release below, exactly as the
+        // requested virtual is (GHSA-cfmw-q8vq-q4gv).
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        let nested = match proxy_helpers::nested_virtuals_between(&state.db, repo.id, &member_ids)
+            .await
+        {
+            Ok(nested) => nested,
+            Err(_) => {
+                tracing::warn!(
+                    repo = %repo.key, digest = %lookup_digest,
+                    "nested virtual enumeration failed during blob scan-verdict check; withholding"
+                );
+                return Err(oci_error(
+                    StatusCode::LOCKED,
+                    "DENIED",
+                    "blob scan status is unavailable; retry shortly",
+                ));
+            }
+        };
+        let mut nested_enabled: std::collections::HashMap<Uuid, bool> =
+            std::collections::HashMap::new();
+        for (_, nested_id) in &nested {
+            if !nested_enabled.contains_key(nested_id) {
+                let enabled = scan_cfg
+                    .is_proxy_scan_enabled(*nested_id)
+                    .await
+                    .unwrap_or(true);
+                nested_enabled.insert(*nested_id, enabled);
+            }
+        }
         let mut gated_ids: Vec<Uuid> = Vec::with_capacity(members.len());
         for m in &members {
-            if virtual_enabled || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
+            let through_nested = nested
+                .iter()
+                .any(|(member, nested_id)| *member == m.id && nested_enabled[nested_id]);
+            if virtual_enabled
+                || through_nested
+                || blob_reblock_applies(&scan_cfg, m.repo_type.as_str(), m.id).await
             {
                 gated_ids.push(m.id);
                 ref_owners.push((m.repo_type.as_str(), m.id));
             }
+        }
+        // Only a nested virtual on the way to a member whose refs are gated
+        // is an owner: one on a sibling branch has no say over this blob, and
+        // counting it would refuse layers of a manifest its own chain serves.
+        nested_on_path = nested
+            .into_iter()
+            .filter(|(member, _)| gated_ids.contains(member))
+            .collect();
+        let mut owning_nested: Vec<Uuid> = nested_on_path.iter().map(|(_, n)| *n).collect();
+        owning_nested.sort();
+        owning_nested.dedup();
+        for nested_id in owning_nested {
+            ref_owners.push((repo.repo_type.as_str(), nested_id));
         }
         // #3025 OR-of-both-sides, applied to the #3259 staleness release
         // too: a fail-closed VIRTUAL keeps stale blocks on across its whole
@@ -7178,6 +7674,7 @@ async fn enforce_blob_scan_reblock(
                 &scan_cfg,
                 repo,
                 &ref_owners,
+                &nested_on_path,
                 &gated_scope,
                 lookup_digest,
                 scope_gate,
@@ -7342,6 +7839,18 @@ async fn enforce_hosted_blob_scope(
     }
 }
 
+/// An `oci_blobs` row the blob GC has not marked for its sweep (#6970).
+#[derive(sqlx::FromRow)]
+struct LiveBlob {
+    size_bytes: i64,
+    storage_key: String,
+}
+
+/// [`LiveBlob`] of repository `$1` and digest `$2`, or no row when the blob is
+/// absent or marked `pending_delete_at`.
+const LIVE_BLOB_SQL: &str = "SELECT size_bytes, storage_key FROM oci_blobs \
+     WHERE repository_id = $1 AND digest = $2 AND pending_delete_at IS NULL";
+
 async fn handle_head_blob(
     state: &SharedState,
     headers: &HeaderMap,
@@ -7420,13 +7929,15 @@ async fn handle_head_blob(
             return resp;
         }
     }
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        repo.id,
-        lookup_digest
-    )
-    .fetch_optional(&state.db)
-    .await;
+    // #6970: a blob marked for the GC sweep is not reported present. A client
+    // told it exists skips the upload, and the sweep could delete it before
+    // the manifest that needs it lands. The 404 makes the client upload it,
+    // and the upload clears the mark.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(repo.id)
+        .bind(&lookup_digest)
+        .fetch_optional(&state.db)
+        .await;
 
     match blob {
         Ok(Some(b)) => {
@@ -7536,6 +8047,8 @@ async fn handle_head_blob(
                     "application/octet-stream",
                     false,
                 ),
+                // The walk never redirects a HEAD (`is_head`)
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // HEAD: headers only. #3149 — build the EXACT response the
                     // matching GET would return and then drop the body, rather
@@ -8402,6 +8915,7 @@ async fn handle_get_blob(
                     "application/octet-stream",
                     true,
                 ),
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // #2274: stream the resolved member layer straight to the
                     // client (teed into the proxy cache) with the mandatory
@@ -8473,6 +8987,38 @@ async fn handle_get_blob(
 /// SAME repository is honoured too: it registers nothing but that link (the
 /// repository already holds the bytes and is charged for them), so a client
 /// can reuse a layer under a new image name without uploading it again.
+/// Lock a mount's source and target `oci_blobs` rows and report whether the
+/// mount may go ahead (#6970): the source row is still there and not marked
+/// for the GC sweep. The sweep deletes only a marked row, under this same
+/// lock, so a mount holding it cannot register bytes the sweep is reclaiming.
+///
+/// When the target does not share the source's object (filesystem
+/// repositories at different paths), the mount relies on the target's own
+/// copy, so the target's row must be there too: a missing one may have just
+/// been claimed by the sweep. The upsert that follows clears its mark under
+/// the lock taken here. Rows are locked in one order, so two mounts in
+/// opposite directions cannot deadlock.
+async fn lock_mount_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+    target_id: Uuid,
+    digest: &str,
+    shares_object: bool,
+) -> sqlx::Result<bool> {
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT repository_id, pending_delete_at IS NULL FROM oci_blobs \
+         WHERE repository_id = ANY($1) AND digest = $2 \
+         ORDER BY repository_id FOR UPDATE",
+    )
+    .bind(vec![source_id, target_id])
+    .bind(digest)
+    .fetch_all(&mut **tx)
+    .await?;
+    let source_live = rows.iter().any(|(id, live)| *id == source_id && *live);
+    let target_held = rows.iter().any(|(id, _)| *id == target_id);
+    Ok(source_live && (shares_object || target_held))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_mount_blob(
     state: &SharedState,
@@ -8515,14 +9061,14 @@ async fn try_mount_blob(
         }
     }
 
-    let blob = sqlx::query!(
-        "SELECT size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        source.id,
-        canonical
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()??;
+    // #6970: a source blob marked for the GC sweep is not mounted, as HEAD
+    // does not report it. The locked re-check below makes it final.
+    let blob = sqlx::query_as::<_, LiveBlob>(LIVE_BLOB_SQL)
+        .bind(source.id)
+        .bind(&canonical)
+        .fetch_optional(&state.db)
+        .await
+        .ok()??;
 
     // The object must already be readable through the TARGET's backend.
     let storage = state.storage_for_repo(target_location).ok()?;
@@ -8546,11 +9092,40 @@ async fn try_mount_blob(
             .body(Body::empty())
             .unwrap()
     };
+    // #6970: the storage probe above ran without a lock, and the sweep may
+    // have claimed the source row since. Lock the rows and re-check before
+    // anything is registered, so the mount either sees the sweep's claim and
+    // falls back to an upload, or holds the row the sweep must lock first.
+    let mut tx = state.db.begin().await.ok()?;
+    let shares_object = source.location.backend == target_location.backend
+        && (target_location.backend != "filesystem" || source.location == *target_location);
+    match lock_mount_rows(
+        &mut tx,
+        source.id,
+        target_repo_id,
+        &canonical,
+        shares_object,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                digest = %canonical,
+                "OCI blob mount declined: the blob is marked for or claimed by the GC sweep"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(digest = %canonical, "OCI blob mount row lock failed: {}", e);
+            return None;
+        }
+    }
     if source.id == target_repo_id {
         // Same repository: the bytes and their quota charge are already
         // here; only the target image's claim is new.
         if let Err(e) = crate::services::oci_image_scope::link_blob(
-            &state.db,
+            &mut *tx,
             target_repo_id,
             target_image,
             &canonical,
@@ -8558,6 +9133,10 @@ async fn try_mount_blob(
         .await
         {
             tracing::warn!(digest = %canonical, "OCI same-repository blob mount link failed: {}", e);
+            return None;
+        }
+        if let Err(e) = tx.commit().await {
+            tracing::warn!(digest = %canonical, "OCI same-repository blob mount commit failed: {}", e);
             return None;
         }
         tracing::debug!(
@@ -8571,7 +9150,6 @@ async fn try_mount_blob(
     // admitted against the target's storage quotas like an upload (#4422).
     // A denial answers 403; a failed check falls back to a normal upload, as
     // every other unsatisfiable mount does.
-    let mut tx = state.db.begin().await.ok()?;
     if let Err(outcome) = mount_quota_refusal(
         super::publish_quota::locked_oci_blob_denial(
             &mut tx,
@@ -9141,7 +9719,7 @@ async fn handle_patch_upload(
         }
     };
 
-    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id).await {
+    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id, claims.sub).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return oci_error(
@@ -9385,6 +9963,7 @@ async fn handle_cancel_upload(
         UPDATE oci_upload_sessions
         SET state = $4, state_token = $3, updated_at = NOW()
         WHERE id = $1 AND repository_id = $2
+          AND user_id = $6
           AND state = $5
         RETURNING storage_temp_key
         "#,
@@ -9394,16 +9973,19 @@ async fn handle_cancel_upload(
     .bind(cancel_state_token)
     .bind(UploadSessionState::Committing.as_str())
     .bind(UploadSessionState::Open.as_str())
+    .bind(claims.sub)
     .fetch_optional(&state.db)
     .await
     {
         Ok(Some(row)) => row,
         Ok(None) => {
+            // #7024: another user's session is not found, not "being modified".
             return match sqlx::query(
-                "SELECT state FROM oci_upload_sessions WHERE id = $1 AND repository_id = $2",
+                "SELECT state FROM oci_upload_sessions WHERE id = $1 AND repository_id = $2 AND user_id = $3",
             )
             .bind(session_id)
             .bind(repo.id)
+            .bind(claims.sub)
             .fetch_optional(&state.db)
             .await
             {
@@ -9598,7 +10180,7 @@ async fn handle_get_upload_status(
         return resp;
     }
 
-    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id).await {
+    let session = match fetch_oci_upload_session(&state.db, session_id, repo.id, claims.sub).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return oci_error(
@@ -9717,6 +10299,7 @@ async fn handle_complete_upload(
         &state.db,
         session_id,
         repo.id,
+        claims.sub,
         completion_state_token,
         &digest,
         image_name,
@@ -9735,6 +10318,7 @@ async fn handle_complete_upload(
         digest,
         requested_digest,
         session_id,
+        user_id: claims.sub,
         session,
         completion_state_token,
         storage,
@@ -9751,6 +10335,8 @@ struct OciUploadCompletionJob {
     digest: String,
     requested_digest: Sha256Digest,
     session_id: Uuid,
+    /// The caller, who owns the session: the claim matched on it (#7024).
+    user_id: Uuid,
     session: OciUploadSessionRecord,
     completion_state_token: Uuid,
     storage: Arc<dyn crate::storage::StorageBackend>,
@@ -9779,6 +10365,9 @@ impl OciUploadCompletionOutcome {
 /// PUT can wait for its result instead of failing the claim with 409.
 struct InflightOciUploadCompletion {
     state_token: Uuid,
+    /// The session's owner. Only a retry by the same user is answered from
+    /// this completion (#7024).
+    user_id: Uuid,
     digest: String,
     outcome: tokio::sync::watch::Receiver<Option<OciUploadCompletionOutcome>>,
 }
@@ -9809,6 +10398,7 @@ impl InflightOciUploadCompletionRegistration {
     fn register(
         repository_id: Uuid,
         session_id: Uuid,
+        user_id: Uuid,
         state_token: Uuid,
         digest: &str,
         outcome: tokio::sync::watch::Receiver<Option<OciUploadCompletionOutcome>>,
@@ -9818,6 +10408,7 @@ impl InflightOciUploadCompletionRegistration {
             key,
             InflightOciUploadCompletion {
                 state_token,
+                user_id,
                 digest: digest.to_string(),
                 outcome,
             },
@@ -9922,11 +10513,18 @@ async fn oci_blob_is_published(
 /// - A session that is open again (the first completion failed and released
 ///   it) or whose lease went stale is claimed by this request.
 ///
+/// All of it is for the session's owner (#7024). For another user the claim
+/// and the read find no session and a completion running here is not theirs
+/// to wait for, so the answer is the one an unknown session id gets: 404, or
+/// 201 when the digest is already a published blob of the repository.
+///
 /// `Ok` carries the claimed session; `Err` is the response to send.
+#[allow(clippy::too_many_arguments)]
 async fn claim_or_await_oci_upload_completion(
     db: &PgPool,
     session_id: Uuid,
     repository_id: Uuid,
+    user_id: Uuid,
     state_token: Uuid,
     digest: &str,
     image_name: &str,
@@ -9934,15 +10532,21 @@ async fn claim_or_await_oci_upload_completion(
 ) -> Result<OciUploadSessionRecord, Response> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if let Some(session) =
-            claim_oci_upload_session_for_completion(db, session_id, repository_id, state_token)
-                .await?
+        if let Some(session) = claim_oci_upload_session_for_completion(
+            db,
+            session_id,
+            repository_id,
+            user_id,
+            state_token,
+        )
+        .await?
         {
             return Ok(session);
         }
 
         let inflight = inflight_oci_upload_completions()
             .get(&(repository_id, session_id))
+            .filter(|entry| entry.user_id == user_id)
             .map(|entry| (entry.digest.clone(), entry.outcome.clone()));
         if let Some((inflight_digest, mut outcome)) = inflight {
             if inflight_digest != digest {
@@ -9968,7 +10572,7 @@ async fn claim_or_await_oci_upload_completion(
             }
         }
 
-        match fetch_oci_upload_session(db, session_id, repository_id).await? {
+        match fetch_oci_upload_session(db, session_id, repository_id, user_id).await? {
             None => {
                 if oci_blob_is_published(db, repository_id, digest).await? {
                     info!(
@@ -10015,6 +10619,7 @@ async fn run_claimed_oci_upload_completion(job: OciUploadCompletionJob) -> Respo
     let registration = InflightOciUploadCompletionRegistration::register(
         repository_id,
         session_id,
+        job.user_id,
         state_token,
         &job.digest,
         outcome_rx,
@@ -10078,6 +10683,7 @@ async fn complete_claimed_oci_upload(job: OciUploadCompletionJob) -> Response {
         digest,
         requested_digest,
         session_id,
+        user_id: _,
         session,
         completion_state_token,
         storage,
@@ -12786,15 +13392,20 @@ pub(crate) fn manifest_gate_serves_referrer(
 /// needed by an image the manifest gate serves? (#4380.)
 ///
 /// Answers over the same reference set the block was computed from
-/// (`gated_scope`: this repository, or a virtual's gated members). `Ok(false)`
+/// (`gated_scope`: this repository, or a virtual's gated members).
+/// `nested_on_path` names, for each member, the virtuals nested between the
+/// requested virtual and it; their scan action counts toward that member's
+/// posture like the requested virtual's does. `Ok(false)`
 /// keeps the block. A config read fault on an owner makes that owner's images
 /// count as not served (fail closed); a query fault is returned so the caller
 /// withholds with its usual `423`.
+#[allow(clippy::too_many_arguments)]
 async fn blob_needed_by_servable_image(
     state: &SharedState,
     scan_cfg: &crate::services::scan_config_service::ScanConfigService,
     repo: &OciRepoInfo,
     ref_owners: &[(&str, Uuid)],
+    nested_on_path: &[(Uuid, Uuid)],
     gated_scope: &[Uuid],
     blob_digest: &str,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
@@ -12843,12 +13454,32 @@ async fn blob_needed_by_servable_image(
             if *repo_type == RepositoryType::Local || *repo_type == RepositoryType::Staging {
                 ReferrerPosture::Hosted
             } else {
-                match scan_cfg.proxy_scan_action(*owner_id).await {
-                    Ok(a) => ReferrerPosture::Proxy(match virtual_action {
-                        Some(v) => stricter_proxy_scan_action(v, a),
-                        None => a,
-                    }),
-                    Err(_) => ReferrerPosture::Unknown,
+                // The member's own action, the requested virtual's, and that
+                // of every virtual nested between them: stricter wins, as the
+                // manifest gate combines them (`chain_policy`).
+                let mut sides = vec![*owner_id];
+                sides.extend(
+                    nested_on_path
+                        .iter()
+                        .filter(|(member, _)| member == owner_id)
+                        .map(|(_, nested)| *nested),
+                );
+                let mut combined = virtual_action;
+                let mut unreadable = false;
+                for side in sides {
+                    match scan_cfg.proxy_scan_action(side).await {
+                        Ok(a) => {
+                            combined = Some(match combined {
+                                Some(c) => stricter_proxy_scan_action(c, a),
+                                None => a,
+                            });
+                        }
+                        Err(_) => unreadable = true,
+                    }
+                }
+                match combined {
+                    Some(action) if !unreadable => ReferrerPosture::Proxy(action),
+                    _ => ReferrerPosture::Unknown,
                 }
             };
         postures.insert(*owner_id, posture);
@@ -13889,20 +14520,27 @@ async fn held_descriptor_sizes(
 /// so their `artifacts` rows exist by the time the index is tagged). Same
 /// join the `docker_tag` grouping endpoint uses (`fetch_index_child_sizes`
 /// in repositories.rs). Best-effort: sizing must not fail the push.
+///
+/// Each child counts once (#6845): every image name holding the child has
+/// its own `artifacts` row with the same checksum.
 pub(crate) async fn index_child_artifact_size_sum(
     db: &PgPool,
     repo_id: Uuid,
     parent_digest: &str,
 ) -> i64 {
     sqlx::query_scalar::<_, i64>(
-        r#"SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT
-           FROM oci_manifest_refs r
-           JOIN artifacts a
-             ON a.repository_id = r.repository_id
-            AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-            AND a.is_deleted = false
-           WHERE r.repository_id = $1
-             AND r.parent_digest = $2"#,
+        r#"SELECT COALESCE(SUM(c.size_bytes), 0)::BIGINT
+           FROM (
+               SELECT MAX(a.size_bytes) AS size_bytes
+               FROM oci_manifest_refs r
+               JOIN artifacts a
+                 ON a.repository_id = r.repository_id
+                AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                AND a.is_deleted = false
+               WHERE r.repository_id = $1
+                 AND r.parent_digest = $2
+               GROUP BY r.child_digest
+           ) c"#,
     )
     .bind(repo_id)
     .bind(parent_digest)
@@ -17130,6 +17768,7 @@ pub fn router(token_rate_limit: Option<LoginRateLimitState>) -> Router<SharedSta
         .route("/token", token_route)
         .route("/_catalog", get(handle_catalog))
         .fallback(catch_all)
+        .layer(axum::middleware::from_fn(scope_mirror_namespace))
         .layer(DefaultBodyLimit::disable())
 }
 
@@ -17160,10 +17799,13 @@ mod tests {
         let pool = crate::api::handlers::test_db_helpers::lazy_pool();
         pool.close().await;
 
-        let response = match fetch_oci_upload_session(&pool, Uuid::new_v4(), Uuid::new_v4()).await {
-            Ok(_) => panic!("a closed pool cannot read an upload session"),
-            Err(response) => response,
-        };
+        let response =
+            match fetch_oci_upload_session(&pool, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4())
+                .await
+            {
+                Ok(_) => panic!("a closed pool cannot read an upload session"),
+                Err(response) => response,
+            };
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -20747,6 +21389,29 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_official_image_on_docker_hub_with_default_port() {
+        assert_eq!(
+            super::normalize_docker_image("alpine", "https://registry-1.docker.io:443"),
+            "library/alpine"
+        );
+    }
+
+    #[test]
+    fn test_is_docker_hub_ignores_default_port() {
+        for host in [
+            "docker.io:443",
+            "registry-1.docker.io:443",
+            "index.docker.io:80",
+            "https://registry-1.docker.io:443/v2",
+        ] {
+            assert!(super::is_docker_hub(host), "{host}");
+        }
+        for host in ["docker.io:5000", "docker.io:4430", "docker.io.example:443"] {
+            assert!(!super::is_docker_hub(host), "{host}");
+        }
+    }
+
+    #[test]
     fn test_normalize_official_image_on_docker_hub() {
         assert_eq!(
             super::normalize_docker_image("alpine", "https://registry-1.docker.io"),
@@ -21350,6 +22015,51 @@ mod tests {
         // The handler must take the literal path, not the fallback.
     }
 
+    #[test]
+    fn test_upstream_serves_namespace() {
+        for upstream in ["https://registry-1.docker.io", "https://index.docker.io/"] {
+            assert!(
+                upstream_serves_namespace(upstream, "docker.io"),
+                "{upstream}"
+            );
+        }
+        assert!(upstream_serves_namespace(
+            "https://registry-1.docker.io",
+            "docker.io:443"
+        ));
+        assert!(upstream_serves_namespace("https://Quay.io/v2/", "quay.io"));
+        assert!(upstream_serves_namespace(
+            "https://registry.example:5000",
+            "registry.example:5000"
+        ));
+        // containerd names the host without the scheme's default port.
+        assert!(upstream_serves_namespace(
+            "https://registry.example:443",
+            "registry.example"
+        ));
+        assert!(upstream_serves_namespace(
+            "https://registry.example",
+            "registry.example:443"
+        ));
+        assert!(upstream_serves_namespace(
+            "http://registry.example",
+            "registry.example:80"
+        ));
+        assert!(!upstream_serves_namespace(
+            "http://registry.example",
+            "registry.example:443"
+        ));
+        assert!(!upstream_serves_namespace(
+            "https://registry.example:5000",
+            "registry.example"
+        ));
+        assert!(!upstream_serves_namespace("https://quay.io", "docker.io"));
+        assert!(!upstream_serves_namespace(
+            "https://ghcr.io.attacker.example",
+            "ghcr.io"
+        ));
+    }
+
     // -----------------------------------------------------------------------
     // Virtual-repo OCI delegation (PR #1419, refs #1348)
     //
@@ -21720,7 +22430,9 @@ mod tests {
                 assert_eq!(content.as_ref(), b"layer-bytes");
                 assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
             }
-            VirtualBlobResolution::Local { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Local { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("Remote variant constructed but a different variant matched");
             }
         }
@@ -21917,7 +22629,9 @@ mod tests {
                 assert_eq!(storage_key, "oci-blobs/sha256:abc");
                 assert_eq!(member.id, member_id);
             }
-            VirtualBlobResolution::Remote { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Remote { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("expected Local variant from local_blob_resolution");
             }
         }
@@ -24545,6 +25259,190 @@ mod virtual_blob_streaming_fallback_tests {
         drop(server);
         cleanup(&pool, &[virt_id, member_id]).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A Remote member whose proxy cache holds a fresh copy of the blob, on a
+    /// presign-capable cache backend (#7234). Returns the state, the cache
+    /// backend, the member's id and key, and the digest
+    async fn presigned_cached_member(
+        pool: &sqlx::PgPool,
+        upstream: &str,
+        presign: bool,
+    ) -> (
+        crate::api::SharedState,
+        std::sync::Arc<tdh::PresignMemBackend>,
+        Uuid,
+        String,
+        String,
+    ) {
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(pool.clone(), scope.clone());
+        let tmp = std::env::temp_dir().join(format!("oci-v7234-{}", Uuid::new_v4()));
+        let tmp = tmp.to_str().unwrap();
+        let state = if presign {
+            tdh::build_state_with_proxy_presigned(pool.clone(), tmp, proxy)
+        } else {
+            tdh::build_state_with_proxy(pool.clone(), tmp, proxy)
+        };
+        let (member_id, member_key) = insert_remote_repo(pool, upstream).await;
+        let digest = format!("sha256:{}", sha256_hex(b"cached-body"));
+        let path = upstream_blob_path("myimage", &digest);
+        let content_key = crate::services::proxy_service::ProxyService::cache_storage_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        backend.seed_fresh_entry(&content_key, &meta_key);
+        (state, backend, member_id, member_key, digest)
+    }
+
+    async fn get_blob(
+        state: &crate::api::SharedState,
+        virt_key: &str,
+        digest: &str,
+    ) -> (StatusCode, Bytes, HeaderMap) {
+        let image = format!("{virt_key}/myimage");
+        let resp =
+            super::handle_get_blob(state, &anon_headers(), "http://localhost", &image, digest)
+                .await;
+        tdh::collect_response(resp).await
+    }
+
+    /// #7234: a Virtual resolving a Remote member's fresh cached blob answers
+    /// the same presigned 307 a direct pull of the member gets, also when the
+    /// member sits under a nested Virtual. HEAD still answers 200.
+    ///
+    /// FAILS ON MAIN (200, the cached layer streamed through the backend).
+    #[tokio::test]
+    async fn virtual_redirects_a_remote_members_cached_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let (state, _backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        let (outer_id, outer_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, outer_id, virt_id, 1).await;
+
+        let mut failures = Vec::new();
+        for key in [&virt_key, &outer_key] {
+            let (status, body, headers) = get_blob(&state, key, &digest).await;
+            let location = tdh::header_str(&headers, LOCATION).unwrap_or_default();
+            let dcd = tdh::header_str(
+                &headers,
+                axum::http::header::HeaderName::from_static("docker-content-digest"),
+            );
+            if status != StatusCode::TEMPORARY_REDIRECT
+                || !body.is_empty()
+                || !location.contains("X-Amz-Signature")
+                || !location.contains(&format!("{member_key}/v2/myimage/blobs/{digest}"))
+                || dcd.as_deref() != Some(digest.as_str())
+            {
+                failures.push(format!("{key}: {status} location={location:?} dcd={dcd:?}"));
+            }
+        }
+        let head = super::handle_head_blob(
+            &state,
+            &anon_headers(),
+            "http://localhost",
+            &format!("{virt_key}/myimage"),
+            &digest,
+        )
+        .await;
+        let (head_status, _, head_headers) = tdh::collect_response(head).await;
+
+        cleanup(&pool, &[outer_id, virt_id, member_id]).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(head_status, StatusCode::OK, "HEAD must never redirect");
+        assert!(tdh::header_str(&head_headers, LOCATION).is_none());
+    }
+
+    /// #7234: the redirect never gets past what the streaming serve refuses.
+    /// A copy inside its Package Age Policy hold answers the hold, a member
+    /// the caller cannot read is not signed, and without presigned downloads
+    /// the cached layer streams as before.
+    #[tokio::test]
+    async fn virtual_does_not_redirect_a_refused_member_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let mut ids = Vec::new();
+        let mut got = Vec::new();
+
+        let (state, backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        tdh::enable_proxy_quarantine(&pool, member_id, 60 * 24).await;
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let path = upstream_blob_path("myimage", &digest);
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let mut meta: crate::services::proxy_service::CacheMetadata =
+            serde_json::from_slice(&tdh::fresh_cache_sidecar_bytes()).unwrap();
+        meta.quarantine_until = Some(chrono::Utc::now() + chrono::Duration::days(1));
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .insert(meta_key, Bytes::from(serde_json::to_vec(&meta).unwrap()));
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("held", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+            .bind(member_id)
+            .execute(&pool)
+            .await
+            .expect("make member private");
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("private member", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), false).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("presign off", get_blob(&state, &virt_key, &digest).await));
+
+        cleanup(&pool, &ids).await;
+        let got: Vec<_> = got
+            .iter()
+            .map(|(case, (status, body, headers))| {
+                (
+                    *case,
+                    *status,
+                    tdh::header_str(headers, LOCATION).is_some(),
+                    &body[..] == b"cached-body",
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("held", StatusCode::CONFLICT, false, false),
+                ("private member", StatusCode::NOT_FOUND, false, false),
+                ("presign off", StatusCode::OK, false, true),
+            ],
+            "(case, status, redirected, layer served)"
+        );
     }
 
     /// `handle_head_blob` for the same virtual member returns 200 + headers
@@ -28113,6 +29011,279 @@ mod manifest_digest_db_tests {
             "the untagged index pulls by digest"
         );
         assert_eq!(child_get, StatusCode::OK, "and so does its child");
+    }
+
+    // -----------------------------------------------------------------
+    // #6845: one image under two names in one repository.
+    // -----------------------------------------------------------------
+
+    /// Push the same two-platform image under `image:tag` (children by
+    /// digest, then the index by tag) and return the image size: each
+    /// child's config and layer, counted once.
+    async fn push_two_platform_image(rig: &ScopeRig, image: &str, tag: &str) -> i64 {
+        let mut entries = Vec::new();
+        let mut image_size = 0i64;
+        for arch in ["amd64", "arm64"] {
+            let config = format!("{{\"architecture\":\"{arch}\",\"issue\":6845}}").into_bytes();
+            let layer = format!("6845 layer bytes for {arch}")
+                .repeat(16)
+                .into_bytes();
+            rig.push_blob(image, &config).await;
+            rig.push_blob(image, &layer).await;
+            let child = scope_image_manifest(&config, &layer, &format!("6845-{arch}"));
+            let digest = sha256_digest(&child);
+            rig.push_manifest(image, &digest, SCOPE_MANIFEST_CT, &child)
+                .await;
+            image_size += (config.len() + layer.len()) as i64;
+            entries.push(serde_json::json!({
+                "mediaType": SCOPE_MANIFEST_CT,
+                "digest": digest,
+                "size": child.len(),
+                "platform": {"architecture": arch, "os": "linux"},
+            }));
+        }
+        let index = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": entries,
+            }))
+            .unwrap(),
+        );
+        rig.push_manifest(image, tag, SCOPE_INDEX_CT, &index).await;
+        image_size
+    }
+
+    /// `size_bytes` of every package `GET /api/v1/packages` lists for the
+    /// repository, by name.
+    async fn listed_package_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/?repository_key={}&search=size-repro",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `total_size_bytes` of every tag the Artifacts tab lists with
+    /// `group_by=docker_tag`, by `image:tag`.
+    async fn grouped_tag_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::repositories::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/{}/artifacts?group_by=docker_tag",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("artifacts json");
+        v["docker_tags"]
+            .as_array()
+            .expect("docker_tags")
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}:{}",
+                        t["image"].as_str().unwrap(),
+                        t["tag"].as_str().unwrap()
+                    ),
+                    t["total_size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_in_packages_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let listed = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            listed,
+            [
+                ("size-repro/a".to_string(), size),
+                ("size-repro/b".to_string(), size)
+            ]
+            .into(),
+            "the second name must not record the image twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_grouped_by_tag_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let grouped = grouped_tag_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            grouped,
+            [
+                ("size-repro/a:1".to_string(), size),
+                ("size-repro/b:1".to_string(), size)
+            ]
+            .into(),
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_one_name_delists_it_while_the_other_holds_the_image_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 \
+             AND path LIKE 'v2/size-repro/b/%' AND is_deleted = false ORDER BY path",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&rig.fx.pool)
+        .await
+        .expect("b's artifacts");
+        assert_eq!(paths.len(), 3, "the index and two children: {paths:?}");
+        for path in &paths {
+            let app = tdh::router_with_auth(
+                crate::api::handlers::repositories::router(),
+                rig.fx.state.clone(),
+                tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+            );
+            let (status, body) = tdh::send(
+                app,
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/{}/artifacts/{path}", rig.fx.repo_key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "delete {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let after_delete = listed_package_sizes(&rig).await;
+        // Another push of the same index under the remaining name.
+        push_two_platform_image(&rig, "size-repro/a", "1").await;
+        let after_repush = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        let only_a: std::collections::BTreeMap<String, i64> =
+            [("size-repro/a".to_string(), size)].into();
+        assert_eq!(after_delete, only_a, "the deleted name leaves the listing");
+        assert_eq!(
+            after_repush, only_a,
+            "and stays out when the other name pushes the same index"
+        );
+    }
+
+    /// Migration 482 lowers a size recorded once per name to the image size
+    /// and leaves a smaller one, a larger one that is no multiple and a
+    /// single-platform image alone. Run in a transaction that is rolled back,
+    /// so other tests never see its writes.
+    #[tokio::test]
+    async fn migration_482_resizes_a_tag_recorded_once_per_name_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        rig.push_image("size-repro/c", "1", "6845-single").await;
+        push_two_platform_image(&rig, "size-repro/d", "1").await;
+        let mut tx = rig.fx.pool.begin().await.expect("begin");
+        // A smaller value, what main recorded for the second name, an image
+        // manifest's own size, and a larger value that is no multiple.
+        for (name, recorded) in [
+            ("size-repro/a", size - 1),
+            ("size-repro/b", 2 * size),
+            ("size-repro/c", 7),
+            ("size-repro/d", size + 1),
+        ] {
+            sqlx::query(
+                "UPDATE package_versions pv SET size_bytes = $3 FROM packages p \
+                 WHERE pv.package_id = p.id AND p.repository_id = $1 AND p.name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed version size");
+            sqlx::query(
+                "UPDATE packages SET size_bytes = $3 WHERE repository_id = $1 AND name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed package size");
+        }
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/482_oci_index_package_size_once_per_child.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration 482");
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT p.name, p.size_bytes, pv.size_bytes FROM packages p \
+             JOIN package_versions pv ON pv.package_id = p.id \
+             WHERE p.repository_id = $1 ORDER BY p.name",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("sizes");
+        tx.rollback().await.expect("rollback");
+        rig.teardown().await;
+
+        assert_eq!(
+            rows,
+            vec![
+                ("size-repro/a".to_string(), size - 1, size - 1),
+                ("size-repro/b".to_string(), size, size),
+                ("size-repro/c".to_string(), 7, 7),
+                ("size-repro/d".to_string(), size + 1, size + 1),
+            ]
+        );
     }
 }
 
@@ -40347,6 +41518,430 @@ mod cross_repo_session_regression_tests {
 
         cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
     }
+
+    /// #7024: an upload session belongs to the user who started it. A second
+    /// user with push access to the same repository gets the unknown-session
+    /// 404 on PATCH, GET, PUT and DELETE; the session is left as it was, and
+    /// its owner can still read and complete it.
+    #[tokio::test]
+    async fn upload_session_is_bound_to_its_owner_7024() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, owner_name, owner_password) = create_pushable_user(&pool).await;
+        let (other_id, other_name, other_password) = create_pushable_user(&pool).await;
+        let (repo_id, key, storage) = create_docker_repo(&pool, "owner").await;
+        let state = tdh::build_state(pool.clone(), storage.to_str().unwrap());
+        let owner = basic_auth(&owner_name, &owner_password);
+        let other = basic_auth(&other_name, &other_password);
+        let make_app = || router(None).with_state(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/{}/myimage/blobs/uploads/", key))
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let session_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM oci_upload_sessions WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("session row exists");
+        let session_url = format!("/{}/myimage/blobs/uploads/{}", key, session_id);
+
+        let chunk = b"owner-chunk".to_vec();
+        let digest = format!("sha256:{}", sha256_hex(&chunk));
+        let req = Request::builder()
+            .method("PATCH")
+            .uri(&session_url)
+            .header("Authorization", &owner)
+            .body(Body::from(chunk.clone()))
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+
+        let put_url = format!("{}?digest={}", session_url, digest);
+        for (method, uri, body) in [
+            ("PATCH", session_url.clone(), b"intruder".to_vec()),
+            ("GET", session_url.clone(), Vec::new()),
+            ("PUT", put_url.clone(), Vec::new()),
+            ("DELETE", session_url.clone(), Vec::new()),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", &other)
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                make_app().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "{method} on another user's upload session must be 404 (#7024)"
+            );
+            let (state_now, bytes_now): (String, i64) = sqlx::query_as(
+                "SELECT state, bytes_received FROM oci_upload_sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the session survives a foreign request");
+            assert_eq!(
+                (state_now.as_str(), bytes_now),
+                ("open", chunk.len() as i64),
+                "{method} by another user must leave the session untouched"
+            );
+        }
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(&session_url)
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::NO_CONTENT,
+            "the owner still reads the upload status"
+        );
+        let req = Request::builder()
+            .method("PUT")
+            .uri(&put_url)
+            .header("Authorization", &owner)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app().oneshot(req).await.unwrap().status(),
+            StatusCode::CREATED,
+            "the owner still completes the upload"
+        );
+
+        cleanup_all(&pool, &[repo_id], owner_id, &[storage]).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(other_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// #7024: a completion running on this replica answers a retried PUT of
+    /// the same digest with its own result (#4902), but only for the user who
+    /// owns the session. Another user sending that PUT gets the unknown-session
+    /// 404, not the owner's response.
+    #[tokio::test]
+    async fn inflight_completion_is_not_replayed_to_another_user_7024() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, _, _) = create_pushable_user(&pool).await;
+        let (other_id, _, _) = create_pushable_user(&pool).await;
+        let (repo_id, _key, storage) = create_docker_repo(&pool, "inflight").await;
+        let session_id = Uuid::new_v4();
+        let state_token = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO oci_upload_sessions (id, repository_id, user_id, bytes_received, storage_temp_key, state, state_token) VALUES ($1, $2, $3, 0, $4, 'committing', $5)",
+        )
+        .bind(session_id)
+        .bind(repo_id)
+        .bind(owner_id)
+        .bind(upload_storage_key(&session_id))
+        .bind(state_token)
+        .execute(&pool)
+        .await
+        .expect("insert a session whose completion is running");
+
+        let digest = format!("sha256:{}", sha256_hex(b"never-published"));
+        let (_outcome_tx, outcome_rx) =
+            tokio::sync::watch::channel(Some(OciUploadCompletionOutcome {
+                status: StatusCode::CREATED,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            }));
+        let _registration = InflightOciUploadCompletionRegistration::register(
+            repo_id,
+            session_id,
+            owner_id,
+            state_token,
+            &digest,
+            outcome_rx,
+        );
+
+        let as_user = |user_id: Uuid| {
+            let pool = pool.clone();
+            let digest = digest.clone();
+            async move {
+                claim_or_await_oci_upload_completion(
+                    &pool,
+                    session_id,
+                    repo_id,
+                    user_id,
+                    Uuid::new_v4(),
+                    &digest,
+                    "myimage",
+                    Duration::ZERO,
+                )
+                .await
+                .map(|_| ())
+                .expect_err("the session is held by a running completion")
+                .status()
+            }
+        };
+        assert_eq!(
+            as_user(other_id).await,
+            StatusCode::NOT_FOUND,
+            "another user must not be answered from the owner's completion"
+        );
+        assert_eq!(
+            as_user(owner_id).await,
+            StatusCode::CREATED,
+            "the owner's retry is answered with the completion's result"
+        );
+
+        cleanup_all(&pool, &[repo_id], owner_id, &[storage]).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(other_id)
+            .execute(&pool)
+            .await;
+    }
+
+    async fn head_blob(
+        state: &SharedState,
+        repo_key: &str,
+        image: &str,
+        auth: &str,
+        digest: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("HEAD")
+            .uri(format!("/{}/{}/blobs/{}", repo_key, image, digest))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn mount_blob(
+        state: &SharedState,
+        target: &str,
+        auth: &str,
+        digest: &str,
+        from: &str,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/{}/blobs/uploads/?mount={}&from={}",
+                target, digest, from
+            ))
+            .header("Authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        router(None)
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Stamp the blob GC's sweep mark on a blob, as its mark phase does.
+    async fn mark_for_sweep(pool: &PgPool, repo_id: Uuid, digest: &str) {
+        sqlx::query(
+            "UPDATE oci_blobs SET pending_delete_at = NOW() - INTERVAL '2 hours' \
+             WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .expect("mark blob for sweep");
+    }
+
+    async fn blob_rows(pool: &PgPool, repo_id: Uuid, digest: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// #6970 (O1): `HEAD` answered 200 for a blob the GC had marked, so the
+    /// client skipped its upload, the sweep deleted it and the manifest that
+    /// needed it was still accepted. A marked blob answers 404, and the upload
+    /// the client then makes clears the mark.
+    #[tokio::test]
+    async fn head_on_a_blob_marked_for_sweep_answers_404_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_docker_repo(&pool, "head6970").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-blob-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+
+        let live = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        mark_for_sweep(&pool, repo_id, &digest).await;
+        let marked = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+        push_blob(&state, &repo_key, &auth, body.as_bytes()).await;
+        let reuploaded = head_blob(&state, &repo_key, "myimage", &auth, &digest).await;
+
+        cleanup_all(&pool, &[repo_id], user_id, &[storage_dir]).await;
+        assert_eq!(live, StatusCode::OK, "an unmarked blob is present");
+        assert_eq!(
+            marked,
+            StatusCode::NOT_FOUND,
+            "a blob marked for the sweep must not be reported present"
+        );
+        assert_eq!(
+            reuploaded,
+            StatusCode::OK,
+            "the upload the 404 triggers clears the mark"
+        );
+    }
+
+    /// #6970 (O2): a mount from a blob marked for the sweep registered it for
+    /// the target, then the sweep deleted the bytes. Both a cross-repository
+    /// and a same-repository mount now fall back to an upload session (202).
+    #[tokio::test]
+    async fn mount_from_a_blob_marked_for_sweep_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "mnt6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "mnt6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("marked-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+        mark_for_sweep(&pool, src_id, &digest).await;
+
+        let cross = mount_blob(
+            &state,
+            &format!("{dst_key}/myimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+        let same = mount_blob(
+            &state,
+            &format!("{src_key}/otherimage"),
+            &auth,
+            &digest,
+            &format!("{src_key}/myimage"),
+        )
+        .await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            cross,
+            StatusCode::ACCEPTED,
+            "a cross-repository mount of a marked blob must fall back to an upload session"
+        );
+        assert_eq!(target_rows, 0, "the declined mount registers nothing");
+        assert_eq!(
+            same,
+            StatusCode::ACCEPTED,
+            "a same-repository mount of a marked blob must fall back to an upload session"
+        );
+    }
+
+    /// #6970 (O2): the mount read the source row without a lock, so a sweep
+    /// that claimed the row after that read still let the mount register the
+    /// blob for the target while the sweep deleted its bytes. The open
+    /// transaction below holds the source row as the sweep's claim does and
+    /// deletes it. The mount must wait for it and fall back to an upload.
+    #[tokio::test]
+    async fn mount_racing_the_sweep_claim_falls_back_to_an_upload_6970() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _gc_guard = tdh::blob_gc_serial_lock().await;
+        let (user_id, username, password) = create_pushable_user(&pool).await;
+        let (src_id, src_key, storage_dir) = create_docker_repo(&pool, "race6970src").await;
+        let (dst_id, dst_key) =
+            create_docker_repo_sharing_storage(&pool, "race6970dst", &storage_dir).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let auth = basic_auth(&username, &password);
+        let body = format!("racing-mount-{}", Uuid::new_v4());
+        let digest = push_blob(&state, &src_key, &auth, body.as_bytes()).await;
+
+        let mut claim = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM oci_blobs WHERE repository_id = $1 AND digest = $2 FOR UPDATE")
+            .bind(src_id)
+            .bind(&digest)
+            .fetch_all(&mut *claim)
+            .await
+            .unwrap();
+
+        let mount = tokio::spawn({
+            let state = state.clone();
+            let auth = auth.clone();
+            let digest = digest.clone();
+            let target = format!("{dst_key}/myimage");
+            let from = format!("{src_key}/myimage");
+            async move { mount_blob(&state, &target, &auth, &digest, &from).await }
+        });
+        // Let the mount reach the source row lock. A mount that never takes
+        // it finishes instead, and the asserts below catch that.
+        for _ in 0..100 {
+            if mount.is_finished() {
+                break;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE '%ORDER BY repository_id FOR UPDATE%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+            .bind(src_id)
+            .bind(&digest)
+            .execute(&mut *claim)
+            .await
+            .unwrap();
+        claim.commit().await.unwrap();
+
+        let status = mount.await.unwrap();
+        let target_rows = blob_rows(&pool, dst_id, &digest).await;
+
+        cleanup_all(&pool, &[src_id, dst_id], user_id, &[storage_dir]).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a mount whose source row the sweep claimed must fall back to an upload session"
+        );
+        assert_eq!(
+            target_rows, 0,
+            "the mount must not register a blob the sweep is deleting"
+        );
+    }
 }
 
 // ===========================================================================
@@ -46983,8 +48578,7 @@ mod proxy_scan_block_tests {
     async fn proxy_download_rows(pool: &sqlx::PgPool, repo_id: Uuid) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM proxy_download_statistics s \
-             JOIN proxy_cache_artifacts a ON a.id = s.proxy_cache_id \
-             WHERE a.repository_id = $1",
+             WHERE s.repository_id = $1",
         )
         .bind(repo_id)
         .fetch_one(pool)
@@ -48800,6 +50394,136 @@ mod virtual_scan_gate_tests {
         );
     }
 
+    /// GHSA-cfmw-q8vq-q4gv at the blob seam: only a virtual NESTED between
+    /// the requested virtual and the member enables scanning. A layer of the
+    /// vulnerable image pulled by digest through the outer virtual is still
+    /// blocked; the clean sibling is the positive control, and with the nested
+    /// virtual's scanning off again the same pull serves.
+    #[tokio::test]
+    async fn blob_via_outer_virtual_honours_a_nested_virtuals_scanning() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnest").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        let get = |digest: String| {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        let before = get(fx.vuln_cfg.clone()).await;
+        // Only the nested virtual enables scanning.
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let vuln_status = get(fx.vuln_cfg.clone()).await;
+        let clean_status = get(fx.clean_cfg.clone()).await;
+        sqlx::query("UPDATE scan_configs SET scan_on_proxy = false WHERE repository_id = $1")
+            .bind(fx.virt_id)
+            .execute(&fx.pool)
+            .await
+            .expect("disable scan_on_proxy on the nested virtual");
+        let after_disable = get(fx.vuln_cfg.clone()).await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            before,
+            StatusCode::OK,
+            "control: with scanning off everywhere the blob serves through the outer virtual"
+        );
+        assert_eq!(
+            vuln_status,
+            StatusCode::FORBIDDEN,
+            "a nested virtual's scanning must keep the blob blocked through the outer virtual"
+        );
+        assert_eq!(
+            clean_status,
+            StatusCode::OK,
+            "the clean sibling still serves"
+        );
+        assert_eq!(
+            after_disable,
+            StatusCode::OK,
+            "with the nested virtual's scanning off the blob serves again"
+        );
+    }
+
+    /// GHSA-cfmw-q8vq-q4gv, the #4380 release: a layer of a vulnerable image
+    /// is handed out when another image that references it would be served.
+    /// Whether that other, unscanned image would be served depends on the scan
+    /// action of every virtual on the way to the member, so a fail-closed
+    /// NESTED virtual keeps the layer blocked through the outer virtual, and a
+    /// fail-open one releases it.
+    #[tokio::test]
+    async fn blob_release_through_an_outer_virtual_follows_the_nested_virtuals_action() {
+        let Some(fx) = VirtualBlobFixture::setup("remote", "vnrel").await else {
+            return;
+        };
+        let (outer_id, outer_key) = insert_virtual(&fx.pool).await;
+        link_member(&fx.pool, outer_id, fx.virt_id).await;
+        // A second image, never scanned, shares the vulnerable image's config.
+        let unscanned = format!("sha256:{:0>64}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'config')",
+        )
+        .bind(&unscanned)
+        .bind(&fx.vuln_cfg)
+        .bind(fx.member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("shared blob ref");
+        let get = || {
+            let state = fx.state.clone();
+            let name = format!("{outer_key}/app");
+            let digest = fx.vuln_cfg.clone();
+            async move { pull(&state, &name, "blobs", &digest).await.status() }
+        };
+
+        enable_proxy_scan(&fx.pool, fx.virt_id, "fail_open").await;
+        let fail_open = get().await;
+        sqlx::query(
+            "UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = $1",
+        )
+        .bind(fx.virt_id)
+        .execute(&fx.pool)
+        .await
+        .expect("nested virtual fail_closed");
+        let fail_closed = get().await;
+
+        let _ = sqlx::query("DELETE FROM manifest_blob_refs WHERE manifest_digest = $1")
+            .bind(&unscanned)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(outer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            fail_open,
+            StatusCode::OK,
+            "control: a fail-open chain serves the unscanned image, so the shared layer is released"
+        );
+        assert_eq!(
+            fail_closed,
+            StatusCode::FORBIDDEN,
+            "a fail-closed nested virtual would not serve the unscanned image, so the layer stays blocked"
+        );
+    }
+
     /// The OR, direction 2 (#3105 Bug 2 through a virtual): with scanning off
     /// on BOTH the virtual and its proxy member, the previously-flagged blob
     /// serves again. The same fixture carries the positive control — the block
@@ -49089,6 +50813,7 @@ mod content_encoding_forwarding_tests {
             content_length: Some(len),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: encoding.map(str::to_owned),
             commit_sha: None,
             stale_since: None,
@@ -51304,6 +53029,679 @@ mod oci_read_authz_tests {
              (status, content-type, body) for an existing private repository and for an \
              unknown key, once the client's own key string is normalised out"
         );
+    }
+
+    /// Turn `AK_OCI_NS_MIRROR_ROUTING` on for this test process and return
+    /// what [`ns_mirror_routing`] then reads. It caches its first read, so this
+    /// runs before the first resolution; nextest runs each test in its own
+    /// process, and the caller asserts the returned value as a fixture.
+    fn enable_ns_mirror_routing() -> bool {
+        std::env::set_var("AK_OCI_NS_MIRROR_ROUTING", "true");
+        ns_mirror_routing()
+    }
+
+    /// containerd's registry-mirror protocol sends `/v2/<image>/...?ns=<registry>`.
+    /// With `AK_OCI_NS_MIRROR_ROUTING` on, through the real `/v2` router: a
+    /// read is served by the one OCI Remote whose upstream is the `ns`
+    /// registry; a path naming a repository is served as addressed only
+    /// without `ns` or with an `ns` naming this registry (here, the `Host` the
+    /// request was sent to, with its default port); an unknown registry, even
+    /// on a path naming a repository, a registry two Remotes proxy, and a
+    /// write fail closed as a key naming no repository.
+    #[tokio::test]
+    async fn test_ns_routes_containerd_mirror_reads_to_the_matching_remote() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let host = format!("ns-{}.example.test", Uuid::new_v4());
+        let shared = format!("ns-shared-{}.example.test", Uuid::new_v4());
+        // The fixture repository, with its stored blob, becomes a public
+        // Remote of `host`.
+        sqlx::query(
+            "UPDATE repositories SET repo_type = 'remote', upstream_url = $2, is_public = true \
+             WHERE id = $1",
+        )
+        .bind(f.repo_id)
+        .bind(format!("https://{host}"))
+        .execute(&f.pool)
+        .await
+        .expect("make the fixture a remote");
+        // A non-OCI Remote of the same registry is no candidate; two OCI
+        // Remotes of one registry are ambiguous.
+        let mut others = Vec::new();
+        for (format, upstream) in [("pypi", &host), ("docker", &shared), ("docker", &shared)] {
+            let (id, _, dir) = tdh::create_repo(&f.pool, "remote", format).await;
+            sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+                .bind(id)
+                .bind(format!("https://{upstream}"))
+                .execute(&f.pool)
+                .await
+                .expect("set upstream_url");
+            others.push((id, dir));
+        }
+        let admin = f.add_user(true).await;
+        let admin_bearer = f.bearer(admin).await;
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let blob = |ns: &str| format!("/library/{IMAGE}/blobs/{}?ns={ns}", f.blob_digest);
+
+        let routed = f.call("GET", blob(&host), &anon).await;
+        let addressed = f.call("GET", f.blob_path(), &anon).await;
+        let this_registry = format!("ak-{}.example.test", Uuid::new_v4());
+        let addressed_to_this_registry = tdh::send(
+            router(None).with_state(f.state.clone()),
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?ns={this_registry}", f.blob_path()))
+                .header(axum::http::header::HOST, format!("{this_registry}:443"))
+                .header(AUTHORIZATION, &anon)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await;
+        let addressed_to_unknown = f
+            .call(
+                "GET",
+                format!("{}?ns=unknown.example.test", f.blob_path()),
+                &anon,
+            )
+            .await;
+        let unknown = f.call("GET", blob("unknown.example.test"), &anon).await;
+        let ambiguous = f.call("GET", blob(&shared), &anon).await;
+        let push = f
+            .call(
+                "POST",
+                format!("/library/{IMAGE}/blobs/uploads/?ns={host}"),
+                &admin_bearer,
+            )
+            .await;
+
+        for (id, dir) in &others {
+            tdh::cleanup_member_repo(&f.pool, *id, dir).await;
+        }
+        f.teardown().await;
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        assert_eq!(
+            routed.0,
+            StatusCode::OK,
+            "served by the Remote of the `ns` registry"
+        );
+        assert_eq!(routed.1.as_ref(), LAYER_BODY);
+        assert_eq!(
+            addressed.0,
+            StatusCode::OK,
+            "without `ns`, a path naming a repository is served as addressed"
+        );
+        assert_eq!(
+            addressed_to_this_registry.0,
+            StatusCode::OK,
+            "an `ns` naming this registry is served as addressed"
+        );
+        assert_eq!(
+            addressed_to_unknown.0,
+            StatusCode::UNAUTHORIZED,
+            "`ns` decides the registry: a path naming a repository is not served for a \
+             registry no Remote proxies"
+        );
+        assert_eq!(
+            unknown.0,
+            StatusCode::UNAUTHORIZED,
+            "a registry no Remote proxies is answered as an unknown key"
+        );
+        assert_eq!(
+            ambiguous.0,
+            StatusCode::UNAUTHORIZED,
+            "a registry two Remotes proxy fails closed"
+        );
+        assert_eq!(
+            push.0,
+            StatusCode::NOT_FOUND,
+            "writes are never routed by `ns`"
+        );
+    }
+
+    /// One `/v2` request through `f`'s router, reduced to `(status,
+    /// [WWW-Authenticate, Content-Type, Docker-Distribution-Api-Version,
+    /// Content-Length], body)` with the client's own `key` normalised out, for
+    /// the #3730 comparisons of a private repository's key and a missing one.
+    async fn ns_probe(
+        f: &ReadFixture,
+        method: &str,
+        path: String,
+        key: &str,
+        auth: &str,
+    ) -> (StatusCode, Vec<Option<String>>, String) {
+        let (status, body, headers) = f.call_with_headers(method, path, auth).await;
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).replace(key, "<key>"))
+        };
+        let headers = vec![
+            header("WWW-Authenticate"),
+            header("Content-Type"),
+            header("Docker-Distribution-Api-Version"),
+            header("Content-Length"),
+        ];
+        let body = String::from_utf8_lossy(&body).replace(key, "<key>");
+        (status, headers, body)
+    }
+
+    /// Resolve a read of `image_name` as the `/v2` middleware scopes a
+    /// request carrying `?ns=<ns>`, an `ns` naming another registry.
+    async fn resolve_read_with_ns(pool: &PgPool, image_name: &str, ns: &str) -> Option<String> {
+        resolve_read_scoped(pool, image_name, ns, false).await
+    }
+
+    async fn resolve_read_scoped(
+        pool: &PgPool,
+        image_name: &str,
+        ns: &str,
+        names_this_registry: bool,
+    ) -> Option<String> {
+        let scoped = MirrorNamespace {
+            registry: ns.to_owned(),
+            names_this_registry,
+        };
+        match MIRROR_NAMESPACE
+            .scope(Some(scoped), resolve_repo_inner(pool, image_name))
+            .await
+        {
+            Ok(resolved) => resolved.map(|(repo, _)| repo.key),
+            Err(_) => panic!("resolving {image_name} with ns={ns} failed"),
+        }
+    }
+
+    #[test]
+    fn test_ns_names_this_registry() {
+        use axum::http::{HeaderValue, Uri};
+        let names =
+            |ns: &str, external: Option<&str>, headers: &[(&'static str, &str)], uri: &str| {
+                let mut map = HeaderMap::new();
+                for (name, value) in headers {
+                    map.insert(*name, HeaderValue::from_str(value).expect("header"));
+                }
+                ns_names_this_registry(ns, external, &map, &uri.parse::<Uri>().expect("uri"))
+            };
+        let path = "/v2/lumnus/app/manifests/1";
+        // AK_EXTERNAL_URL, with or without the scheme's default port.
+        assert!(names("ak.example", Some("https://AK.example"), &[], path));
+        assert!(names(
+            "ak.example:443",
+            Some("https://ak.example/"),
+            &[],
+            path
+        ));
+        assert!(names(
+            "ak.example:8443",
+            Some("https://ak.example:8443"),
+            &[],
+            path
+        ));
+        assert!(!names(
+            "ak.example",
+            Some("https://ak.example:8443"),
+            &[],
+            path
+        ));
+        // The host the request was addressed to.
+        assert!(names(
+            "ak.example",
+            None,
+            &[("host", "ak.example:443")],
+            path
+        ));
+        assert!(names("ak.example", None, &[("host", "AK.example")], path));
+        assert!(names(
+            "ak.example",
+            None,
+            &[
+                ("host", "ak-internal:8080"),
+                ("x-forwarded-host", "edge.example, ak.example")
+            ],
+            path
+        ));
+        assert!(names(
+            "ak.example",
+            None,
+            &[],
+            &format!("https://ak.example{path}")
+        ));
+        // Another registry, a look-alike, a non-default port.
+        assert!(!names(
+            "quay.io",
+            Some("https://ak.example"),
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names(
+            "ak.example.attacker.test",
+            None,
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names(
+            "ak.example:5000",
+            None,
+            &[("host", "ak.example")],
+            path
+        ));
+        assert!(!names("ak.example", None, &[], path));
+    }
+
+    /// `ns` routing on: `ns` decides the registry before the path's first
+    /// segment is looked up. A path whose first segment is a repository of
+    /// this registry, read with an `ns` naming another registry (a host unique
+    /// to this test), resolves as a key naming no repository while no Remote
+    /// proxies that registry, and to that Remote once one does; it is never
+    /// answered by the repository of this registry. With an `ns` naming this
+    /// registry, or with no `ns`, the same path resolves to the repository.
+    #[tokio::test]
+    async fn test_ns_routing_on_resolves_ns_before_repository_keys() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let (local, local_key, local_dir) = tdh::create_repo(&pool, "local", "docker").await;
+        let image = format!("{local_key}/app");
+        let missing = format!("no-such-repo-ns-{}/app", Uuid::new_v4());
+        let other = format!("ns-other-{}.example.test", Uuid::new_v4());
+
+        let other_without_remote = resolve_read_with_ns(&pool, &image, &other).await;
+        let remote = create_remote(&pool, "docker", &format!("https://{other}")).await;
+        let remote_key = repo_key_of(&pool, remote).await;
+        let other_with_remote = resolve_read_with_ns(&pool, &image, &other).await;
+        let this_registry = resolve_read_scoped(&pool, &image, "ak.example.test", true).await;
+        let this_registry_missing =
+            resolve_read_scoped(&pool, &missing, "ak.example.test", true).await;
+        let without_ns = resolve_repo_inner(&pool, &image)
+            .await
+            .map(|resolved| resolved.map(|(repo, _)| repo.key));
+
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![local, remote])
+            .execute(&pool)
+            .await
+            .expect("delete repositories");
+        let _ = std::fs::remove_dir_all(local_dir);
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        assert_eq!(
+            other_without_remote, None,
+            "an `ns` naming another registry is not answered by this registry's repository"
+        );
+        assert_eq!(
+            other_with_remote.as_deref(),
+            Some(remote_key.as_str()),
+            "an `ns` naming another registry is answered by its Remote, whatever the path's \
+             first segment names"
+        );
+        assert_eq!(this_registry.as_deref(), Some(local_key.as_str()));
+        assert_eq!(this_registry_missing, None);
+        assert!(
+            matches!(&without_ns, Ok(Some(key)) if *key == local_key),
+            "without `ns` the path's repository resolves"
+        );
+    }
+
+    /// #3730 with `ns` routing ON: an anonymous read naming another registry
+    /// in `ns` gets the identical answer whether the path's first segment is a
+    /// PRIVATE repository of this registry or no repository at all -- served by
+    /// the PUBLIC Remote of that registry when one exists (200 with the layer)
+    /// and the challenge when none does -- compared as the full `(status,
+    /// WWW-Authenticate, Content-Type, Docker-Distribution-Api-Version,
+    /// Content-Length, body)` tuple with the client's own key normalised out.
+    /// Blob reads stand for every read verb: they all resolve through
+    /// [`resolve_repo_for_anonymous_capable_read`], whose `ns` step returns
+    /// before the path's key is looked up, and a blob is the one read a
+    /// Remote serves from its cache with no upstream.
+    #[tokio::test]
+    async fn test_ns_routing_on_anonymous_probe_of_private_key_matches_missing_key() {
+        let Some(private) = ReadFixture::setup().await else {
+            return;
+        };
+        let Some(remote) = ReadFixture::setup().await else {
+            private.teardown().await;
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let host = format!("ns-{}.example.test", Uuid::new_v4());
+        sqlx::query(
+            "UPDATE repositories SET repo_type = 'remote', upstream_url = $2, is_public = true \
+             WHERE id = $1",
+        )
+        .bind(remote.repo_id)
+        .bind(format!("https://{host}"))
+        .execute(&remote.pool)
+        .await
+        .expect("make the second fixture a public remote");
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let missing_key = format!("no-such-repo-ns-{}", Uuid::new_v4());
+
+        let unknown = format!("ns-unknown-{}.example.test", Uuid::new_v4());
+        let blob =
+            |key: &str, ns: &str| format!("/{key}/{IMAGE}/blobs/{}?ns={ns}", remote.blob_digest);
+        let mut pairs = Vec::new();
+        for ns in [&host, &unknown] {
+            for method in ["GET", "HEAD"] {
+                let key = &private.repo_key;
+                let of_private = ns_probe(&remote, method, blob(key, ns), key, &anon).await;
+                let key = &missing_key;
+                let of_missing = ns_probe(&remote, method, blob(key, ns), key, &anon).await;
+                pairs.push((ns.clone(), method, of_private, of_missing));
+            }
+        }
+
+        remote.teardown().await;
+        private.teardown().await;
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        for (ns, method, of_private, of_missing) in &pairs {
+            let expected = if *ns == host {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(
+                of_missing.0, expected,
+                "ns={ns} {method}: a missing key is answered for the `ns` registry"
+            );
+            assert_eq!(
+                of_private, of_missing,
+                "#3730, ns={ns} {method}: with `ns` routing on an anonymous caller must get \
+                 the SAME (status, headers, body) for a private repository's key as for a key \
+                 naming no repository"
+            );
+        }
+    }
+
+    async fn create_remote(pool: &PgPool, format: &str, upstream_url: &str) -> Uuid {
+        let (id, _, dir) = tdh::create_repo(pool, "remote", format).await;
+        let _ = std::fs::remove_dir_all(dir);
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(id)
+            .bind(upstream_url)
+            .execute(pool)
+            .await
+            .expect("set upstream_url");
+        id
+    }
+
+    async fn repo_key_of(pool: &PgPool, id: Uuid) -> String {
+        sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("repository key")
+    }
+
+    /// `ns` routing on, Docker-mirror mode off, two OCI Remotes of Docker Hub
+    /// under different hosts: a Docker Hub `ns`, whichever of its hosts it
+    /// names, is ambiguous and fails closed. (Docker Hub is one registry for
+    /// the whole shared test database, where other suites create Docker Hub
+    /// Remotes concurrently, so a single-Remote match is asserted on a
+    /// registry of this test's own in the router test, and the alias rules in
+    /// `test_upstream_serves_namespace`.)
+    #[tokio::test]
+    async fn test_ns_docker_hub_without_mirror_mode_fails_closed_on_two_remotes() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let mirror_mode = default_docker_mirror_repo().map(str::to_owned);
+        let image = format!("ns-hub-{}/app", Uuid::new_v4());
+        let first = create_remote(&pool, "docker", "https://registry-1.docker.io").await;
+        let second = create_remote(&pool, "podman", "https://index.docker.io").await;
+        let mut resolved = Vec::new();
+        for ns in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+            resolved.push((ns, resolve_read_with_ns(&pool, &image, ns).await));
+        }
+
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![first, second])
+            .execute(&pool)
+            .await
+            .expect("delete remotes");
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        assert_eq!(mirror_mode, None, "FIXTURE: Docker-mirror mode must be off");
+        for (ns, key) in resolved {
+            assert_eq!(key, None, "ns={ns}: several Docker Hub Remotes fail closed");
+        }
+    }
+
+    /// `ns` routing on, Docker-mirror mode on (`AK_DEFAULT_DOCKER_MIRROR_REPO`
+    /// names a Virtual): a Docker Hub `ns` keeps resolving to the configured
+    /// repository with no Docker Hub Remote, with one (the Virtual's member),
+    /// and with two, under any of Docker Hub's hosts. A `ns` naming another
+    /// registry (a host unique to this test, so a panicked run leaves no
+    /// Remote another run could match) is routed by `ns` and, with no Remote
+    /// for it, fails closed rather than reaching the Docker Hub mirror.
+    ///
+    /// `default_docker_mirror_repo` caches its first read, so the variable is
+    /// set before the first resolution (nextest runs each test in its own
+    /// process).
+    #[tokio::test]
+    async fn test_ns_mirror_mode_keeps_docker_hub_on_the_configured_repo() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let routing = enable_ns_mirror_routing();
+        let (mirror, mirror_key, mirror_dir) = tdh::create_repo(&pool, "virtual", "docker").await;
+        std::env::set_var("AK_DEFAULT_DOCKER_MIRROR_REPO", &mirror_key);
+        let mirror_mode = default_docker_mirror_repo().map(str::to_owned);
+        let image = format!("ns-mirror-{}/app", Uuid::new_v4());
+        let other = format!("ns-other-{}.example.test", Uuid::new_v4());
+
+        let without_remote = resolve_read_with_ns(&pool, &image, "docker.io").await;
+        let member = create_remote(&pool, "docker", "https://registry-1.docker.io").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(mirror)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("link the Docker Hub Remote as the Virtual's member");
+        let with_remote = resolve_read_with_ns(&pool, &image, "docker.io").await;
+        let second = create_remote(&pool, "docker", "https://index.docker.io").await;
+        let mut with_two = Vec::new();
+        for ns in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+            with_two.push((ns, resolve_read_with_ns(&pool, &image, ns).await));
+        }
+        let other_without_remote = resolve_read_with_ns(&pool, &image, &other).await;
+        let other_remote = create_remote(&pool, "docker", &format!("https://{other}")).await;
+        let other_key = repo_key_of(&pool, other_remote).await;
+        let other_routed = resolve_read_with_ns(&pool, &image, &other).await;
+
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![mirror, member, second, other_remote])
+            .execute(&pool)
+            .await
+            .expect("delete repositories");
+        let _ = std::fs::remove_dir_all(mirror_dir);
+
+        assert!(routing, "FIXTURE: `ns` routing must be on in this process");
+        assert_eq!(
+            mirror_mode.as_deref(),
+            Some(mirror_key.as_str()),
+            "FIXTURE: Docker-mirror mode must be on in this process"
+        );
+        assert_eq!(without_remote.as_deref(), Some(mirror_key.as_str()));
+        assert_eq!(
+            with_remote.as_deref(),
+            Some(mirror_key.as_str()),
+            "the configured repository wins over a Docker Hub Remote"
+        );
+        for (ns, key) in with_two {
+            assert_eq!(
+                key.as_deref(),
+                Some(mirror_key.as_str()),
+                "ns={ns}: the configured repository wins over several Docker Hub Remotes"
+            );
+        }
+        assert_eq!(
+            other_without_remote, None,
+            "another registry never falls through to the Docker Hub mirror"
+        );
+        assert_eq!(other_routed.as_deref(), Some(other_key.as_str()));
+    }
+
+    /// `ns` routing off (the default), Docker-mirror mode on: `ns` routes
+    /// nothing. A read with no `ns` or a Docker Hub `ns` takes the configured
+    /// repository exactly as before `ns` existed; any other registry resolves
+    /// as a key naming no repository, even when a Remote of it exists, instead
+    /// of being served the Docker Hub mirror's image.
+    #[tokio::test]
+    async fn test_ns_routing_off_keeps_other_registries_off_the_docker_mirror() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (mirror, mirror_key, mirror_dir) = tdh::create_repo(&pool, "remote", "docker").await;
+        std::env::set_var("AK_DEFAULT_DOCKER_MIRROR_REPO", &mirror_key);
+        let mirror_mode = default_docker_mirror_repo().map(str::to_owned);
+        let routing = ns_mirror_routing();
+        let image = format!("ns-off-{}/app", Uuid::new_v4());
+        let other = format!("ns-other-{}.example.test", Uuid::new_v4());
+        let other_remote = create_remote(&pool, "docker", &format!("https://{other}")).await;
+
+        let without_ns = match resolve_repo_inner(&pool, &image).await {
+            Ok(resolved) => resolved.map(|(repo, _)| repo.key),
+            Err(_) => panic!("resolving {image} without ns failed"),
+        };
+        let mut docker_hub = Vec::new();
+        for ns in [
+            "docker.io",
+            "registry-1.docker.io",
+            "index.docker.io",
+            "docker.io:443",
+        ] {
+            docker_hub.push((ns, resolve_read_with_ns(&pool, &image, ns).await));
+        }
+        let other_resolved = resolve_read_with_ns(&pool, &image, &other).await;
+
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![mirror, other_remote])
+            .execute(&pool)
+            .await
+            .expect("delete repositories");
+        let _ = std::fs::remove_dir_all(mirror_dir);
+
+        assert!(
+            !routing,
+            "FIXTURE: `ns` routing must be off (AK_OCI_NS_MIRROR_ROUTING unset)"
+        );
+        assert_eq!(
+            mirror_mode.as_deref(),
+            Some(mirror_key.as_str()),
+            "FIXTURE: Docker-mirror mode must be on in this process"
+        );
+        assert_eq!(
+            without_ns.as_deref(),
+            Some(mirror_key.as_str()),
+            "a read without `ns` keeps the Docker mirror"
+        );
+        for (ns, key) in docker_hub {
+            assert_eq!(
+                key.as_deref(),
+                Some(mirror_key.as_str()),
+                "ns={ns}: a Docker Hub `ns` keeps the Docker mirror"
+            );
+        }
+        assert_eq!(
+            other_resolved, None,
+            "with routing off another registry is neither routed to its Remote nor served \
+             by the Docker Hub mirror"
+        );
+    }
+
+    /// #3730 with `ns` routing off (the default): `?ns=` must not turn
+    /// anonymous reads back into an existence oracle. A PUBLIC Remote proxies
+    /// the `ns` registry -- with routing on, a missing key would be answered
+    /// from it (`test_ns_routes_containerd_mirror_reads_to_the_matching_remote`
+    /// serves 200 through exactly this shape) -- yet an anonymous probe of a
+    /// key naming no repository and of a private repository get the identical
+    /// challenge, compared as the full `(status, WWW-Authenticate,
+    /// Content-Type, Docker-Distribution-Api-Version, Content-Length, body)`
+    /// tuple with the client's own key normalised out, for that registry and
+    /// for docker.io.
+    #[tokio::test]
+    async fn test_ns_routing_off_anonymous_probe_of_missing_key_matches_private_repo_challenge() {
+        let Some(f) = ReadFixture::setup().await else {
+            return;
+        };
+        let routing = ns_mirror_routing();
+        let mirror_mode = default_docker_mirror_repo().map(str::to_owned);
+        let other = format!("ns-other-{}.example.test", Uuid::new_v4());
+        let remote = create_remote(&f.pool, "docker", &format!("https://{other}")).await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(remote)
+            .execute(&f.pool)
+            .await
+            .expect("make the Remote public");
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let missing_key = format!("no-such-repo-ns-{}", Uuid::new_v4());
+
+        let mut pairs = Vec::new();
+        for ns in [other.as_str(), "docker.io"] {
+            for (verb, method, suffix) in [
+                ("GET manifest", "GET", format!("{IMAGE}/manifests/{TAG}")),
+                ("HEAD manifest", "HEAD", format!("{IMAGE}/manifests/{TAG}")),
+                (
+                    "GET blob",
+                    "GET",
+                    format!("{IMAGE}/blobs/{}", f.blob_digest),
+                ),
+                ("GET tags/list", "GET", format!("{IMAGE}/tags/list")),
+            ] {
+                let private = ns_probe(
+                    &f,
+                    method,
+                    format!("/{}/{suffix}?ns={ns}", f.repo_key),
+                    &f.repo_key,
+                    &anon,
+                )
+                .await;
+                let missing = ns_probe(
+                    &f,
+                    method,
+                    format!("/{missing_key}/{suffix}?ns={ns}"),
+                    &missing_key,
+                    &anon,
+                )
+                .await;
+                pairs.push((ns.to_owned(), verb, private, missing));
+            }
+        }
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(remote)
+            .execute(&f.pool)
+            .await
+            .expect("delete the Remote");
+        f.teardown().await;
+
+        assert!(
+            !routing,
+            "FIXTURE: `ns` routing must be off (AK_OCI_NS_MIRROR_ROUTING unset)"
+        );
+        assert_eq!(mirror_mode, None, "FIXTURE: Docker-mirror mode must be off");
+        for (ns, verb, private, missing) in &pairs {
+            assert_eq!(
+                private.0,
+                StatusCode::UNAUTHORIZED,
+                "ns={ns} {verb}: a private repository answers the anonymous token with the \
+                 401 challenge"
+            );
+            assert_eq!(
+                private, missing,
+                "#3730, ns={ns} {verb}: with `ns` routing off an anonymous caller must get \
+                 the SAME (status, headers, body) from a private repository as from a key \
+                 naming no repository"
+            );
+        }
     }
 
     /// Verified-bug regression for #3730 — the anonymous half of #3524 on

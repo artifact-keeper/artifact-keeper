@@ -8,6 +8,11 @@ it. A proof says the *rule* is sound; it does not say the Rust still matches the
 rule. Each model therefore names the exact Rust it mirrors, and should be
 re-read whenever that Rust changes.
 
+Protocols whose correctness depends on how concurrent workers, replicas and
+requests interleave (claims and leases, sync queues, delete ordering) are
+modelled in TLA+ instead, under [`tla/`](tla/README.md), and checked with
+`tla/check.sh`.
+
 ## Layout
 
 ```
@@ -16,6 +21,7 @@ formal/
   lean-toolchain              pinned Lean version
   ArtifactKeeper.lean         root: imports every model
   ArtifactKeeper/<Area>/<Rule>.lean
+  tla/                        TLA+ models of concurrent protocols (TLC)
 ```
 
 `<Area>` follows the backend's own grouping (`Scan`, `Auth`, `Storage`, ...).
