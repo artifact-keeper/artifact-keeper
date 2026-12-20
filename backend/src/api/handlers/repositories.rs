@@ -39748,6 +39748,12 @@ mod tests {
             ("GET", "/email-subscriptions", None, &publisher_auth),
             ("PUT", "/security", Some("{}"), &publisher_auth),
             (
+                "PUT",
+                "/security/os-release",
+                Some(r#"{"os_release": "debian:12"}"#),
+                &publisher_auth,
+            ),
+            (
                 "POST",
                 "/security/proxy-scans/rescan",
                 Some(r#"{"path": "a/b.tgz"}"#),
