@@ -9,6 +9,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.11.17] - 2026-12-20
+
+**1.11.17 is a security patch release on 1.11: fixes for five security advisories, two of them affecting only this line, released together with 1.13.3 and 1.12.9, plus the wasmtime RustSec update. One online migration (483), no API removals.** Upgrade from 1.11.16 directly. **Read the behaviour changes below before upgrading**: the credential-scope fix can refuse SBOM, approval and promotion calls that 1.11.16 allowed, and hosted Debian, RPM and Alpine packages now read as partially scanned, because this line cannot grade them on a distribution release.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Leon Vaughan** ([@leonpjvaughan](https://github.com/leonpjvaughan))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Thank You
+
+Thanks to the external contributors and issue reporters who shaped this release.
+
+**Contributed code**
+
+- **[@nicola-preda](https://github.com/nicola-preda)**: the wasmtime update (#7357).
+
+**Reported the issues this release closes**
+
+- **[@KaloyanNaumov](https://github.com/KaloyanNaumov)** (repository-restricted tokens on promotion and approval, GHSA-v5vh-rj82-h9p9, fixed with #7364) and **[@nicola-preda](https://github.com/nicola-preda)** (curation serving a package when its policy cannot be read, GHSA-gpp5-vgr6-5fhf, and the wasmtime RustSec advisories, #7356).
+
+### Security
+
+- **The WASM plugin runtime moves to wasmtime 36.0.25** (#7356, #7357). wasmtime 36.0.24 is affected by 2 RustSec advisories (RUSTSEC-2026-0691 and 0693; 0692 does not affect the 36.x line): a guest can abort the host through a nested Wasm entry on an async fiber, and GC on another thread can corrupt the GC heap. 36.0.25 is the patched release in the same line, no API or behaviour change for plugins.
+
+- **Hosted Debian, RPM and Alpine packages are no longer recorded as scanned clean when nothing graded them** (#7363, #7368, #7376, GHSA-x3mh-8r9w-7f29). These packages were scanned with no distribution release, so the scan matched no advisories and read complete with zero findings, and scan policies, quality gates and promotion passed them. This line has no way to establish a distribution release, so such a scan now reads partial and `block_unscanned`, a promotion rule's `max_cve_severity` and a quality gate's `min_security_score` refuse the package, and a proxy rescan of a cached OS package leaves the stored verdict in place. Grading on a distribution release is available from 1.12.9 and 1.13.3. A migration marks existing zero-finding scans of these packages partial; see docs/security/scan-on-proxy.md for what this line covers.
+
+- **SBOM, CVE, license and scan policy, approval and promotion routes now hold a credential to its token scope and repository restriction** (#7364, #7369, #7376, GHSA-gj2p-hv3v-g2cr). These routes reached beyond what a credential was granted: any signed-in user could read every repository's license and scan policies and scan configuration, a token's action scope did not limit SBOM writes, a token minted naming a repository its owner could not read listed that repository and its packages, promotion, artifact rejection and approval requests ignored a token's repository restriction, and a public repository passed as a promotion target without a grant. Each of these now checks the token's scope and repository list together with its owner's grants, and a public promotion target, the review of an approval into one and the rejection of an artifact in a public staging repository take the same grant a private repository does, for admins as for everyone else. What to check before upgrading: tokens that generate or convert SBOMs need `write:artifacts` and tokens that delete them `delete:artifacts`; approval requests need `write:artifacts` or `promote:artifacts` and read access to the target; a repository-restricted token no longer checks license compliance against the global policy, so give its repository a policy of its own; and any account or token that promotes into, rejects in, or reviews approvals for a repository it did not create, public or private, including the built-in and SSO admins, needs a permission rule on that repository or its project. Also reported by KaloyanNaumov.
+
+- **Repository-scoped credentials can no longer manage groups** (#7365, #7370, #7376, GHSA-xv72-69q2-vg45). An API token or CI OIDC session restricted to some repositories could still create, rename and delete groups and change group membership through its owner's group or system administration rights, reaching beyond the repositories it was limited to; group management now requires an unrestricted credential, as project administration already did.
+
+- **Deleting a repository no longer removes stored content another repository has just uploaded** (#7366, #7376, GHSA-w55x-37gq-wm7f). The background cleanup after a repository delete removed objects it had judged unshared when the delete started, so identical content uploaded into another repository on the same storage in the meantime could lose its stored bytes; the cleanup now re-checks each object's references immediately before deleting it, serialized with upload commits, and an upload whose content was removed before it committed is refused with a retryable 503 instead of being recorded without its bytes.
+
+- **Curation no longer serves a package when its policy cannot be read** (#7367, #7376, GHSA-gpp5-vgr6-5fhf). When reading a proxy repository's curation settings or rules failed, the download was served without the block rules being applied; such a download is now refused with a retryable 503 until the policy can be read again.
+
 ## [1.11.16] - 2026-12-15
 
 **1.11.16 is a security patch release on 1.11: fixes for twelve security advisories, released together with 1.13.2 and 1.12.8, plus the security and S1/S2 fixes backported from 1.13.2 under the three-supported-lines policy (#6951). Two online migrations (479 and 480), no API removals.** Upgrade from 1.11.15 directly; no configuration change is needed. **Read the behaviour changes below**: three of the advisory fixes refuse downloads, versions or packages that 1.11.15 served. Two of the other fixes need a one-time action after the upgrade (re-push a moved-back OCI tag, rescan images whose scan was reused).
