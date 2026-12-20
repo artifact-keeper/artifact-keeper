@@ -94,6 +94,10 @@ pub fn repo_security_router() -> Router<SharedState> {
             "/:key/security",
             get(get_repo_security).put(update_repo_security),
         )
+        .route(
+            "/:key/security/os-release",
+            get(get_repo_os_release).put(update_repo_os_release),
+        )
         .route("/:key/security/scans", get(list_repo_scans))
         // #4994: the uncataloged policy and the artifacts behind `coverage`.
         .route(
@@ -1710,6 +1714,31 @@ async fn trigger_scan(
     let artifact_ids = scanner.repository_scan_artifact_ids(repository_id).await?;
     let count = artifact_ids.len() as i64;
 
+    // A rollout reads this to tell when the rescan it asked for has finished. A
+    // rescan that may reuse a scan leaves no new row to recognise, so only this form.
+    // Recorded before the queue branch: a queued rescan (#5784) is asked for here too.
+    // On the database clock, which stamps the scan rows it is compared with, and
+    // for the repositories that exist: the one asked for and, through a virtual
+    // one, the members whose artifacts are rescanned. An unknown id marks nothing
+    // and answers as it always has, with nothing queued.
+    if bypass_dedup {
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             SELECT r.id, $2, \
+                    to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+               FROM repositories r \
+              WHERE r.id = $1 \
+                 OR r.id IN (SELECT repository_id FROM artifacts WHERE id = ANY($3)) \
+             ON CONFLICT (repository_id, key) \
+             DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+        )
+        .bind(repository_id)
+        .bind(OS_RESCAN_REQUESTED_KEY)
+        .bind(&artifact_ids)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
     if state.config.scan_queue_enabled {
         crate::services::scan_queue::ScanQueue::new(state.db.clone())
             // A bulk rescan ages in behind new uploads, which under
@@ -2718,6 +2747,406 @@ async fn delete_policy(
 // ---------------------------------------------------------------------------
 // Repo-scoped security
 // ---------------------------------------------------------------------------
+
+/// A hosted Debian, RPM or Alpine repository's distribution setting, and what
+/// `block_unscanned` would refuse in it. A repository rescan runs in the
+/// background: read the rest once `rescan_pending` and `scans_running` are both 0.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RepoOsReleaseResponse {
+    pub repository_key: String,
+    /// `debian:12`, `ubuntu:24.04`, `rhel:9`, `alpine:3.22`; `null` when unset.
+    pub os_release: Option<String>,
+    /// Artifacts a policy with `block_unscanned` refuses:
+    /// `os_release_unusable` plus `not_scanned`.
+    pub would_refuse: i64,
+    /// Artifacts whose latest scan could not establish a release, or named one
+    /// the setting disagrees with.
+    pub os_release_unusable: i64,
+    /// Artifacts with no completed scan: never scanned, still running, or failed.
+    pub not_scanned: i64,
+    /// Artifacts with a scan queued or running now.
+    pub scans_running: i64,
+    /// When the last repository rescan with `bypass_dedup` was asked for.
+    pub rescan_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Artifacts that rescan has not finished yet. It stays above 0 if the rescan
+    /// died, or a scanner it expects is gone: ask for another.
+    pub rescan_pending: i64,
+    /// Operating-system packages whose latest scan did not grade them and was
+    /// recorded before they were graded. Not refused until rescanned.
+    pub not_regraded: i64,
+    /// Artifacts graded on a release other than the current setting. Rescan them.
+    pub graded_on_another_release: i64,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateRepoOsReleaseRequest {
+    /// `debian:12`, `ubuntu:24.04`, `rhel:9`, `fedora:39`, `amzn:2023`,
+    /// `alpine:3.22` or `alpine:edge`; `null` clears the setting.
+    pub os_release: Option<String>,
+}
+
+/// Parse a setting and check it fits the repository: hosted, of an
+/// operating-system format, naming a release the bundled engine has a feed for.
+fn validate_os_release_setting(
+    repo: &crate::models::repository::Repository,
+    value: &str,
+) -> Result<crate::services::scanner_service::OsRelease> {
+    use crate::services::scanner_service::OsRelease;
+    let release = value
+        .split_once(':')
+        .and_then(|(id, version)| OsRelease::new(id, version))
+        .ok_or_else(|| {
+            AppError::UnprocessableEntity(format!(
+                "{value:?} is not a distribution release the bundled scanner has a feed for; \
+                 expected for example debian:12, ubuntu:24.04, rhel:9 or alpine:3.22"
+            ))
+        })?;
+    if !crate::api::handlers::proxy_scan_archive::os_release_fits_handler(
+        repo.format.handler_key(),
+        &release,
+    ) {
+        return Err(AppError::UnprocessableEntity(format!(
+            "{value} is not a release of a {} repository",
+            repo.format.handler_key()
+        )));
+    }
+    Ok(release)
+}
+
+/// Only a hosted repository of an operating-system format takes the setting: a
+/// Remote's suite names its release, and `generic` holds any bytes.
+fn require_os_release_repository(repo: &crate::models::repository::Repository) -> Result<()> {
+    use crate::models::repository::RepositoryType;
+    let hosted = matches!(
+        repo.repo_type,
+        RepositoryType::Local | RepositoryType::Staging
+    );
+    let os_format = matches!(repo.format.handler_key(), "debian" | "rpm" | "alpine");
+    if hosted && os_format {
+        return Ok(());
+    }
+    Err(AppError::UnprocessableEntity(
+        "a distribution setting applies only to hosted Debian, RPM and Alpine repositories"
+            .to_string(),
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct OsReleaseCounts {
+    os_release_unusable: i64,
+    not_scanned: i64,
+    scans_running: i64,
+    rescan_pending: i64,
+    not_regraded: i64,
+    graded_on_another_release: i64,
+}
+
+/// The `repository_config` key recording when a repository rescan was asked for.
+const OS_RESCAN_REQUESTED_KEY: &str = "os_release_rescan_requested_at";
+
+/// What `block_unscanned` would refuse in `repository_id`, and what a rollout has
+/// left to do, by the rows the gate reads: each scanner's last completed scan for
+/// a package it could not grade, and the latest row per scanner for the rest.
+async fn os_release_counts(
+    db: &sqlx::PgPool,
+    repository_id: Uuid,
+    setting: Option<&str>,
+    rescan_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<OsReleaseCounts> {
+    use crate::services::scan_state::{
+        OS_PACKAGE_NOT_REGRADED_REASON, OS_RELEASE_DISAGREES_REASON, OS_RELEASE_UNKNOWN_REASON,
+    };
+    sqlx::query_as(
+        "WITH arts AS ( \
+             SELECT id, lower(path) ~ '\\.(deb|udeb|ddeb|rpm|apk)$' AS os_file \
+               FROM artifacts WHERE repository_id = $1 AND NOT is_deleted \
+         ), history AS ( \
+             SELECT s.artifact_id, \
+                    BOOL_OR(s.status = 'completed') AS any_completed, \
+                    BOOL_OR(s.status IN ('pending', 'running')) AS any_running, \
+                    BOOL_AND(s.status = 'not_applicable' \
+                        OR (s.status = 'failed' AND COALESCE(s.error_message, '') LIKE '%does not apply%')) AS inapplicable, \
+                    COUNT(DISTINCT s.scan_type) FILTER (WHERE s.scan_type <> 'external') AS scan_types, \
+                    COUNT(DISTINCT s.scan_type) FILTER (WHERE s.scan_type <> 'external' \
+                        AND s.created_at >= $5 AND s.status NOT IN ('pending', 'running')) AS rescanned_types \
+               FROM scan_results s JOIN arts a ON a.id = s.artifact_id \
+              GROUP BY s.artifact_id \
+         ), latest AS ( \
+             SELECT DISTINCT ON (s.artifact_id, s.scan_type) \
+                    s.artifact_id, s.scan_type, s.status, s.scan_completeness, \
+                    s.scan_completeness_reason AS reason, s.pin_identity, s.findings_count \
+               FROM scan_results s JOIN arts a ON a.id = s.artifact_id \
+              ORDER BY s.artifact_id, s.scan_type, s.completed_at DESC NULLS LAST, s.created_at DESC \
+         ), concluded AS ( \
+             SELECT DISTINCT ON (s.artifact_id, s.scan_type) \
+                    s.artifact_id, s.scan_completeness_reason AS reason \
+               FROM scan_results s JOIN arts a ON a.id = s.artifact_id \
+              WHERE s.status = 'completed' \
+              ORDER BY s.artifact_id, s.scan_type, s.completed_at DESC NULLS LAST, s.created_at DESC \
+         ), ungraded AS ( \
+             SELECT artifact_id, BOOL_OR(reason = ANY($2)) AS unusable \
+               FROM concluded GROUP BY artifact_id \
+         ), current AS ( \
+             SELECT artifact_id, \
+                    BOOL_OR(status = 'completed' AND scan_type <> 'external' AND (reason = $3 OR \
+                        (scan_completeness = 'complete' AND pin_identity IS NULL AND findings_count = 0))) AS old_row, \
+                    BOOL_OR(pin_identity IS NOT NULL AND $4::text IS NOT NULL \
+                        AND split_part(pin_identity, '|', 4) <> $4) AS other_release \
+               FROM latest GROUP BY artifact_id \
+         ), per AS ( \
+             SELECT a.os_file, \
+                    COALESCE(u.unusable, false) AS unusable, \
+                    COALESCE(c.old_row, false) AS old_row, \
+                    COALESCE(c.other_release, false) AS other_release, \
+                    COALESCE(h.any_completed, false) AS completed, \
+                    COALESCE(h.any_running, false) AS running, \
+                    COALESCE(h.inapplicable, false) AS inapplicable, \
+                    COALESCE(h.scan_types, 0) AS scan_types, \
+                    COALESCE(h.rescanned_types, 0) AS rescanned_types \
+               FROM arts a \
+               LEFT JOIN history h ON h.artifact_id = a.id \
+               LEFT JOIN current c ON c.artifact_id = a.id \
+               LEFT JOIN ungraded u ON u.artifact_id = a.id \
+         ) \
+         SELECT COUNT(*) FILTER (WHERE unusable) AS os_release_unusable, \
+                COUNT(*) FILTER (WHERE NOT unusable AND NOT completed AND NOT inapplicable) AS not_scanned, \
+                COUNT(*) FILTER (WHERE running) AS scans_running, \
+                COUNT(*) FILTER (WHERE $5::timestamptz IS NOT NULL AND (running \
+                    OR rescanned_types < GREATEST(scan_types, 1))) AS rescan_pending, \
+                COUNT(*) FILTER (WHERE os_file AND old_row AND NOT unusable) AS not_regraded, \
+                COUNT(*) FILTER (WHERE other_release) AS graded_on_another_release \
+           FROM per",
+    )
+    .bind(repository_id)
+    .bind(vec![OS_RELEASE_UNKNOWN_REASON, OS_RELEASE_DISAGREES_REASON])
+    .bind(OS_PACKAGE_NOT_REGRADED_REASON)
+    .bind(setting)
+    .bind(rescan_requested_at)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// When the last repository rescan was asked for, if one was.
+async fn os_rescan_requested_at(
+    db: &sqlx::PgPool,
+    repository_id: Uuid,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let value: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repository_id)
+    .bind(OS_RESCAN_REQUESTED_KEY)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(value
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|at| at.with_timezone(&chrono::Utc)))
+}
+
+async fn os_release_response(
+    db: &sqlx::PgPool,
+    repo: &crate::models::repository::Repository,
+) -> Result<RepoOsReleaseResponse> {
+    let setting = crate::services::scanner_service::load_os_release_setting(db, repo.id)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .map(|release| release.label());
+    let rescan_requested_at = os_rescan_requested_at(db, repo.id).await?;
+    let counts = os_release_counts(db, repo.id, setting.as_deref(), rescan_requested_at).await?;
+    Ok(RepoOsReleaseResponse {
+        repository_key: repo.key.clone(),
+        os_release: setting,
+        would_refuse: counts.os_release_unusable + counts.not_scanned,
+        os_release_unusable: counts.os_release_unusable,
+        not_scanned: counts.not_scanned,
+        scans_running: counts.scans_running,
+        rescan_requested_at,
+        rescan_pending: counts.rescan_pending,
+        not_regraded: counts.not_regraded,
+        graded_on_another_release: counts.graded_on_another_release,
+    })
+}
+
+/// What a repository administrator may not do to the setting: change it while the
+/// instance has locked the repository's scan policy, or name a release past the
+/// end of its advisories, whose empty result could pass an instance-wide
+/// `max_severity`. An instance administrator may do both.
+fn os_release_change_refused(
+    is_instance_admin: bool,
+    instance_locked: bool,
+    next: Option<&crate::services::scanner_service::OsRelease>,
+    today: chrono::NaiveDate,
+) -> Option<String> {
+    if is_instance_admin {
+        return None;
+    }
+    if instance_locked {
+        return Some(
+            "this repository's scan policy is locked by an instance administrator".to_string(),
+        );
+    }
+    next.filter(|release| !release.is_maintained_on(today))
+        .map(|release| {
+            format!(
+                "{} no longer receives advisories, so only an instance administrator may set it",
+                release.label()
+            )
+        })
+}
+
+#[utoipa::path(
+    get,
+    path = "/{key}/security/os-release",
+    context_path = "/api/v1/repositories",
+    tag = "security",
+    params(("key" = String, Path, description = "Repository key")),
+    responses(
+        (status = 200, description = "Distribution setting, and how many artifacts block_unscanned would refuse", body = RepoOsReleaseResponse),
+        (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 422, description = "Not a hosted Debian, RPM or Alpine repository", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_repo_os_release(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+) -> Result<Json<RepoOsReleaseResponse>> {
+    let auth =
+        auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = repo_service.get_by_key(&key).await?;
+    require_visible(&repo, &Some(auth), &repo_service).await?;
+    require_os_release_repository(&repo)?;
+    Ok(Json(os_release_response(&state.db, &repo).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/{key}/security/os-release",
+    context_path = "/api/v1/repositories",
+    tag = "security",
+    params(("key" = String, Path, description = "Repository key")),
+    request_body = UpdateRepoOsReleaseRequest,
+    responses(
+        (status = 200, description = "Setting stored; it applies to scans from now on", body = RepoOsReleaseResponse),
+        (status = 403, description = "Not a repository administrator", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 422, description = "Not a release the scanner has a feed for, or not one of this repository's format", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn update_repo_os_release(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path(key): Path<String>,
+    Json(body): Json<UpdateRepoOsReleaseRequest>,
+) -> Result<Json<RepoOsReleaseResponse>> {
+    use crate::services::scanner_service::{load_os_release_setting, OS_RELEASE_CONFIG_KEY};
+    let auth =
+        auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
+    auth.require_scope("write:repositories")?;
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = repo_service.get_by_key(&key).await?;
+    require_repo_write_access(&auth, &repo, &repo_service).await?;
+    // #5645: refused to a caller who cannot read the repository, it is the
+    // unknown-key 404, as for the scan configuration.
+    let admin = require_repo_admin(&auth, repo.id, &state.permission_service).await;
+    hide_write_denial_from_non_readers(admin, &auth, &repo, &repo_service).await?;
+    require_os_release_repository(&repo)?;
+    let next = body
+        .os_release
+        .as_deref()
+        .map(|value| validate_os_release_setting(&repo, value))
+        .transpose()?;
+    let instance_locked = ScanConfigService::new(state.db.clone())
+        .instance_locked(repo.id)
+        .await?;
+    // The instance tier is an unrestricted administrator only: token scope
+    // binds ahead of admin (#3901, GHSA-8jr5), so an admin token confined to
+    // some repositories acts here as a repository administrator.
+    let instance_admin = auth.require_unscoped_admin("this action").is_ok();
+    if let Some(reason) = os_release_change_refused(
+        instance_admin,
+        instance_locked,
+        next.as_ref(),
+        chrono::Utc::now().date_naive(),
+    ) {
+        return Err(AppError::Authorization(reason));
+    }
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let previous = load_os_release_setting(&state.db, repo.id)
+        .await
+        .map_err(db_err)?;
+    match &next {
+        Some(release) => {
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
+                 ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",
+            )
+            .bind(repo.id)
+            .bind(OS_RELEASE_CONFIG_KEY)
+            .bind(release.label())
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+        }
+        None => {
+            sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
+                .bind(repo.id)
+                .bind(OS_RELEASE_CONFIG_KEY)
+                .execute(&state.db)
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    if previous != next {
+        let label = |r: &Option<crate::services::scanner_service::OsRelease>| {
+            r.as_ref().map_or("unset".to_string(), |r| r.label())
+        };
+        let entry = AuditEntry::new(AuditAction::RepositoryUpdated, ResourceType::Repository)
+            .user(auth.user_id)
+            .resource(repo.id)
+            .actor_name(auth.username.clone())
+            .resource_name(repo.key.clone())
+            .details_typed(audit_details::RepositoryDetails {
+                actor_id: auth.user_id,
+                key: repo.key.clone(),
+                is_public: repo.is_public,
+                format: Some(crate::services::repository_service::derive_format_key(
+                    &repo.format,
+                )),
+                visibility: Some(repo.visibility.as_str().to_owned()),
+                age_gate_enabled: None,
+                age_gate_min_age_days: None,
+                age_gate_mode: None,
+                scan_config: None,
+                previous_scan_config: None,
+                scan_config_changed: Some(vec![format!(
+                    "os_release: {} -> {}",
+                    label(&previous),
+                    label(&next)
+                )]),
+                upstream_change: None,
+                project_change: None,
+                allow_public_with_upstream_credentials: None,
+                upstream_auth_change: None,
+                age_gate_change: None,
+                upstream_mode_change: None,
+                upstream_limits_change: None,
+            });
+        if let Err(e) = AuditService::new(state.db.clone()).log(entry).await {
+            tracing::warn!(
+                repo = %repo.key, error = %e,
+                "failed to record the distribution-setting audit entry"
+            );
+        }
+    }
+    Ok(Json(os_release_response(&state.db, &repo).await?))
+}
 
 #[utoipa::path(
     get,
@@ -3966,9 +4395,12 @@ fn rescan_inconclusive_response(
         // #5628: no retry can succeed, so no `Retry-After` either (below).
         ProxyScanInconclusive::RequestPinned => ErrorResponse {
             code: "RESCAN_REQUEST_PINNED".to_string(),
-            message: "This verdict was graded against the release or coordinate the \
-                      request named; a rescan cannot re-grade it. Pull the package \
-                      through the proxy to re-grade it. The stored verdict is unchanged."
+            message: "A rescan cannot grade this package. It is graded against the release \
+                      or coordinate a request names, and the rescan either has none to grade \
+                      it on (an operating-system package with no stored verdict graded on a \
+                      release, that names none itself) or did not find it at least as severe \
+                      as the stored verdict. Pull the package through the proxy to grade it. \
+                      The stored verdict, if there is one, is unchanged."
                 .to_string(),
         },
         ProxyScanInconclusive::BudgetExceeded => {
@@ -4029,6 +4461,18 @@ pub struct ProxyRescanResponse {
     pub findings: Vec<crate::models::security::ProxyFinding>,
 }
 
+/// The release a stored verdict was graded on, for a rescan of the same bytes.
+/// A failed read is not "no stored verdict": grading without the stored release
+/// could grade these bytes on another one, so the rescan is inconclusive.
+fn stored_pin_for_rescan<R, C>(
+    read: Result<Option<(R, Option<String>, C)>>,
+) -> std::result::Result<Option<String>, super::proxy_helpers::ProxyScanInconclusive> {
+    match read {
+        Ok(row) => Ok(row.and_then(|(_, pin, _)| pin)),
+        Err(_) => Err(super::proxy_helpers::ProxyScanInconclusive::ScanFailed),
+    }
+}
+
 /// Rescan bytes already in the proxy cache, recording the verdict, package
 /// inventory and per-CVE detail exactly as an inline gated pull would (#3396).
 #[utoipa::path(
@@ -4050,12 +4494,15 @@ pub struct ProxyRescanResponse {
             `RESCAN_SCAN_FAILED` (the scan ran and errored, cataloged nothing \
             gradeable in an object it could not pin, or cataloged fewer \
             components than a stored vulnerable verdict was graded on), \
-            `RESCAN_REQUEST_PINNED` (the stored vulnerable verdict was graded \
-            against the release or coordinate the request named -- a `.deb`, \
-            `.rpm` or `.apk` of a release, a Go, Composer or Conan coordinate -- \
-            and the rescan, which cannot name it, did not find the package at \
-            least as severe; a rescan cannot re-grade it, so pull the package \
-            through the proxy to re-grade it; never carries `Retry-After`), or \
+            `RESCAN_REQUEST_PINNED` (a rescan cannot grade the package, in one of \
+            two ways. The stored vulnerable verdict was graded against the \
+            coordinate the request named -- a Go, Composer or Conan coordinate, \
+            or a `.deb`, `.rpm` or `.apk` of a release -- and the rescan did not \
+            grade it as that coordinate nor find it at least as severe. Or the \
+            object is a Debian, RPM or Alpine package with no release to grade \
+            it on: no stored verdict, or one graded without a release, and a \
+            package that names none; the engine is then not run. Pull the \
+            package through the proxy to grade it; never carries `Retry-After`), or \
             `RESCAN_BUDGET_EXCEEDED` (the scan did not finish inside its budget). \
             `Retry-After` is set only when cooldown time actually remains and a \
             retry can succeed. The stored verdict is unchanged in every case.", body = crate::api::openapi::ErrorResponse),
@@ -4158,14 +4605,12 @@ async fn rescan_proxy_cached_path(
     // pin or a staged image (see `proxy_rescan_requires_catalog`) is scanned in
     // `FileRequiringCatalog` mode: a zero-finding scan in which the engine
     // cataloged nothing is inconclusive and the stored verdict stands.
-    let mode = if crate::services::scanner_service::proxy_rescan_requires_catalog(
-        repo.format.handler_key(),
-        &path,
-    ) {
-        crate::api::handlers::proxy_helpers::ProxyScanMode::FileRequiringCatalog
-    } else {
-        crate::api::handlers::proxy_helpers::ProxyScanMode::File
-    };
+    //
+    // An operating-system package is the exception: the engine grades one only
+    // against a release, so it is graded as the inline gate graded it when the
+    // release can be established, and otherwise not at all. Catalog or not, an
+    // unpinned scan of one finds nothing, which says nothing.
+    use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
     // Rescan-specific budget (#3455): this request's only waiting party is
     // the operator who asked for it, not a client `pip install`, so it gets
     // a budget wider than the inline gate's 30s file budget -- derived from
@@ -4176,12 +4621,85 @@ async fn rescan_proxy_cached_path(
     let budget = crate::services::scanner_service::proxy_rescan_budget(
         state.config.global_request_timeout_secs,
     );
+    let read = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone())
+        .lookup_verdict_with_pin(
+            &digest,
+            crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE,
+        )
+        .await;
+    if let Err(e) = &read {
+        tracing::warn!(
+            repo_id = %repo.id, path = %path, error = %e,
+            "proxy rescan: could not read the stored verdict; leaving it unchanged"
+        );
+    }
+    let stored_pin = match stored_pin_for_rescan(read) {
+        Ok(pin) => pin,
+        Err(reason) => {
+            shorten_rescan_slot(repo.id, PROXY_RESCAN_FAILURE_COOLDOWN);
+            return Ok(rescan_inconclusive_response(
+                reason,
+                remaining_rescan_cooldown(repo.id),
+                budget,
+            ));
+        }
+    };
+    let os_pin = crate::api::handlers::proxy_scan_archive::rescan_os_package_pin(
+        repo.format.handler_key(),
+        &path,
+        &bytes,
+        stored_pin.as_deref(),
+    );
+    // In a Remote of an operating-system format the name decides: a pull of that
+    // path is graded on a release or not at all. Elsewhere the bytes decide, since
+    // verdicts are per digest and a real package is the same package through a
+    // `generic` Remote, while an Android `.apk` there is a zip the engine can
+    // catalog and is rescanned as any other file.
+    let names_os_package = if matches!(repo.format.handler_key(), "debian" | "rpm" | "alpine") {
+        crate::services::scanner_service::cached_path_names_os_package(&path)
+    } else {
+        crate::api::handlers::proxy_scan_archive::content_is_os_package_named(&path, &bytes)
+    };
+    if os_pin.is_none() && names_os_package {
+        tracing::warn!(
+            repo_id = %repo.id, path = %path,
+            "proxy rescan: no distribution release for this operating-system package; \
+             inconclusive, stored verdict unchanged"
+        );
+        // No retry can succeed either, so this answers as a verdict a rescan
+        // cannot re-grade does (#5628): the next pull through the proxy
+        // names the release and grades it.
+        shorten_rescan_slot(repo.id, PROXY_RESCAN_FAILURE_COOLDOWN);
+        let retry_after = remaining_rescan_cooldown(repo.id);
+        return Ok(rescan_inconclusive_response(
+            ProxyScanInconclusive::RequestPinned,
+            retry_after,
+            budget,
+        ));
+    }
+    let mode = if os_pin.is_some() {
+        crate::api::handlers::proxy_helpers::ProxyScanMode::File
+    } else if crate::services::scanner_service::proxy_rescan_requires_catalog(
+        repo.format.handler_key(),
+        &path,
+    ) {
+        crate::api::handlers::proxy_helpers::ProxyScanMode::FileRequiringCatalog
+    } else {
+        crate::api::handlers::proxy_helpers::ProxyScanMode::File
+    };
     // A rescan does not overrule a stored blocking verdict it graded less of
-    // (a `clean` on fewer components, or a request-pinned verdict it did not
-    // find at least as severe, #5628; see `rescan_replacement`); that is
-    // inconclusive too.
+    // (a `clean` on fewer components, or a request-pinned verdict it neither
+    // graded as that coordinate nor found at least as severe, #5628; see
+    // `rescan_replacement`); that is inconclusive too.
     let verdict = match crate::api::handlers::proxy_helpers::proxy_rescan_and_record(
-        &state, repo.id, &digest, &synthetic, &bytes, &mode, budget,
+        &state,
+        repo.id,
+        &digest,
+        &synthetic,
+        &bytes,
+        os_pin.as_ref(),
+        &mode,
+        budget,
     )
     .await
     {
@@ -4257,6 +4775,8 @@ async fn rescan_proxy_cached_path(
         update_repo_security,
         set_uncataloged_policy,
         list_repo_coverage_artifacts,
+        get_repo_os_release,
+        update_repo_os_release,
         list_artifact_scans,
         list_repo_scans,
         get_repo_proxy_scans,
@@ -4299,6 +4819,8 @@ async fn rescan_proxy_cached_path(
         crate::services::scan_result_service::CoverageScan,
         ScanConfigResponse,
         UpdateRepoSecurityRequest,
+        RepoOsReleaseResponse,
+        UpdateRepoOsReleaseRequest,
         crate::services::scan_config_service::UpsertScanConfigRequest,
         ProxyScansResponse,
         ProxyScanSummary,
@@ -4347,7 +4869,11 @@ mod tests {
         // module must carry the tenant write gate. Listing them here means a
         // handler added later fails this test by omission rather than by
         // someone remembering to extend it.
-        for writer in ["update_repo_security", "rescan_proxy_cached_path"] {
+        for writer in [
+            "update_repo_security",
+            "update_repo_os_release",
+            "rescan_proxy_cached_path",
+        ] {
             assert!(
                 body_of(writer).contains("require_repo_write_access("),
                 "{} must call require_repo_write_access (xtenant)",
@@ -4361,7 +4887,16 @@ mod tests {
              tier; `write` (artifact publishing) must not suffice to disable \
              scanning or the block-on-severity gate"
         );
+        let os_release = body_of("update_repo_os_release");
+        assert!(
+            os_release.contains("require_repo_admin(")
+                && os_release.contains("require_unscoped_admin(")
+                && !os_release.contains("auth.is_admin"),
+            "update_repo_os_release is repository administration, and its instance \
+             tier is an unrestricted administrator, never raw `is_admin` (GHSA-8jr5)"
+        );
         for reader in [
+            "get_repo_os_release",
             "get_repo_security",
             "list_repo_scans",
             "get_repo_proxy_scans",
@@ -6595,6 +7130,556 @@ mod tests {
         assert_eq!(body["code"], serde_json::json!("RESCAN_SCAN_FAILED"));
     }
 
+    /// A stored verdict that cannot be read is not "no stored verdict": the
+    /// rescan is inconclusive, never graded without the release on record.
+    #[test]
+    fn a_failed_read_of_the_stored_verdict_is_inconclusive() {
+        use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
+        let failed = stored_pin_for_rescan::<(), ()>(Err(AppError::Database("down".to_string())));
+        assert!(matches!(failed, Err(ProxyScanInconclusive::ScanFailed)));
+        let no_verdict = stored_pin_for_rescan::<(), ()>(Ok(None));
+        assert!(matches!(no_verdict, Ok(None)));
+        let unpinned = stored_pin_for_rescan(Ok(Some(((), None, ()))));
+        assert!(matches!(unpinned, Ok(None)));
+        let pinned = stored_pin_for_rescan(Ok(Some(((), Some("debian:12".to_string()), ()))));
+        assert!(matches!(pinned, Ok(Some(pin)) if pin == "debian:12"));
+    }
+
+    /// An unpinned rescan of an operating-system package with no release to go
+    /// on is inconclusive: the engine is not run, and a verdict stands. Same for
+    /// the same file through a `generic` Remote, which grades the same digest.
+    #[tokio::test]
+    async fn rescan_of_an_os_package_with_no_release_is_inconclusive() {
+        use crate::api::handlers::proxy_scan_archive::test_support::{
+            deb_with_control, minimal_rpm,
+        };
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let deb = || {
+            deb_with_control(&format!(
+                "Package: a{}\nVersion: 1.0-1\nArchitecture: amd64\nMaintainer: m <m@debian.org>\n",
+                Uuid::new_v4().simple()
+            ))
+        };
+        let cases: [(&str, &str, Vec<u8>); 3] = [
+            ("debian", "pool/main/a/a/a_1.0-1_amd64.deb", deb()),
+            // A real package through a `generic` Remote: the bytes say so.
+            ("generic", "files/a_1.0-1_amd64.deb", deb()),
+            (
+                "rpm",
+                "Packages/a/a-1.0-1.x86_64.rpm",
+                minimal_rpm(
+                    &format!("b{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    None,
+                    "1.0",
+                    "1",
+                    "x86_64",
+                    &[],
+                ),
+            ),
+        ];
+        for (format, path, body) in cases {
+            let fx = ProxyScanFixture::with_format(pool.clone(), format).await;
+            let content = bytes::Bytes::from(body);
+            let digest = seed_cached_verdict_3396(
+                &fx,
+                path,
+                &content,
+                Some("application/octet-stream"),
+                PROXY_STATE_VULNERABLE,
+                Some(1),
+                None,
+            )
+            .await;
+            let scanner = VersionedCveScanner::new(Some("grype-test"), MockCveRescan::Clean);
+            let scans = scanner.scans.clone();
+            let scanner = std::sync::Arc::new(scanner)
+                as std::sync::Arc<dyn crate::services::scanner_service::Scanner>;
+            let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+            let resp = call_rescan(state.clone(), &fx, path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            let body = json_body(resp).await;
+            let stored = stored_verdict_3396(&pool, &digest).await;
+            release_rescan_slot(fx.repo_id);
+            fx.cleanup(&[digest]).await;
+            assert_eq!(
+                scans.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{format}: the engine must not run"
+            );
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{format}"
+            );
+            assert_eq!(
+                body["code"],
+                serde_json::json!("RESCAN_REQUEST_PINNED"),
+                "{format}"
+            );
+            assert_eq!(stored, PROXY_STATE_VULNERABLE, "{format}");
+        }
+    }
+
+    /// Outside the operating-system formats a file is not an OS package for
+    /// its name alone: an Android `.apk` in a `generic` Remote is a zip the engine
+    /// can catalog, and its rescan runs as it did before GHSA-x3mh-8r9w-7f29.
+    #[tokio::test]
+    async fn rescan_of_a_non_os_file_named_like_an_os_package_runs_the_engine() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = ProxyScanFixture::with_format(pool.clone(), "generic").await;
+        let path = "files/app-release.apk";
+        let content = bytes::Bytes::from(format!("PK\u{3}\u{4} android {}", Uuid::new_v4()));
+        let digest = seed_cached_verdict_3396(
+            &fx,
+            path,
+            &content,
+            Some("application/octet-stream"),
+            PROXY_STATE_VULNERABLE,
+            Some(1),
+            None,
+        )
+        .await;
+        let scanner = VersionedCveScanner::new(Some("grype-test"), MockCveRescan::Vulnerable);
+        let scans = scanner.scans.clone();
+        let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+            std::sync::Arc::new(scanner);
+        let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+        let resp = call_rescan(state.clone(), &fx, path)
+            .await
+            .expect("a rescan answers with a built response");
+        let status = resp.status();
+        release_rescan_slot(fx.repo_id);
+        fx.cleanup(&[digest]).await;
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+
+    /// With a release to grade on, a rescan grades the package as the inline
+    /// gate does and records it under the same coordinate, so it may overrule
+    /// the stored verdict in either direction: it graded the same thing
+    /// (GHSA-x3mh-8r9w-7f29). Before, it graded the package with no release,
+    /// found nothing, and was inconclusive at best (#5628).
+    #[tokio::test]
+    async fn rescan_of_an_os_package_grades_on_its_stored_release() {
+        use crate::api::handlers::proxy_scan_archive::test_support::deb_with_control;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let version = "1.0-1";
+        let mut outcomes = Vec::new();
+        for (rescan, want) in [
+            (MockCveRescan::Vulnerable, PROXY_STATE_VULNERABLE),
+            (MockCveRescan::Clean, PROXY_STATE_CLEAN),
+        ] {
+            let fx = ProxyScanFixture::with_format(pool.clone(), "debian").await;
+            let name = format!("a{}", Uuid::new_v4().simple());
+            let path = format!("pool/main/a/a/{name}_{version}_amd64.deb");
+            let content = bytes::Bytes::from(deb_with_control(&format!(
+                "Package: {name}\nVersion: {version}\nArchitecture: amd64\nMaintainer: m <m@debian.org>\n"
+            )));
+            // No marker in the version: the stored verdict is the only thing
+            // that names the release.
+            let pin = format!("debian|{name}|{version}|debian:12");
+            let digest = seed_cached_verdict_3396(
+                &fx,
+                &path,
+                &content,
+                Some("application/octet-stream"),
+                PROXY_STATE_VULNERABLE,
+                Some(1),
+                Some(&pin),
+            )
+            .await;
+            let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+                std::sync::Arc::new(VersionedCveScanner::new(Some("grype-test"), rescan));
+            let state =
+                scanner_state_with(&fx, vec![scanner], &path, content.clone(), |_| {}).await;
+            let resp = call_rescan(state.clone(), &fx, &path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            let (row, stored_pin, _) =
+                crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+                    .lookup_verdict_with_pin(
+                        &digest,
+                        crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE,
+                    )
+                    .await
+                    .expect("read the stored verdict")
+                    .expect("a stored verdict");
+            release_rescan_slot(fx.repo_id);
+            fx.cleanup(&[digest]).await;
+            outcomes.push((want, status, row.verdict, stored_pin, pin));
+        }
+        for (want, status, verdict, stored_pin, pin) in outcomes {
+            assert_eq!(status, axum::http::StatusCode::OK, "{want}");
+            assert_eq!(verdict, want);
+            assert_eq!(stored_pin.as_deref(), Some(pin.as_str()), "{want}");
+        }
+    }
+
+    /// The counts read what the gate reads and cover everything `block_unscanned`
+    /// refuses, a package whose rescan failed after a scan that could not grade it
+    /// included.
+    #[tokio::test]
+    async fn os_release_counts_read_the_latest_rows() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::{
+            OS_PACKAGE_NOT_REGRADED_REASON as OLD, OS_RELEASE_DISAGREES_REASON as DIS,
+            OS_RELEASE_UNKNOWN_REASON as UNK,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        // Rows oldest first: (scan type, status, reason, completeness, pin, age in seconds).
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            &'a str,
+            Option<&'a str>,
+            f64,
+        );
+        const GRADED: Option<&str> = Some("debian|a|1|debian:12");
+        let requested = chrono::Utc::now() - chrono::Duration::seconds(600);
+        let cases: Vec<Vec<Row>> = vec![
+            // 0 no usable release, rescanned.
+            vec![("grype", "completed", Some(UNK), "partial", None, 60.0)],
+            // 1 disagrees, rescanned.
+            vec![("grype", "completed", Some(DIS), "partial", None, 60.0)],
+            // 2 marked by the upgrade, not rescanned yet: rescan pending.
+            vec![("grype", "completed", Some(OLD), "partial", None, 3600.0)],
+            // 3 an older unknown row superseded by a graded one on this setting.
+            vec![
+                ("grype", "completed", Some(UNK), "partial", None, 3600.0),
+                ("grype", "completed", None, "complete", GRADED, 60.0),
+            ],
+            // 4 graded on another release, rescanned.
+            vec![(
+                "grype",
+                "completed",
+                None,
+                "complete",
+                Some("debian|a|1|debian:11"),
+                60.0,
+            )],
+            // 5 a row the migration left alone: rescan pending.
+            vec![("grype", "completed", None, "complete", None, 3600.0)],
+            // 6 only running.
+            vec![("grype", "running", None, "complete", None, 60.0)],
+            // 7 only failed, rescanned.
+            vec![("grype", "failed", None, "complete", None, 60.0)],
+            // 8 never scanned: rescan pending.
+            vec![],
+            // 9 THE ROLLOUT'S READ: graded once, a rescan running now. A running row
+            // sorts behind the completed one, and must still be counted.
+            vec![
+                ("grype", "completed", None, "complete", GRADED, 3600.0),
+                ("grype", "running", None, "complete", None, 5.0),
+            ],
+            // 10 completed earlier, latest failed: scanned, as `classify_scan_state`
+            // says, and `block_on_fail` is what answers for the failure.
+            vec![
+                ("grype", "completed", None, "complete", GRADED, 3600.0),
+                ("grype", "failed", None, "complete", None, 60.0),
+            ],
+            // 11 a vendor's own clean submission is not a scan left to regrade.
+            vec![
+                ("external", "completed", None, "complete", None, 3600.0),
+                ("grype", "completed", None, "complete", GRADED, 60.0),
+            ],
+            // 12 one scanner finished the rescan and the other has not started.
+            vec![
+                ("dependency", "completed", None, "complete", None, 3600.0),
+                ("grype", "completed", None, "complete", GRADED, 3600.0),
+                ("dependency", "completed", None, "complete", GRADED, 60.0),
+            ],
+            // 13 no usable release, and the rescan failed: still refused.
+            vec![
+                ("grype", "completed", Some(UNK), "partial", None, 3600.0),
+                ("grype", "failed", None, "complete", None, 60.0),
+            ],
+        ];
+        for (i, rows) in cases.iter().enumerate() {
+            let path = format!("pool/main/a/a/a{i}_1_amd64.deb");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &path,
+                &path,
+                "a",
+                "1",
+                "application/octet-stream",
+                bytes::Bytes::from(format!("payload {i}")),
+                fx.user_id,
+            )
+            .await;
+            for (scan_type, status, reason, completeness, pin, age) in rows {
+                sqlx::query(
+                    "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                         scan_completeness, scan_completeness_reason, pin_identity, completed_at, \
+                         created_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+                         CASE WHEN $5 = 'running' THEN NULL \
+                              ELSE NOW() - make_interval(secs => $9::double precision) END, \
+                         NOW() - make_interval(secs => $9::double precision))",
+                )
+                .bind(Uuid::new_v4())
+                .bind(artifact)
+                .bind(fx.repo_id)
+                .bind(*scan_type)
+                .bind(*status)
+                .bind(*completeness)
+                .bind(*reason)
+                .bind(*pin)
+                .bind(*age)
+                .execute(&fx.pool)
+                .await
+                .expect("seed scan");
+            }
+        }
+        let counts = os_release_counts(&fx.pool, fx.repo_id, Some("debian:12"), Some(requested))
+            .await
+            .expect("counts");
+        let unrequested = os_release_counts(&fx.pool, fx.repo_id, Some("debian:12"), None)
+            .await
+            .expect("counts");
+        fx.teardown().await;
+        assert_eq!(
+            counts,
+            OsReleaseCounts {
+                // 0, 1, 13.
+                os_release_unusable: 3,
+                not_scanned: 3,
+                scans_running: 2,
+                // 2, 5, 6, 8, 9, 12.
+                rescan_pending: 6,
+                not_regraded: 2,
+                graded_on_another_release: 1,
+            }
+        );
+        assert_eq!(unrequested.rescan_pending, 0, "no rescan asked for");
+    }
+
+    /// An admin token confined to some repositories is not an instance
+    /// administrator (#3901, GHSA-8jr5): it sets the distribution as a repository
+    /// administrator does, so not to a release past its advisories and not while
+    /// the scan policy is instance-locked. An unrestricted administrator may.
+    #[tokio::test]
+    async fn a_repository_restricted_admin_token_sets_the_distribution_as_a_repo_admin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let auth = |scope: AccessScope| AuthExtension {
+            user_id: fx.user_id,
+            username: fx.username.clone(),
+            email: format!("{}@test.local", fx.username),
+            is_admin: true,
+            is_api_token: true,
+            is_service_account: false,
+            scopes: None,
+            allowed_repo_ids: scope,
+            iat_ms: None,
+        };
+        let put = |scope: AccessScope, release: &'static str| {
+            update_repo_os_release(
+                State(fx.state.clone()),
+                Extension(Some(auth(scope))),
+                Path(fx.repo_key.clone()),
+                Json(UpdateRepoOsReleaseRequest {
+                    os_release: Some(release.to_string()),
+                }),
+            )
+        };
+        let restricted = || AccessScope::Restricted(vec![fx.repo_id]);
+        // `debian:7` is long past its advisories.
+        let ended_restricted = put(restricted(), "debian:7").await;
+        let current_restricted = put(restricted(), "debian:12").await.map(|r| r.0.os_release);
+        let other_repository = put(AccessScope::Restricted(vec![Uuid::new_v4()]), "debian:12")
+            .await
+            .is_err();
+        let ended_unrestricted = put(AccessScope::Admin, "debian:7")
+            .await
+            .map(|r| r.0.os_release);
+        fx.teardown().await;
+        assert!(
+            matches!(ended_restricted, Err(AppError::Authorization(_))),
+            "a repository-restricted admin token named an ended release"
+        );
+        assert_eq!(
+            current_restricted.expect("a maintained release"),
+            Some("debian:12".to_string())
+        );
+        assert!(other_repository, "outside the token's repositories");
+        assert_eq!(
+            ended_unrestricted.expect("an instance administrator"),
+            Some("debian:7".to_string())
+        );
+    }
+
+    #[test]
+    fn a_repository_admin_cannot_loosen_the_setting() {
+        use crate::services::scanner_service::OsRelease;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
+        let current = OsRelease::new("debian", "12").unwrap();
+        let ended = OsRelease::new("debian", "7").unwrap();
+        let refused = |admin, locked, next: Option<&OsRelease>| {
+            os_release_change_refused(admin, locked, next, today)
+        };
+        // A repository administrator: a maintained release, not while locked.
+        assert_eq!(refused(false, false, Some(&current)), None);
+        assert_eq!(refused(false, false, None), None);
+        assert!(refused(false, false, Some(&ended)).is_some());
+        assert!(refused(false, true, Some(&current)).is_some());
+        assert!(refused(false, true, None).is_some());
+        // An instance administrator: anything the feed covers.
+        assert_eq!(refused(true, true, Some(&ended)), None);
+    }
+
+    /// The distribution setting belongs to a hosted Debian, RPM or Alpine
+    /// repository. Reading it, setting it or clearing it anywhere else is
+    /// refused: a Remote's suite names its release, and no other format has one.
+    #[tokio::test]
+    async fn the_distribution_setting_is_refused_outside_hosted_os_repositories() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        // (type, format, a release of the format's family, accepted).
+        let cases = [
+            ("local", "debian", "debian:12", true),
+            ("local", "rpm", "rhel:9", true),
+            ("remote", "debian", "debian:12", false),
+            ("virtual", "rpm", "rhel:9", false),
+            ("local", "generic", "debian:12", false),
+            ("local", "maven", "debian:12", false),
+        ];
+        let refused = |e: &AppError| matches!(e, AppError::UnprocessableEntity(_));
+        let mut seen = Vec::new();
+        for (repo_type, format, release, accepted) in cases {
+            let Some(fx) = tdh::Fixture::setup(repo_type, format).await else {
+                return;
+            };
+            let admin = || AuthExtension {
+                user_id: fx.user_id,
+                username: fx.username.clone(),
+                email: format!("{}@test.local", fx.username),
+                is_admin: true,
+                is_api_token: false,
+                is_service_account: false,
+                scopes: None,
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+                iat_ms: None,
+            };
+            let put = |os_release: Option<&str>| {
+                update_repo_os_release(
+                    State(fx.state.clone()),
+                    Extension(Some(admin())),
+                    Path(fx.repo_key.clone()),
+                    Json(UpdateRepoOsReleaseRequest {
+                        os_release: os_release.map(str::to_string),
+                    }),
+                )
+            };
+            let read = get_repo_os_release(
+                State(fx.state.clone()),
+                Extension(Some(admin())),
+                Path(fx.repo_key.clone()),
+            )
+            .await
+            .map(|r| r.0.os_release);
+            let set = put(Some(release)).await.map(|r| r.0.os_release);
+            // Clearing it names no release, so only the repository decides.
+            let cleared = put(None).await.map(|r| r.0.os_release);
+            fx.teardown().await;
+            seen.push((repo_type, format, release, accepted, read, set, cleared));
+        }
+        for (repo_type, format, release, accepted, read, set, cleared) in seen {
+            let case = format!("{repo_type} {format}");
+            if accepted {
+                assert_eq!(read.expect("read"), None, "{case}");
+                assert_eq!(set.expect("set"), Some(release.to_string()), "{case}");
+                assert_eq!(cleared.expect("cleared"), None, "{case}");
+            } else {
+                assert!(read.is_err_and(|e| refused(&e)), "{case}: read");
+                assert!(set.is_err_and(|e| refused(&e)), "{case}: set");
+                assert!(cleared.is_err_and(|e| refused(&e)), "{case}: cleared");
+            }
+        }
+    }
+
+    /// A repository takes only a release of its own family: `rhel:9` is not a
+    /// release a Debian repository's packages can be graded on.
+    #[tokio::test]
+    async fn a_release_of_another_family_is_refused() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        // (format, release, accepted).
+        let cases = [
+            ("debian", "rhel:9", false),
+            ("debian", "alpine:3.22", false),
+            ("debian", "ubuntu:24.04", true),
+            ("rpm", "debian:12", false),
+            ("rpm", "rhel:9", true),
+            ("alpine", "debian:12", false),
+            ("alpine", "alpine:3.22", true),
+        ];
+        let mut seen = Vec::new();
+        for (format, release, accepted) in cases {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            let admin = AuthExtension {
+                user_id: fx.user_id,
+                username: fx.username.clone(),
+                email: format!("{}@test.local", fx.username),
+                is_admin: true,
+                is_api_token: false,
+                is_service_account: false,
+                scopes: None,
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+                iat_ms: None,
+            };
+            let set = update_repo_os_release(
+                State(fx.state.clone()),
+                Extension(Some(admin)),
+                Path(fx.repo_key.clone()),
+                Json(UpdateRepoOsReleaseRequest {
+                    os_release: Some(release.to_string()),
+                }),
+            )
+            .await
+            .map(|r| r.0.os_release);
+            fx.teardown().await;
+            seen.push((format, release, accepted, set));
+        }
+        for (format, release, accepted, set) in seen {
+            if accepted {
+                assert_eq!(
+                    set.expect("a release of the format's family"),
+                    Some(release.to_string()),
+                    "{format} {release}"
+                );
+            } else {
+                assert!(
+                    matches!(set, Err(AppError::UnprocessableEntity(_))),
+                    "{format} {release}"
+                );
+            }
+        }
+    }
+
     /// #3396, for an object outside the catalog-requiring set (a wheel): a
     /// rescan that grades `clean` on fewer components than the stored
     /// `vulnerable` verdict was graded on is inconclusive and the verdict
@@ -6693,13 +7778,14 @@ mod tests {
 
     /// #5628: a Debian or RPM Remote holds a `vulnerable` verdict graded as
     /// the package of a release (`rpm|…|rhel:9`, `debian|…|debian:12`). A
-    /// rescan cannot pin the release, so the engine catalogs the package's
-    /// own header (one component, as many as the stored verdict) and, with no
-    /// release feed to match it against, finds nothing. That `clean` must not
-    /// replace the verdict: the rescan is inconclusive (503
-    /// `RESCAN_REQUEST_PINNED`, with no `Retry-After`, since no retry can
-    /// succeed), the stored verdict and its pin stand, and a fail_closed pull
-    /// of the pinned package is still refused (403).
+    /// rescan that cannot pin the package on that release (here the cached
+    /// bytes are not a package it can read) must not record the `clean` an
+    /// unpinned scan finds: it is inconclusive (503 `RESCAN_REQUEST_PINNED`,
+    /// with no `Retry-After`, since no retry can succeed), the stored verdict
+    /// and its pin stand, and a fail_closed pull of the pinned package is
+    /// still refused (403). Since GHSA-x3mh-8r9w-7f29 the engine is not run
+    /// for it at all; a package the rescan can read is graded on the stored
+    /// release instead (`rescan_of_an_os_package_grades_on_its_stored_release`).
     #[tokio::test]
     async fn rescan_without_the_release_pin_keeps_a_vulnerable_os_package_verdict_5628() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -6833,7 +7919,72 @@ mod tests {
         }
     }
 
-    /// #5628 review: an unpinned rescan that finds a release-pinned `critical`
+    /// #5628, end to end on a format whose rescan reaches the engine: a Go
+    /// module graded `vulnerable` as the coordinate its request named. The
+    /// rescan cannot name the coordinate, runs the engine unpinned and finds
+    /// nothing. That `clean` must not replace the verdict: 503
+    /// `RESCAN_REQUEST_PINNED`, and the verdict and its pin stand.
+    #[tokio::test]
+    async fn unpinned_clean_rescan_keeps_a_request_pinned_vulnerable_verdict_5628() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = ProxyScanFixture::with_format(pool.clone(), "go").await;
+        let pin = ExpectedComponent::new(ComponentEcosystem::Go, "golang.org/x/net", "v0.2.0")
+            .pin_identity();
+        let path = "golang.org/x/net/@v/v0.2.0.zip";
+        let content = bytes::Bytes::from(format!("go module zip {}", Uuid::new_v4()));
+        let digest = seed_cached_verdict_3396(
+            &fx,
+            path,
+            &content,
+            None,
+            PROXY_STATE_VULNERABLE,
+            Some(1),
+            Some(&pin),
+        )
+        .await;
+        // A `clean` that cataloged as many components as the stored verdict:
+        // only the request pin stands between it and the stored verdict.
+        let scanner = VersionedCveScanner::new(
+            Some("grype-test"),
+            MockCveRescan::Cataloged("golang.org/x/net", "v0.2.0"),
+        );
+        let scans = scanner.scans.clone();
+        let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+            std::sync::Arc::new(scanner);
+        let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+        let resp = call_rescan(state, &fx, path)
+            .await
+            .expect("a rescan answers with a built response");
+        let status = resp.status();
+        let body = json_body(resp).await;
+        let (row, stored_pin, _) =
+            crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+                .lookup_verdict_with_pin(
+                    &digest,
+                    crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE,
+                )
+                .await
+                .expect("read the stored verdict")
+                .expect("a stored verdict");
+        release_rescan_slot(fx.repo_id);
+        fx.cleanup(&[digest]).await;
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+        assert_eq!(body["code"], serde_json::json!("RESCAN_REQUEST_PINNED"));
+        assert_eq!(row.verdict, PROXY_STATE_VULNERABLE);
+        assert_eq!(stored_pin.as_deref(), Some(pin.as_str()));
+    }
+
+    /// #5628 review: an unpinned rescan that finds a request-pinned `critical`
     /// package vulnerable at a LOWER severity (`high`) must not replace it
     /// either. Recorded, it would have dropped the pin and the severity, and
     /// an opted-in severity threshold above `high` would then serve the
@@ -6841,13 +7992,15 @@ mod tests {
     /// `critical` verdict and its pin stand. A rescan that finds the package
     /// at least as severe (stored `high`, rescan `high`) is recorded, under
     /// the stored pin.
+    ///
+    /// On a Go coordinate: since GHSA-x3mh-8r9w-7f29 a rescan of an
+    /// operating-system package is pinned on its release or not run, so the
+    /// unpinned case is only reachable for the other request-pinned formats.
     #[tokio::test]
-    async fn rescan_at_a_lower_severity_keeps_a_release_pinned_verdict_and_its_pin_5628() {
+    async fn rescan_at_a_lower_severity_keeps_a_request_pinned_verdict_and_its_pin_5628() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
-        use crate::services::scanner_service::{
-            ComponentEcosystem, ExpectedComponent, OsPackageContext, OsRelease,
-        };
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
 
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
@@ -6856,25 +8009,15 @@ mod tests {
             }
             None => return,
         };
-        let fx = ProxyScanFixture::with_format(pool.clone(), "rpm").await;
-        let pin = ExpectedComponent::os_package(
-            ComponentEcosystem::Rpm,
-            "openssl-libs",
-            "1:3.0.7-17.el9_2",
-            OsPackageContext {
-                release: OsRelease::new("rhel", "9").expect("a release with a feed"),
-                arch: "x86_64".to_string(),
-                source: None,
-            },
-        )
-        .expect("an OS package pin")
-        .pin_identity();
+        let fx = ProxyScanFixture::with_format(pool.clone(), "go").await;
+        let pin = ExpectedComponent::new(ComponentEcosystem::Go, "golang.org/x/net", "v0.1.0")
+            .pin_identity();
         let pss = crate::services::proxy_scan_service::ProxyScanService::new(pool.clone());
         let mut digests = Vec::new();
         let mut outcomes = Vec::new();
         for (n, stored_severity) in ["critical", "high"].into_iter().enumerate() {
-            let path = format!("Packages/o/openssl-libs-3.0.7-17.el9_2.{n}.x86_64.rpm");
-            let content = bytes::Bytes::from(format!("rpm package {}", Uuid::new_v4()));
+            let path = format!("golang.org/x/net{n}/@v/v0.1.0.zip");
+            let content = bytes::Bytes::from(format!("go module zip {}", Uuid::new_v4()));
             let digest = seed_cached_verdict_3396(
                 &fx,
                 &path,
@@ -6896,7 +8039,7 @@ mod tests {
             // One `High` finding, cataloged as itself.
             let scanner = std::sync::Arc::new(VersionedCveScanner::new(
                 Some("grype-test"),
-                MockCveRescan::CatalogedVulnerable("openssl-libs", "3.0.7"),
+                MockCveRescan::CatalogedVulnerable("golang.org/x/net", "v0.1.0"),
             ))
                 as std::sync::Arc<dyn crate::services::scanner_service::Scanner>;
             let state =
@@ -10570,19 +11713,20 @@ mod tests {
         state_inner.set_scanner_service(scanner);
         let state: SharedState = Arc::new(state_inner);
 
+        let admin = AuthExtension {
+            user_id: fx.user_id,
+            username: fx.username.clone(),
+            email: format!("{}@test.local", fx.username),
+            is_admin: true,
+            is_api_token: false,
+            is_service_account: false,
+            scopes: None,
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+            iat_ms: None,
+        };
         let response = trigger_scan(
-            State(state),
-            Extension(AuthExtension {
-                user_id: fx.user_id,
-                username: fx.username.clone(),
-                email: format!("{}@test.local", fx.username),
-                is_admin: true,
-                is_api_token: false,
-                is_service_account: false,
-                scopes: None,
-                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
-                iat_ms: None,
-            }),
+            State(state.clone()),
+            Extension(admin.clone()),
             Json(TriggerScanRequest {
                 artifact_id: None,
                 repository_id: Some(fx.repo_id),
@@ -10592,6 +11736,34 @@ mod tests {
         .await
         .expect("repository rescan");
         assert_eq!(response.0.artifacts_queued, 2);
+
+        // The rollout's marker is written for a queued rescan too, on the
+        // database clock.
+        let marked: Option<bool> = sqlx::query_scalar(
+            "SELECT value::timestamptz BETWEEN NOW() - interval '1 minute' AND NOW() \
+               FROM repository_config WHERE repository_id = $1 AND key = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(OS_RESCAN_REQUESTED_KEY)
+        .fetch_optional(&fx.pool)
+        .await
+        .expect("read the marker");
+        assert_eq!(marked, Some(true));
+
+        // A repository that does not exist has nothing to rescan and nothing to
+        // mark: it answers with nothing queued, not a foreign-key 500.
+        let unknown = trigger_scan(
+            State(state),
+            Extension(admin),
+            Json(TriggerScanRequest {
+                artifact_id: None,
+                repository_id: Some(Uuid::new_v4()),
+                bypass_dedup: Some(true),
+            }),
+        )
+        .await
+        .expect("an unknown repository is not a server error");
+        assert_eq!(unknown.0.artifacts_queued, 0);
 
         let jobs: Vec<(Uuid, String, bool, i16)> = sqlx::query_as(
             "SELECT artifact_id, kind, bypass_dedup, priority FROM scan_queue \
