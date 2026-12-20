@@ -1873,7 +1873,10 @@ impl ScanWorkspace {
         pin: &ExpectedComponent,
     ) -> Result<()> {
         match pin.ecosystem {
-            ComponentEcosystem::Npm => Self::write_npm_lock_pin(workspace, extract_root, pin).await,
+            ComponentEcosystem::Npm => {
+                Self::drop_bundled_npm_lockfiles(extract_root, pin).await;
+                Self::write_npm_lock_pin(workspace, extract_root, pin).await
+            }
             // Python: syft catalogs `*.dist-info/METADATA` and
             // `*.egg-info/PKG-INFO`, but NOT the root `PKG-INFO` an sdist
             // ships — which is why an ordinary vulnerable sdist graded clean
@@ -2143,6 +2146,67 @@ impl ScanWorkspace {
             })?;
         }
         Ok(())
+    }
+
+    /// Remove the dependency lockfiles a pinned npm tarball ships, other than
+    /// `npm-shrinkwrap.json`, unless the package runs code when it is installed
+    /// (#7358, the npm counterpart of #6440).
+    ///
+    /// npm reads exactly one lockfile from a dependency, its
+    /// `npm-shrinkwrap.json`, which stays and is staged for grading as before
+    /// ([`Self::stage_shrinkwraps_for_grading`]). A `package-lock.json` "will
+    /// be ignored if found in any place other than the root project" (npm
+    /// docs) and `npm publish` never packs one; yarn and pnpm resolve the whole
+    /// graph from the consumer's own lockfile too. So a `yarn.lock`,
+    /// `package-lock.json` or `pnpm-lock.yaml` in a tarball describes its
+    /// author's development tree, which no consumer installs, and grading it
+    /// blocked `uri-js@4.4.1` (only dependency `punycode`) for the
+    /// `babel-traverse` and `minimist` in its shipped `yarn.lock`. The other
+    /// ecosystems' files in [`BUNDLED_DEPENDENCY_FILE_NAMES`] go for the same
+    /// reason. Bundled `node_modules` (`bundleDependencies`) are installed, are
+    /// not lockfiles, and stay graded.
+    ///
+    /// A package with an install-time script ([`npm_package_runs_install_scripts`])
+    /// could install from any of these files, so it keeps them all, exactly
+    /// as before. Shipped lockfiles that stay are still graded byte-for-byte
+    /// as shipped (#3004 follow-up 2).
+    ///
+    /// Only the archive namespace ([`SCAN_ARCHIVE_SUBDIR`]) is walked. A
+    /// failure is logged and the scan goes on, grading the files as before:
+    /// that can over-block but never under-grade.
+    async fn drop_bundled_npm_lockfiles(extract_root: &Path, pin: &ExpectedComponent) {
+        let root = extract_root.to_path_buf();
+        let pin = pin.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            if npm_package_runs_install_scripts(&root, &pin) {
+                return Ok(0);
+            }
+            let names: Vec<&str> = BUNDLED_DEPENDENCY_FILE_NAMES
+                .iter()
+                .copied()
+                .filter(|n| *n != NPM_SHRINKWRAP_NAME)
+                .collect();
+            remove_files_named(&root, &names)
+        })
+        .await;
+        match removed {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => debug!(
+                "Removed {} bundled dependency lockfile(s) from npm package {} before pinning (#7358)",
+                n,
+                extract_root.display()
+            ),
+            Ok(Err(e)) => warn!(
+                "Failed to remove bundled lockfiles from npm package {}: {}; they will be graded",
+                extract_root.display(),
+                e
+            ),
+            Err(e) => warn!(
+                "Bundled lockfile removal task failed for npm package {}: {}; they will be graded",
+                extract_root.display(),
+                e
+            ),
+        }
     }
 
     /// Remove the dependency lockfiles and manifests the crate itself ships, so
@@ -2753,6 +2817,44 @@ fn crate_runs_code_at_build(extract_root: &Path, pin: &ExpectedComponent) -> boo
         None => manifest.with_file_name("build.rs").exists(),
         Some(_) => true,
     }
+}
+
+/// Whether the npm package unpacked under `extract_root` runs code when a
+/// consumer installs it (#7358): a `preinstall`, `install` or `postinstall`
+/// script in its own `package/package.json`, or a `package/binding.gyp`,
+/// for which npm runs `node-gyp rebuild` when no install script is declared.
+/// Such a package keeps its bundled lockfiles graded, because that code could
+/// install from them ([`ScanWorkspace::drop_bundled_npm_lockfiles`]).
+///
+/// The manifest's `name` and `version` must agree with `pin`, as
+/// [`npm_pin_agrees_with_tarball`] already checked on the raw bytes.
+/// Anything that cannot be decided (no manifest, unreadable, unparsable, for
+/// another package, a `scripts` value that is not an object) answers `true`,
+/// so the files stay graded. Blocking; run it off the async workers.
+fn npm_package_runs_install_scripts(extract_root: &Path, pin: &ExpectedComponent) -> bool {
+    const INSTALL_SCRIPTS: [&str; 3] = ["preinstall", "install", "postinstall"];
+    let package_dir = extract_root.join("package");
+    let Some(manifest) = std::fs::read(package_dir.join("package.json"))
+        .ok()
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+    else {
+        return true;
+    };
+    let field = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str);
+    let (Some(name), Some(version)) = (field("name"), field("version")) else {
+        return true;
+    };
+    if !pin_agrees_with(pin, name, version) {
+        return true;
+    }
+    let scripts = match manifest.get("scripts") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(scripts)) => Some(scripts),
+        Some(_) => return true,
+    };
+    let declares = |key: &str| scripts.is_some_and(|s| s.contains_key(key));
+    INSTALL_SCRIPTS.iter().any(|key| declares(key))
+        || std::fs::symlink_metadata(package_dir.join("binding.gyp")).is_ok()
 }
 
 /// Whether a `[lib]` table declares a proc-macro, in any spelling cargo
@@ -18017,7 +18119,9 @@ mod tests {
     /// normalized `lockfileVersion` 1 -> 3, which made the CVE engine read only
     /// `packages` and ignore the `dependencies` tree where the vulnerable
     /// transitives were -- a dummy `packages` map was enough to trigger that
-    /// bump and mask them.
+    /// bump and mask them. The package declares a `postinstall` script, so its
+    /// lockfile is graded at all (#7358, see
+    /// `test_prepare_pinned_drops_npm_bundled_lockfiles_7358`).
     #[tokio::test]
     async fn test_prepare_pinned_never_rewrites_a_shipped_lockfile() {
         // The exact bypass shape: v1 `dependencies` carrying the vulnerable
@@ -18028,8 +18132,14 @@ mod tests {
             ("nested", "package/package-lock.json"),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let tgz = write_npm_tgz_with_entry(tmp.path(), "widget-1.0.0.tgz", path, shipped);
-            let content = Bytes::from(std::fs::read(&tgz).unwrap());
+            let content = Bytes::from(build_tar_gz(&[
+                (
+                    "package/package.json",
+                    br#"{"name":"widget","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#
+                        .to_vec(),
+                ),
+                (path, shipped.to_vec()),
+            ]));
             let artifact = test_helpers::make_test_artifact(
                 "widget-1.0.0.tgz",
                 "application/gzip",
@@ -19027,6 +19137,234 @@ mod tests {
         ("tests/go.mod.orig", b"module old\n"),
         ("src/lib.rs", b"// lib\n"),
     ];
+
+    /// An npm tarball shaped like `uri-js@4.4.1` (#7358): its only dependency
+    /// is `punycode`, but it ships its author's `yarn.lock` (and here every
+    /// other lockfile shape too), each naming packages with critical
+    /// advisories that no consumer installs. `package_json` is the tarball's
+    /// own `package/package.json`; `extra` adds entries.
+    fn npm_tarball_with_bundled_lockfiles(package_json: &str, extra: &[(&str, &[u8])]) -> Bytes {
+        let mut entries: Vec<(&str, Vec<u8>)> = vec![
+            ("package/package.json", package_json.as_bytes().to_vec()),
+            (
+                "package/yarn.lock",
+                b"babel-traverse@^6.26.0:\n  version \"6.26.0\"\nminimist@^1.2.5:\n  version \"1.2.5\"\n"
+                    .to_vec(),
+            ),
+            (
+                "package/package-lock.json",
+                br#"{"name":"uri-js","lockfileVersion":3,"packages":{"node_modules/minimist":{"version":"1.2.5"}}}"#
+                    .to_vec(),
+            ),
+            (
+                "package/pnpm-lock.yaml",
+                b"lockfileVersion: '9.0'\npackages:\n  minimist@1.2.5: {}\n".to_vec(),
+            ),
+            (
+                "package/examples/server/go.sum",
+                b"golang.org/x/crypto v0.0.0-20211117183948-ae814b36b871 h1:x=\n".to_vec(),
+            ),
+            (
+                "package/node_modules/bundled/package.json",
+                br#"{"name":"bundled","version":"1.0.0"}"#.to_vec(),
+            ),
+            (
+                "package/node_modules/bundled/package-lock.json",
+                br#"{"name":"bundled","lockfileVersion":3,"packages":{}}"#.to_vec(),
+            ),
+            ("package/dist/es5/uri.all.js", b"// code\n".to_vec()),
+            ("package/yarn.lock.orig", b"old\n".to_vec()),
+        ];
+        entries.extend(extra.iter().map(|(p, b)| (*p, b.to_vec())));
+        Bytes::from(build_tar_gz(&entries))
+    }
+
+    const URI_JS_PACKAGE_JSON: &str = r#"{"name":"uri-js","version":"4.4.1","dependencies":{"punycode":"^2.1.0"},"scripts":{"build":"rollup -c","test":"mocha","prepublish":"npm run build"}}"#;
+
+    /// #7358: a pinned npm tarball whose package runs no install-time code
+    /// drops every bundled lockfile except `npm-shrinkwrap.json`, the one file
+    /// npm installs from. The shrinkwrap is still staged and graded (#3004),
+    /// and the pin is the only other dependency file either engine can
+    /// catalog. Bundled `node_modules` manifests, the code and look-alike
+    /// names are untouched.
+    #[tokio::test]
+    async fn test_prepare_pinned_drops_npm_bundled_lockfiles_7358() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shrinkwrap = br#"{"name":"uri-js","lockfileVersion":3,"packages":{"node_modules/punycode":{"version":"2.1.0"}}}"#;
+        let content = npm_tarball_with_bundled_lockfiles(
+            URI_JS_PACKAGE_JSON,
+            &[("package/npm-shrinkwrap.json", shrinkwrap)],
+        );
+        let pin = ExpectedComponent::new(ComponentEcosystem::Npm, "uri-js", "4.4.1");
+        assert!(
+            pin_agrees_with_content(&content, &pin, "uri-js-4.4.1.tgz"),
+            "the fixture must be a tarball the serve path would pin"
+        );
+
+        let workspace =
+            pinned_workspace(&tmp.path().join("ws"), "uri-js-4.4.1.tgz", &content, &pin).await;
+
+        let mut expected = vec![
+            PathBuf::from(SCAN_PIN_SUBDIR).join(NPM_LOCKFILE_NAME),
+            PathBuf::from(NPM_SHRINKWRAP_SUBDIR)
+                .join("package")
+                .join(NPM_LOCKFILE_NAME),
+            PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("package/npm-shrinkwrap.json"),
+        ];
+        expected.sort();
+        assert_eq!(bundled_dependency_files_under(&workspace), expected);
+        let package = workspace.join(SCAN_ARCHIVE_SUBDIR).join("package");
+        for kept in [
+            "package.json",
+            "node_modules/bundled/package.json",
+            "dist/es5/uri.all.js",
+            "yarn.lock.orig",
+        ] {
+            assert!(package.join(kept).exists(), "{kept} must be kept");
+        }
+        assert!(
+            workspace_pins_component(&workspace, "uri-js", "4.4.1").await,
+            "the served identity must still be pinned"
+        );
+    }
+
+    /// #7358 scope: the removal applies ONLY to an npm pin. An unpinned scan
+    /// of the same tarball keeps grading every lockfile it ships.
+    #[tokio::test]
+    async fn test_npm_bundled_lockfiles_kept_without_an_npm_pin_7358() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = npm_tarball_with_bundled_lockfiles(URI_JS_PACKAGE_JSON, &[]);
+        let artifact = test_helpers::make_test_artifact(
+            "uri-js-4.4.1.tgz",
+            "application/gzip",
+            "uri-js-4.4.1.tgz",
+        );
+        let unpinned = ScanWorkspace::prepare_pinned(
+            tmp.path().join("unpinned").to_str().unwrap(),
+            None,
+            &artifact,
+            &content,
+            None,
+        )
+        .await
+        .expect("prepare");
+        let found = bundled_dependency_files_under(&unpinned);
+        for path in [
+            "package/yarn.lock",
+            "package/package-lock.json",
+            "package/pnpm-lock.yaml",
+            "package/examples/server/go.sum",
+            "package/node_modules/bundled/package-lock.json",
+        ] {
+            assert!(
+                found.iter().any(|f| f.ends_with(path)),
+                "{path} must stay graded without a pin: {found:?}"
+            );
+        }
+    }
+
+    /// #7358 guard: a package that runs code when a consumer installs it (a
+    /// `preinstall`/`install`/`postinstall` script, or a `binding.gyp`, for
+    /// which npm runs `node-gyp rebuild`) could install from a bundled
+    /// lockfile, so it keeps them all graded. So does a manifest that cannot
+    /// be read or names another package. Scripts npm never runs for a
+    /// registry dependency (`prepare`, `prepublish`, `test`) do not count.
+    #[tokio::test]
+    async fn test_npm_package_running_install_scripts_keeps_bundled_lockfiles_7358() {
+        let bundled: Vec<PathBuf> = [
+            "package/examples/server/go.sum",
+            "package/node_modules/bundled/package-lock.json",
+            "package/package-lock.json",
+            "package/pnpm-lock.yaml",
+            "package/yarn.lock",
+        ]
+        .iter()
+        .map(|p| PathBuf::from(SCAN_ARCHIVE_SUBDIR).join(p))
+        .collect();
+        let pin_file = PathBuf::from(SCAN_PIN_SUBDIR).join(NPM_LOCKFILE_NAME);
+        let mut all_kept = bundled.clone();
+        all_kept.push(pin_file.clone());
+        all_kept.sort();
+        let pin_only = vec![pin_file];
+        let with_scripts =
+            |scripts: &str| format!(r#"{{"name":"uri-js","version":"4.4.1","scripts":{scripts}}}"#);
+        let binding_gyp: &[(&str, &[u8])] = &[("package/binding.gyp", b"{}\n")];
+        type Extra<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: Vec<(&str, String, Extra, &Vec<PathBuf>)> = vec![
+            (
+                "preinstall",
+                with_scripts(r#"{"preinstall":"node a.js"}"#),
+                &[],
+                &all_kept,
+            ),
+            (
+                "install",
+                with_scripts(r#"{"install":"node a.js"}"#),
+                &[],
+                &all_kept,
+            ),
+            (
+                "postinstall",
+                with_scripts(r#"{"postinstall":"node a.js"}"#),
+                &[],
+                &all_kept,
+            ),
+            (
+                "implicit node-gyp rebuild",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                binding_gyp,
+                &all_kept,
+            ),
+            (
+                "scripts is not an object",
+                with_scripts(r#""node a.js""#),
+                &[],
+                &all_kept,
+            ),
+            (
+                "manifest names another package than the pin",
+                r#"{"name":"other","version":"4.4.1"}"#.to_string(),
+                &[],
+                &all_kept,
+            ),
+            (
+                "manifest names another version than the pin",
+                r#"{"name":"uri-js","version":"4.4.0"}"#.to_string(),
+                &[],
+                &all_kept,
+            ),
+            (
+                "unparsable manifest",
+                "{not json".to_string(),
+                &[],
+                &all_kept,
+            ),
+            (
+                "only scripts npm never runs for a dependency",
+                with_scripts(r#"{"prepare":"tsc","prepublish":"tsc","test":"mocha"}"#),
+                &[],
+                &pin_only,
+            ),
+            (
+                "no scripts",
+                r#"{"name":"uri-js","version":"4.4.1"}"#.to_string(),
+                &[],
+                &pin_only,
+            ),
+        ];
+        let pin = ExpectedComponent::new(ComponentEcosystem::Npm, "uri-js", "4.4.1");
+        for (label, manifest, extra, expected) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let content = npm_tarball_with_bundled_lockfiles(&manifest, extra);
+            let workspace =
+                pinned_workspace(&tmp.path().join("ws"), "uri-js-4.4.1.tgz", &content, &pin).await;
+            assert_eq!(
+                &bundled_dependency_files_under(&workspace),
+                expected,
+                "{label}"
+            );
+        }
+    }
 
     /// #6440: a pinned `.crate` with no build script (`build = false`) drops
     /// every bundled dependency lockfile or manifest, not only its own
