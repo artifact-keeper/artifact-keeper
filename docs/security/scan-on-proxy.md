@@ -301,6 +301,92 @@ have no core proxy path to gate.
 | `pacman` | `pacman` | accepted | |
 <!-- coverage-table:end -->
 
+## Hosted operating-system packages
+
+The CVE engine grades a Debian, RPM or Alpine package only against the
+advisories of one distribution release. This release line has no way to
+establish a release for a hosted package, so it cannot grade one. Grading
+arrives with 1.12, where the package's own metadata or a per-repository
+distribution setting names the release. Here the scan records that nothing
+was graded (GHSA-x3mh-8r9w-7f29):
+
+| Where | Files, by name | Recorded | `block_unscanned` |
+|-------|----------------|----------|-------------------|
+| Hosted Debian repository | `.deb`, `.udeb`, `.ddeb` | `partial`, or `not_cataloged` when nothing was cataloged, with the reason "the distribution release of this operating-system package could not be established ..." | refuses (`os_release_unknown`) |
+| Hosted RPM repository | `.rpm` | same | refuses |
+| Hosted Alpine repository | `.apk` | same | refuses |
+| `generic`, `github`, `mise`, `aqua` | `.deb`, `.udeb`, `.ddeb`, `.rpm`, `.apk` | a zero-finding scan is `partial`, "named as an operating-system package in a repository with no distribution release ..." | does not refuse |
+| Any other format | `.deb`, `.udeb`, `.ddeb`, `.rpm` | same as the row above | does not refuse |
+
+Recognition is by file name on this release line. An `.apk` outside Alpine
+repositories and the generic family is taken for an Android package and
+scanned as any other file.
+
+What follows from a refused scan:
+
+- `block_unscanned` refuses the download and the promotion. With it on, every
+  new upload of a package to a hosted repository of its own format is refused
+  as soon as it is scanned. The two remedies are to turn `block_unscanned` off
+  for that repository or to upgrade to 1.12. The reason text names
+  `PUT /api/v1/repositories/{key}/security/os-release`, which exists from 1.12
+  on; the text is the same on both lines so that an upgraded database keeps
+  refusing the package until it is graded.
+- A promotion rule with `max_cve_severity` refuses it.
+- A quality gate with `min_security_score` refuses it, and so it does a
+  package in the two "does not refuse" rows. The package's health score leaves
+  security out the next time it is recalculated; with no other component
+  scored it is 0.
+- A rescan cannot grade it either. Forced or not, it runs again and records
+  another `partial` row with the same reason. A rescan that fails does not
+  make the package a scanned one: every gate reads the scanner's last
+  completed scan.
+- The scan is never reused for another artifact holding the same bytes, and
+  the package never takes over another artifact's scan.
+
+What this does not cover on this release line:
+
+- **The repository score.** There is no grade status here, and the
+  repository score counts only failed and `not_cataloged` scans. A hosted
+  Debian, RPM or Alpine repository whose packages are all `partial` and
+  ungraded can still read `A`/100. The score says nothing about those
+  packages.
+- **`block_unscanned` off.** A zero-finding ungraded package then passes
+  `max_severity` and the promotion CVE thresholds (a promotion policy's
+  severity limits; a promotion rule's `max_cve_severity` does refuse it), as
+  it has no findings to count. Only `block_unscanned` and a quality gate's
+  `min_security_score` refuse it.
+- **`min_health_score`.** It reads the stored health score and does not
+  refuse a package for being ungraded.
+- **Remote repositories.** Debian, RPM, Alpine and generic are `accepted`
+  formats in the table above: proxied packages are served unscanned, as
+  before. A rescan of a cached one
+  (`POST /api/v1/repositories/{key}/security/proxy-scans/rescan`) used to run
+  the engine with no release and could record `clean`. It now answers `503`
+  `RESCAN_SCAN_FAILED` without scanning, spends no cooldown, and leaves the
+  stored verdict as it is. That holds for `.deb`, `.udeb`, `.ddeb` in a
+  Debian Remote, `.rpm` in an RPM one, `.apk` in an Alpine one, and `.deb`,
+  `.udeb`, `.ddeb`, `.rpm` in the generic family, by name. A `clean` verdict
+  recorded for such a package by an earlier rescan stays in the proxy-scans
+  listing; nothing on this line serves or refuses these formats on it.
+- **`artifacts` rows in a Remote.** A Debian, RPM or Alpine Remote can hold
+  rows of its own from an import or from replication. They are scanned only
+  when someone asks, and then they are treated as hosted packages are.
+
+At upgrade, migration 483 marks the existing zero-finding scans of these files
+`partial`, by extension, with the reason "scanned before operating-system
+packages were graded against a distribution release; rescan to grade it" (or
+the generic one outside the three formats). `block_unscanned` does not refuse
+either reason, so the upgrade takes nothing offline. On this line a rescan does
+not grade such a package: in a hosted Debian, RPM or Alpine repository it
+replaces the mark with the refused reason. A quality gate with
+`min_security_score` refuses marked packages that have a health score from the
+moment of upgrade.
+
+Migration 483 is the same file, under the same number, as on 1.12 and later.
+A database that has run it upgrades only to a release that contains it:
+1.12.9 or later on the 1.12 line, 1.13.3 or later on the 1.13 line, or a later
+release.
+
 ## Known gaps
 
 - **Cache commit before the verdict.** The buffered fetch commits upstream

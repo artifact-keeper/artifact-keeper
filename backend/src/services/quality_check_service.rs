@@ -392,6 +392,21 @@ impl QualityCheckService {
         Ok(check_result_id)
     }
 
+    /// [`Self::recalculate_artifact_health`], only if the artifact has a health row.
+    pub async fn refresh_existing_health(&self, artifact_id: Uuid) -> Result<()> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifact_health_scores WHERE artifact_id = $1)",
+        )
+        .bind(artifact_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists {
+            self.recalculate_artifact_health(artifact_id).await?;
+        }
+        Ok(())
+    }
+
     /// Recalculate the composite health score for a single artifact.
     pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
         // 1. Get all completed quality check results for this artifact
@@ -423,6 +438,16 @@ impl QualityCheckService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // That score only subtracts for findings, so an operating-system package
+        // nobody graded would weigh in as a perfect one. It has no security
+        // component until a scan grades it.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        let ungraded =
+            crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed);
+        let security_score = security_score.filter(|_| !ungraded);
+
         // 3. Compute component scores
         let metadata_score: Option<i32> = rows
             .iter()
@@ -453,7 +478,20 @@ impl QualityCheckService {
             metadata: metadata_score,
         };
 
-        let health_score = compute_weighted_health_score(&component_scores);
+        // With no component scored the composite reads 100 on this branch (the
+        // unrated health of #5656 is not here). An ungraded operating-system package
+        // with nothing else scored would read as perfect, so it scores 0 until a
+        // scan grades it.
+        let any_scored = security_score
+            .or(license_score)
+            .or(quality_score)
+            .or(metadata_score)
+            .is_some();
+        let health_score = if ungraded && !any_scored {
+            0
+        } else {
+            compute_weighted_health_score(&component_scores)
+        };
         let health_grade = Grade::from_score(health_score).as_char().to_string();
 
         // 5. Total issues = sum of all check critical+high+medium+low counts
@@ -661,13 +699,31 @@ impl QualityCheckService {
             gate.min_health_score,
             health.health_score,
         );
-        check_min_score(
-            &mut violations,
-            "min_security_score",
-            "Security",
-            gate.min_security_score,
-            health.security_score.unwrap_or(0),
-        );
+        // A security score only subtracts for findings, so a package nobody graded
+        // would read as a perfect one. It cannot meet a minimum.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        if crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed) {
+            if let Some(min) = gate.min_security_score {
+                violations.push(QualityGateViolation {
+                    rule: "min_security_score".to_string(),
+                    expected: format!(">= {min}"),
+                    actual: "not graded".to_string(),
+                    message: "Security score: this operating-system package has not been \
+                              graded against a distribution release"
+                        .to_string(),
+                });
+            }
+        } else {
+            check_min_score(
+                &mut violations,
+                "min_security_score",
+                "Security",
+                gate.min_security_score,
+                health.security_score.unwrap_or(0),
+            );
+        }
         check_min_score(
             &mut violations,
             "min_quality_score",
@@ -1502,6 +1558,436 @@ mod tests {
 
     fn unique_workspace() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ak-quality-test-{}", Uuid::new_v4()))
+    }
+
+    /// A rescan refreshes a health row that exists and creates none. An ungraded
+    /// operating-system package cannot meet `min_security_score`, whatever its stored
+    /// score says; a graded one and another format's incomplete scan judge the score.
+    #[tokio::test]
+    async fn test_an_ungraded_os_package_cannot_meet_a_security_minimum() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::{
+            OS_PACKAGE_IN_GENERIC_REASON as GENERIC, OS_PACKAGE_NOT_REGRADED_REASON as OLD,
+            OS_RELEASE_UNKNOWN_REASON as UNK,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO quality_gates (id, repository_id, name, min_security_score, action, \
+                 is_enabled) \
+             VALUES ($1, $2, $3, 50, 'block', true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(format!("gate-{}", fx.repo_id))
+        .execute(&fx.pool)
+        .await
+        .expect("gate");
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let cases: [(Option<&str>, bool); 5] = [
+            (Some(UNK), false),
+            (Some(OLD), false),
+            (Some(GENERIC), false),
+            (None, true),
+            (
+                Some("Grype cataloged no components; artifact contents were not recognized"),
+                true,
+            ),
+        ];
+        for (i, (reason, passes)) in cases.iter().enumerate() {
+            let path = format!("pool/main/c/c/c{i}_1-1_amd64.deb");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &path,
+                &path,
+                "c",
+                "1",
+                "application/octet-stream",
+                bytes::Bytes::from(format!("payload {i}")),
+                fx.user_id,
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, completed_at) \
+                 VALUES ($1, $2, $3, 'grype', 'completed', 'partial', $4, NOW())",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(*reason)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+            // No row: a refresh creates none, and the gate has nothing to evaluate.
+            svc.refresh_existing_health(artifact).await.expect("no row");
+            assert!(matches!(
+                svc.evaluate_quality_gate(artifact, fx.repo_id).await,
+                Err(AppError::NotFound(_))
+            ));
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                     security_score, calculated_at, last_checked_at) \
+                 VALUES ($1, 100, 'A', 100, NOW(), NOW())",
+            )
+            .bind(artifact)
+            .execute(&fx.pool)
+            .await
+            .expect("health");
+            let evaluation = svc
+                .evaluate_quality_gate(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            assert_eq!(
+                evaluation.passed, *passes,
+                "{reason:?}: {:?}",
+                evaluation.violations
+            );
+        }
+        fx.teardown().await;
+    }
+
+    /// A rescan that fails after a scan that could not grade the package leaves it
+    /// ungraded: `min_security_score` still refuses it, and its health no longer
+    /// counts the repository's security score. A later scan that grades it brings
+    /// both back.
+    #[tokio::test]
+    async fn test_a_failed_rescan_leaves_an_os_package_ungraded() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO quality_gates (id, repository_id, name, min_security_score, action, \
+                 is_enabled) \
+             VALUES ($1, $2, $3, 50, 'block', true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(format!("gate-{}", fx.repo_id))
+        .execute(&fx.pool)
+        .await
+        .expect("gate");
+        sqlx::query(
+            "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 100, 'A') \
+             ON CONFLICT (repository_id) DO UPDATE SET score = 100",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("score");
+        let path = "pool/main/c/c/c_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "c",
+            "1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                 security_score, calculated_at, last_checked_at) \
+             VALUES ($1, 100, 'A', 100, NOW(), NOW())",
+        )
+        .bind(artifact)
+        .execute(&fx.pool)
+        .await
+        .expect("health");
+        // (status, reason, age in seconds), oldest first: could not grade, then
+        // the rescan failed, then a scan that graded it.
+        let scans: [(&str, Option<&str>, f64); 3] = [
+            ("completed", Some(OS_RELEASE_UNKNOWN_REASON), 120.0),
+            ("failed", None, 60.0),
+            ("completed", None, 0.0),
+        ];
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let mut seen = Vec::new();
+        for (status, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at) \
+                 VALUES ($1, $2, $3, 'grype', $4, 'partial', $5, \
+                         NOW() - make_interval(secs => $6::double precision), \
+                         NOW() - make_interval(secs => $6::double precision))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(status)
+            .bind(reason)
+            .bind(age)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+            svc.refresh_existing_health(artifact)
+                .await
+                .expect("refresh");
+            let security: Option<i32> = sqlx::query_scalar(
+                "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("row");
+            let evaluation = svc
+                .evaluate_quality_gate(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            seen.push((evaluation.passed, security));
+        }
+        fx.teardown().await;
+        assert_eq!(
+            seen,
+            [(false, None), (false, None), (true, Some(100))],
+            "ungraded, still ungraded after the failed rescan, then graded"
+        );
+    }
+
+    /// On this branch a health score with no component reads 100. An ungraded
+    /// operating-system package with nothing else scored reads 0 instead, so a
+    /// `min_health_score` gate refuses it; once a scan grades it the score is
+    /// the repository's security score again.
+    #[tokio::test]
+    async fn test_an_ungraded_os_package_with_no_other_score_has_no_health() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO quality_gates (id, repository_id, name, min_health_score, action, \
+                 is_enabled) \
+             VALUES ($1, $2, $3, 50, 'block', true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(format!("gate-{}", fx.repo_id))
+        .execute(&fx.pool)
+        .await
+        .expect("gate");
+        sqlx::query(
+            "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 100, 'A') \
+             ON CONFLICT (repository_id) DO UPDATE SET score = 100",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("score");
+        let path = "pool/main/c/c/c_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "c",
+            "1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                 security_score, calculated_at, last_checked_at) \
+             VALUES ($1, 100, 'A', 100, NOW(), NOW())",
+        )
+        .bind(artifact)
+        .execute(&fx.pool)
+        .await
+        .expect("health");
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let mut seen = Vec::new();
+        // (reason, age in seconds), oldest first: could not grade, then graded.
+        for (reason, age) in [(Some(OS_RELEASE_UNKNOWN_REASON), 60.0), (None, 0.0)] {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at) \
+                 VALUES ($1, $2, $3, 'grype', 'completed', 'partial', $4, \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(reason)
+            .bind(age)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+            svc.refresh_existing_health(artifact)
+                .await
+                .expect("refresh");
+            let health: i32 = sqlx::query_scalar(
+                "SELECT health_score FROM artifact_health_scores WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("row");
+            let evaluation = svc
+                .evaluate_quality_gate(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            seen.push((health, evaluation.passed));
+        }
+        fx.teardown().await;
+        assert_eq!(seen, [(0, false), (100, true)]);
+    }
+
+    /// The gate itself refuses the package after a failed rescan, whatever the
+    /// stored health row says: here the row was never refreshed and still carries
+    /// a security score of 100 from before the package was found ungraded.
+    #[tokio::test]
+    async fn test_the_gate_refuses_an_ungraded_os_package_on_a_stale_health_row() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO quality_gates (id, repository_id, name, min_security_score, action, \
+                 is_enabled) \
+             VALUES ($1, $2, $3, 50, 'block', true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(format!("gate-{}", fx.repo_id))
+        .execute(&fx.pool)
+        .await
+        .expect("gate");
+        let path = "pool/main/c/c/c_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "c",
+            "1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                 security_score, calculated_at, last_checked_at) \
+             VALUES ($1, 100, 'A', 100, NOW(), NOW())",
+        )
+        .bind(artifact)
+        .execute(&fx.pool)
+        .await
+        .expect("health");
+        // (status, reason, age in seconds): could not grade, then the rescan failed.
+        let scans: [(&str, Option<&str>, f64); 2] = [
+            ("completed", Some(OS_RELEASE_UNKNOWN_REASON), 60.0),
+            ("failed", None, 0.0),
+        ];
+        for (status, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at) \
+                 VALUES ($1, $2, $3, 'grype', $4, 'partial', $5, \
+                         NOW() - make_interval(secs => $6::double precision), \
+                         NOW() - make_interval(secs => $6::double precision))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(status)
+            .bind(reason)
+            .bind(age)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+        }
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let evaluation = svc
+            .evaluate_quality_gate(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        let security: Option<i32> = sqlx::query_scalar(
+            "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("row");
+        fx.teardown().await;
+        assert_eq!(security, Some(100), "the health row must stay stale");
+        assert!(!evaluation.passed, "{:?}", evaluation.violations);
+        assert!(
+            evaluation
+                .violations
+                .iter()
+                .any(|v| v.rule == "min_security_score" && v.actual == "not graded"),
+            "{:?}",
+            evaluation.violations
+        );
+    }
+
+    /// A rescan's result reaches a health row that exists.
+    #[tokio::test]
+    async fn test_refresh_updates_a_stale_health_row() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let path = "pool/main/c/c/c_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "c",
+            "1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                 security_score, calculated_at, last_checked_at) \
+             VALUES ($1, 100, 'A', 100, NOW(), NOW())",
+        )
+        .bind(artifact)
+        .execute(&fx.pool)
+        .await
+        .expect("health");
+        sqlx::query(
+            "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 20, 'F') \
+             ON CONFLICT (repository_id) DO UPDATE SET score = 20",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("score");
+        QualityCheckService::new(fx.pool.clone())
+            .refresh_existing_health(artifact)
+            .await
+            .expect("refresh");
+        let score: Option<i32> = sqlx::query_scalar(
+            "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("row");
+        fx.teardown().await;
+        assert_eq!(score, Some(20));
     }
 
     #[tokio::test]
