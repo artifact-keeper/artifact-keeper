@@ -35810,3 +35810,101 @@ mod virtual_limit_refusal_walk_tests_6589 {
         }
     }
 }
+
+/// #5160: `claim_proxy_scan_notification` dedups `proxy_scan.vulnerable` per
+/// (digest, repository) and re-fires only when the max severity escalates.
+#[cfg(test)]
+mod proxy_scan_notification_claim_tests {
+    use super::claim_proxy_scan_notification;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::proxy_scan_service::VERDICT_VULNERABLE;
+
+    async fn stored_severity(
+        pool: &sqlx::PgPool,
+        digest: &str,
+        repo_id: uuid::Uuid,
+    ) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT max_severity FROM proxy_scan_notifications \
+             WHERE checksum_sha256 = $1 AND repository_id = $2",
+        )
+        .bind(digest)
+        .bind(repo_id)
+        .fetch_one(pool)
+        .await
+        .expect("dedup row exists")
+    }
+
+    #[tokio::test]
+    async fn claim_dedups_per_repo_and_refires_only_on_escalation_5160() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let pool = &fx.pool;
+        let repo_a = fx.repo_id;
+        let digest = format!("{:0>64}", uuid::Uuid::new_v4().simple());
+        let claim = |repo, sev: Option<&'static str>| {
+            let digest = digest.clone();
+            async move {
+                claim_proxy_scan_notification(pool, repo, &digest, VERDICT_VULNERABLE, sev).await
+            }
+        };
+
+        // First claim for (digest, repo A) wins.
+        assert!(
+            claim(repo_a, Some("medium")).await,
+            "first claim must notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("medium")
+        );
+
+        // Same severity again: deduped.
+        assert!(
+            !claim(repo_a, Some("medium")).await,
+            "repeat at same severity must not notify"
+        );
+
+        // Escalation medium -> critical: notifies and records the new level.
+        assert!(
+            claim(repo_a, Some("critical")).await,
+            "escalation must notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        // De-escalation critical -> low: deduped, row keeps the higher level.
+        assert!(
+            !claim(repo_a, Some("low")).await,
+            "de-escalation must not notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        // Same digest in a second repository: its own slot, notifies once.
+        let (repo_b, _, dir_b) = tdh::create_repo(pool, "remote", "npm").await;
+        assert!(
+            claim(repo_b, Some("low")).await,
+            "a second repo must get its own notification"
+        );
+        assert!(
+            !claim(repo_b, Some("low")).await,
+            "and dedup within that repo"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_b).await.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+}
