@@ -5,7 +5,7 @@
 -- tokens remain valid during the deprecation window; they leave this column
 -- NULL. The `replicate` scope alone never grants access without a live binding.
 --
--- The partial index lives in 444 (no-transaction, CREATE INDEX CONCURRENTLY):
+-- The partial index lives in 488 (no-transaction, CREATE INDEX CONCURRENTLY):
 -- sqlx wraps this file in a transaction, and a concurrent index build cannot run
 -- inside one. Additive column only; the FK takes a brief lock on api_tokens and
 -- peer_instances, bounded below.
