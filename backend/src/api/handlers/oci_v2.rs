@@ -4537,6 +4537,9 @@ pub enum VirtualBlobResolution {
     RemoteStream {
         result: crate::services::proxy_service::StreamingFetchResult,
     },
+    /// #7234: a Remote member's fresh proxy-cache copy, answered with the
+    /// presigned `307` a direct pull of the member gets. Never built for HEAD
+    Redirect(Response),
 }
 
 /// Pure constructor for the `Local` arm of [`VirtualBlobResolution`].
@@ -4975,6 +4978,19 @@ async fn try_resolve_virtual_blob(
                 let mut timed_out = false;
                 for image in candidate_upstream_images(image_name, upstream_url) {
                     let upstream_path = upstream_blob_path(&image, digest);
+                    // #7234: the same redirect as a direct pull of the member
+                    if !is_head {
+                        if let Some(redirect) = oci_blob_redirect::try_proxy_cached_blob_redirect(
+                            state,
+                            &member.key,
+                            &upstream_path,
+                            digest,
+                        )
+                        .await
+                        {
+                            return Ok(Some((VirtualBlobResolution::Redirect(redirect), None)));
+                        }
+                    }
                     // A member without the blob (404) or any upstream error
                     // maps to `Err`; skip it and try the next candidate /
                     // member, preserving the existing member-selection walk.
@@ -8031,6 +8047,8 @@ async fn handle_head_blob(
                     "application/octet-stream",
                     false,
                 ),
+                // The walk never redirects a HEAD (`is_head`)
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // HEAD: headers only. #3149 — build the EXACT response the
                     // matching GET would return and then drop the body, rather
@@ -8897,6 +8915,7 @@ async fn handle_get_blob(
                     "application/octet-stream",
                     true,
                 ),
+                VirtualBlobResolution::Redirect(redirect) => redirect,
                 VirtualBlobResolution::RemoteStream { result } => {
                     // #2274: stream the resolved member layer straight to the
                     // client (teed into the proxy cache) with the mandatory
@@ -12451,18 +12470,21 @@ async fn handle_head_manifest(
             // quarantined image as available and a client cannot use it to
             // confirm the image exists. #5606: except to a caller who may push
             // here, so `docker push` can replace a held tag. Headers only; the
-            // GET stays refused.
-            if let Some(blocked) =
-                oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
-            {
-                if !caller_may_push(state, auth.as_ref(), &repo).await {
-                    return blocked;
+            // GET stays refused. The scanner's own pull is exempt, as on the
+            // GET path.
+            if !oci_pull_is_scan_scoped(&claims) {
+                if let Some(blocked) =
+                    oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
+                {
+                    if !caller_may_push(state, auth.as_ref(), &repo).await {
+                        return blocked;
+                    }
+                    tracing::info!(
+                        repo = %repo.key,
+                        manifest_digest = %manifest_digest,
+                        "answering a held manifest's HEAD to a caller who may push (no body)"
+                    );
                 }
-                tracing::info!(
-                    repo = %repo.key,
-                    manifest_digest = %manifest_digest,
-                    "answering a held manifest's HEAD to a caller who may push (no body)"
-                );
             }
 
             return build_local_manifest_response(&manifest_digest, &content_type, data, false);
@@ -14072,10 +14094,16 @@ async fn handle_get_manifest(
         if let Some((manifest_digest, content_type, data)) = resolved {
             // #2912: a quarantined or rejected image must not be pullable. Checked
             // before the bytes are returned and before the pull is counted.
-            if let Some(blocked) =
-                oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
-            {
-                return blocked;
+            // Only the scanner's short-lived pull token is exempt: the scan that
+            // decides about a held image has to read it, and
+            // `enforce_scan_pull_scope` above has already pinned that token to
+            // exactly this repository. Every other caller stays refused.
+            if !oci_pull_is_scan_scoped(&claims) {
+                if let Some(blocked) =
+                    oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
+                {
+                    return blocked;
+                }
             }
 
             // #3003 PR-2: inline scan gate for PROXY-CACHED content served
@@ -14501,20 +14529,27 @@ async fn held_descriptor_sizes(
 /// so their `artifacts` rows exist by the time the index is tagged). Same
 /// join the `docker_tag` grouping endpoint uses (`fetch_index_child_sizes`
 /// in repositories.rs). Best-effort: sizing must not fail the push.
+///
+/// Each child counts once (#6845): every image name holding the child has
+/// its own `artifacts` row with the same checksum.
 pub(crate) async fn index_child_artifact_size_sum(
     db: &PgPool,
     repo_id: Uuid,
     parent_digest: &str,
 ) -> i64 {
     sqlx::query_scalar::<_, i64>(
-        r#"SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT
-           FROM oci_manifest_refs r
-           JOIN artifacts a
-             ON a.repository_id = r.repository_id
-            AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-            AND a.is_deleted = false
-           WHERE r.repository_id = $1
-             AND r.parent_digest = $2"#,
+        r#"SELECT COALESCE(SUM(c.size_bytes), 0)::BIGINT
+           FROM (
+               SELECT MAX(a.size_bytes) AS size_bytes
+               FROM oci_manifest_refs r
+               JOIN artifacts a
+                 ON a.repository_id = r.repository_id
+                AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                AND a.is_deleted = false
+               WHERE r.repository_id = $1
+                 AND r.parent_digest = $2
+               GROUP BY r.child_digest
+           ) c"#,
     )
     .bind(repo_id)
     .bind(parent_digest)
@@ -22404,7 +22439,9 @@ mod tests {
                 assert_eq!(content.as_ref(), b"layer-bytes");
                 assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
             }
-            VirtualBlobResolution::Local { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Local { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("Remote variant constructed but a different variant matched");
             }
         }
@@ -22601,7 +22638,9 @@ mod tests {
                 assert_eq!(storage_key, "oci-blobs/sha256:abc");
                 assert_eq!(member.id, member_id);
             }
-            VirtualBlobResolution::Remote { .. } | VirtualBlobResolution::RemoteStream { .. } => {
+            VirtualBlobResolution::Remote { .. }
+            | VirtualBlobResolution::RemoteStream { .. }
+            | VirtualBlobResolution::Redirect(_) => {
                 panic!("expected Local variant from local_blob_resolution");
             }
         }
@@ -25229,6 +25268,190 @@ mod virtual_blob_streaming_fallback_tests {
         drop(server);
         cleanup(&pool, &[virt_id, member_id]).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A Remote member whose proxy cache holds a fresh copy of the blob, on a
+    /// presign-capable cache backend (#7234). Returns the state, the cache
+    /// backend, the member's id and key, and the digest
+    async fn presigned_cached_member(
+        pool: &sqlx::PgPool,
+        upstream: &str,
+        presign: bool,
+    ) -> (
+        crate::api::SharedState,
+        std::sync::Arc<tdh::PresignMemBackend>,
+        Uuid,
+        String,
+        String,
+    ) {
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(pool.clone(), scope.clone());
+        let tmp = std::env::temp_dir().join(format!("oci-v7234-{}", Uuid::new_v4()));
+        let tmp = tmp.to_str().unwrap();
+        let state = if presign {
+            tdh::build_state_with_proxy_presigned(pool.clone(), tmp, proxy)
+        } else {
+            tdh::build_state_with_proxy(pool.clone(), tmp, proxy)
+        };
+        let (member_id, member_key) = insert_remote_repo(pool, upstream).await;
+        let digest = format!("sha256:{}", sha256_hex(b"cached-body"));
+        let path = upstream_blob_path("myimage", &digest);
+        let content_key = crate::services::proxy_service::ProxyService::cache_storage_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        backend.seed_fresh_entry(&content_key, &meta_key);
+        (state, backend, member_id, member_key, digest)
+    }
+
+    async fn get_blob(
+        state: &crate::api::SharedState,
+        virt_key: &str,
+        digest: &str,
+    ) -> (StatusCode, Bytes, HeaderMap) {
+        let image = format!("{virt_key}/myimage");
+        let resp =
+            super::handle_get_blob(state, &anon_headers(), "http://localhost", &image, digest)
+                .await;
+        tdh::collect_response(resp).await
+    }
+
+    /// #7234: a Virtual resolving a Remote member's fresh cached blob answers
+    /// the same presigned 307 a direct pull of the member gets, also when the
+    /// member sits under a nested Virtual. HEAD still answers 200.
+    ///
+    /// FAILS ON MAIN (200, the cached layer streamed through the backend).
+    #[tokio::test]
+    async fn virtual_redirects_a_remote_members_cached_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let (state, _backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        let (outer_id, outer_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, outer_id, virt_id, 1).await;
+
+        let mut failures = Vec::new();
+        for key in [&virt_key, &outer_key] {
+            let (status, body, headers) = get_blob(&state, key, &digest).await;
+            let location = tdh::header_str(&headers, LOCATION).unwrap_or_default();
+            let dcd = tdh::header_str(
+                &headers,
+                axum::http::header::HeaderName::from_static("docker-content-digest"),
+            );
+            if status != StatusCode::TEMPORARY_REDIRECT
+                || !body.is_empty()
+                || !location.contains("X-Amz-Signature")
+                || !location.contains(&format!("{member_key}/v2/myimage/blobs/{digest}"))
+                || dcd.as_deref() != Some(digest.as_str())
+            {
+                failures.push(format!("{key}: {status} location={location:?} dcd={dcd:?}"));
+            }
+        }
+        let head = super::handle_head_blob(
+            &state,
+            &anon_headers(),
+            "http://localhost",
+            &format!("{virt_key}/myimage"),
+            &digest,
+        )
+        .await;
+        let (head_status, _, head_headers) = tdh::collect_response(head).await;
+
+        cleanup(&pool, &[outer_id, virt_id, member_id]).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(head_status, StatusCode::OK, "HEAD must never redirect");
+        assert!(tdh::header_str(&head_headers, LOCATION).is_none());
+    }
+
+    /// #7234: the redirect never gets past what the streaming serve refuses.
+    /// A copy inside its Package Age Policy hold answers the hold, a member
+    /// the caller cannot read is not signed, and without presigned downloads
+    /// the cached layer streams as before.
+    #[tokio::test]
+    async fn virtual_does_not_redirect_a_refused_member_blob_7234() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let mut ids = Vec::new();
+        let mut got = Vec::new();
+
+        let (state, backend, member_id, member_key, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        tdh::enable_proxy_quarantine(&pool, member_id, 60 * 24).await;
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let path = upstream_blob_path("myimage", &digest);
+        let meta_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
+            &scope,
+            &member_key,
+            &path,
+        )
+        .unwrap();
+        let mut meta: crate::services::proxy_service::CacheMetadata =
+            serde_json::from_slice(&tdh::fresh_cache_sidecar_bytes()).unwrap();
+        meta.quarantine_until = Some(chrono::Utc::now() + chrono::Duration::days(1));
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .insert(meta_key, Bytes::from(serde_json::to_vec(&meta).unwrap()));
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("held", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), true).await;
+        sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+            .bind(member_id)
+            .execute(&pool)
+            .await
+            .expect("make member private");
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("private member", get_blob(&state, &virt_key, &digest).await));
+
+        let (state, _backend, member_id, _, digest) =
+            presigned_cached_member(&pool, &server.uri(), false).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
+        link_member(&pool, virt_id, member_id, 1).await;
+        ids.extend([virt_id, member_id]);
+        got.push(("presign off", get_blob(&state, &virt_key, &digest).await));
+
+        cleanup(&pool, &ids).await;
+        let got: Vec<_> = got
+            .iter()
+            .map(|(case, (status, body, headers))| {
+                (
+                    *case,
+                    *status,
+                    tdh::header_str(headers, LOCATION).is_some(),
+                    &body[..] == b"cached-body",
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("held", StatusCode::CONFLICT, false, false),
+                ("private member", StatusCode::NOT_FOUND, false, false),
+                ("presign off", StatusCode::OK, false, true),
+            ],
+            "(case, status, redirected, layer served)"
+        );
     }
 
     /// `handle_head_blob` for the same virtual member returns 200 + headers
@@ -28797,6 +29020,279 @@ mod manifest_digest_db_tests {
             "the untagged index pulls by digest"
         );
         assert_eq!(child_get, StatusCode::OK, "and so does its child");
+    }
+
+    // -----------------------------------------------------------------
+    // #6845: one image under two names in one repository.
+    // -----------------------------------------------------------------
+
+    /// Push the same two-platform image under `image:tag` (children by
+    /// digest, then the index by tag) and return the image size: each
+    /// child's config and layer, counted once.
+    async fn push_two_platform_image(rig: &ScopeRig, image: &str, tag: &str) -> i64 {
+        let mut entries = Vec::new();
+        let mut image_size = 0i64;
+        for arch in ["amd64", "arm64"] {
+            let config = format!("{{\"architecture\":\"{arch}\",\"issue\":6845}}").into_bytes();
+            let layer = format!("6845 layer bytes for {arch}")
+                .repeat(16)
+                .into_bytes();
+            rig.push_blob(image, &config).await;
+            rig.push_blob(image, &layer).await;
+            let child = scope_image_manifest(&config, &layer, &format!("6845-{arch}"));
+            let digest = sha256_digest(&child);
+            rig.push_manifest(image, &digest, SCOPE_MANIFEST_CT, &child)
+                .await;
+            image_size += (config.len() + layer.len()) as i64;
+            entries.push(serde_json::json!({
+                "mediaType": SCOPE_MANIFEST_CT,
+                "digest": digest,
+                "size": child.len(),
+                "platform": {"architecture": arch, "os": "linux"},
+            }));
+        }
+        let index = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": entries,
+            }))
+            .unwrap(),
+        );
+        rig.push_manifest(image, tag, SCOPE_INDEX_CT, &index).await;
+        image_size
+    }
+
+    /// `size_bytes` of every package `GET /api/v1/packages` lists for the
+    /// repository, by name.
+    async fn listed_package_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/?repository_key={}&search=size-repro",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `total_size_bytes` of every tag the Artifacts tab lists with
+    /// `group_by=docker_tag`, by `image:tag`.
+    async fn grouped_tag_sizes(rig: &ScopeRig) -> std::collections::BTreeMap<String, i64> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::repositories::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/{}/artifacts?group_by=docker_tag",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("artifacts json");
+        v["docker_tags"]
+            .as_array()
+            .expect("docker_tags")
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}:{}",
+                        t["image"].as_str().unwrap(),
+                        t["tag"].as_str().unwrap()
+                    ),
+                    t["total_size_bytes"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_in_packages_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let listed = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            listed,
+            [
+                ("size-repro/a".to_string(), size),
+                ("size-repro/b".to_string(), size)
+            ]
+            .into(),
+            "the second name must not record the image twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_under_two_names_is_sized_once_grouped_by_tag_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        let grouped = grouped_tag_sizes(&rig).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            grouped,
+            [
+                ("size-repro/a:1".to_string(), size),
+                ("size-repro/b:1".to_string(), size)
+            ]
+            .into(),
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_one_name_delists_it_while_the_other_holds_the_image_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 \
+             AND path LIKE 'v2/size-repro/b/%' AND is_deleted = false ORDER BY path",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&rig.fx.pool)
+        .await
+        .expect("b's artifacts");
+        assert_eq!(paths.len(), 3, "the index and two children: {paths:?}");
+        for path in &paths {
+            let app = tdh::router_with_auth(
+                crate::api::handlers::repositories::router(),
+                rig.fx.state.clone(),
+                tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+            );
+            let (status, body) = tdh::send(
+                app,
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/{}/artifacts/{path}", rig.fx.repo_key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "delete {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let after_delete = listed_package_sizes(&rig).await;
+        // Another push of the same index under the remaining name.
+        push_two_platform_image(&rig, "size-repro/a", "1").await;
+        let after_repush = listed_package_sizes(&rig).await;
+        rig.teardown().await;
+
+        let only_a: std::collections::BTreeMap<String, i64> =
+            [("size-repro/a".to_string(), size)].into();
+        assert_eq!(after_delete, only_a, "the deleted name leaves the listing");
+        assert_eq!(
+            after_repush, only_a,
+            "and stays out when the other name pushes the same index"
+        );
+    }
+
+    /// Migration 482 lowers a size recorded once per name to the image size
+    /// and leaves a smaller one, a larger one that is no multiple and a
+    /// single-platform image alone. Run in a transaction that is rolled back,
+    /// so other tests never see its writes.
+    #[tokio::test]
+    async fn migration_482_resizes_a_tag_recorded_once_per_name_6845() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let size = push_two_platform_image(&rig, "size-repro/a", "1").await;
+        push_two_platform_image(&rig, "size-repro/b", "1").await;
+        rig.push_image("size-repro/c", "1", "6845-single").await;
+        push_two_platform_image(&rig, "size-repro/d", "1").await;
+        let mut tx = rig.fx.pool.begin().await.expect("begin");
+        // A smaller value, what main recorded for the second name, an image
+        // manifest's own size, and a larger value that is no multiple.
+        for (name, recorded) in [
+            ("size-repro/a", size - 1),
+            ("size-repro/b", 2 * size),
+            ("size-repro/c", 7),
+            ("size-repro/d", size + 1),
+        ] {
+            sqlx::query(
+                "UPDATE package_versions pv SET size_bytes = $3 FROM packages p \
+                 WHERE pv.package_id = p.id AND p.repository_id = $1 AND p.name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed version size");
+            sqlx::query(
+                "UPDATE packages SET size_bytes = $3 WHERE repository_id = $1 AND name = $2",
+            )
+            .bind(rig.fx.repo_id)
+            .bind(name)
+            .bind(recorded)
+            .execute(&mut *tx)
+            .await
+            .expect("seed package size");
+        }
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/482_oci_index_package_size_once_per_child.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration 482");
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT p.name, p.size_bytes, pv.size_bytes FROM packages p \
+             JOIN package_versions pv ON pv.package_id = p.id \
+             WHERE p.repository_id = $1 ORDER BY p.name",
+        )
+        .bind(rig.fx.repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("sizes");
+        tx.rollback().await.expect("rollback");
+        rig.teardown().await;
+
+        assert_eq!(
+            rows,
+            vec![
+                ("size-repro/a".to_string(), size - 1, size - 1),
+                ("size-repro/b".to_string(), size, size),
+                ("size-repro/c".to_string(), 7, 7),
+                ("size-repro/d".to_string(), size + 1, size + 1),
+            ]
+        );
     }
 }
 
@@ -49019,6 +49515,108 @@ mod proxy_scan_block_tests {
             (reader_held_by_digest, writer_held_by_digest),
             (StatusCode::CONFLICT, StatusCode::CONFLICT),
             "the held digest is still not served by digest"
+        );
+    }
+
+    /// An image scanner that pulls over `/v2` must be able to read an image
+    /// under the upload hold, because its scan is what ends the hold. Only the
+    /// scan token for exactly this repository is exempt: a reader, the pushing
+    /// user and a scan token for another repository stay refused.
+    #[tokio::test]
+    async fn a_held_image_is_readable_by_the_scan_token_of_its_repository_only() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        tdh::grant_repo_actions(&fx.pool, fx.repo_id, fx.user_id, &["read", "write"]).await;
+        let auth_service = AuthService::new(fx.state.db.clone(), Arc::new(fx.state.config.clone()));
+        let mut scanner = crate::services::scanner_service::test_helpers::make_scanner_user();
+        scanner.id = fx.user_id;
+        scanner.username = fx.username.clone();
+        let scan_bearer = |repo_key: &str| {
+            let token = auth_service
+                .generate_scan_token(&scanner, repo_key, 300)
+                .expect("scan token");
+            format!("Bearer {token}")
+        };
+
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("scan-hold-cfg"),
+            &unique_fixture_bytes("scan-hold-layer"),
+        );
+        let digest = compute_sha256(&manifest);
+        let storage_key = format!("oci-manifests/{digest}");
+        fx.state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage")
+            .put(&storage_key, manifest.clone())
+            .await
+            .expect("put manifest");
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
+                                   manifest_content_type) \
+             VALUES ($1, 'app', '1.0', $2, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .bind(IMAGE_MANIFEST_MT)
+        .execute(&fx.pool)
+        .await
+        .expect("insert tag");
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, quarantine_status, \
+                                    quarantine_until) \
+             VALUES ($1, $2, 'app:1.0', 'v2/app/manifests/1.0', $3, $4, $5, $6, \
+                     'quarantined', NOW() + INTERVAL '30 minutes')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(manifest.len() as i64)
+        .bind(digest.trim_start_matches("sha256:"))
+        .bind(IMAGE_MANIFEST_MT)
+        .bind(&storage_key)
+        .execute(&fx.pool)
+        .await
+        .expect("insert held artifact");
+
+        let status = |method: Method, auth: String| {
+            let app = router(None).with_state(fx.state.clone());
+            let uri = format!("/{}/app/manifests/1.0", fx.repo_key);
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.expect("oneshot").status()
+            }
+        };
+        let own = scan_bearer(&fx.repo_key);
+        let other = scan_bearer("another-repository");
+        let user = tdh::bearer_for(&fx.state, fx.user_id).await;
+        let scan_get = status(Method::GET, own.clone()).await;
+        let scan_head = status(Method::HEAD, own).await;
+        let other_get = status(Method::GET, other).await;
+        let user_get = status(Method::GET, user).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (scan_get, scan_head),
+            (StatusCode::OK, StatusCode::OK),
+            "the scan of a held image must be able to read it"
+        );
+        assert!(
+            other_get.is_client_error(),
+            "a scan token for another repository must be refused, got {other_get}"
+        );
+        assert_eq!(
+            user_get,
+            StatusCode::CONFLICT,
+            "every other caller stays refused while the image is held"
         );
     }
 }

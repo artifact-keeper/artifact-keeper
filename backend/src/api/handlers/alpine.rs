@@ -6037,3 +6037,42 @@ mod virtual_apkindex_5622 {
         assert_eq!(index_text(&body), "", "definitive misses: an empty index");
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `APKINDEX.tar.gz` at its last sync, so on main
+    /// it was held. The young package stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_apkindex_and_holds_the_young_package_7237() {
+        tdh::assert_age_policy_statuses(
+            "alpine",
+            super::router,
+            vec![
+                file("v3.21/main/x86_64/APKINDEX.tar.gz", b"index", true),
+                file("v3.21/main/x86_64/old-1.0-r0.apk", b"old apk", false),
+                file("v3.21/main/x86_64/young-2.0-r0.apk", b"young apk", true),
+            ],
+            &[
+                ("v3.21/main/x86_64/old-1.0-r0.apk", OK),
+                ("v3.21/main/x86_64/young-2.0-r0.apk", HELD),
+                ("v3.21/main/x86_64/APKINDEX.tar.gz", OK),
+            ],
+        )
+        .await;
+    }
+}
