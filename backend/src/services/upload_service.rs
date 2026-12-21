@@ -669,13 +669,48 @@ impl UploadService {
         .await?;
 
         let Some((completed_chunks, bytes_received)) = updated else {
+            // #6971 CU5: delete the refused chunk BEFORE rolling back, while
+            // this transaction still holds the chunk row's `FOR UPDATE` lock.
+            // Every writer of this key takes that lock first, so no other
+            // request can have staged an object here that a later attempt
+            // relies on: a duplicate PATCH of the same chunk is still blocked
+            // on the lock and writes (and, if it wins, keeps) its own object
+            // after we release it. Deleting after the rollback, as before,
+            // let such a duplicate claim, stage and commit the chunk in that
+            // gap, and then lose its object to our delete.
+            let key = staged_chunk_key(session_id, chunk_index);
+            let deleted = storage.delete(&key).await;
             let _ = tx.rollback().await;
-            // #6971 CU5: do not delete the staged object after rolling back.
-            // A duplicate PATCH or a completion racing this request can make the
-            // session non-writable after the object was stored; deleting it would
-            // wipe bytes a concurrent legitimate owner may still need. Leaving the
-            // object behind is safe: a retry overwrites the same key and session
-            // purge/reaper reclaims it if the session never completes.
+            match deleted {
+                Ok(()) | Err(crate::error::AppError::NotFound(_)) => {}
+                Err(e) => {
+                    // A terminal session's own purge may already have run
+                    // (#3922 review S1), so queue it for the reaper. A session
+                    // that is not terminal (a completer holds the lease) is
+                    // left alone: its own purge will cover this key once it
+                    // ends, and an orphan row would make the reaper delete
+                    // every staged chunk of a session that may still resume.
+                    tracing::warn!(
+                        session = %session_id,
+                        storage_key = %key,
+                        error = %e,
+                        "failed to delete a refused chunk; queued for the upload reaper"
+                    );
+                    let _ = sqlx::query(
+                        "INSERT INTO upload_staging_orphans \
+                             (session_id, total_chunks, storage_backend, storage_path) \
+                         SELECT id, total_chunks, staging_storage_backend, \
+                                COALESCE(staging_storage_path, '') \
+                         FROM upload_sessions \
+                         WHERE id = $1 AND staging_storage_backend IS NOT NULL \
+                           AND status IN ('completed', 'failed', 'cancelled') \
+                         ON CONFLICT (session_id) DO NOTHING",
+                    )
+                    .bind(session_id)
+                    .execute(db)
+                    .await;
+                }
+            }
             let status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                     .bind(session_id)
@@ -859,7 +894,7 @@ impl UploadService {
         match assemble_staged_chunks(storage, session, scratch_dir).await {
             Ok(assembled) => Ok(assembled),
             Err(e @ UploadError::ChecksumMismatch { .. }) => {
-                Self::fail_committing(db, session, &e.to_string()).await;
+                let _ = Self::fail_committing(db, session, &e.to_string()).await;
                 Err(e)
             }
             Err(e) => {
@@ -922,7 +957,7 @@ impl UploadService {
         e: UploadError,
     ) -> UploadError {
         if matches!(e, UploadError::ChecksumMismatch { .. }) {
-            Self::fail_committing(db, session, &e.to_string()).await;
+            let _ = Self::fail_committing(db, session, &e.to_string()).await;
         } else {
             Self::release_commit_lease(db, session).await;
         }
@@ -941,20 +976,29 @@ impl UploadService {
         session_id: Uuid,
         total_chunks: i32,
     ) -> Result<(), UploadError> {
-        // #6971 CU3: only purge staging for a terminal session. A stale
-        // completer must never delete chunks that an active owner may still need.
-        let terminal: bool = sqlx::query_scalar(
-            "SELECT EXISTS(                SELECT 1 FROM upload_sessions                 WHERE id = $1 AND status IN ('completed', 'failed', 'cancelled')            )",
-        )
-        .bind(session_id)
-        .fetch_one(db)
-        .await?;
-        if !terminal {
+        // #6971 CU3: never purge a live session. A stale completer must not
+        // delete chunks that the session's current owner may still need.
+        // Terminal states are final, so a session seen terminal here stays
+        // terminal while the chunks are deleted. A session whose row is gone
+        // (deleted by the caller, e.g. the replication-retry cleanup, or by a
+        // cascade) has no owner left and nothing else that will find its
+        // chunks, so it is purged too.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_optional(db)
+                .await?;
+        if status
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "completed" | "failed" | "cancelled"))
+        {
             return Ok(());
         }
         delete_staged_chunk_objects(storage, session_id, total_chunks).await?;
         sqlx::query(
-            "UPDATE upload_sessions SET staging_purged_at = NOW()              WHERE id = $1 AND staging_purged_at IS NULL                AND status IN ('completed', 'failed', 'cancelled')",
+            "UPDATE upload_sessions SET staging_purged_at = NOW() \
+             WHERE id = $1 AND staging_purged_at IS NULL \
+               AND status IN ('completed', 'failed', 'cancelled')",
         )
         .bind(session_id)
         .execute(db)
@@ -1070,8 +1114,15 @@ impl UploadService {
 
     /// Token-guarded terminal transition `committing -> failed`.
     ///
-    /// Returns `true` only when this completer still owned the lease.
-    pub async fn fail_committing(db: &PgPool, session: &UploadSession, error: &str) -> bool {
+    /// `Ok(true)`: this completer owned the lease and the session is now
+    /// `failed`. `Ok(false)`: the lease was lost to another completer, which
+    /// owns the session's fate. `Err`: the update itself failed, so ownership
+    /// is unknown; the lease is left to expire.
+    pub async fn fail_committing(
+        db: &PgPool,
+        session: &UploadSession,
+        error: &str,
+    ) -> Result<bool, UploadError> {
         let result = sqlx::query(
             r#"
             UPDATE upload_sessions
@@ -1086,8 +1137,36 @@ impl UploadService {
         .bind(session.state_token)
         .bind(error)
         .execute(db)
-        .await;
-        matches!(result, Ok(r) if r.rows_affected() == 1)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Terminal transition `completed -> failed` for a completion whose
+    /// artifact transaction (which also moved the session to `completed`,
+    /// #6971) committed but whose post-commit work failed. The lease token was
+    /// cleared by that transaction, so the guard is the `completed` status:
+    /// only the completer that committed can reach this, since the fenced
+    /// commit admits exactly one completer per session. Returns `false` when
+    /// the row is no longer `completed` (e.g. a replication cleanup already
+    /// deleted it).
+    pub async fn fail_completed_after_commit(
+        db: &PgPool,
+        session_id: Uuid,
+        error: &str,
+    ) -> Result<bool, UploadError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE upload_sessions
+            SET status = 'failed', error_message = $2, updated_at = NOW()
+            WHERE id = $1
+              AND status = 'completed'
+            "#,
+        )
+        .bind(session_id)
+        .bind(error)
+        .execute(db)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Token-guarded release for retryable failures (incomplete chunks,
@@ -4121,6 +4200,204 @@ mod tests {
                 .expect("orphan row");
         assert_eq!(left, 0, "the orphan row is consumed");
 
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// Storage for the #6971 CU5 tests: `put` moves the session to
+    /// `status_on_put` (a completion taking the lease mid-PATCH), and `delete`
+    /// records whether the chunk row was still locked by the PATCH at the
+    /// moment of the delete, then optionally fails.
+    struct LockProbeStorage {
+        inner: crate::storage::filesystem::FilesystemStorage,
+        pool: PgPool,
+        session_id: Uuid,
+        status_on_put: &'static str,
+        fail_delete: bool,
+        row_locked_at_delete: std::sync::Mutex<Option<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for LockProbeStorage {
+        async fn put(&self, key: &str, content: bytes::Bytes) -> crate::error::Result<()> {
+            self.inner.put(key, content).await?;
+            sqlx::query("UPDATE upload_sessions SET status = $2 WHERE id = $1")
+                .bind(self.session_id)
+                .bind(self.status_on_put)
+                .execute(&self.pool)
+                .await
+                .expect("move session mid-put");
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> crate::error::Result<bytes::Bytes> {
+            self.inner.get(key).await
+        }
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            // A duplicate PATCH of this chunk would block on this row; NOWAIT
+            // turns "would block" into an error we can observe.
+            let mut probe = self.pool.begin().await.expect("probe tx");
+            let locked = sqlx::query(
+                "SELECT 1 FROM upload_chunks \
+                 WHERE session_id = $1 AND chunk_index = 0 FOR UPDATE NOWAIT",
+            )
+            .bind(self.session_id)
+            .execute(&mut *probe)
+            .await
+            .is_err();
+            let _ = probe.rollback().await;
+            *self.row_locked_at_delete.lock().unwrap() = Some(locked);
+            if self.fail_delete {
+                return Err(crate::error::AppError::Storage("scripted outage".into()));
+            }
+            self.inner.delete(key).await
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            self.inner.put_stream(key, stream).await
+        }
+    }
+
+    async fn reopen_lease_fixture_chunk(f: &LeaseFixture) {
+        sqlx::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
+            .bind(f.session_id)
+            .execute(&f.pool)
+            .await
+            .expect("reopen chunk");
+        sqlx::query("UPDATE upload_sessions SET completed_chunks = 0 WHERE id = $1")
+            .bind(f.session_id)
+            .execute(&f.pool)
+            .await
+            .expect("reset counter");
+        f.storage.delete(&f.chunk_key()).await.expect("unstage");
+    }
+
+    /// #6971 CU5: the refused chunk is deleted while the PATCH still holds the
+    /// chunk row lock. A duplicate PATCH of the same chunk takes that lock
+    /// before it writes, so it cannot stage (and commit) its own object in a
+    /// gap between our rollback and our delete and then lose it to the delete.
+    #[tokio::test]
+    async fn refused_chunk_is_deleted_while_the_chunk_row_is_still_locked() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+        reopen_lease_fixture_chunk(&f).await;
+
+        let storage = LockProbeStorage {
+            inner: crate::storage::filesystem::FilesystemStorage::new(&f.storage_dir),
+            pool: f.pool.clone(),
+            session_id: f.session_id,
+            status_on_put: "committing",
+            fail_delete: false,
+            row_locked_at_delete: Default::default(),
+        };
+        let result = UploadService::upload_chunk(
+            &f.pool,
+            &storage,
+            f.session_id,
+            0,
+            0,
+            bytes::Bytes::from_static(LEASE_PAYLOAD),
+            f.user_id,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(UploadError::InvalidStatus(ref s)) if s == "committing"),
+            "got {result:?}"
+        );
+        assert_eq!(
+            *storage.row_locked_at_delete.lock().unwrap(),
+            Some(true),
+            "the refused chunk must be deleted before the chunk row lock is released"
+        );
+        assert!(!f.chunk_staged().await, "the refused chunk is removed");
+        let chunk_status: String = sqlx::query_scalar(
+            "SELECT status FROM upload_chunks WHERE session_id = $1 AND chunk_index = 0",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("chunk status");
+        assert_eq!(chunk_status, "pending", "the claim rolled back");
+
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// #6971 CU5: when the refused chunk's delete fails on a session that is
+    /// not terminal (a completer holds the lease and may release it back to
+    /// `in_progress`), nothing is queued for the reaper: an orphan row would
+    /// make it delete every staged chunk of a session that can still resume.
+    /// The session's own purge covers the key once it ends.
+    #[tokio::test]
+    async fn refused_chunk_on_a_live_session_is_not_queued_for_the_reaper() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+        reopen_lease_fixture_chunk(&f).await;
+
+        let storage = LockProbeStorage {
+            inner: crate::storage::filesystem::FilesystemStorage::new(&f.storage_dir),
+            pool: f.pool.clone(),
+            session_id: f.session_id,
+            status_on_put: "committing",
+            fail_delete: true,
+            row_locked_at_delete: Default::default(),
+        };
+        let result = UploadService::upload_chunk(
+            &f.pool,
+            &storage,
+            f.session_id,
+            0,
+            0,
+            bytes::Bytes::from_static(LEASE_PAYLOAD),
+            f.user_id,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(UploadError::InvalidStatus(ref s)) if s == "committing"),
+            "got {result:?}"
+        );
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1")
+                .bind(f.session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("orphan row");
+        assert_eq!(queued, 0, "a live session is not handed to the reaper");
+
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// #6971 CU3 follow-up: a caller that deleted the session row itself (the
+    /// replication-retry cleanup) still gets its chunks purged. A missing row
+    /// has no owner left to protect, and no other record of the chunks.
+    #[tokio::test]
+    async fn purge_staged_chunks_purges_a_deleted_session() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+        assert!(f.chunk_staged().await);
+        sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            .bind(f.session_id)
+            .execute(&f.pool)
+            .await
+            .expect("delete session row");
+        UploadService::purge_staged_chunks(&f.pool, &f.storage, f.session_id, 1)
+            .await
+            .expect("purge deleted session");
+        assert!(
+            !f.chunk_staged().await,
+            "a deleted session's chunks are purged"
+        );
+
+        let _ = sqlx::query("DELETE FROM upload_staging_orphans WHERE session_id = $1")
+            .bind(f.session_id)
+            .execute(&f.pool)
+            .await;
         teardown_lease_fixture(&f).await;
     }
 

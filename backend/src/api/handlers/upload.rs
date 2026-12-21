@@ -815,7 +815,10 @@ async fn complete_session_commit(
     // completable, so it is failed rather than released and its staged chunks
     // are reclaimed by `complete`.
     if let Err(rejection) = proxy_helpers::reject_write_if_not_hosted(repo.repo_type.as_str()) {
-        if UploadService::fail_committing(&state.db, &session, NOT_HOSTED_SESSION_ERROR).await {
+        if matches!(
+            UploadService::fail_committing(&state.db, &session, NOT_HOSTED_SESSION_ERROR).await,
+            Ok(true)
+        ) {
             reclaim_failed_session_staging(state, session.id).await;
         }
         return Err(rejection);
@@ -865,13 +868,10 @@ async fn complete_session_commit(
     if let Err(rejection) =
         super::repositories::reject_generic_write_to_mcp_marked(&repo.format, replication_trusted)
     {
-        if UploadService::fail_committing(&state.db, &session, MCP_SESSION_ERROR).await {
-            return Err(rejection);
+        if let Some(lost) = fail_completion_lease(&state.db, &session, MCP_SESSION_ERROR).await {
+            return Err(lost);
         }
-        return Err(map_err(
-            StatusCode::CONFLICT,
-            "completion lease lost; session is owned by another completer",
-        ));
+        return Err(rejection);
     }
     // #5455: the source row's metadata a session carries is honoured only
     // for the commit decision above, not the create-time one. A session an
@@ -1093,13 +1093,12 @@ async fn complete_session_commit(
                 {
                     Ok(Ok(metadata)) => metadata,
                     Ok(Err(rejected)) => {
-                        if UploadService::fail_committing(&state.db, &session, &rejected.0).await {
-                            return Err(map_err(StatusCode::BAD_REQUEST, rejected.0));
+                        if let Some(lost) =
+                            fail_completion_lease(&state.db, &session, &rejected.0).await
+                        {
+                            return Err(lost);
                         }
-                        return Err(map_err(
-                            StatusCode::CONFLICT,
-                            "completion lease lost; session is owned by another completer",
-                        ));
+                        return Err(map_err(StatusCode::BAD_REQUEST, rejected.0));
                     }
                     Err(_) => None,
                 }
@@ -1126,13 +1125,10 @@ async fn complete_session_commit(
         match format_finalize::stage(&repo.format, &session.artifact_path, target, source).await {
             Ok(staged) => staged_native = Some(staged),
             Err(reason) => {
-                if UploadService::fail_committing(&state.db, &session, &reason).await {
-                    return Err(map_err(StatusCode::BAD_REQUEST, reason));
+                if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                    return Err(lost);
                 }
-                return Err(map_err(
-                    StatusCode::CONFLICT,
-                    "completion lease lost; session is owned by another completer",
-                ));
+                return Err(map_err(StatusCode::BAD_REQUEST, reason));
             }
         }
         if let Err(rejection) = format_finalize::ensure_unique_nuget(
@@ -1143,13 +1139,12 @@ async fn complete_session_commit(
         )
         .await
         {
-            if UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await {
-                return Err(rejection.into_response());
+            if let Some(lost) =
+                fail_completion_lease(&state.db, &session, &rejection.to_string()).await
+            {
+                return Err(lost);
             }
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            return Err(rejection.into_response());
         }
     }
 
@@ -1190,13 +1185,10 @@ async fn complete_session_commit(
                     if let Some(staged_key) = &staged_key {
                         let _ = storage.delete(staged_key).await;
                     }
-                    if UploadService::fail_committing(&state.db, &session, &reason).await {
-                        return Err(map_err(StatusCode::BAD_REQUEST, reason));
+                    if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                        return Err(lost);
                     }
-                    return Err(map_err(
-                        StatusCode::CONFLICT,
-                        "completion lease lost; session is owned by another completer",
-                    ));
+                    return Err(map_err(StatusCode::BAD_REQUEST, reason));
                 }
             }
             if let Err(rejection) = format_finalize::ensure_unique_nuget(
@@ -1210,14 +1202,12 @@ async fn complete_session_commit(
                 if let Some(staged_key) = &staged_key {
                     let _ = storage.delete(staged_key).await;
                 }
-                if UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await
+                if let Some(lost) =
+                    fail_completion_lease(&state.db, &session, &rejection.to_string()).await
                 {
-                    return Err(rejection.into_response());
+                    return Err(lost);
                 }
-                return Err(map_err(
-                    StatusCode::CONFLICT,
-                    "completion lease lost; session is owned by another completer",
-                ));
+                return Err(rejection.into_response());
             }
         }
         if let Some(staged_key) = staged_key {
@@ -1401,13 +1391,12 @@ async fn complete_session_commit(
                     .await;
             }
             let message = denial.exceeded_message();
-            if UploadService::fail_committing(&state.db, &session, &message.to_lowercase()).await {
-                return Err(denial.into_error().into_response());
+            if let Some(lost) =
+                fail_completion_lease(&state.db, &session, &message.to_lowercase()).await
+            {
+                return Err(lost);
             }
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            return Err(denial.into_error().into_response());
         }
     }
     // #6971 CU1/CU2/CU4: fence the artifact commit on the completion lease.
@@ -1417,14 +1406,11 @@ async fn complete_session_commit(
     match UploadService::lock_owned_commit_lease(&mut tx, &session).await {
         Ok(true) => {}
         Ok(false) => {
-            drop(tx);
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            let _ = tx.rollback().await;
+            return Err(completion_lease_lost());
         }
         Err(e) => {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1454,7 +1440,7 @@ async fn complete_session_commit(
                 match locked_precondition_gate(&mut tx, &session, precondition).await {
                     Ok(Some(gate)) => gate,
                     Ok(None) => {
-                        drop(tx);
+                        let _ = tx.rollback().await;
                         if !content_exists {
                             state
                                 .create_artifact_service(storage.clone())
@@ -1468,7 +1454,7 @@ async fn complete_session_commit(
                         return Err(precondition_failed(&session.artifact_path));
                     }
                     Err(e) => {
-                        drop(tx);
+                        let _ = tx.rollback().await;
                         return Err(release_after_precommit_failure(&state.db, &session, e).await);
                     }
                 }
@@ -1527,7 +1513,7 @@ async fn complete_session_commit(
             // the session stays retryable. An object this completion wrote
             // goes to storage GC's candidate sweep meanwhile (#4990); a retry
             // that commits makes it referenced again.
-            drop(tx);
+            let _ = tx.rollback().await;
             if !content_exists {
                 state
                     .create_artifact_service(storage.clone())
@@ -1541,7 +1527,7 @@ async fn complete_session_commit(
             .into_response());
         }
         Err(e) => {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     };
@@ -1554,7 +1540,7 @@ async fn complete_session_commit(
         )
         .await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1564,7 +1550,7 @@ async fn complete_session_commit(
         if let Err(e) =
             crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until).await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1576,7 +1562,7 @@ async fn complete_session_commit(
         if let Err(e) =
             crate::services::index_time::adopt_replicated(&mut tx, artifact_id, at).await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1595,14 +1581,11 @@ async fn complete_session_commit(
             ) {
                 Ok(document) => document,
                 Err(reason) => {
-                    drop(tx);
-                    if UploadService::fail_committing(&state.db, &session, &reason).await {
-                        return Err(map_err(StatusCode::BAD_REQUEST, reason));
+                    let _ = tx.rollback().await;
+                    if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                        return Err(lost);
                     }
-                    return Err(map_err(
-                        StatusCode::CONFLICT,
-                        "completion lease lost; session is owned by another completer",
-                    ));
+                    return Err(map_err(StatusCode::BAD_REQUEST, reason));
                 }
             }
         }
@@ -1711,20 +1694,17 @@ async fn complete_session_commit(
             .map(|_| ())
         };
         if let Err(e) = written {
-            drop(tx);
-            if UploadService::fail_committing(
+            let _ = tx.rollback().await;
+            if let Some(lost) = fail_completion_lease(
                 &state.db,
                 &session,
                 &format!("artifact metadata write failed: {e}"),
             )
             .await
             {
-                return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
+                return Err(lost);
             }
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
     }
     // #6971 CU1/CU4: finalize the session in the same fenced transaction as
@@ -1733,43 +1713,31 @@ async fn complete_session_commit(
     let finalize = match UploadService::finalize_completed_in_tx(&mut tx, &session).await {
         Ok(ok) => ok,
         Err(e) => {
-            drop(tx);
-            if UploadService::fail_committing(
+            let _ = tx.rollback().await;
+            if let Some(lost) = fail_completion_lease(
                 &state.db,
                 &session,
                 &format!("artifact/session commit failed: {e}"),
             )
             .await
             {
-                return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
+                return Err(lost);
             }
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
     };
     if !finalize {
-        drop(tx);
-        return Err(map_err(
-            StatusCode::CONFLICT,
-            "completion lease lost; session is owned by another completer",
-        ));
+        let _ = tx.rollback().await;
+        return Err(completion_lease_lost());
     }
     if let Err(e) = tx.commit().await {
-        if UploadService::fail_committing(
-            &state.db,
-            &session,
-            &format!("artifact commit failed: {e}"),
-        )
-        .await
+        if let Some(lost) =
+            fail_completion_lease(&state.db, &session, &format!("artifact commit failed: {e}"))
+                .await
         {
-            return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
+            return Err(lost);
         }
-        return Err(map_err(
-            StatusCode::CONFLICT,
-            "completion lease lost; session is owned by another completer",
-        ));
+        return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
 
     // The upload-time quarantine hold every native upload route applies
@@ -1837,19 +1805,15 @@ async fn complete_session_commit(
                 error = %e,
                 "chunked completion committed the artifact row but not its format metadata"
             );
-            if UploadService::fail_committing(
+            // #6971: the artifact transaction already moved the session to
+            // `completed`, so the lease is gone and `fail_committing` cannot
+            // match. This completer is still the one that committed.
+            return Err(fail_after_completed_commit(
                 &state.db,
-                &session,
+                session.id,
                 &format!("artifact metadata write failed: {e}"),
             )
-            .await
-            {
-                return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
-            }
-            return Err(map_err(
-                StatusCode::CONFLICT,
-                "completion lease lost; session is owned by another completer",
-            ));
+            .await);
         }
     } else if let Some((package_name, package_version)) =
         completed_package_catalog_entry(&session, &repo.format)
@@ -2025,9 +1989,7 @@ async fn finish_stale_label_index_replication(
     is_replication_request: bool,
 ) -> Result<Response, Response> {
     let finalize_result = UploadService::finalize_completed(&state.db, session).await;
-    settle_completed_session(&state.db, session, finalize_result)
-        .await
-        .map_err(map_upload_err)?;
+    settle_completed_session(&state.db, session, finalize_result).await?;
     if let Err(e) =
         UploadService::purge_staged_chunks(&state.db, storage, session.id, session.total_chunks)
             .await
@@ -2240,33 +2202,93 @@ fn map_upload_err(e: UploadError) -> Response {
     )
 }
 
-/// Finish a post-commit terminal transition. A lost lease means another completer
-/// owns the session; only the lease owner may fail the session on DB error.
+/// Finish a token-guarded `committing -> completed` transition made outside
+/// the artifact transaction (the stale label-index replication path). A lost
+/// lease answers 409: another completer owns the session, so this one must not
+/// report success nor go on to purge the staged chunks. On a database error
+/// only the lease owner may fail the session.
 async fn settle_completed_session(
     db: &sqlx::PgPool,
     session: &upload_service::UploadSession,
     finalize_result: Result<bool, UploadError>,
-) -> Result<(), UploadError> {
+) -> Result<(), Response> {
     match finalize_result {
         Ok(true) => Ok(()),
-        Ok(false) => Err(UploadError::InvalidStatus(
-            "completion lease lost; session is owned by another completer".into(),
-        )),
-        Err(e) => {
-            if UploadService::fail_committing(
-                db,
-                session,
-                &format!("artifact committed but session completion update failed: {e}"),
-            )
-            .await
-            {
-                return Err(e);
+        Ok(false) => Err(completion_lease_lost()),
+        Err(e) => match UploadService::fail_committing(
+            db,
+            session,
+            &format!("artifact committed but session completion update failed: {e}"),
+        )
+        .await
+        {
+            Ok(false) => Err(completion_lease_lost()),
+            Ok(true) => Err(map_upload_err(e)),
+            Err(fail_err) => {
+                tracing::warn!(
+                    session = %session.id,
+                    error = %fail_err,
+                    "could not mark the upload session failed; its lease will expire"
+                );
+                Err(map_upload_err(e))
             }
-            Err(UploadError::InvalidStatus(
-                "completion lease lost; session is owned by another completer".into(),
-            ))
+        },
+    }
+}
+
+/// Answer for a completer whose lease another completer now holds (#6971).
+const COMPLETION_LEASE_LOST: &str = "completion lease lost; session is owned by another completer";
+
+fn completion_lease_lost() -> Response {
+    map_err(StatusCode::CONFLICT, COMPLETION_LEASE_LOST)
+}
+
+/// Fail a committing session on a terminal completion error (#6971).
+///
+/// Returns `Some(409)` only when the lease was lost: another completer owns
+/// the session, so this one must not report its own failure as the session's
+/// outcome. Otherwise returns `None` and the caller answers with its own
+/// error. That includes a database error from the update itself: ownership
+/// is then unknown, the lease is left to expire, and the real cause of the
+/// failure is still the most useful answer.
+async fn fail_completion_lease(
+    db: &sqlx::PgPool,
+    session: &upload_service::UploadSession,
+    error: &str,
+) -> Option<Response> {
+    match UploadService::fail_committing(db, session, error).await {
+        Ok(true) => None,
+        Ok(false) => Some(completion_lease_lost()),
+        Err(e) => {
+            tracing::warn!(
+                session = %session.id,
+                error = %e,
+                "could not mark the upload session failed; its lease will expire"
+            );
+            None
         }
     }
+}
+
+/// A failure AFTER the artifact transaction committed. That transaction also
+/// moved the session to `completed` (#6971), so the lease token is gone and
+/// [`UploadService::fail_committing`] cannot match. Mark the session `failed`
+/// with the cause, as before #6971, and answer 500: this completer committed,
+/// so it is not a lost lease.
+async fn fail_after_completed_commit(db: &sqlx::PgPool, session_id: Uuid, error: &str) -> Response {
+    match UploadService::fail_completed_after_commit(db, session_id, error).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            session = %session_id,
+            "upload session left `completed` before it could be marked failed"
+        ),
+        Err(e) => tracing::warn!(
+            session = %session_id,
+            error = %e,
+            "could not mark the committed upload session failed"
+        ),
+    }
+    map_err(StatusCode::INTERNAL_SERVER_ERROR, error)
 }
 
 /// A database failure BEFORE the artifact transaction commits (opening it,
@@ -5626,7 +5648,7 @@ mod tests {
         // A closed pool is a database outage, which answers a retryable 503
         // since #4765 (it was 500); either way, never a 200.
         assert_eq!(
-            map_upload_err(err).status(),
+            err.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "the handler must not return 200 after losing the terminal update"
         );
@@ -5671,6 +5693,124 @@ mod tests {
             .bind(session_id)
             .execute(&f.pool)
             .await;
+        f.teardown().await;
+    }
+
+    /// #6971: the artifact transaction now also moves the session to
+    /// `completed`, so a failure in the post-commit format-metadata write can
+    /// no longer use the token-guarded `fail_committing` (it matches nothing).
+    /// It must still answer 500 and leave the session `failed` with the cause,
+    /// not a 409 "lease lost" over a session that reads `completed`.
+    #[tokio::test]
+    async fn post_commit_metadata_failure_answers_500_and_fails_the_session() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (session_id, staged) =
+            stage_completable_session_at(&f, b"post-commit-metadata", "meta/fail.bin").await;
+        let session = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("claim completion lease");
+        // What the fenced artifact transaction leaves behind on commit.
+        assert!(UploadService::finalize_completed(&f.pool, &session)
+            .await
+            .expect("finalize"));
+        assert!(
+            !UploadService::fail_committing(&f.pool, &session, "unused")
+                .await
+                .expect("fail_committing query"),
+            "the lease token is gone once the session is completed"
+        );
+
+        let response = fail_after_completed_commit(
+            &f.pool,
+            session_id,
+            "artifact metadata write failed: scripted",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (status, message): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("read session");
+        assert_eq!(status, "failed");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("artifact metadata write failed")),
+            "the failure records its cause, got {message:?}"
+        );
+        // A failed session is reclaimed like any other terminal failure.
+        assert!(staged.exists().await);
+        reclaim_failed_session_staging(&f.state, session_id).await;
+        assert!(!staged.exists().await);
+
+        cleanup_staged_session(&f, session_id, &staged).await;
+        f.teardown().await;
+    }
+
+    /// #6971: on the stale label-index replication path the session is
+    /// finalized outside any artifact transaction. A completer whose lease was
+    /// reclaimed (`finalize_completed` -> `Ok(false)`) must answer 409, leave
+    /// the new owner's session untouched, and not purge its staged chunks.
+    #[tokio::test]
+    async fn stale_label_index_finish_with_a_lost_lease_answers_409_and_keeps_chunks() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (session_id, staged) =
+            stage_completable_session_at(&f, b"stale-label-index", "proto/_labels").await;
+        let stale = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("claim completion lease");
+        sqlx::query(
+            "UPDATE upload_sessions \
+             SET committing_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(session_id)
+        .execute(&f.pool)
+        .await
+        .expect("expire lease");
+        let fresh = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("reclaim lease");
+        assert_ne!(stale.state_token, fresh.state_token);
+
+        let settled = settle_completed_session(&f.pool, &stale, Ok(false))
+            .await
+            .expect_err("a lost lease is not a success");
+        assert_eq!(settled.status(), StatusCode::CONFLICT);
+
+        let response = finish_stale_label_index_replication(
+            &f.state,
+            &stale,
+            staged.storage.as_ref(),
+            Uuid::new_v4(),
+            1,
+            "0".repeat(64),
+            false,
+        )
+        .await
+        .expect_err("a stale completer must not report success");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let (status, token): (String, Option<Uuid>) =
+            sqlx::query_as("SELECT status, state_token FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("read session");
+        assert_eq!(status, "committing", "the new owner still holds the lease");
+        assert_eq!(token, fresh.state_token);
+        assert!(
+            staged.exists().await,
+            "the new owner's staged chunks are kept"
+        );
+
+        cleanup_staged_session(&f, session_id, &staged).await;
         f.teardown().await;
     }
 
