@@ -180,7 +180,7 @@ fn rustls_path() -> TlsPath {
 /// The Postgres path: sqlx's own config on the ring provider (sqlx-core's
 /// `_tls-rustls-ring-webpki`), which the process default does not reach.
 fn postgres_path() -> TlsPath {
-    let ring = rustls::crypto::ring::default_provider();
+    let ring = crate::tls_provider::ring_provider();
     TlsPath::from_groups("ring", Ok(provider_groups(&ring)), &["postgres (sqlx)"])
 }
 
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn ring_provider_is_named_and_classical() {
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = crate::tls_provider::ring_provider();
         assert_eq!(provider_library(&ring), "ring");
         assert_eq!(provider_groups(&ring), ring_groups());
     }
@@ -573,7 +573,7 @@ mod tests {
     /// is private to this test.
     #[test]
     fn rustls_path_reads_the_installed_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring_provider().install_default();
         let path = rustls_path();
         assert_eq!(path.library, "ring");
         assert_eq!(
@@ -608,7 +608,7 @@ mod tests {
     }
 
     fn reversed_ring() -> rustls::crypto::CryptoProvider {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = crate::tls_provider::ring_provider();
         provider.kx_groups.reverse();
         provider
     }
@@ -630,7 +630,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let stranger = TcpStream::connect(addr).unwrap();
-        let mut only_x25519 = rustls::crypto::ring::default_provider();
+        let mut only_x25519 = crate::tls_provider::ring_provider();
         only_x25519.kx_groups.truncate(1);
         let stranger = std::thread::spawn(move || rustls_client(only_x25519)(stranger));
         // Let the stranger's connection and ClientHello land first.
@@ -868,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_process_report_is_complete_and_redacted_unless_detailed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring_provider().install_default();
         warm();
         let detailed = report(true).await;
         let public = report(false).await;

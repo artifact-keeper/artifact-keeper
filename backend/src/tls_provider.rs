@@ -122,8 +122,21 @@ fn aws_lc_rs_groups(pq: bool) -> Vec<&'static dyn SupportedKxGroup> {
     groups
 }
 
+/// The ring provider, the one place this crate builds it.
+///
+/// rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider` in favour
+/// of aws-lc-rs. We keep ring on purpose: `AK_TLS_PROVIDER=ring` is the
+/// operator's rollback switch (the 1.12 behaviour), and the Postgres path runs
+/// on ring because sqlx builds its own ring config. Retiring ring belongs to
+/// the PQC work in epic #6728, not to a dependency bump, so the deprecation is
+/// allowed here and every caller goes through this function.
+#[allow(deprecated)]
+pub fn ring_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     Selected {
         selection: TlsSelection {
             kind: ProviderKind::Ring,
@@ -348,7 +361,7 @@ mod tests {
             assert_eq!(backend(&s), "Ring");
             assert_eq!(groups(&s), CLASSICAL);
             assert!(s.selection.notes.is_empty());
-            let main = rustls::crypto::ring::default_provider();
+            let main = ring_provider();
             assert_eq!(s.provider.cipher_suites.len(), main.cipher_suites.len());
         }
     }
