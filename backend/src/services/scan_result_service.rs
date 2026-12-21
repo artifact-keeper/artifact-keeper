@@ -3895,7 +3895,7 @@ impl ScanResultService {
         sqlx::query_as(
             r#"
             SELECT DISTINCT psr.checksum_sha256, r.format::text AS format,
-                   psr.max_severity, psr.has_fix_available,
+                   psr.max_severity, psr.max_fixable_severity, psr.has_fix_available,
                    sc.proxy_scan_action, sc.block_on_policy_violation,
                    sc.block_only_if_fix_available, sc.severity_threshold
             FROM scan_configs sc
@@ -6110,6 +6110,83 @@ mod tests {
                 .await
                 .expect("score after rescan");
             assert_agree("after the rescan", &views().await, 0, 1, 1, 1);
+        }
+
+        /// #5233 regression: a vulnerable scan-on-proxy verdict must decode
+        /// into `ProxyBlockCandidate`, which carries `max_fixable_severity`.
+        /// When the candidate SELECT left the column out, every vulnerable
+        /// proxy row failed to decode and the security dashboard (and
+        /// `count_proxy_blocked`) returned 500.
+        ///
+        /// Own database: the dashboard counts every repository.
+        #[tokio::test]
+        async fn dashboard_summary_counts_a_vulnerable_proxy_verdict_5233() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = iso.pool.clone();
+            let svc = ScanResultService::new(pool.clone());
+
+            let repo_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
+                 VALUES ($1, $2, $2, $3, 'remote', 'docker', 'https://registry.example.test')",
+            )
+            .bind(repo_id)
+            .bind(format!("scan-svc-5233-{}", repo_id.as_simple()))
+            .bind(format!("/tmp/test-artifacts/{repo_id}"))
+            .execute(&pool)
+            .await
+            .expect("insert remote repo");
+            sqlx::query(
+                "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy, \
+                     block_on_policy_violation, severity_threshold, proxy_scan_action) \
+                 VALUES ($1, true, false, true, true, 'high', 'fail_open')",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert scan config");
+
+            let digest = format!("{:0>64}", Uuid::new_v4().as_simple());
+            sqlx::query(
+                "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+                 VALUES ($1, $2, $3, 'layer')",
+            )
+            .bind(format!("sha256:{digest}"))
+            .bind(format!("sha256:{}", "e".repeat(64)))
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert blob ref");
+            sqlx::query(
+                "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict, \
+                     findings_count, critical_count, max_severity, has_fix_available, \
+                     max_fixable_severity, scanner_version, repository_id) \
+                 VALUES ($1, $2, 'vulnerable', 1, 1, 'critical', true, 'critical', 'grype-test', $3)",
+            )
+            .bind(&digest)
+            .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert vulnerable proxy verdict");
+
+            let dash = svc
+                .get_dashboard_summary()
+                .await
+                .expect("dashboard summary must decode a vulnerable proxy verdict");
+            assert_eq!(
+                dash.proxy_blocked, 1,
+                "the critical proxied image is blocked"
+            );
+            assert_eq!(dash.policy_violations_blocked, 1);
+            assert_eq!(
+                svc.count_proxy_blocked()
+                    .await
+                    .expect("count_proxy_blocked"),
+                1
+            );
         }
 
         /// Build a completed source scan with one High finding.
