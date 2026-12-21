@@ -2395,13 +2395,29 @@ fn ticket_path_allowed(bound_path: Option<&str>, request_path: &str) -> bool {
     }
 }
 
-/// Resolve a download ticket to an [`AuthExtension`] without consuming it.
+/// Purpose of the ticket the Terraform module download mints for the archive
+/// location it hands out (#7339).
+pub(crate) const TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE: &str = "terraform-module-archive";
+
+/// Whether a `HEAD` may check this ticket without consuming it.
+///
+/// Only a Terraform module-archive ticket bound to the exact request path:
+/// go-getter sends a `HEAD` before the `GET` of the archive, and the `GET`
+/// stays the single use. Every other ticket is consumed on `HEAD`, to keep
+/// single-use for other ticket kinds.
+fn head_keeps_ticket(purpose: &str, bound_path: Option<&str>, request_path: &str) -> bool {
+    purpose == TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE && bound_path == Some(request_path)
+}
+
+/// Resolve a download ticket to an [`AuthExtension`].
 ///
 /// Wraps [`AuthConfigService::validate_download_ticket`], which atomically
 /// deletes the ticket on success (single-use enforcement) and rejects expired
-/// tickets via `expires_at > NOW()`. A `HEAD` uses
+/// tickets via `expires_at > NOW()`. A `HEAD` for a Terraform module archive
+/// with a ticket bound to that path uses
 /// [`AuthConfigService::peek_download_ticket`] instead, which applies the same
-/// checks and does not consume the ticket. After the ticket is resolved, the
+/// checks and does not consume the ticket (see [`head_keeps_ticket`]); every
+/// other ticket is consumed on `HEAD` too. After the ticket is resolved, the
 /// owning user is loaded so the resulting extension carries the same identity
 /// downstream handlers see for any other auth method.
 async fn try_resolve_ticket_auth(
@@ -2414,17 +2430,34 @@ async fn try_resolve_ticket_auth(
         return None;
     }
 
-    // A `HEAD` checks the ticket without consuming it: go-getter (Terraform
-    // and OpenTofu module archives) sends a `HEAD` before every `GET` of the
-    // same URL, and a consumed ticket would fail that `GET` (#7339). A `HEAD`
-    // returns no body, and the `GET` is still the single use.
+    // go-getter (Terraform and OpenTofu module archives) sends a `HEAD`
+    // before every `GET` of the same URL, and a consumed ticket would fail
+    // that `GET` (#7339). So a `HEAD` checks a module-archive ticket bound to
+    // this exact path without consuming it, and the `GET` is still the single
+    // use. Every other ticket (another purpose, an unbound ticket, or a path
+    // mismatch) is consumed on `HEAD` as before, to keep single-use for other
+    // ticket kinds.
     use crate::services::auth_config_service::AuthConfigService;
     let redeemed = if *method == Method::HEAD {
-        AuthConfigService::peek_download_ticket(db, ticket).await
+        let peeked = AuthConfigService::peek_download_ticket(db, ticket)
+            .await
+            .ok()?;
+        if head_keeps_ticket(
+            &peeked.purpose,
+            peeked.resource_path.as_deref(),
+            request_path,
+        ) {
+            peeked
+        } else {
+            AuthConfigService::validate_download_ticket(db, ticket)
+                .await
+                .ok()?
+        }
     } else {
-        AuthConfigService::validate_download_ticket(db, ticket).await
-    }
-    .ok()?;
+        AuthConfigService::validate_download_ticket(db, ticket)
+            .await
+            .ok()?
+    };
 
     if !ticket_path_allowed(redeemed.resource_path.as_deref(), request_path) {
         // Ticket has been consumed by validate_download_ticket; treat the
@@ -8770,8 +8803,9 @@ mod tests {
 
     /// go-getter (Terraform and OpenTofu module archives) sends a `HEAD`
     /// before the `GET` of the same ticketed URL (#7339). The `HEAD` must
-    /// authenticate without consuming the ticket, and the `GET` stays the
-    /// single use: a second `GET` with the same ticket is refused.
+    /// authenticate without consuming a module-archive ticket bound to that
+    /// path, and the `GET` stays the single use: a second `GET` with the same
+    /// ticket is refused.
     #[tokio::test]
     async fn test_try_resolve_ticket_auth_head_does_not_consume_7339() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8785,15 +8819,13 @@ mod tests {
             &fx.pool,
             fx.user_id,
             &AccessScope::Admin,
-            "terraform-module-archive",
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
             Some(path),
             600,
         )
         .await
         .expect("mint ticket");
 
-        let wrong_path_head =
-            try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, "/other").await;
         let head_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
         let head_2 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
         let get_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::GET, path).await;
@@ -8807,15 +8839,11 @@ mod tests {
         let user_id = fx.user_id;
         fx.teardown().await;
 
-        assert!(
-            wrong_path_head.is_none(),
-            "a HEAD for another path must not authenticate"
-        );
         assert_eq!(head_1.map(|a| a.user_id), Some(user_id), "first HEAD");
         assert_eq!(
             head_2.map(|a| a.user_id),
             Some(user_id),
-            "a HEAD must not consume the ticket"
+            "a HEAD must not consume a module-archive ticket"
         );
         assert_eq!(
             get_1.map(|a| a.user_id),
@@ -8827,6 +8855,106 @@ mod tests {
             head_after.is_none(),
             "a consumed ticket authenticates nothing"
         );
+    }
+
+    /// Only a module-archive ticket bound to the request path survives a
+    /// `HEAD` (#7339). Every other ticket keeps single-use on `HEAD`: an
+    /// unbound ticket, a ticket minted for another purpose, and a
+    /// module-archive ticket presented for another path are all consumed.
+    #[tokio::test]
+    async fn test_try_resolve_ticket_auth_head_consumes_other_tickets_7339() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::AuthConfigService;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        let mint = |purpose: &'static str, bound: Option<&'static str>| {
+            let pool = fx.pool.clone();
+            let user_id = fx.user_id;
+            async move {
+                AuthConfigService::create_download_ticket_with_ttl(
+                    &pool,
+                    user_id,
+                    &AccessScope::Admin,
+                    purpose,
+                    bound,
+                    600,
+                )
+                .await
+                .expect("mint ticket")
+            }
+        };
+
+        // An unbound ticket (the UI download kind), even on a module path.
+        let unbound = mint("download", None).await;
+        let unbound_head = try_resolve_ticket_auth(&fx.pool, &unbound, &Method::HEAD, path).await;
+        let unbound_get = try_resolve_ticket_auth(&fx.pool, &unbound, &Method::GET, path).await;
+
+        // A bound ticket minted for another purpose.
+        let other = mint("download", Some(path)).await;
+        let other_head = try_resolve_ticket_auth(&fx.pool, &other, &Method::HEAD, path).await;
+        let other_get = try_resolve_ticket_auth(&fx.pool, &other, &Method::GET, path).await;
+
+        // A module-archive ticket presented for another path.
+        let archive = mint(TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE, Some(path)).await;
+        let wrong_path_head =
+            try_resolve_ticket_auth(&fx.pool, &archive, &Method::HEAD, "/other").await;
+        let archive_get = try_resolve_ticket_auth(&fx.pool, &archive, &Method::GET, path).await;
+
+        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await;
+        let user_id = fx.user_id;
+        fx.teardown().await;
+
+        assert_eq!(
+            unbound_head.map(|a| a.user_id),
+            Some(user_id),
+            "the HEAD with an unbound ticket authenticates"
+        );
+        assert!(unbound_get.is_none(), "a HEAD consumes an unbound ticket");
+        assert_eq!(
+            other_head.map(|a| a.user_id),
+            Some(user_id),
+            "the HEAD with another purpose authenticates"
+        );
+        assert!(
+            other_get.is_none(),
+            "a HEAD consumes a ticket minted for another purpose"
+        );
+        assert!(
+            wrong_path_head.is_none(),
+            "a HEAD for another path must not authenticate"
+        );
+        assert!(
+            archive_get.is_none(),
+            "a HEAD for another path consumes the module-archive ticket"
+        );
+    }
+
+    #[test]
+    fn test_head_keeps_ticket_only_for_bound_module_archive() {
+        let p = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        assert!(head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            Some(p),
+            p
+        ));
+        assert!(!head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            None,
+            p
+        ));
+        assert!(!head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            Some(p),
+            "/other"
+        ));
+        assert!(!head_keeps_ticket("download", Some(p), p));
+        assert!(!head_keeps_ticket("download", None, p));
     }
 
     #[tokio::test]

@@ -631,7 +631,14 @@ async fn with_module_archive_ticket(
     if !is_own_module_archive(&location, &archive_path) {
         return location;
     }
-    match mint_path_ticket(state, auth, &archive_path, "terraform-module-archive").await {
+    match mint_path_ticket(
+        state,
+        auth,
+        &archive_path,
+        crate::api::middleware::auth::TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+    )
+    .await
+    {
         Some(ticket) => {
             let sep = if location.contains('?') { '&' } else { '?' };
             format!("{location}{sep}ticket={ticket}")
