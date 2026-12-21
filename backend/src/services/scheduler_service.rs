@@ -592,8 +592,19 @@ struct PermissionTargetSweepJob {
 impl ScheduledJob for PermissionTargetSweepJob {
     async fn tick(&mut self) {
         match crate::services::permission_service::delete_rules_on_missing_targets(&self.db).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("Removed {} permission rules whose target is gone", n),
+            Ok(removed) => {
+                for rule in &removed {
+                    tracing::info!(
+                        rule_id = %rule.id,
+                        target_type = %rule.target_type,
+                        target_id = %rule.target_id,
+                        "Removed permission rule {} on {} {}: its target is gone",
+                        rule.id,
+                        rule.target_type,
+                        rule.target_id
+                    );
+                }
+            }
             Err(e) => tracing::warn!("Permission rule target sweep failed: {}", e),
         }
     }

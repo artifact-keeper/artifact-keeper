@@ -403,11 +403,14 @@ fn principal_existence_query(principal_type: &str) -> Option<&'static str> {
     }
 }
 
-/// Service that evaluates permission rules stored in the `permissions` table.
-///
-/// The service resolves both direct user grants and group-based grants in a
-/// single SQL query, then caches the resulting action list per
-/// (user, target_type, target_id) tuple for 30 seconds.
+/// A rule [`delete_rules_on_missing_targets`] removed, for the sweep's log.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RemovedRule {
+    pub id: Uuid,
+    pub target_type: String,
+    pub target_id: Uuid,
+}
+
 /// Delete the rules whose target row is gone (#7228).
 ///
 /// The 481 triggers and `delete_project` remove a repository, group or
@@ -419,8 +422,8 @@ fn principal_existence_query(principal_type: &str) -> Option<&'static str> {
 /// the trash. `ak_permissions_changed_notify` (142) flushes every replica's
 /// permission cache. `permissions` holds admin-written rules and each
 /// anti-join probes a primary key.
-pub async fn delete_rules_on_missing_targets(db: &PgPool) -> Result<u64> {
-    let result = sqlx::query(
+pub async fn delete_rules_on_missing_targets(db: &PgPool) -> Result<Vec<RemovedRule>> {
+    sqlx::query_as(
         "DELETE FROM permissions p
          WHERE (p.target_type = 'artifact'
                 AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id = p.target_id))
@@ -429,14 +432,19 @@ pub async fn delete_rules_on_missing_targets(db: &PgPool) -> Result<u64> {
             OR (p.target_type = 'group'
                 AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.id = p.target_id))
             OR (p.target_type = 'project'
-                AND NOT EXISTS (SELECT 1 FROM projects pr WHERE pr.id = p.target_id))",
+                AND NOT EXISTS (SELECT 1 FROM projects pr WHERE pr.id = p.target_id))
+         RETURNING p.id, p.target_type, p.target_id",
     )
-    .execute(db)
+    .fetch_all(db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(result.rows_affected())
+    .map_err(|e| AppError::Database(e.to_string()))
 }
 
+/// Service that evaluates permission rules stored in the `permissions` table.
+///
+/// The service resolves both direct user grants and group-based grants in a
+/// single SQL query, then caches the resulting action list per
+/// (user, target_type, target_id) tuple for 30 seconds.
 pub struct PermissionService {
     db: PgPool,
     cache: RwLock<HashMap<CacheKey, CacheEntry>>,
@@ -3426,11 +3434,21 @@ mod tests {
             .await
             .unwrap();
 
-        let removed = delete_rules_on_missing_targets(&pool).await.unwrap();
-        assert!(
-            removed >= 2,
-            "the purged artifact's and the project's rules"
-        );
+        let removed: Vec<(String, Uuid)> = delete_rules_on_missing_targets(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.target_type, r.target_id))
+            .collect();
+        for target in [
+            ("artifact".to_string(), purged),
+            ("project".to_string(), restored_project),
+        ] {
+            assert!(
+                removed.contains(&target),
+                "the sweep reports the removed rule on {target:?}: {removed:?}"
+            );
+        }
         let mut left: Vec<(String, Uuid)> = sqlx::query_as(
             "SELECT target_type, target_id FROM permissions WHERE principal_id = $1 \
              ORDER BY target_type, target_id",
