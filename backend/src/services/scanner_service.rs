@@ -4746,8 +4746,16 @@ impl ExtractionBudget {
     /// (the count is known before anything is written); a tar charges one
     /// entry at a time as the stream yields them.
     fn take_entries(&mut self, count: u64, container: &str) -> Result<()> {
+        let result = self.check_entries(count, container);
         self.entries_seen = self.entries_seen.saturating_add(count);
-        if self.entries_seen > self.max_entries {
+        result
+    }
+
+    /// [`Self::take_entries`] without the charge: whether `count` more entries
+    /// would cross the ceiling. A zip's declared count is checked with this
+    /// before its directory is parsed (GHSA-3c26-mq3c-g9vc).
+    fn check_entries(&self, count: u64, container: &str) -> Result<()> {
+        if self.entries_seen.saturating_add(count) > self.max_entries {
             return Err(AppError::Internal(format!(
                 "{} archive contains too many entries (> {}); refusing to scan suspected decompression bomb",
                 container, self.max_entries
@@ -5220,11 +5228,16 @@ fn unpack_tar_coded<R: std::io::Read>(
 /// logs it and scans the raw file, and that log line, not a silent
 /// zero-finding scan, is how a malformed upload gets noticed.
 fn unpack_conda<R: std::io::Read + std::io::Seek>(
-    reader: R,
+    mut reader: R,
     dst: &Path,
     budget: &mut ExtractionBudget,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    // GHSA-3c26-mq3c-g9vc: refuse a declared directory over the entry
+    // ceiling before it is parsed; the parsed count is charged below.
+    if let Some(declared) = crate::util::bounded_archive::declared_zip_entry_count(&mut reader) {
+        budget.check_entries(declared, "Conda")?;
+    }
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| AppError::Internal(format!("Failed to open .conda container: {}", e)))?;
     // The container's own directory counts toward the entry ceiling as any
@@ -5564,6 +5577,16 @@ fn unpack_zip_limited(
     max_entries: u64,
     cancel: &AtomicBool,
 ) -> Result<u64> {
+    let mut file = file;
+    // GHSA-3c26-mq3c-g9vc: the same ceiling on the declared count, before the
+    // directory is parsed; the parsed count is checked below.
+    let declared = crate::util::bounded_archive::declared_zip_entry_count(&mut file);
+    if declared.is_some_and(|n| n > max_entries) {
+        return Err(AppError::Internal(format!(
+            "Zip archive contains too many entries (> {}); refusing to scan suspected decompression bomb",
+            max_entries
+        )));
+    }
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| AppError::Internal(format!("Failed to open zip archive: {}", e)))?;
 
