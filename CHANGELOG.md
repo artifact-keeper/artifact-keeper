@@ -40,6 +40,10 @@ Thanks to the external contributors and issue reporters who shaped this release.
 
 - **[@KaloyanNaumov](https://github.com/KaloyanNaumov)** (repository-restricted tokens on promotion and approval, GHSA-v5vh-rj82-h9p9, fixed with #7364) and **[@nicola-preda](https://github.com/nicola-preda)** (curation serving a package when its policy cannot be read, GHSA-gpp5-vgr6-5fhf, and the wasmtime RustSec advisories, #7356).
 
+### Fixed
+
+- **A repository score recalculation no longer reads the whole `scan_findings` table, and an opt-in job deletes scan results a newer scan replaced** (#7233). For a large repository the count of open findings read every row of `scan_findings` to join it to the repository's latest scans, on every recalculation. A count for one repository or artifact now restricts `scan_findings` to that scope's latest scans, so it reads only their findings through the existing index. Nothing deleted old scans, so the table grew with every scan. Setting `SCAN_RESULT_RETENTION_DAYS` turns on an hourly job that deletes a scan result, with its findings, once a newer complete scan of the same artifact and scan type has replaced it and it is older than that many days. On 1.11.x it is off by default, because this line's policy gate still counts findings in superseded scans. Migrations 484 and 485 add two indexes, built concurrently, so these deletes do not scan `scan_results` and `cve_history` once per deleted scan. See `docs/operations/scan-result-retention.md`.
+
 ### Security
 
 - **The WASM plugin runtime moves to wasmtime 36.0.25** (#7356, #7357). wasmtime 36.0.24 is affected by 2 RustSec advisories (RUSTSEC-2026-0691 and 0693; 0692 does not affect the 36.x line): a guest can abort the host through a nested Wasm entry on an async fiber, and GC on another thread can corrupt the GC heap. 36.0.25 is the patched release in the same line, no API or behaviour change for plugins.
@@ -53,6 +57,10 @@ Thanks to the external contributors and issue reporters who shaped this release.
 - **Deleting a repository no longer removes stored content another repository has just uploaded** (#7366, #7376, GHSA-w55x-37gq-wm7f). The background cleanup after a repository delete removed objects it had judged unshared when the delete started, so identical content uploaded into another repository on the same storage in the meantime could lose its stored bytes; the cleanup now re-checks each object's references immediately before deleting it, serialized with upload commits, and an upload whose content was removed before it committed is refused with a retryable 503 instead of being recorded without its bytes.
 
 - **Curation no longer serves a package when its policy cannot be read** (#7367, #7376, GHSA-gpp5-vgr6-5fhf). When reading a proxy repository's curation settings or rules failed, the download was served without the block rules being applied; such a download is now refused with a retryable 503 until the policy can be read again.
+
+- **The backend image's bundled `buildctl` and `grype` now link golang.org/x/net v0.64.0** (#7381). It fixes CVE-2026-97044 (net/http denial of service), which the Docker Publish scan reported against x/net v0.62.0 in both binaries. BuildKit stays at v0.33.1 and grype at v0.121.3: no release of either pins the fix yet, so the builds override x/net to v0.64.0, the Go team's fix release. The Alpine image's `grype` gets the same override. Nothing else in either tool changes beyond the golang.org/x modules x/net v0.64.0 requires.
+
+- **The scanner adapter's bundled trivy now links golang.org/x/net v0.64.0** (#7381). It fixes CVE-2026-97044 (net/http denial of service), which the Docker Publish scan reported against x/net v0.62.0 in the trivy binary shipped in the scanner-adapter image. Trivy stays at 0.76.0, so it still pairs with the 0.76.0 trivy server sidecar; only its x/net override moves, with the golang.org/x modules that version requires. The scanner adapter image version moves to 1.5.6.
 
 ## [1.11.16] - 2026-12-15
 

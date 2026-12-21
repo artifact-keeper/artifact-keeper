@@ -1,5 +1,0 @@
----
-section: Fixed
-issues: [#7233]
----
-- **A repository score recalculation no longer reads the whole `scan_findings` table, and an opt-in job deletes scan results a newer scan replaced** (#7233). For a large repository the count of open findings read every row of `scan_findings` to join it to the repository's latest scans, on every recalculation. A count for one repository or artifact now restricts `scan_findings` to that scope's latest scans, so it reads only their findings through the existing index. Nothing deleted old scans, so the table grew with every scan. Setting `SCAN_RESULT_RETENTION_DAYS` turns on an hourly job that deletes a scan result, with its findings, once a newer complete scan of the same artifact and scan type has replaced it and it is older than that many days. On 1.11.x it is off by default, because this line's policy gate still counts findings in superseded scans. Migrations 484 and 485 add two indexes, built concurrently, so these deletes do not scan `scan_results` and `cve_history` once per deleted scan. See `docs/operations/scan-result-retention.md`.
