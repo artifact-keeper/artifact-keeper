@@ -105,6 +105,12 @@ RUN if [ -n "${APP_VERSION}" ]; then \
 # v4.1.6 itself (and brotli v1.2.8 / klauspost/compress v1.20.3, the GO-2026-6888
 # / GO-2026-6865 fixes). What remains is the x/crypto floor; this stage now
 # builds upstream's module graph unmodified.
+#
+# CVE-2026-97044 (HIGH, golang.org/x/net v0.62.0, fixed in v0.64.0) brings
+# back a golang.org/x/net override, v0.62.0 -> v0.64.0: no grype release pins
+# x/net >= v0.64.0 (v0.124.0, the newest, pins v0.63.0). The justification,
+# the MVS measurement and the removal condition live in Dockerfile.backend's
+# grype-bin; this stage must stay in step with it.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS grype-bin
 ARG TARGETOS
 ARG TARGETARCH
@@ -112,6 +118,8 @@ ARG GRYPE_VERSION=0.121.3
 ARG GRYPE_COMMIT=cd1f23eb50dfb52647090158f453c7359172591f
 ARG GO_MIN_PATCH=1.27.3
 ARG XCRYPTO_MIN=v0.56.0
+ARG XNET_FROM=v0.62.0
+ARG XNET_TO=v0.64.0
 
 RUN apk add --no-cache git ca-certificates
 
@@ -140,6 +148,37 @@ RUN set -eu; \
 # #5041; removed at #5565, v0.121.3 pins v4.1.6). See the tombstones in
 # Dockerfile.backend.
 
+# golang.org/x/net override v0.62.0 -> v0.64.0 (CVE-2026-97044). Same block,
+# guard and declared moved set as Dockerfile.backend's grype-bin.
+RUN set -eu; \
+    xnet_pin() { sed -n 's|^[[:space:]]*golang\.org/x/net \(v[^ ]*\).*|\1|p' go.mod | head -n1; }; \
+    have="$(xnet_pin)"; \
+    if [ "${have}" != "${XNET_FROM}" ]; then \
+      echo "ERROR: grype v${GRYPE_VERSION} pins golang.org/x/net ${have}, not ${XNET_FROM}." >&2; \
+      echo "       This override was written against ${XNET_FROM}. If upstream now" >&2; \
+      echo "       ships >= ${XNET_TO}, DELETE the override block in this stage." >&2; \
+      echo "       If it moved to some other version, re-review it." >&2; \
+      exit 1; \
+    fi; \
+    go get "golang.org/x/net@${XNET_TO}"; \
+    got="$(xnet_pin)"; \
+    if [ "${got}" != "${XNET_TO}" ]; then \
+      echo "ERROR: override did not take: go.mod pins golang.org/x/net ${got}." >&2; \
+      exit 1; \
+    fi; \
+    moved="$(git --no-pager diff --unified=0 go.mod \
+             | sed -n 's|^+[[:space:]]*\([^ ]*\) v.*|\1|p' | sort -u | tr '\n' ' ')"; \
+    expected="golang.org/x/crypto golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/term golang.org/x/text "; \
+    if [ "${moved}" != "${expected}" ]; then \
+      echo "ERROR: go get moved an undeclared set of modules." >&2; \
+      echo "       expected: ${expected}" >&2; \
+      echo "       actual:   ${moved}" >&2; \
+      echo "       Re-review the x/net override and update the declared set." >&2; \
+      exit 1; \
+    fi; \
+    go mod verify; \
+    echo "grype build: override applied: golang.org/x/net ${XNET_FROM} -> ${XNET_TO}"
+
 RUN set -eu; \
     build_date="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)"; \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
@@ -152,15 +191,23 @@ RUN set -eu; \
         ./cmd/grype; \
     install -Dm644 LICENSE /licenses/grype/LICENSE
 
-# Prove x/crypto is at or above the #3698 floor in the compiled binary's build
-# info, which is what Trivy actually reads — see Dockerfile.backend (#3698,
-# #5565: the x/net and go-jose checks left with their overrides).
+# Prove the x/net override (CVE-2026-97044) and the #3698 x/crypto floor in the
+# compiled binary's build info, which is what Trivy actually reads — see
+# Dockerfile.backend.
 RUN set -eu; \
     info="$(go version -m /grype)"; \
     deps="$(printf '%s\n' "${info}" | grep -c '^[[:space:]]*dep[[:space:]]')"; \
     if [ "${deps}" -lt 50 ]; then \
       echo "ERROR: /grype reports only ${deps} dependency records; build info is" >&2; \
-      echo "       unreadable or implausible, so the x/crypto floor is unverified." >&2; \
+      echo "       unreadable or implausible, so the overrides are unverified." >&2; \
+      exit 1; \
+    fi; \
+    xnet="$(printf '%s\n' "${info}" \
+            | sed -n 's|^[[:space:]]*dep[[:space:]]*golang\.org/x/net[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+            | head -n1)"; \
+    if [ "${xnet}" != "${XNET_TO}" ]; then \
+      echo "ERROR: compiled grype records golang.org/x/net '${xnet}', want ${XNET_TO}." >&2; \
+      echo "       The Trivy gate reads this build info; the override did not ship." >&2; \
       exit 1; \
     fi; \
     xcrypto="$(printf '%s\n' "${info}" \
@@ -172,7 +219,7 @@ RUN set -eu; \
       echo "       That re-ships CVE-2026-56855 / CVE-2026-78662 (#3698)." >&2; \
       exit 1; \
     fi; \
-    echo "grype build: build info verified: golang.org/x/crypto ${xcrypto} across ${deps} deps"
+    echo "grype build: build info verified: golang.org/x/net ${xnet}, golang.org/x/crypto ${xcrypto} across ${deps} deps"
 
 # ---------- Stage 4b: Pre-seed the Grype vulnerability DB ----------
 # Populates the Grype DB at build time so the image works on egress-restricted
