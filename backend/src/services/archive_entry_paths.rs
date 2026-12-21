@@ -382,7 +382,14 @@ fn is_dir_name(name: &str) -> bool {
 /// raw name, two entries whose decoded names normalise to one path, or (for
 /// a `.conda`) more than one info payload, or two payload entries at one path.
 fn zip_duplicate(filename: &str, bytes: &[u8], budget: u64) -> Option<String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let mut cursor = Cursor::new(bytes);
+    // GHSA-3c26-mq3c-g9vc: the same ceiling, before the directory is parsed.
+    bounded_archive::check_declared_zip_entry_count_limited(
+        &mut cursor,
+        MAX_SCAN_EXTRACTED_ENTRIES,
+    )
+    .ok()?;
+    let mut archive = zip::ZipArchive::new(cursor).ok()?;
     if let Some(dup) = zip_entry_duplicate(archive.clone()).ok()? {
         return Some(dup);
     }
