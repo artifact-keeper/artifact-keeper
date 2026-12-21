@@ -523,8 +523,15 @@ pub(crate) fn zip_entry_names(bytes: &Bytes) -> Option<Vec<String>> {
 
 /// [`zip_entry_names`] of a zip read in place, such as a file on disk.
 pub(crate) fn zip_entry_names_from<R: std::io::Read + std::io::Seek>(
-    zip: R,
+    mut zip: R,
 ) -> Option<Vec<String>> {
+    // GHSA-3c26-mq3c-g9vc: the same ceiling, before the directory is parsed.
+    // The check leaves the reader where it was.
+    crate::util::bounded_archive::check_declared_zip_entry_count_limited(
+        &mut zip,
+        ARCHIVE_IDENTITY_MAX_ENTRIES,
+    )
+    .ok()?;
     let archive = zip::ZipArchive::new(zip).ok()?;
     if archive.len() as u64 > ARCHIVE_IDENTITY_MAX_ENTRIES {
         return None;

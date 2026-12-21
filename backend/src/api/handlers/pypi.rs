@@ -6556,18 +6556,9 @@ async fn serve_metadata_with(
     }
 }
 
-/// Entry-count ceiling for locating a wheel's METADATA (#3886).
-///
-/// The shared ingest entry cap (`MAX_INGEST_ARCHIVE_ENTRIES`, 10,000 by
-/// default) is sized for walks that inflate or inspect every entry. Real wheels exceed it: `torch 2.12.0+cpu`
-/// ships 12,704 entries, so every PEP 658 sidecar for it answered "Metadata not
-/// available" (404) while the wheel itself downloaded fine. This lookup
-/// inflates exactly ONE entry, still capped at `MAX_INGEST_METADATA_ENTRY_BYTES`,
-/// and the central directory being walked is already resident (the whole
-/// wheel is in `content`), so the count only bounds a name comparison per
-/// entry. The ceiling stays finite so a crafted archive cannot make the walk
-/// unbounded.
-const MAX_WHEEL_METADATA_LOOKUP_ENTRIES: u64 = 1_000_000;
+// Entry-count ceiling for locating a wheel's METADATA (#3886), shared with
+// the upload gate; see the constant's own documentation.
+use crate::formats::pypi::MAX_WHEEL_METADATA_LOOKUP_ENTRIES;
 
 fn extract_metadata_from_wheel(content: &[u8]) -> Option<String> {
     // Bound the zip decompression (#2556): a crafted wheel served via PEP 658
