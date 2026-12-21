@@ -232,6 +232,16 @@ fn adaptive_part_size(
     }
 }
 
+/// Initial capacity of the buffer `put_stream` collects a part in.
+///
+/// Starts at no more than [`S3_MULTIPART_CHUNK_SIZE`] (5 MiB) even when a
+/// larger part size is configured, so an upload smaller than one part does
+/// not reserve the whole configured part size (up to 5 GiB). The buffer grows
+/// on demand once a stream actually fills it.
+fn initial_part_buffer_capacity(min_part_size: u64) -> usize {
+    min_part_size.min(S3_MULTIPART_CHUNK_SIZE as u64) as usize
+}
+
 type S3PartUploadResult = object_store::Result<(usize, PartId)>;
 
 struct S3PartUploadContext<'a> {
@@ -3073,7 +3083,8 @@ impl super::StorageBackend for S3Backend {
         let mut upload_tasks: JoinSet<S3PartUploadResult> = JoinSet::new();
         let mut uploaded_parts: Vec<(usize, PartId)> = Vec::new();
         let mut next_part_index = 0_usize;
-        let mut pending_part = BytesMut::with_capacity(self.min_part_size as usize);
+        let mut pending_part =
+            BytesMut::with_capacity(initial_part_buffer_capacity(self.min_part_size));
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
 
@@ -4301,6 +4312,27 @@ mod tests {
                 "{prefix} is an ordinary prefix and must not be flagged"
             );
         }
+    }
+
+    // --- free function tests: initial_part_buffer_capacity ---
+
+    #[test]
+    fn test_initial_part_buffer_capacity_is_capped_at_default_chunk() {
+        // A large configured part size must not be reserved up front.
+        assert_eq!(
+            initial_part_buffer_capacity(S3_MULTIPART_MAX_PART_SIZE),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        assert_eq!(
+            initial_part_buffer_capacity(64 * 1024 * 1024),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        // At or below the default it is used as is.
+        assert_eq!(
+            initial_part_buffer_capacity(S3_MULTIPART_CHUNK_SIZE as u64),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        assert_eq!(initial_part_buffer_capacity(1024), 1024);
     }
 
     // --- free function tests: ensure_s3_part_within_limit ---
