@@ -670,32 +670,12 @@ impl UploadService {
 
         let Some((completed_chunks, bytes_received)) = updated else {
             let _ = tx.rollback().await;
-            let key = staged_chunk_key(session_id, chunk_index);
-            match storage.delete(&key).await {
-                Ok(()) | Err(crate::error::AppError::NotFound(_)) => {}
-                Err(e) => {
-                    // The session's own purge may already have run; queue the
-                    // session for the reaper so this chunk is retried.
-                    tracing::warn!(
-                        session = %session_id,
-                        storage_key = %key,
-                        error = %e,
-                        "failed to delete a refused chunk; queued for the upload reaper"
-                    );
-                    let _ = sqlx::query(
-                        "INSERT INTO upload_staging_orphans \
-                             (session_id, total_chunks, storage_backend, storage_path) \
-                         SELECT id, total_chunks, staging_storage_backend, \
-                                COALESCE(staging_storage_path, '') \
-                         FROM upload_sessions \
-                         WHERE id = $1 AND staging_storage_backend IS NOT NULL \
-                         ON CONFLICT (session_id) DO NOTHING",
-                    )
-                    .bind(session_id)
-                    .execute(db)
-                    .await;
-                }
-            }
+            // #6971 CU5: do not delete the staged object after rolling back.
+            // A duplicate PATCH or a completion racing this request can make the
+            // session non-writable after the object was stored; deleting it would
+            // wipe bytes a concurrent legitimate owner may still need. Leaving the
+            // object behind is safe: a retry overwrites the same key and session
+            // purge/reaper reclaims it if the session never completes.
             let status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                     .bind(session_id)
@@ -961,10 +941,20 @@ impl UploadService {
         session_id: Uuid,
         total_chunks: i32,
     ) -> Result<(), UploadError> {
+        // #6971 CU3: only purge staging for a terminal session. A stale
+        // completer must never delete chunks that an active owner may still need.
+        let terminal: bool = sqlx::query_scalar(
+            "SELECT EXISTS(                SELECT 1 FROM upload_sessions                 WHERE id = $1 AND status IN ('completed', 'failed', 'cancelled')            )",
+        )
+        .bind(session_id)
+        .fetch_one(db)
+        .await?;
+        if !terminal {
+            return Ok(());
+        }
         delete_staged_chunk_objects(storage, session_id, total_chunks).await?;
         sqlx::query(
-            "UPDATE upload_sessions SET staging_purged_at = NOW() \
-             WHERE id = $1 AND staging_purged_at IS NULL",
+            "UPDATE upload_sessions SET staging_purged_at = NOW()              WHERE id = $1 AND staging_purged_at IS NULL                AND status IN ('completed', 'failed', 'cancelled')",
         )
         .bind(session_id)
         .execute(db)
@@ -1047,6 +1037,20 @@ impl UploadService {
         db: &PgPool,
         session: &UploadSession,
     ) -> Result<bool, UploadError> {
+        let mut tx = db.begin().await?;
+        let ok = Self::finalize_completed_in_tx(&mut tx, session).await?;
+        if ok {
+            tx.commit().await?;
+        }
+        Ok(ok)
+    }
+
+    /// Token-guarded terminal transition `committing -> completed` inside an
+    /// existing transaction (#6971 CU1/CU4).
+    pub async fn finalize_completed_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &UploadSession,
+    ) -> Result<bool, UploadError> {
         let result = sqlx::query(
             r#"
             UPDATE upload_sessions
@@ -1059,14 +1063,16 @@ impl UploadService {
         )
         .bind(session.id)
         .bind(session.state_token)
-        .execute(db)
+        .execute(&mut **tx)
         .await?;
         Ok(result.rows_affected() == 1)
     }
 
     /// Token-guarded terminal transition `committing -> failed`.
-    pub async fn fail_committing(db: &PgPool, session: &UploadSession, error: &str) {
-        let _ = sqlx::query(
+    ///
+    /// Returns `true` only when this completer still owned the lease.
+    pub async fn fail_committing(db: &PgPool, session: &UploadSession, error: &str) -> bool {
+        let result = sqlx::query(
             r#"
             UPDATE upload_sessions
             SET status = 'failed', error_message = $3,
@@ -1081,13 +1087,16 @@ impl UploadService {
         .bind(error)
         .execute(db)
         .await;
+        matches!(result, Ok(r) if r.rows_affected() == 1)
     }
 
     /// Token-guarded release for retryable failures (incomplete chunks,
     /// transient storage errors): puts the session back to `in_progress` so
     /// the client can PATCH remaining chunks or re-issue the complete.
-    pub async fn release_commit_lease(db: &PgPool, session: &UploadSession) {
-        let _ = sqlx::query(
+    ///
+    /// Returns `true` only when this completer still owned the lease.
+    pub async fn release_commit_lease(db: &PgPool, session: &UploadSession) -> bool {
+        let result = sqlx::query(
             r#"
             UPDATE upload_sessions
             SET status = 'in_progress',
@@ -1101,6 +1110,33 @@ impl UploadService {
         .bind(session.state_token)
         .execute(db)
         .await;
+        matches!(result, Ok(r) if r.rows_affected() == 1)
+    }
+
+    /// Lock and verify that this completer still owns a live commit lease.
+    ///
+    /// Used inside the artifact transaction so a stale/reclaimed completer
+    /// cannot commit artifact rows after losing the lease (#6971).
+    pub async fn lock_owned_commit_lease(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &UploadSession,
+    ) -> Result<bool, UploadError> {
+        let owned: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM upload_sessions
+            WHERE id = $1
+              AND status = 'committing'
+              AND state_token = $2
+              AND (committing_expires_at IS NULL OR committing_expires_at > NOW())
+            FOR UPDATE
+            "#,
+        )
+        .bind(session.id)
+        .bind(session.state_token)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(owned.is_some())
     }
 
     /// Cancel an upload session and mark it cancelled.
@@ -3322,6 +3358,119 @@ mod tests {
         assert!(UploadService::finalize_completed(&f.pool, &fresh)
             .await
             .expect("finalize query ok"));
+        assert_eq!(session_status(&f.pool, f.session_id).await, "completed");
+
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// #6971 CU3: a stale completer must not purge chunks for a session that is
+    /// no longer terminally owned by that completion outcome.
+    #[tokio::test]
+    async fn purge_staged_chunks_skips_non_terminal_session() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+
+        // Session is active (`in_progress`) and chunk is staged.
+        assert!(f.chunk_staged().await);
+        UploadService::purge_staged_chunks(&f.pool, &f.storage, f.session_id, 1)
+            .await
+            .expect("purge call should be a no-op for active session");
+        assert!(
+            f.chunk_staged().await,
+            "active session chunks must not be purged by a stale completer"
+        );
+
+        // Terminal session can be purged.
+        sqlx::query("UPDATE upload_sessions SET status = 'failed' WHERE id = $1")
+            .bind(f.session_id)
+            .execute(&f.pool)
+            .await
+            .expect("mark failed");
+        UploadService::purge_staged_chunks(&f.pool, &f.storage, f.session_id, 1)
+            .await
+            .expect("purge terminal session");
+        assert!(
+            !f.chunk_staged().await,
+            "terminal session chunks should be purged"
+        );
+
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// #6971 CU1/CU2/CU4: artifact commit fencing requires the owning live lease.
+    #[tokio::test]
+    async fn lock_owned_commit_lease_rejects_lost_or_missing_lease() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+
+        let session = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
+            .await
+            .expect("claim commit lease");
+
+        let mut tx = f.pool.begin().await.expect("begin");
+        let owned = UploadService::lock_owned_commit_lease(&mut tx, &session)
+            .await
+            .expect("lock check");
+        assert!(owned, "current lease owner should lock successfully");
+        tx.rollback().await.expect("rollback");
+
+        // Simulate lease loss/reclaim by clearing token.
+        sqlx::query(
+            "UPDATE upload_sessions SET state_token = NULL, status = 'in_progress', committing_expires_at = NULL WHERE id = $1",
+        )
+        .bind(f.session_id)
+        .execute(&f.pool)
+        .await
+        .expect("clear lease");
+
+        let mut tx = f.pool.begin().await.expect("begin");
+        let owned = UploadService::lock_owned_commit_lease(&mut tx, &session)
+            .await
+            .expect("lock check");
+        assert!(!owned, "stale completer must not own the lease");
+        tx.rollback().await.expect("rollback");
+
+        teardown_lease_fixture(&f).await;
+    }
+
+    /// #6971 CU1: a stale completer must not finalize a session it no longer owns.
+    #[tokio::test]
+    async fn finalize_completed_in_tx_rejects_stale_owner() {
+        let Some(f) = setup_lease_fixture().await else {
+            return;
+        };
+
+        let stale = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
+            .await
+            .expect("claim commit lease");
+        // Reclaim by another completer.
+        sqlx::query(
+            "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(f.session_id)
+        .execute(&f.pool)
+        .await
+        .expect("expire lease");
+        let fresh = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
+            .await
+            .expect("reclaim lease");
+        assert_ne!(stale.state_token, fresh.state_token);
+
+        let mut tx = f.pool.begin().await.expect("begin");
+        let finalized = UploadService::finalize_completed_in_tx(&mut tx, &stale)
+            .await
+            .expect("finalize query");
+        assert!(!finalized, "stale owner must not finalize");
+        tx.rollback().await.expect("rollback");
+
+        let mut tx = f.pool.begin().await.expect("begin");
+        let finalized = UploadService::finalize_completed_in_tx(&mut tx, &fresh)
+            .await
+            .expect("finalize query");
+        assert!(finalized, "current owner should finalize");
+        tx.commit().await.expect("commit");
         assert_eq!(session_status(&f.pool, f.session_id).await, "completed");
 
         teardown_lease_fixture(&f).await;
