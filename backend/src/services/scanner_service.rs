@@ -2855,12 +2855,14 @@ fn npm_ignored_bundled_file_names() -> Vec<&'static str> {
 /// Whether a pinned npm tarball may run code while a dependent installs it, or
 /// cannot be shown not to (#7414). True when the archive does not hold exactly
 /// one top-level directory with a `package.json` (npm packs into `package/`,
-/// DefinitelyTyped into the package's own name), when that manifest cannot be
-/// parsed or names another package than the pin, when it declares a
-/// `preinstall`, `install` or `postinstall` script, or when a `binding.gyp`
-/// sits beside it (npm then runs `node-gyp rebuild` at install time). `prepare`
-/// does not count: npm runs it for git and local dependencies, never for a
-/// registry tarball.
+/// DefinitelyTyped into the package's own name), or when that manifest cannot
+/// be parsed or names another package than the pin. Otherwise true when ANY
+/// `package.json` in the archive, the package's own or a bundled dependency's
+/// under `node_modules/` (`bundleDependencies`, whose lifecycle scripts run
+/// too), declares a `preinstall`, `install` or `postinstall` script or cannot
+/// be parsed, or when a `binding.gyp` exists anywhere in it (npm then runs
+/// `node-gyp rebuild` at install time). `prepare` does not count: npm runs it
+/// for git and local dependencies, never for a registry tarball.
 fn npm_package_runs_code_at_install(extract_root: &Path, pin: &ExpectedComponent) -> bool {
     let Ok(entries) = std::fs::read_dir(extract_root) else {
         return true;
@@ -2886,11 +2888,39 @@ fn npm_package_runs_code_at_install(extract_root: &Path, pin: &ExpectedComponent
     if !pin_agrees_with(pin, name, version) {
         return true;
     }
+    // Every manifest in the tree, not only the top-level one: a bundled
+    // dependency's install script or native addon runs at install time too.
+    // The walk does not follow symlinks (extraction never creates them).
+    for entry in walkdir::WalkDir::new(extract_root) {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_name() == "binding.gyp" {
+            return true;
+        }
+        if entry.file_name() == "package.json" && manifest_declares_install_script(entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether one `package.json` declares a `preinstall`, `install` or
+/// `postinstall` script, or cannot be read as JSON (which counts as yes).
+fn manifest_declares_install_script(manifest: &Path) -> bool {
+    let Some(parsed) = std::fs::read_to_string(manifest)
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+    else {
+        return true;
+    };
     let scripts = parsed.get("scripts");
-    let has_install_script = ["preinstall", "install", "postinstall"]
+    ["preinstall", "install", "postinstall"]
         .iter()
-        .any(|hook| scripts.and_then(|s| s.get(*hook)).is_some());
-    has_install_script || manifest.with_file_name("binding.gyp").exists()
+        .any(|hook| scripts.and_then(|s| s.get(*hook)).is_some())
 }
 
 /// Remove every regular file under `root` whose name is exactly one of
@@ -18541,6 +18571,74 @@ mod tests {
                 "{label}: kept verbatim"
             );
         }
+    }
+
+    /// #7414: a BUNDLED dependency (`bundleDependencies`, under `node_modules/`)
+    /// that runs code at install time keeps every lockfile graded too: its
+    /// lifecycle scripts and native addon build run during the dependent's
+    /// install like the package's own.
+    #[tokio::test]
+    async fn test_prepare_pinned_keeps_lockfiles_when_a_bundled_dep_runs_install_code_7414() {
+        let manifest = br#"{"name":"widget","version":"1.0.0","bundleDependencies":["helper"]}"#;
+        let cases: [(&str, &str, &[u8]); 3] = [
+            (
+                "bundled postinstall",
+                "package/node_modules/helper/package.json",
+                br#"{"name":"helper","version":"1.0.0","scripts":{"postinstall":"x"}}"#,
+            ),
+            (
+                "bundled binding.gyp",
+                "package/node_modules/helper/binding.gyp",
+                b"{}",
+            ),
+            (
+                "unparseable bundled manifest",
+                "package/node_modules/helper/package.json",
+                b"{not json",
+            ),
+        ];
+        for (label, path, body) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let workspace = prepare_pinned_npm(
+                tmp.path(),
+                manifest,
+                &[("package/yarn.lock", BUNDLED_YARN_LOCK), (path, body)],
+                "widget",
+                "1.0.0",
+            )
+            .await;
+            assert!(
+                workspace
+                    .join(SCAN_ARCHIVE_SUBDIR)
+                    .join("package/yarn.lock")
+                    .exists(),
+                "{label}: kept"
+            );
+        }
+        // A bundled dependency that runs nothing does not keep them.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = prepare_pinned_npm(
+            tmp.path(),
+            manifest,
+            &[
+                ("package/yarn.lock", BUNDLED_YARN_LOCK),
+                (
+                    "package/node_modules/helper/package.json",
+                    br#"{"name":"helper","version":"1.0.0","scripts":{"test":"x"}}"#,
+                ),
+            ],
+            "widget",
+            "1.0.0",
+        )
+        .await;
+        let archive = workspace.join(SCAN_ARCHIVE_SUBDIR);
+        assert!(!archive.join("package/yarn.lock").exists());
+        assert!(
+            archive
+                .join("package/node_modules/helper/package.json")
+                .exists(),
+            "the bundled dependency itself stays, graded from its own manifest"
+        );
     }
 
     /// #7414: when the manifest cannot be shown to be the pinned package's, or
