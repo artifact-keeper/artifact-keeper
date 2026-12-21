@@ -1923,6 +1923,7 @@ mod tests {
                     package_version: Some("0.15.0".to_string()),
                     fixed_version: None,
                     title: None,
+                    match_basis: "unknown".to_string(),
                 }],
             )
             .await

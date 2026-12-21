@@ -293,6 +293,7 @@ fn no_filter() -> FindingListFilter<'static> {
         source: None,
         cve_id: None,
         finding_class: None,
+        match_basis: None,
     }
 }
 
