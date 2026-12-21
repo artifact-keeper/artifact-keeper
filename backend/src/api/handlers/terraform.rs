@@ -4090,8 +4090,12 @@ fn protocols_from_manifest_json(raw: &[u8]) -> Option<Vec<String>> {
 async fn read_manifest_protocols(zip_path: std::path::PathBuf) -> Option<Vec<String>> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let file = std::fs::File::open(zip_path).ok()?;
+        let mut file = std::fs::File::open(zip_path).ok()?;
+        // GHSA-3c26-mq3c-g9vc: bounded entry count before the directory is
+        // parsed (the manifest is a hint, so an over-ceiling archive is None).
+        crate::util::bounded_archive::check_declared_zip_entry_count(&mut file).ok()?;
         let mut archive = zip::ZipArchive::new(file).ok()?;
+        crate::util::bounded_archive::check_zip_entry_count(&archive).ok()?;
         let entry = archive.by_name(REGISTRY_MANIFEST_NAME).ok()?;
         if entry.size() > REGISTRY_MANIFEST_MAX_BYTES {
             return None;

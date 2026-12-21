@@ -8549,17 +8549,23 @@ async fn upload_post_with_token(
 fn validate_conda_package(content: &[u8], filename: &str) -> Result<(), String> {
     if filename.ends_with(".conda") {
         // Validate .conda v2 structure
+        // GHSA-3c26-mq3c-g9vc: refuse an over-ceiling entry count before the
+        // central directory is parsed, and read the names from it without
+        // opening any entry.
         let cursor = std::io::Cursor::new(content);
-        let mut archive = zip::ZipArchive::new(cursor)
+        let archive = crate::util::bounded_archive::open_ingest_zip(cursor)
+            .map_err(|e| match e {
+                crate::error::AppError::Validation(msg) => format!("Invalid .conda package: {msg}"),
+                other => format!("Invalid .conda package: {other}"),
+            })?
             .map_err(|e| format!("Invalid .conda package: not a valid ZIP archive: {}", e))?;
 
         // Check for info-*.tar.zst
         let file_names: Vec<String> = (0..archive.len())
             .filter_map(|i| {
                 archive
-                    .by_index(i)
-                    .ok()
-                    .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+                    .name_for_index(i)
+                    .and_then(|n| n.ok().map(|n| n.into_owned()))
             })
             .collect();
 
@@ -9196,7 +9202,10 @@ fn enrich_with_info_tree(base: &mut serde_json::Value, tree: &CondaInfoTree) {
 /// of the ceiling and a narrowing of the mechanism (streamed, not buffered).
 fn extract_conda_v2_metadata(content: &[u8]) -> Option<serde_json::Value> {
     let cursor = std::io::Cursor::new(content);
-    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+    // GHSA-3c26-mq3c-g9vc: bounded entry count before the directory is parsed.
+    let mut archive = crate::util::bounded_archive::open_ingest_zip(cursor)
+        .ok()?
+        .ok()?;
 
     // `metadata.json` at the root of the ZIP. Real .conda packages only carry
     // the format version here, but a package that inlines the full index takes
@@ -9398,16 +9407,22 @@ fn is_conda_v2_scannable_member(name: &str) -> bool {
 /// walk and is reported as truncated.
 fn collect_conda_v2_scripts(content: &[u8]) -> CondaScriptHarvest {
     let mut harvest = CondaScriptHarvest::default();
-    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(content)) else {
-        tracing::debug!("conda v2 package is not a readable zip; no scripts collected");
+    // GHSA-3c26-mq3c-g9vc: bounded entry count before the directory is
+    // parsed; members are picked by their central-directory names.
+    let Ok(Ok(mut archive)) =
+        crate::util::bounded_archive::open_ingest_zip(std::io::Cursor::new(content))
+    else {
+        tracing::debug!(
+            "conda v2 package is not a readable zip within the entry ceiling; no scripts collected"
+        );
         return harvest;
     };
 
     let members: Vec<usize> = (0..archive.len())
         .filter(|idx| {
             archive
-                .by_index(*idx)
-                .is_ok_and(|f| f.name().is_ok_and(|n| is_conda_v2_scannable_member(&n)))
+                .name_for_index(*idx)
+                .is_some_and(|n| n.is_ok_and(|n| is_conda_v2_scannable_member(&n)))
         })
         .collect();
 
@@ -29411,5 +29426,67 @@ mod age_policy_index_7237_tests {
             ],
         )
         .await;
+    }
+}
+
+/// GHSA-3c26-mq3c-g9vc: the `.conda` upload check, metadata read and script
+/// harvest open the outer ZIP behind the entry ceiling.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod zip_entry_cap_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A valid `.conda` (metadata.json and an info tar) plus `filler` empty
+    /// entries.
+    fn conda_with_entries(filler: u64) -> Vec<u8> {
+        let index = serde_json::to_vec(&serde_json::json!({
+            "name": "demo",
+            "version": "1.0",
+            "build": "0",
+            "build_number": 0,
+            "depends": [],
+            "subdir": "noarch"
+        }))
+        .unwrap();
+        let mut tar_buf = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut tar_buf);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(index.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "info/index.json", &index[..])
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let info = zstd::encode_all(std::io::Cursor::new(&tar_buf), 3).unwrap();
+
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("metadata.json", opts).unwrap();
+        zip.write_all(br#"{"conda_pkg_format_version":2}"#).unwrap();
+        zip.start_file("info-demo-1.0-0.tar.zst", opts).unwrap();
+        zip.write_all(&info).unwrap();
+        for i in 0..filler {
+            zip.start_file(format!("f{i:05}"), opts).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn conda_package_over_the_entry_ceiling_is_refused() {
+        let cap = crate::util::bounded_archive::max_ingest_archive_entries();
+        let within = conda_with_entries(cap - 2);
+        validate_conda_package(&within, "demo-1.0-0.conda").expect("at the ceiling it validates");
+        assert!(extract_conda_v2_metadata(&within).is_some());
+
+        let over = conda_with_entries(cap - 1);
+        let err =
+            validate_conda_package(&over, "demo-1.0-0.conda").expect_err("one past the ceiling");
+        println!("validate_conda_package({} entries) -> {err}", cap + 1);
+        assert!(err.contains("too many entries"), "{err}");
+        assert!(extract_conda_v2_metadata(&over).is_none());
     }
 }
