@@ -7325,6 +7325,32 @@ mod tests {
         assert_eq!(recatalog.next_run(), NextRun::Interval);
     }
 
+    /// The pool gauges come from the pool itself, so they still update while
+    /// every connection is checked out and no query could run.
+    #[tokio::test]
+    async fn db_pool_metrics_tick_reports_an_exhausted_pool_without_a_query() {
+        use crate::services::metrics_service::prometheus_builder;
+
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        let _held = pool.acquire().await.expect("hold the only connection");
+        let recorder = prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            DbPoolMetricsJob { db: pool.clone() }.tick(),
+        )
+        .await
+        .expect("the tick must not wait for a connection");
+
+        let rendered = handle.render();
+        assert!(rendered.contains("ak_db_pool_connections_active 1\n"));
+        assert!(rendered.contains("ak_db_pool_connections_idle 0\n"));
+    }
+
     #[tokio::test]
     async fn recatalog_job_continues_a_partial_walk_and_restarts_after_a_complete_one() {
         let dir = tempfile::tempdir().expect("tempdir");

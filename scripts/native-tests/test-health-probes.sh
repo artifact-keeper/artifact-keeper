@@ -211,7 +211,7 @@ if grep -q "ak_db_pool_connections" /tmp/metrics.txt 2>/dev/null; then
     pass "ak_db_pool_connections gauges present in metrics"
 else
     # Pool gauges are updated periodically, may not appear yet
-    echo "  WARN: ak_db_pool_connections not yet in metrics (updated every 5 min)"
+    echo "  WARN: ak_db_pool_connections not yet in metrics (updated every 5 s)"
     pass "ak_db_pool_connections may not be populated yet (periodic update)"
 fi
 

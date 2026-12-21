@@ -51,6 +51,14 @@ pub const SCAN_QUEUE_SECONDS_BUCKETS: &[f64] = &[
 /// Time requests spend queued for database admission under pool contention.
 pub(crate) const DB_POOL_ACQUIRE_WAIT_METRIC: &str = "ak_db_pool_acquire_wait_seconds";
 
+/// Bucket bounds for [`DB_POOL_ACQUIRE_WAIT_METRIC`].
+pub const DB_POOL_ACQUIRE_WAIT_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+/// Requests queued for a database admission slot.
+pub(crate) const DB_POOL_WAITERS_METRIC: &str = "ak_db_pool_waiters";
+
 /// The configured (not yet installed) Prometheus builder for bucketed histograms.
 /// Split out of [`init_metrics`] so tests can build a local recorder from the
 /// exact production configuration without installing a process-global one.
@@ -63,11 +71,9 @@ pub fn prometheus_builder() -> PrometheusBuilder {
         .expect("HTTP_REQUEST_DURATION_BUCKETS is a non-empty constant")
         .set_buckets_for_metric(
             Matcher::Full(DB_POOL_ACQUIRE_WAIT_METRIC.to_string()),
-            &[
-                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-            ],
+            DB_POOL_ACQUIRE_WAIT_BUCKETS,
         )
-        .expect("admission histogram bucket bounds are non-empty");
+        .expect("DB_POOL_ACQUIRE_WAIT_BUCKETS is a non-empty constant");
     ["ak_scan_queue_wait_seconds", "ak_scan_job_duration_seconds"]
         .into_iter()
         .fold(builder, |b, name| {
