@@ -2881,14 +2881,18 @@ async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
 struct ReplicationGauges {
     peers: Vec<metrics_service::PeerGaugeRow>,
     tasks: Vec<metrics_service::ReplicationTaskGaugeRow>,
-    subscriptions: Vec<metrics_service::ReplicationSuccessGaugeRow>,
+    subscriptions: Vec<metrics_service::ReplicationSubscriptionGaugeRow>,
+    last_success: Vec<metrics_service::ReplicationSuccessGaugeRow>,
 }
 
 impl ReplicationGauges {
     fn publish(&self) {
         metrics_service::sync_peer_gauges(&self.peers);
         metrics_service::sync_replication_task_gauges(&self.tasks);
-        metrics_service::sync_replication_last_success_gauges(&self.subscriptions);
+        metrics_service::sync_replication_last_success_gauges(
+            &self.subscriptions,
+            &self.last_success,
+        );
     }
 }
 
@@ -2922,9 +2926,21 @@ async fn read_replication_gauges(db: &PgPool) -> crate::error::Result<Replicatio
     .await
     .map_err(db_err)?;
 
+    let subscriptions: Vec<metrics_service::ReplicationSubscriptionGaugeRow> = sqlx::query_as(
+        r#"
+        SELECT s.peer_instance_id AS peer_id, r.key AS repository
+        FROM peer_repo_subscriptions s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE r.key NOT LIKE '~deleting~%'
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+
     // `last_replicated_at` moves on a delivered transfer, a run-now pass and
     // a scheduled mirror pass.
-    let subscriptions: Vec<metrics_service::ReplicationSuccessGaugeRow> = sqlx::query_as(
+    let last_success: Vec<metrics_service::ReplicationSuccessGaugeRow> = sqlx::query_as(
         r#"
         SELECT s.peer_instance_id AS peer_id, r.key AS repository,
                EXTRACT(EPOCH FROM s.last_replicated_at)::FLOAT8 AS last_success_seconds
@@ -2942,6 +2958,7 @@ async fn read_replication_gauges(db: &PgPool) -> crate::error::Result<Replicatio
         peers,
         tasks,
         subscriptions,
+        last_success,
     })
 }
 
@@ -8187,6 +8204,9 @@ mod tests {
             format!("ak_replication_tasks{{peer_id=\"{up}\",status=\"failed\"}} 1"),
             format!(
                 "ak_replication_last_success_timestamp_seconds{{peer_id=\"{up}\",repository=\"{repo_key}\"}} 1767225600"
+            ),
+            format!(
+                "ak_replication_subscription_info{{peer_id=\"{up}\",repository=\"{repo_key}\"}} 1"
             ),
         ] {
             assert!(out.contains(&line), "missing {line} in: {out}");

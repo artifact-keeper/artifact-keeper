@@ -1092,6 +1092,20 @@ fn sync_labeled_gauges(name: &'static str, values: Vec<(GaugeLabels, f64)>) {
     *known = current;
 }
 
+/// Publish `values` as `name`'s series without zeroing the ones that are gone.
+///
+/// For gauges where 0 would read as a real state (a peer that is down, a Unix
+/// time in 1970), so zeroing a removed subject would fire an alert on it. The
+/// exporter cannot drop a series, so a removed subject's series keeps its last
+/// value until the process restarts; alerts tell current subjects apart by
+/// joining on [`sync_labeled_gauges`]' info gauges (`ak_peer_info`,
+/// `ak_replication_subscription_info`), which do go to 0.
+fn publish_labeled_gauges(name: &'static str, values: Vec<(GaugeLabels, f64)>) {
+    for (labels, value) in &values {
+        gauge!(name, labels.as_slice()).set(*value);
+    }
+}
+
 fn peer_labels(peer_id: uuid::Uuid) -> GaugeLabels {
     vec![("peer_id", peer_id.to_string())]
 }
@@ -1121,8 +1135,10 @@ pub struct PeerGaugeRow {
 }
 
 /// Refresh the per-peer gauges (#6550): `ak_peer_info` (to read a peer's name
-/// next to its id), `ak_peer_up`, `ak_peer_last_heartbeat_timestamp_seconds`
-/// and `ak_peer_consecutive_failures`.
+/// next to its id, 0 once the peer is removed), `ak_peer_up`,
+/// `ak_peer_last_heartbeat_timestamp_seconds` and
+/// `ak_peer_consecutive_failures`. `ak_peer_up` and the heartbeat time are not
+/// zeroed for a removed peer (see [`publish_labeled_gauges`]).
 pub fn sync_peer_gauges(peers: &[PeerGaugeRow]) {
     sync_labeled_gauges(
         "ak_peer_info",
@@ -1136,14 +1152,14 @@ pub fn sync_peer_gauges(peers: &[PeerGaugeRow]) {
             })
             .collect(),
     );
-    sync_labeled_gauges(
+    publish_labeled_gauges(
         "ak_peer_up",
         peers
             .iter()
             .map(|p| (peer_labels(p.id), if p.up { 1.0 } else { 0.0 }))
             .collect(),
     );
-    sync_labeled_gauges(
+    publish_labeled_gauges(
         "ak_peer_last_heartbeat_timestamp_seconds",
         peers
             .iter()
@@ -1194,6 +1210,13 @@ pub fn sync_replication_task_gauges(rows: &[ReplicationTaskGaugeRow]) {
     );
 }
 
+/// One current subscription of a peer to a repository (#6550).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReplicationSubscriptionGaugeRow {
+    pub peer_id: uuid::Uuid,
+    pub repository: String,
+}
+
 /// One subscription's last completed replication, a transfer or a scheduled
 /// mirror pass (#6550).
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1203,21 +1226,32 @@ pub struct ReplicationSuccessGaugeRow {
     pub last_success_seconds: f64,
 }
 
-/// Refresh `ak_replication_last_success_timestamp_seconds{peer_id, repository}`
-/// (#6550).
-pub fn sync_replication_last_success_gauges(rows: &[ReplicationSuccessGaugeRow]) {
+/// Refresh `ak_replication_subscription_info{peer_id, repository}` (1 for
+/// every current subscription, 0 once it is removed) and
+/// `ak_replication_last_success_timestamp_seconds{peer_id, repository}`
+/// (#6550). The timestamp is not zeroed for a removed subscription (see
+/// [`publish_labeled_gauges`]).
+pub fn sync_replication_last_success_gauges(
+    subscriptions: &[ReplicationSubscriptionGaugeRow],
+    rows: &[ReplicationSuccessGaugeRow],
+) {
+    let labels = |peer_id: uuid::Uuid, repository: &str| -> GaugeLabels {
+        vec![
+            ("peer_id", peer_id.to_string()),
+            ("repository", repository.to_string()),
+        ]
+    };
     sync_labeled_gauges(
+        "ak_replication_subscription_info",
+        subscriptions
+            .iter()
+            .map(|s| (labels(s.peer_id, &s.repository), 1.0))
+            .collect(),
+    );
+    publish_labeled_gauges(
         "ak_replication_last_success_timestamp_seconds",
         rows.iter()
-            .map(|r| {
-                (
-                    vec![
-                        ("peer_id", r.peer_id.to_string()),
-                        ("repository", r.repository.clone()),
-                    ],
-                    r.last_success_seconds,
-                )
-            })
+            .map(|r| (labels(r.peer_id, &r.repository), r.last_success_seconds))
             .collect(),
     );
 }
@@ -2030,8 +2064,9 @@ mod tests {
         );
     }
 
-    /// #6550: a peer that was removed and a queue that drained go back to 0
-    /// instead of keeping their last value.
+    /// #6550: a removed peer's info, its failure count and a drained queue go
+    /// back to 0. `ak_peer_up` and the heartbeat time of a removed peer are not
+    /// zeroed, since 0 there reads as "down" and "no heartbeat since 1970".
     #[test]
     fn test_replication_gauges_zero_removed_peers_and_drained_queues_6550() {
         let _serial = SYNCED_GAUGE_TEST_LOCK
@@ -2060,9 +2095,9 @@ mod tests {
         });
         for line in [
             format!("ak_peer_up{{peer_id=\"{kept}\"}} 1"),
-            format!("ak_peer_up{{peer_id=\"{removed}\"}} 0"),
+            format!("ak_peer_info{{peer_id=\"{kept}\",peer=\"kept\"}} 1"),
             format!("ak_peer_info{{peer_id=\"{removed}\",peer=\"removed\"}} 0"),
-            format!("ak_peer_last_heartbeat_timestamp_seconds{{peer_id=\"{removed}\"}} 0"),
+            format!("ak_peer_consecutive_failures{{peer_id=\"{removed}\"}} 0"),
             format!("ak_replication_tasks{{peer_id=\"{kept}\",status=\"pending\"}} 0"),
             format!("ak_replication_tasks{{peer_id=\"{removed}\",status=\"pending\"}} 2"),
             format!("ak_replication_oldest_pending_task_age_seconds{{peer_id=\"{kept}\"}} 0"),
@@ -2070,6 +2105,62 @@ mod tests {
         ] {
             assert!(out.contains(&line), "missing {line} in: {out}");
         }
+        for series in [
+            format!("ak_peer_up{{peer_id=\"{removed}\"}}"),
+            format!("ak_peer_last_heartbeat_timestamp_seconds{{peer_id=\"{removed}\"}}"),
+        ] {
+            assert!(
+                !out.contains(&series),
+                "{series} of a removed peer must not be zeroed: {out}"
+            );
+        }
+    }
+
+    /// #6550: a removed subscription's info goes to 0, its last-success time is
+    /// not zeroed (0 would read as "never since 1970" and fire a staleness
+    /// alert).
+    #[test]
+    fn test_replication_subscription_gauges_zero_info_not_timestamp_6550() {
+        let _serial = SYNCED_GAUGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer = uuid::Uuid::new_v4();
+        let sub = |repository: &str| ReplicationSubscriptionGaugeRow {
+            peer_id: peer,
+            repository: repository.to_string(),
+        };
+        let success = |repository: &str| ReplicationSuccessGaugeRow {
+            peer_id: peer,
+            repository: repository.to_string(),
+            last_success_seconds: 1_767_225_600.0,
+        };
+        sync_replication_last_success_gauges(
+            &[sub("kept"), sub("removed")],
+            &[success("kept"), success("removed")],
+        );
+        let out = render_with_production_recorder(|| {
+            sync_replication_last_success_gauges(&[sub("kept")], &[success("kept")]);
+        });
+        for line in [
+            format!(
+                "ak_replication_subscription_info{{peer_id=\"{peer}\",repository=\"kept\"}} 1"
+            ),
+            format!(
+                "ak_replication_subscription_info{{peer_id=\"{peer}\",repository=\"removed\"}} 0"
+            ),
+            format!(
+                "ak_replication_last_success_timestamp_seconds{{peer_id=\"{peer}\",repository=\"kept\"}} 1767225600"
+            ),
+        ] {
+            assert!(out.contains(&line), "missing {line} in: {out}");
+        }
+        let removed = format!(
+            "ak_replication_last_success_timestamp_seconds{{peer_id=\"{peer}\",repository=\"removed\"}}"
+        );
+        assert!(
+            !out.contains(&removed),
+            "{removed} must not be zeroed: {out}"
+        );
     }
 
     #[test]
