@@ -308,6 +308,20 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # release covers; the guard below fails the build until you do. If
 # artifact-keeper/trivy publishes a build that carries all four, this stage
 # can return to a digest pin on it.
+#
+# x/net OVERRIDE RE-TARGETED v0.62.0 -> v0.64.0 (2026-12-20, CVE-2026-97044, #7381).
+# Docker Publish's gate failed on main and on release/1.13.x, 1.12.x and
+# 1.11.x (e.g. run 50710199196) with HIGH CVE-2026-97044 (golang.org/x/net
+# v0.62.0, fixed in v0.64.0, net/http denial of service) against the bundled
+# trivy, and against the backend image's grype and buildctl, which move to the
+# same x/net in the same change. No Trivy release pins x/net >= v0.64.0
+# (v0.76.2 and v0.77.0, the newest, pin v0.62.0; checked 2026-12-20), so the
+# existing golang.org/x/net entry keeps its `from` (v0.76.0's v0.60.0) and only
+# its `to` moves. MVS, measured 2026-12-20 on the v0.76.0 tree: x/net v0.64.0
+# requires x/crypto v0.60.0, x/sys v0.50.0, x/term v0.48.0 and x/text v0.44.0,
+# and x/text v0.44.0 in turn raises x/mod, x/sync, x/tools and x/telemetry, so
+# TRIVY_MOVED gains those four. REACHABILITY: trivy talks to registries and
+# its DB mirrors over net/http, so the fix is a rebuild, not a suppression.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS trivy
 ARG TARGETOS
 ARG TARGETARCH
@@ -315,8 +329,8 @@ ARG TRIVY_VERSION=0.76.0
 ARG TRIVY_COMMIT=531360e5d2a88e732373f1614ba99a38738538b8
 # r6 was built on go1.27.4 (CVE-2026-97054, #6320); never build below it.
 ARG TRIVY_GO_MIN_PATCH=1.27.4
-ARG TRIVY_OVERRIDES="github.com/go-jose/go-jose/v4@v4.1.5@v4.1.6 golang.org/x/net@v0.60.0@v0.62.0 github.com/containerd/containerd/v2@v2.4.1@v2.4.2 github.com/klauspost/compress@v1.20.1@v1.20.2"
-ARG TRIVY_MOVED="github.com/containerd/containerd/v2 github.com/go-jose/go-jose/v4 github.com/klauspost/compress golang.org/x/crypto golang.org/x/net golang.org/x/sys golang.org/x/term golang.org/x/text "
+ARG TRIVY_OVERRIDES="github.com/go-jose/go-jose/v4@v4.1.5@v4.1.6 golang.org/x/net@v0.60.0@v0.64.0 github.com/containerd/containerd/v2@v2.4.1@v2.4.2 github.com/klauspost/compress@v1.20.1@v1.20.2"
+ARG TRIVY_MOVED="github.com/containerd/containerd/v2 github.com/go-jose/go-jose/v4 github.com/klauspost/compress golang.org/x/crypto golang.org/x/mod golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/telemetry golang.org/x/term golang.org/x/text golang.org/x/tools "
 
 RUN apk add --no-cache git ca-certificates
 

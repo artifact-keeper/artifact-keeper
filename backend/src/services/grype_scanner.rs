@@ -716,6 +716,14 @@ pub struct GrypeScanner {
     /// does not pay an extra subprocess; failed probes expire after 60s so
     /// the field starts populating once the binary becomes available.
     cached_version: VersionCache,
+    /// CVE-DB build date from `grype db status`, e.g. `2026-08-10`, cached on
+    /// the same TTLs as [`Self::cached_version`] but apart from it: a failed
+    /// DB probe is retried after 60s instead of pinning a token without the
+    /// date for an hour.
+    cached_db_build: VersionCache,
+    /// The last DB build date a probe returned, so a failed probe does not
+    /// drop the date from the version token (see [`remember_db_build`]).
+    last_db_build: std::sync::Mutex<Option<String>>,
     cached_db_status: GrypeDbStatusCache,
     /// Optional token minter for private-repo registry pulls (#2093). When
     /// wired, a registry-mode scan of a known repository injects a short-lived,
@@ -1124,11 +1132,39 @@ fn resolve_grype_db_cache_dir(
     }
 }
 
+/// The DB build date to put in the version token: the one just probed, which
+/// is also remembered, or the last one remembered when the probe failed.
+///
+/// With `GRYPE_DB_AUTO_UPDATE=false` the database changes only through an
+/// image or an operator import, so the last date is still the right one while
+/// the probe is retried. `None` only when no probe in this process has
+/// returned a date.
+fn remember_db_build(
+    last: &std::sync::Mutex<Option<String>>,
+    probed: Option<String>,
+) -> Option<String> {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match probed {
+        Some(build) => {
+            *last = Some(build.clone());
+            Some(build)
+        }
+        None => {
+            if let Some(build) = last.as_ref() {
+                debug!(db_build = %build, "grype db status probe failed; keeping the last DB build date");
+            }
+            last.clone()
+        }
+    }
+}
+
 impl GrypeScanner {
     pub fn new(scan_workspace: String) -> Self {
         Self {
             scan_workspace,
             cached_version: VersionCache::new(),
+            cached_db_build: VersionCache::new(),
+            last_db_build: std::sync::Mutex::new(None),
             cached_db_status: GrypeDbStatusCache::default(),
             auth: None,
             scan_identity: None,
@@ -1700,6 +1736,18 @@ impl GrypeScanner {
         for pattern in excludes {
             command.args(["--exclude", pattern]);
         }
+        // #7258: grype's image library (stereoscope) stages image layers under
+        // TMPDIR. Left to the process default that is /tmp, which deployments
+        // size small (the chart's backend emptyDir is 256Mi), so one image scan
+        // could evict the pod. Give each run a private directory inside the
+        // scan workspace, the volume sized for scans. Dropped (and removed)
+        // when this function returns or its future is cancelled, which also
+        // cleans up after a run killed mid-scan. If it cannot be created the
+        // child keeps the inherited TMPDIR, as before.
+        let tmp_dir = self.grype_tmp_dir();
+        if let Some(dir) = &tmp_dir {
+            command.env("TMPDIR", dir.path());
+        }
         // #5942: bounded by SCANNER_PROCESS_TIMEOUT_SECS when set; past it
         // the child is killed (kill_on_drop above).
         let output =
@@ -1743,6 +1791,27 @@ impl GrypeScanner {
             cataloged,
             inventory,
         })
+    }
+
+    /// A private TMPDIR for one grype run under `<scan workspace>/grype-tmp`
+    /// (#7258); see [`Self::run_grype_with_catalog`]. `None` when it cannot be
+    /// created: the scan then runs with the inherited TMPDIR rather than fail.
+    fn grype_tmp_dir(&self) -> Option<tempfile::TempDir> {
+        let parent = PathBuf::from(&self.scan_workspace).join("grype-tmp");
+        let created = std::fs::create_dir_all(&parent)
+            .and_then(|()| tempfile::Builder::new().prefix("run-").tempdir_in(&parent));
+        match created {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                tracing::warn!(
+                    "Cannot create a Grype temp directory under {}: {}. Grype \
+                     uses the process temp directory for this scan.",
+                    parent.display(),
+                    e
+                );
+                None
+            }
+        }
     }
 
     /// A BOM sidecar path for a target with no scan workspace of its own
@@ -2144,29 +2213,38 @@ impl Scanner for GrypeScanner {
     /// updates daily while the CLI version changes rarely; folding the DB
     /// build into the token makes `verdict_is_fresh` invalidate a cached proxy
     /// verdict when the DATABASE moves — as its own doc comment has always
-    /// claimed — instead of only when the binary is upgraded. A failed DB
-    /// probe degrades to the bare CLI token (freshness falls back to the TTL),
-    /// and a missing/unparseable CLI probe still returns `None`.
+    /// claimed — instead of only when the binary is upgraded. A missing or
+    /// unparseable CLI probe still returns `None`.
+    ///
+    /// The CLI version and the DB build date are cached separately. A failed
+    /// `grype db status` probe (it times out under load) keeps the last date
+    /// this process saw, and is retried after `VERSION_CACHE_MISS_TTL`. It
+    /// used to degrade the whole token to the bare CLI version for the full
+    /// hour: that token never equals a stored `grype-X+db-DATE`, so every
+    /// cached proxy verdict read as stale and each pull re-scanned (inline,
+    /// on a `fail_closed` repository). Only a process that never got a date
+    /// still reports the bare CLI token, and for at most the miss TTL.
     async fn version(&self) -> Option<String> {
         let binary = self.probe_binary()?;
-        cached_cli_version(&self.cached_version, || async {
+        let cli = cached_cli_version(&self.cached_version, || async {
             let raw = capture_cli_version(&binary, &["--version"]).await?;
-            let cli = format_grype_version(&raw)?;
-            let db_build = match crate::services::scanner_service::capture_cli_output_with_env(
+            format_grype_version(&raw)
+        })
+        .await?;
+        let probed = cached_cli_version(&self.cached_db_build, || async {
+            let status = crate::services::scanner_service::capture_cli_output_with_env(
                 &binary,
                 &["db", "status"],
                 &grype_db_env(),
             )
-            .await
-            {
-                Some(status) => crate::services::scanner_service::format_grype_db_build(&status),
-                None => None,
-            };
-            Some(crate::services::scanner_service::compose_scanner_version(
-                cli, db_build,
-            ))
+            .await?;
+            crate::services::scanner_service::format_grype_db_build(&status)
         })
-        .await
+        .await;
+        let db_build = remember_db_build(&self.last_db_build, probed);
+        Some(crate::services::scanner_service::compose_scanner_version(
+            cli, db_build,
+        ))
     }
 
     /// Vulnerability-database provenance from `grype db status` (#3014):
@@ -5579,6 +5657,175 @@ mod tests {
             .expect_err("a scan without grype must fail, never come back clean");
         assert!(err.to_string().contains(GRYPE_NOT_INSTALLED), "{err}");
         assert!(!marker.exists(), "no grype process may start without grype");
+    }
+
+    /// #7258: grype stages image layers under TMPDIR, so every run gets a
+    /// private TMPDIR inside the scan workspace, removed when the run ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_runs_with_a_private_tmpdir_in_the_scan_workspace_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        // Records its TMPDIR, writes into it as stereoscope would, and answers
+        // an empty report.
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > '{}'\n\
+                 echo layer > \"$TMPDIR/layer.tar\" || exit 3\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let scanner = GrypeScanner::new(workspace.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake));
+
+        let run = scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the fake grype run succeeds");
+        assert!(run.report.matches.is_empty());
+
+        let tmpdir = PathBuf::from(std::fs::read_to_string(&seen).expect("TMPDIR recorded"));
+        assert!(
+            tmpdir.starts_with(workspace.path().join("grype-tmp")),
+            "grype must get a TMPDIR inside the scan workspace, got {}",
+            tmpdir.display()
+        );
+        assert!(
+            !tmpdir.exists(),
+            "the per-run TMPDIR and what grype left in it are removed after the run"
+        );
+    }
+
+    /// An unusable scan workspace does not fail the scan over its temp
+    /// directory: grype then runs with the inherited TMPDIR, as before #7258.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_keeps_the_inherited_tmpdir_when_the_workspace_is_unusable_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"${{TMPDIR:-unset}}\" > '{}'\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let scanner =
+            GrypeScanner::new("/dev/null/no-workspace".to_string()).with_binary(Some(fake));
+        assert!(scanner.grype_tmp_dir().is_none());
+
+        scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the scan still runs without a private TMPDIR");
+        let tmpdir = std::fs::read_to_string(&seen).expect("TMPDIR recorded");
+        assert!(
+            !tmpdir.starts_with("/dev/null"),
+            "no TMPDIR is set when the workspace is unusable, got {tmpdir}"
+        );
+    }
+
+    #[test]
+    fn remember_db_build_keeps_the_last_date_when_a_probe_fails() {
+        let last = std::sync::Mutex::new(None);
+        assert_eq!(remember_db_build(&last, None), None, "no date seen yet");
+        assert_eq!(
+            remember_db_build(&last, Some("2026-12-11".to_string())).as_deref(),
+            Some("2026-12-11")
+        );
+        assert_eq!(
+            remember_db_build(&last, None).as_deref(),
+            Some("2026-12-11"),
+            "a failed probe keeps the last date"
+        );
+        assert_eq!(
+            remember_db_build(&last, Some("2026-12-12".to_string())).as_deref(),
+            Some("2026-12-12"),
+            "a new date replaces it"
+        );
+        assert_eq!(
+            remember_db_build(&last, None).as_deref(),
+            Some("2026-12-12")
+        );
+    }
+
+    /// A `grype db status` probe that fails after one that succeeded must not
+    /// drop the DB date from the version token: a bare `grype-X` never equals a
+    /// stored `grype-X+db-DATE`, so every cached proxy verdict would read as
+    /// stale. A process that never got a date reports the bare token, and
+    /// retries the DB probe after the miss TTL instead of keeping it an hour.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_db_status_probe_keeps_the_db_build_in_the_version() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let db_down = bin.path().join("db-down");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = db ]; then\n\
+                 \x20 [ -e '{}' ] && exit 1\n\
+                 \x20 echo 'Built:    2026-12-11 01:31:31 +0000 UTC'\n\
+                 \x20 exit 0\n\
+                 fi\n\
+                 echo 'grype 0.121.3'\n",
+                db_down.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let ws = workspace.path().to_string_lossy().into_owned();
+
+        let scanner = GrypeScanner::new(ws.clone()).with_binary(Some(fake.clone()));
+        assert_eq!(
+            scanner.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11")
+        );
+
+        // The DB probe now fails, and the cached version has expired.
+        std::fs::write(&db_down, b"").expect("db-down marker");
+        let expired =
+            crate::services::scanner_service::VERSION_CACHE_HIT_TTL + Duration::from_secs(1);
+        scanner
+            .cached_version
+            .set_with_age(Some("grype-0.121.3".to_string()), expired)
+            .await;
+        scanner
+            .cached_db_build
+            .set_with_age(Some("2026-12-11".to_string()), expired)
+            .await;
+        assert_eq!(
+            scanner.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11"),
+            "a failed DB probe keeps the last date"
+        );
+        assert_eq!(
+            scanner.cached_db_build.peek().await,
+            Some(None),
+            "the failed probe is cached as a miss, so it is retried after the miss TTL"
+        );
+
+        // A process that never got a date reports the bare CLI token.
+        let cold = GrypeScanner::new(ws).with_binary(Some(fake));
+        assert_eq!(cold.version().await.as_deref(), Some("grype-0.121.3"));
+        assert_eq!(cold.cached_db_build.peek().await, Some(None));
+
+        // Once the DB probe works again, the next probe after the miss TTL
+        // restores the date.
+        std::fs::remove_file(&db_down).expect("remove db-down marker");
+        cold.cached_db_build
+            .set_with_age(None, VERSION_CACHE_MISS_TTL + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            cold.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11")
+        );
     }
 
     #[test]
