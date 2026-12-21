@@ -688,7 +688,7 @@ pub struct ScanResult {
     pub vuln_db_published_at: Option<DateTime<Utc>>,
     /// Number of dependencies `ADVISORY_EXCLUDE_PATTERNS` kept out of external
     /// advisory lookups for this scan (#6335). Zero for scanners that do not
-    /// consult those feeds and for rows written before migration 418.
+    /// consult those feeds and for rows written before migration 491.
     #[serde(default)]
     #[sqlx(default)]
     pub advisory_excluded: i32,
