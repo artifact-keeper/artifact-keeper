@@ -501,10 +501,19 @@ impl QuotaRefusal {
         );
     }
 
+    /// Render without recording again when quota_envelope replaces the body.
+    pub(super) fn oci_response(&self) -> Response {
+        let mut response = self.response_with_body(self.oci_body());
+        response
+            .extensions_mut()
+            .insert(crate::formats::oci::OciErrorCode::new(self.oci_code()));
+        response
+    }
+
     /// The refusal in the OCI error envelope, for the `/v2` handlers.
     pub fn into_oci_response(self) -> Response {
         self.record();
-        self.response_with_body(self.oci_body())
+        self.oci_response()
     }
 }
 

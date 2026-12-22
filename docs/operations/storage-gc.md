@@ -169,6 +169,31 @@ transaction and keep their own cap of 1,000 rows each per pass.
 that grows while failures stay flat means a budget is too small for the
 deletion rate.
 
+### Alert on missing OCI layers
+
+`ak_oci_error_responses_total{method,path,code}` counts each final 4xx or 5xx
+response carrying an OCI error code once, including authentication challenges.
+It measures responses returned by the application. It cannot confirm delivery
+to the client. A failed member lookup followed by a successful pull adds nothing.
+
+The path uses the OCI operation template, the matched HTTP route, or
+`unmatched` when neither is available. Unknown methods and codes use `OTHER`.
+
+After enabling blob GC, use this PromQL alert expression to detect layer reads
+that returned `BLOB_UNKNOWN` in the last five minutes.
+
+```promql
+sum(increase(ak_oci_error_responses_total{
+  method="GET", path="/v2/{name}/blobs/{digest}", code="BLOB_UNKNOWN"
+}[5m])) > 0
+```
+
+Clients routinely probe for missing layers with `HEAD` before a push.
+Filtering on `GET` excludes those probes. A missing layer alone does not
+establish that GC deleted it. Each series first appears on an error, so
+`increase()` can miss the first event if Prometheus has no earlier sample
+for that series.
+
 ## Rolling upgrades
 
 The change needs no migration. A 1.11.x replica that runs a GC tick against the
