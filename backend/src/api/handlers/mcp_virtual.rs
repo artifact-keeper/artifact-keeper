@@ -448,10 +448,10 @@ pub(crate) async fn get_version(
             CandidateWalk::Refused(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
                 return Err(resp)
             }
-            // A reader's refusal is byte for byte the unknown-name answer;
-            // only a reason a member's holder may read is kept.
+            // External refusal reasons are public for every reader.
             CandidateWalk::Refused(resp) => {
-                let keep = audience == GateAudience::ReasonGated
+                let keep = (resp.status() == StatusCode::FORBIDDEN
+                    || audience == GateAudience::ReasonGated)
                     && !(is_latest && first_refusal.is_some());
                 if keep && first_refusal.is_none() {
                     first_refusal = Some(resp);

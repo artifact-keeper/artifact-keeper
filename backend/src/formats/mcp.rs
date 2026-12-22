@@ -2737,6 +2737,8 @@ pub struct VersionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
     Allowed,
+    /// Operator endpoint refusal, with its sanitized public reason.
+    ExternalDecision(String),
     Quarantine,
     ScanPolicy,
     AgeGate {
@@ -2784,6 +2786,20 @@ pub enum ServeDecision {
 /// [`NOT_FOUND_BODY`].
 pub fn not_found_value() -> serde_json::Value {
     serde_json::from_str(NOT_FOUND_BODY).expect("NOT_FOUND_BODY is JSON")
+}
+
+/// External decisions carry a public reason and use 403 for every audience.
+pub fn external_decision_refusal(reason: &str) -> ServeDecision {
+    ServeDecision::Refuse {
+        status: 403,
+        body: problem_body(
+            403,
+            "external_download_decision",
+            &format!("Artifact download blocked by external decision: {reason}"),
+            serde_json::json!({}),
+        ),
+        hold_class: "external_decision",
+    }
 }
 
 /// The one decision behind every read of the MCP surface. Order:
@@ -2913,6 +2929,9 @@ pub fn decide_mcp_serve(
     for gate in backing {
         match &gate.outcome {
             GateOutcome::Allowed | GateOutcome::Unavailable => {}
+            GateOutcome::ExternalDecision(reason) => {
+                return external_decision_refusal(reason);
+            }
             GateOutcome::Quarantine => {
                 return refuse(
                     "backing",
@@ -4400,6 +4419,29 @@ mod tests {
             let e = parse_server_json(bad).unwrap_err();
             assert_eq!(e.code(), "mcp_invalid_server_json");
             assert!(e.detail().contains("duplicate"), "{}", e.detail());
+        }
+    }
+
+    #[test]
+    fn external_decisions_preserve_reason_and_forbid_both_audiences() {
+        for audience in [GateAudience::ReaderOnly, GateAudience::ReasonGated] {
+            let ServeDecision::Refuse {
+                status,
+                body,
+                hold_class,
+            } = decide_mcp_serve(
+                &state(ServerStatus::Active, None, false),
+                &[gate(GateOutcome::ExternalDecision(
+                    "request an exception".into(),
+                ))],
+                audience,
+            )
+            else {
+                panic!("expected refusal");
+            };
+            assert_eq!(status, 403);
+            assert_eq!(hold_class, "external_decision");
+            assert!(body.to_string().contains("request an exception"));
         }
     }
 

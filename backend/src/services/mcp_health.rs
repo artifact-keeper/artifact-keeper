@@ -86,6 +86,7 @@ pub fn gate_token(g: &GateOutcome) -> &'static str {
         GateOutcome::Allowed => "allowed",
         GateOutcome::Quarantine => "quarantine",
         GateOutcome::ScanPolicy => "scan_policy",
+        GateOutcome::ExternalDecision(_) => "external_decision",
         GateOutcome::AgeGate { .. } => "age_gate",
         GateOutcome::Unresolvable => "unresolvable",
         GateOutcome::Shadowed => "shadowed",
@@ -98,6 +99,7 @@ pub fn package_status(gate: &GateOutcome, scanned: bool, c: &SeverityCounts) -> 
     match gate {
         GateOutcome::Quarantine
         | GateOutcome::ScanPolicy
+        | GateOutcome::ExternalDecision(_)
         | GateOutcome::Unresolvable
         | GateOutcome::Shadowed => return HealthStatus::Critical,
         _ if c.critical > 0 => return HealthStatus::Critical,
@@ -315,6 +317,12 @@ mod tests {
             (age.clone(), true, counts(1, 0, 0), HealthStatus::Critical),
             (Quarantine, true, c0, HealthStatus::Critical),
             (ScanPolicy, false, c0, HealthStatus::Critical),
+            (
+                ExternalDecision("refused".into()),
+                false,
+                c0,
+                HealthStatus::Critical,
+            ),
             (Unresolvable, false, c0, HealthStatus::Critical),
         ] {
             assert_eq!(
@@ -327,6 +335,7 @@ mod tests {
             (Allowed, "allowed"),
             (Quarantine, "quarantine"),
             (ScanPolicy, "scan_policy"),
+            (ExternalDecision("refused".into()), "external_decision"),
             (age, "age_gate"),
             (Unresolvable, "unresolvable"),
             (Unavailable, "unavailable"),
