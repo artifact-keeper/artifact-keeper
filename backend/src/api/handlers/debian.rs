@@ -2787,9 +2787,9 @@ fn map_proxy_err(e: crate::error::AppError) -> Response {
 fn proxy_err_status_and_message(e: &crate::error::AppError) -> (StatusCode, String) {
     match e {
         crate::error::AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
-        // A Package Age Policy hold or a rejected artifact is a policy answer,
-        // not an upstream failure, so it keeps its status as on the pool path
-        // (#7252)
+        // A Package Age Policy hold (409) or a download the scan policy blocks
+        // (403) is a policy answer, not an upstream failure, so it keeps its
+        // status as on the pool path (#7252)
         crate::error::AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
         crate::error::AppError::Authorization(msg) => (StatusCode::FORBIDDEN, msg.clone()),
         other => (
@@ -12410,4 +12410,5 @@ mod age_policy_index_7237_tests {
         )
         .await;
     }
+
 }
