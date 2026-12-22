@@ -4401,7 +4401,7 @@ mod tests {
             "SECRET",
             "REPOSITORIES",
         ] {
-            env::set_var(format!("AK_DOWNLOAD_DECISION_{name}"), "  ");
+            env::set_var(&format!("AK_DOWNLOAD_DECISION_{name}"), "  ");
         }
         env::remove_var("AK_DOWNLOAD_DECISION_SECRET_FILE");
         let settings = DownloadDecisionConfig::from_env().unwrap();
