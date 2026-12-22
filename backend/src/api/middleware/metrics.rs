@@ -14,6 +14,7 @@
 //! parsed by the same function the handler uses, so repository names, tags
 //! and digests never become label values.
 
+use crate::formats::oci::OciErrorCode;
 use std::time::Instant;
 
 use axum::{
@@ -52,6 +53,8 @@ impl Drop for InFlightGuard {
 ///   Labels: `method`, `path`.
 /// - `ak_http_responses_total` (counter): incremented after the response is
 ///   produced. Labels: `method`, `path`, `status`.
+/// - `ak_oci_error_responses_total` (counter): final OCI 4xx/5xx responses.
+///   Labels: `method`, `path`, `code`.
 /// - `ak_http_request_duration_seconds` (histogram): request latency in
 ///   seconds. Labels: `method`, `path`, `status`. Exported with `_bucket`
 ///   series (bounds in `metrics_service::HTTP_REQUEST_DURATION_BUCKETS`), not
@@ -92,6 +95,22 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
     let response = next.run(request).await;
 
     let duration = start.elapsed().as_secs_f64();
+
+    // A virtual member's error may be discarded before the handler returns.
+    // Count only the final response, before any body is sent to the client.
+    if response.status().is_client_error() || response.status().is_server_error() {
+        if let Some(code) = response.extensions().get::<OciErrorCode>() {
+            let method = match method.as_str() {
+                "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE"
+                | "PATCH" => method.clone(),
+                _ => "OTHER".to_owned(),
+            };
+            counter!("ak_oci_error_responses_total",
+                "method" => method, "path" => path.clone(), "code" => code.label())
+            .increment(1);
+        }
+    }
+
     let status = response.status().as_u16().to_string();
 
     histogram!(
@@ -114,17 +133,12 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
     response
 }
 
-/// The `path` label for a request: its OCI route template when it is an OCI
-/// Distribution request with no route pattern of its own, else axum's matched
-/// pattern, else `"unmatched"`.
+/// Prefer a recognized OCI template, then the matched pattern, then a fixed fallback.
 fn path_label(matched: Option<&str>, uri_path: &str) -> String {
-    let routed_by_pattern = matched.is_some_and(|m| !m.contains('*'));
-    if !routed_by_pattern {
-        if let Some(template) = oci_route_template(uri_path) {
-            return template.to_string();
-        }
-    }
-    matched.unwrap_or("unmatched").to_string()
+    oci_route_template(uri_path)
+        .or(matched)
+        .unwrap_or("unmatched")
+        .to_string()
 }
 
 /// The distribution-spec route template for an OCI `/v2/...` request path,
@@ -153,11 +167,193 @@ fn oci_route_template(uri_path: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use axum::{body::Body, middleware, routing::get, Router};
+    use http_body_util::BodyExt;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use tower::ServiceExt;
 
     /// A captured metric: (name, labels, value).
     type CapturedMetric = (String, Vec<(String, String)>, DebugValue);
+
+    async fn scrape(app: &Router) -> String {
+        let request = Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn sample(scrape: &str, series: &str) -> u64 {
+        scrape
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.rsplit_once(' ')?;
+                (key == series).then(|| value.parse().unwrap())
+            })
+            .unwrap_or(0)
+    }
+
+    // Keep requests and scrapes on the thread with the test-local recorder.
+    #[tokio::test(flavor = "current_thread")]
+    async fn oci_error_scrapes_distinguish_blob_methods_and_group_tags() {
+        use crate::api::handlers::{health, oci_v2, test_db_helpers::Fixture};
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use std::sync::Arc;
+
+        let Some(mut fx) = Fixture::setup("local", "docker").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        Arc::get_mut(&mut fx.state)
+            .unwrap()
+            .set_metrics_handle(recorder.handle());
+        let app = Router::new()
+            .nest("/v2", oci_v2::router(None))
+            .route("/metrics", get(health::metrics))
+            .layer(middleware::from_fn(metrics_middleware))
+            .with_state(fx.state.clone());
+
+        let blob = format!("blobs/sha256:{}", "a".repeat(64));
+        for (method, resources, path, code) in [
+            (
+                "GET",
+                vec![blob.as_str()],
+                "/v2/{name}/blobs/{digest}",
+                "BLOB_UNKNOWN",
+            ),
+            (
+                "HEAD",
+                vec![blob.as_str()],
+                "/v2/{name}/blobs/{digest}",
+                "BLOB_UNKNOWN",
+            ),
+            (
+                "GET",
+                vec!["manifests/alpha", "manifests/beta"],
+                "/v2/{name}/manifests/{reference}",
+                "MANIFEST_UNKNOWN",
+            ),
+        ] {
+            let before = scrape(&app).await;
+            for resource in &resources {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/v2/{}/image/{resource}", fx.repo_key))
+                    .header("Authorization", "Bearer anonymous")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), 404, "{method} {resource}");
+                if method != "HEAD" {
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(json["errors"][0]["code"], code);
+                }
+            }
+            let after = scrape(&app).await;
+            let labels = format!(r#"method="{method}",path="{path}""#);
+            for series in [
+                format!(r#"ak_http_responses_total{{{labels},status="404"}}"#),
+                format!(r#"ak_oci_error_responses_total{{{labels},code="{code}"}}"#),
+            ] {
+                assert_eq!(
+                    sample(&after, &series) - sample(&before, &series),
+                    resources.len() as u64,
+                    "{series}"
+                );
+            }
+        }
+        fx.teardown().await;
+    }
+
+    #[test]
+    fn quota_envelope_counts_the_final_oci_refusal_once() {
+        use crate::api::handlers::test_db_helpers::{capture_metrics, captured_metric};
+        use crate::services::quota::{http::quota_envelope, QuotaRefusal};
+        use axum::routing::put;
+
+        let path = "/v2/test/manifests/latest";
+        let app = Router::new()
+            .route(
+                path,
+                put(|| async { QuotaRefusal::upload_size(1, Some(2)).into_oci_response() }),
+            )
+            .layer(middleware::from_fn_with_state(1_u64, quota_envelope))
+            .layer(middleware::from_fn(metrics_middleware));
+        let (response, metrics) = capture_metrics(|| async {
+            let request = Request::builder()
+                .method("PUT")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap()
+        });
+        assert_eq!(response.status(), 413);
+        assert_eq!(response.headers()["connection"], "close");
+        assert_eq!(
+            captured_metric(
+                &metrics,
+                "ak_quota_refusals_total",
+                &[("kind", "upload_size")]
+            ),
+            Some(&DebugValue::Counter(1))
+        );
+        assert_eq!(
+            captured_metric(
+                &metrics,
+                "ak_oci_error_responses_total",
+                &[
+                    ("method", "PUT"),
+                    ("path", "/v2/{name}/manifests/{reference}"),
+                    ("code", "SIZE_INVALID")
+                ]
+            ),
+            Some(&DebugValue::Counter(1))
+        );
+    }
+
+    #[test]
+    fn unmatched_oci_guard_error_bounds_method_and_code() {
+        use crate::api::handlers::test_db_helpers::{capture_metrics, captured_metric};
+        use crate::api::middleware::oci_errors::oci_denied_response;
+        use axum::http::StatusCode;
+
+        let app = Router::new()
+            .fallback(|| async {
+                oci_denied_response(StatusCode::FORBIDDEN, "unexpected", "private")
+            })
+            .layer(middleware::from_fn(metrics_middleware));
+        let (response, metrics) = capture_metrics(|| async {
+            let request = Request::builder()
+                .method("CUSTOM")
+                .uri("/v2/private")
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap()
+        });
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            captured_metric(
+                &metrics,
+                "ak_oci_error_responses_total",
+                &[
+                    ("method", "OTHER"),
+                    ("path", "unmatched"),
+                    ("code", "OTHER")
+                ]
+            ),
+            Some(&DebugValue::Counter(1))
+        );
+    }
 
     async fn test_handler() -> &'static str {
         "OK"
