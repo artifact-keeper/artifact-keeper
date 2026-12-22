@@ -7549,6 +7549,8 @@ mod tests {
             scopes: None,
             allowed_repo_ids: scope,
             iat_ms: None,
+            replication_peer_id: None,
+            replication_marked: false,
         };
         let put = |scope: AccessScope, release: &'static str| {
             update_repo_os_release(
@@ -7636,6 +7638,8 @@ mod tests {
                 scopes: None,
                 allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
                 iat_ms: None,
+                replication_peer_id: None,
+                replication_marked: false,
             };
             let put = |os_release: Option<&str>| {
                 update_repo_os_release(
@@ -7704,6 +7708,8 @@ mod tests {
                 scopes: None,
                 allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
                 iat_ms: None,
+                replication_peer_id: None,
+                replication_marked: false,
             };
             let set = update_repo_os_release(
                 State(fx.state.clone()),
@@ -11607,6 +11613,8 @@ mod tests {
         let state: SharedState = Arc::new(state_inner);
 
         let make_auth = |is_admin: bool| AuthExtension {
+            replication_peer_id: None,
+            replication_marked: false,
             user_id: fx.user_id,
             username: fx.username.clone(),
             email: format!("{}@test.local", fx.username),
@@ -11777,6 +11785,8 @@ mod tests {
             scopes: None,
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             iat_ms: None,
+            replication_marked: false,
+            replication_peer_id: None,
         };
         let response = trigger_scan(
             State(state.clone()),

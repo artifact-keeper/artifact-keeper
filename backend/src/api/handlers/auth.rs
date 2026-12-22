@@ -726,6 +726,8 @@ pub async fn create_api_token(
     // mint `*`, `delete:artifacts`, `delete:repositories`, and
     // `write:users` via this endpoint. See
     // `token_service::ADMIN_ONLY_SCOPES` for the policy list and rationale.
+    auth.refuse_peer_replication_credential_mint()?;
+
     crate::services::token_service::enforce_admin_only_scopes(&payload.scopes, auth.is_admin)
         .map_err(AppError::Authorization)?;
 
@@ -1451,8 +1453,62 @@ mod tests {
             .await;
     }
 
+    /// A receiver-side peer replication credential is receive-only (#5516).
+    /// Even when the replication marker is present, it must not mint any other
+    /// token: that would bootstrap an unbound credential outside peer revocation.
+    #[tokio::test]
+    async fn create_api_token_refuses_peer_replication_credential_5516() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (_app, pool, user_id) = protected_app_as_user(pool, "5516-peer-mint").await;
+        let peer_id = tdh::register_test_peer(&pool, "5516", "auth-token-mint").await;
+        let mut auth = tdh::make_auth(user_id, "ph-5516-peer-mint");
+        auth.is_api_token = true;
+        auth.scopes = Some(vec!["replicate".to_string()]);
+        auth.replication_peer_id = Some(peer_id);
+        auth.replication_marked = true;
+
+        let dir = std::env::temp_dir().join(format!("ph-5516-peer-mint-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let app = tdh::router_with_auth_ext(protected_router(), state, auth);
+        let (status, body) = tdh::send(
+            app,
+            post_json(
+                "/tokens",
+                "{\"name\":\"escaped\",\"scopes\":[\"write:artifacts\"]}".into(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a marked peer replication credential must not mint tokens: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "the refused mint must not persist a token row");
+
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `purpose` is bound into the `INSERT INTO download_tickets`, and
-    /// Postgres rejects a `\0` at the wire protocol, so a NUL in it was a 500
+    /// Postgres rejects a \0 at the wire protocol, so a NUL in it was a 500
     /// for any logged-in user — while its sibling `resource_path` already
     /// refused every byte below 0x20 with a 400. The field refuses one at
     /// deserialization — the `Json` extractor's ordinary 400 VALIDATION_ERROR
